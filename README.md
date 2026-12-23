@@ -120,7 +120,10 @@ nimble add navi
   Windows distribution bundles OpenSSL 1.1 and a **32-bit** `zlib1.dll`, neither of
   which serves an x64 build, so install 64-bit `libssl-3-x64`/`libcrypto-3-x64`,
   `zlib1`, and (optionally) `libbrotlidec`/`libzstd` -- from MSYS2 (`mingw-w64-x86_64-*`)
-  or vcpkg -- and put them on `PATH`. `std/net` also finds CA certificates there only
+  or vcpkg -- and put them on `PATH`. MSYS2's current `openssl` package is 4.x
+  (`libssl-4-x64.dll`), which Nim's `std/openssl` does not target, so take the 3.x
+  build from its archive (`pacman -U https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-openssl-3.6.5-1-any.pkg.tar.zst`,
+  as navi's CI does) or a 3.x release from vcpkg. `std/net` also finds CA certificates there only
   by locating a file named `cacert.pem` beside the executable or on `PATH`; there is no
   system trust-store fallback.
 - **On Linux**, the distro's OpenSSL 3 is found by name: install its runtime
