@@ -51,6 +51,18 @@ os="$(uname -s)"
 if [ "$hardened" -eq 1 ] && [ "$os" != Darwin ]; then
   echo "usage: --hardened is macOS-only" >&2; exit 2
 fi
+# The same keg directories navi's own pkg-config calls add (naviPkgConfig in
+# ossl_rpath.nim), so this script's checks see the OpenSSL the build links:
+# Homebrew's openssl@3 is keg-only and its .pc files are otherwise invisible.
+if [ "$os" = Darwin ]; then
+  for d in ${HOMEBREW_PREFIX:+"$HOMEBREW_PREFIX/opt/openssl@3/lib/pkgconfig"} \
+           /opt/homebrew/opt/openssl@3/lib/pkgconfig \
+           /usr/local/opt/openssl@3/lib/pkgconfig \
+           /opt/local/libexec/openssl3/lib/pkgconfig; do
+    [ -d "$d" ] && PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+$PKG_CONFIG_PATH:}$d"
+  done
+  export PKG_CONFIG_PATH
+fi
 
 # pwd -P, not pwd: the "never read the checkout" grep below compares $root
 # against paths nim prints with --listFullPaths, and those are physical (nim

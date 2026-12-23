@@ -43,7 +43,12 @@ case "$ID" in
     apt-get install -y -qq --no-install-recommends gcc libc6-dev curl xz-utils \
       git ca-certificates >/dev/null ;;
   fedora)
-    dnf install -y -q gcc curl xz git ca-certificates openssl-libs >/dev/null 2>&1 ;;
+    dnf install -y -q gcc curl xz git ca-certificates openssl-libs >/dev/null 2>&1
+    # Fedora 45 moved openssl-libs to OpenSSL 4 (libssl.so.4), which Nim's
+    # std/openssl does not load; the 3.x runtime is the openssl3-libs package.
+    if ! ls /usr/lib64/libssl.so.3 >/dev/null 2>&1; then
+      dnf install -y -q openssl3-libs >/dev/null 2>&1
+    fi ;;
   alpine)
     apk add -q gcc musl-dev curl xz git ca-certificates libssl3 ;;
   *) echo "FAIL: no package recipe for $ID" >&2; exit 1 ;;
@@ -89,7 +94,12 @@ build() {   # build <label> [nim flags...]
       --path:"$work/checksums/src" --nimcache:"$work/cache/$label" "$@" \
       -o:"$consumer/$label" app.nim ) >"$work/$label.log" 2>&1 || {
     tail -30 "$work/$label.log"; echo "FAIL: $label did not build" >&2; exit 1; }
-  out="$(env -u LD_LIBRARY_PATH "$consumer/$label")"
+  out="$(env -u LD_LIBRARY_PATH "$consumer/$label" 2>&1)" || {
+    code=$?
+    printf '%s\n' "$out" | sed -e 's/^/   | /'
+    echo "FAIL: $label exited $code (did std/openssl find libssl.so.3?)" >&2
+    exit 1
+  }
   printf '%s\n' "$out" | sed -e 's/^/   | /'
   ver="$(printf '%s\n' "$out" | sed -n 's/^openssl=//p')"
   [ -n "$ver" ] && [ "$((0x$ver))" -ge "$((0x30000000))" ] || {

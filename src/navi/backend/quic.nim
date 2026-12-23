@@ -29,8 +29,17 @@ export api.TlsConfig
 # are installed (the interop image exposes them via PKG_CONFIG_PATH). A
 # -d:naviHttp3 build requires ngtcp2, nghttp3, and OpenSSL >= 3.5 present.
 {.passC: "-I\"" & parentDir(currentSourcePath()) & "\"".}   # h3client.h (the NaviH3Tls struct)
-{.passC: gorge("pkg-config --cflags libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl").}
-{.passL: gorge("pkg-config --libs libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl libcrypto").}
+const
+  h3Pkgs = "libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl libcrypto"
+  h3Cflags = naviPkgConfig("--cflags " & h3Pkgs)
+  h3Libs = naviPkgConfig("--libs " & h3Pkgs)
+# A failed pkg-config prints advice, not flags; pasted into passC that breaks the
+# C compile in the shell, far from the cause, so stop here instead.
+when h3Cflags.exitCode != 0 or h3Libs.exitCode != 0:
+  {.error: "-d:naviHttp3 needs ngtcp2, nghttp3 and OpenSSL >= 3.5 visible to " &
+           "pkg-config (" & h3Pkgs & "); it said:\n" & h3Libs.output.}
+{.passC: h3Cflags.output.}
+{.passL: h3Libs.output.}
 when not defined(macosx):
   # The C++ standard library, for the C++ driver. Apple's clang++ (which Nim
   # links with once a .cpp is in the build) adds libc++ itself.

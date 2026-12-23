@@ -31,15 +31,22 @@ onward (pre-1.0, minor versions may include breaking changes).
   through `LD_LIBRARY_PATH`, and otherwise the distro's OpenSSL 3.0 was picked up
   without the 3.5 QUIC API. Their pkg-config library directories outside the
   system's own are now rpaths too, libssl first, so std/openssl and ngtcp2's
-  crypto binding share one OpenSSL on Linux and macOS.
+  crypto binding share one OpenSSL on Linux and macOS. On macOS navi's pkg-config
+  calls also search the keg-only Homebrew/MacPorts OpenSSL 3 `pkgconfig`
+  directories, so `brew install libngtcp2 libnghttp3` is enough, and a
+  pkg-config failure is now a compile error naming the packages instead of
+  pkg-config's advice pasted into the C compiler flags.
 - **HTTP/3 builds on macOS.** The `-std=c++20` flag for `h3client.cpp` was a
   global `passC`, so it reached every generated C file; gcc only notes that, clang
   refuses to compile. It is now scoped to the one C++ file via
   `{.compile("h3client.cpp", "-std=c++20").}`, and the link no longer names
   `-lstdc++` on macOS (clang++ adds libc++ itself).
 - **Optional OpenSSL entry points resolve when the program links OpenSSL
-  itself.** `openssl_ctx` looked up `SSL_set1_host`, `SSL_set_hostflags`,
-  `SSL_get0_param`, `X509_VERIFY_PARAM_set1_ip_asc` and `OPENSSL_sk_pop_free` by
+  itself** (`--dynlibOverride:ssl` with `-d:sslVersion=3`; without the define,
+  std/openssl references the 1.1 name `SSL_get_peer_certificate`, which OpenSSL 3
+  only has as a macro, so the link fails, as before). `openssl_ctx` looked up
+  `SSL_set1_host`, `SSL_set_hostflags`, `SSL_get0_param`,
+  `X509_VERIFY_PARAM_set1_ip_asc` and `OPENSSL_sk_pop_free` by
   re-opening libssl/libcrypto by name, which under `--dynlibOverride` finds
   nothing on macOS, so pre-handshake identity binding silently fell back to the
   post-handshake check and a PKCS#12 CA stack leaked once. Those builds now look
@@ -60,7 +67,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   `--expect-openssl3` too, and every packaging consumer now runs with the loader
   path variables unset.
 - **`distros` CI job** (`tests/packaging/distro_smoke.sh`): Debian 12, Ubuntu
-  22.04 and 24.04, Fedora and Alpine (musl) stock images build Nim from the
+  22.04 and 24.04, Fedora 43 and latest (OpenSSL 4 by default, so it runs on
+  `openssl3-libs`) and Alpine (musl) stock images build Nim from the
   release tarball and require consumers to bind the distro's OpenSSL 3 by name
   and complete an https GET; the Debian-family legs also remove libssl and
   require a clear load error.

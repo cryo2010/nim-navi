@@ -114,7 +114,8 @@ jobs:
           - { image: "debian:12", flags: "--remove-libssl" }
           - { image: "ubuntu:22.04", flags: "" }
           - { image: "ubuntu:24.04", flags: "--remove-libssl" }
-          - { image: "fedora:latest", flags: "" }
+          - { image: "fedora:43", flags: "" }       # openssl-libs is 3.5
+          - { image: "fedora:latest", flags: "" }   # 45+: OpenSSL 4 default, openssl3-libs
           - { image: "alpine:3.22", flags: "" }
     name: distro smoke (${{ matrix.image }})
     steps:

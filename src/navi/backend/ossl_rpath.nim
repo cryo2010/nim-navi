@@ -24,13 +24,39 @@
 ## `-d:naviHttp3` build adds the pkg-config library directories of OpenSSL and
 ## the h3 stack when they are outside the system's own, so an OpenSSL 3.5 built
 ## into a custom prefix is the one std/openssl and ngtcp2 both use, with no
-## LD_LIBRARY_PATH.
+## LD_LIBRARY_PATH. On Linux `/usr/local/lib` counts as outside: some distros
+## (Fedora) do not search it, so an h3 stack installed there needs the rpath,
+## and other bare-name loads (zlib, brotli, zstd) then also prefer that prefix.
 ##
 ## `NAVI_OPENSSL_DIR` (read at compile time) names a directory that is searched
 ## first. `-d:naviNoOpenSSLRpath` turns all of this off, and a build that links
 ## OpenSSL itself (`--dynlibOverride:ssl`) does not need it.
 
 import std/[os, strutils]
+
+proc naviPkgConfig*(args: string): tuple[output: string, exitCode: int]
+    {.compileTime.} =
+  ## `pkg-config <args>` for the h3 link, with the macOS OpenSSL 3 kegs on
+  ## its search path. Homebrew's openssl@3 is keg-only and MacPorts keeps
+  ## openssl3 under libexec, so neither .pc file is visible to a stock
+  ## pkg-config; ngtcp2 and nghttp3, which are linked, then fail to resolve
+  ## their `Requires: libssl`. A directory that does not exist is ignored.
+  var path = getEnv("PKG_CONFIG_PATH")
+  when defined(macosx):
+    var kegs: seq[string]
+    let brew = getEnv("HOMEBREW_PREFIX")
+    if brew.len > 0: kegs.add brew / "opt/openssl@3/lib/pkgconfig"
+    for d in ["/opt/homebrew/opt/openssl@3/lib/pkgconfig",
+              "/usr/local/opt/openssl@3/lib/pkgconfig",
+              "/opt/local/libexec/openssl3/lib/pkgconfig"]:
+      if d notin kegs: kegs.add d
+    for d in kegs:
+      if dirExists(d) and d notin path.split(':'):
+        path = if path.len > 0: path & ":" & d else: d
+  result =
+    when defined(windows): gorgeEx("pkg-config " & args)
+    else: gorgeEx("PKG_CONFIG_PATH=" & quoteShell(path) & " pkg-config " & args)
+  result.output = result.output.strip()
 
 const naviOpenSslRpathOn = defined(ssl) and not defined(naviNoOpenSSLRpath) and
                            not compileOption("dynlibOverride", "ssl")
@@ -48,8 +74,8 @@ when naviOpenSslRpathOn and (defined(macosx) or defined(linux)):
       d.startsWith("/lib") or d.startsWith("/usr/lib")
 
   proc pkgLibDir(pkg: string): string {.compileTime.} =
-    let (output, code) = gorgeEx("pkg-config --variable=libdir " & pkg)
-    result = if code == 0: output.strip() else: ""
+    let (output, code) = naviPkgConfig("--variable=libdir " & pkg)
+    result = if code == 0: output else: ""
     when defined(macosx):
       # Homebrew's .pc files name the versioned keg (<prefix>/Cellar/<f>/<v>/lib),
       # which `brew upgrade` deletes; <prefix>/opt/<f> is the stable link to it.
@@ -63,9 +89,11 @@ when naviOpenSslRpathOn and (defined(macosx) or defined(linux)):
   proc rpathFlags(): string {.compileTime.} =
     var dirs: seq[string]
     proc keep(dirs: var seq[string]; dir: string) =
-      # A quote would end the shell word the flag is passed in.
+      # A quote would end the shell word the flag is passed in, and a comma
+      # would split the -Wl, argument.
       let d = dir.strip()
-      if d.len > 0 and d.isAbsolute and '\'' notin d and d notin dirs and
+      if d.len > 0 and d.isAbsolute and '\'' notin d and ',' notin d and
+         d notin dirs and
          not systemLibDir(d):
         dirs.add d
 
@@ -79,7 +107,8 @@ when naviOpenSslRpathOn and (defined(macosx) or defined(linux)):
         dirs.keep explicit
     when defined(naviHttp3):
       # libssl first: the copy ngtcp2's crypto binding links is the one
-      # std/openssl must dlopen, or the process holds two OpenSSLs.
+      # std/openssl must dlopen, or the process holds two OpenSSLs. (If
+      # pkg-config cannot see libssl at all, the h3 link fails in quic.nim.)
       for pkg in ["libssl", "libngtcp2_crypto_ossl", "libngtcp2", "libnghttp3"]:
         dirs.keep pkgLibDir(pkg)
     when defined(macosx):

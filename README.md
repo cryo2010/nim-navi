@@ -127,10 +127,12 @@ nimble add navi
   by locating a file named `cacert.pem` beside the executable or on `PATH`; there is no
   system trust-store fallback.
 - **On Linux**, the distro's OpenSSL 3 is found by name: install its runtime
-  package if a slim image lacks one (`libssl3`, or `libssl3t64` on Ubuntu 24.04+; `openssl-libs` on
-  Fedora, `libssl3` on Alpine). Without it a program exits at start with
+  package if a slim image lacks one (`libssl3`, or `libssl3t64` on Ubuntu 24.04+;
+  `openssl-libs` on Fedora up to 44, `openssl3-libs` on Fedora 45+, whose default
+  is OpenSSL 4; `libssl3` on Alpine). Nim's `std/openssl` does not load OpenSSL 4
+  (`libssl.so.4`), and without a 3.x runtime a program exits at start with
   `could not load: libssl.so(...)`. HTTP/3 needs OpenSSL >= 3.5, which Debian 13,
-  Ubuntu 25.10, Fedora 42 and Alpine 3.22 ship; on older releases build OpenSSL,
+  Ubuntu 25.10, Fedora 43 and Alpine 3.22 ship; on older releases build OpenSSL,
   ngtcp2 and nghttp3 into a prefix and put their `lib/pkgconfig` on
   `PKG_CONFIG_PATH` at build time. navi records those library directories in the
   binary, so it runs without `LD_LIBRARY_PATH`.
@@ -141,7 +143,9 @@ nimble add navi
   with no `nim.cfg` or environment. A Mac without it keeps running on LibreSSL.
   Set `NAVI_OPENSSL_DIR` at build time to prefer another directory holding
   `libssl.3.dylib`, or `-d:naviNoOpenSSLRpath` to opt out. For HTTP/3, also
-  `brew install libngtcp2 libnghttp3` and build with `-d:naviHttp3`. Two limits:
+  `brew install libngtcp2 libnghttp3` and build with `-d:naviHttp3`; navi adds
+  the keg-only OpenSSL 3's `pkgconfig` directory to its own `pkg-config` calls,
+  so no `PKG_CONFIG_PATH` is needed. Two limits:
   - **Hardened runtime / notarized apps**: library validation refuses a
     Homebrew-signed OpenSSL, so such a binary silently uses LibreSSL. Add the
     `com.apple.security.cs.disable-library-validation` entitlement, or bundle
