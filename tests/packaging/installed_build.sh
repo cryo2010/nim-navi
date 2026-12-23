@@ -379,11 +379,19 @@ if [ "$hardened" -eq 1 ]; then
   codesign --force -s - -o runtime "$hbin"
   hout="$(run_clean "$hbin")" || { echo "FAIL: the hardened consumer did not run" >&2; exit 1; }
   hver="$(printf '%s\n' "$hout" | sed -n 's/^openssl=//p')"
-  if [ -z "$hver" ] || [ $((16#$hver)) -ge $((16#30000000)) ]; then
-    echo "FAIL: the hardened consumer bound OpenSSL 0x${hver:-?}; expected the LibreSSL fallback (< 0x30000000). If macOS now admits it, update the README note." >&2
-    exit 1
+  [ -n "$hver" ] || { echo "FAIL: the hardened consumer printed no OpenSSL version" >&2; exit 1; }
+  # Library validation is only enforced with SIP on. GitHub's macOS runners run
+  # with SIP disabled, so there the hardened binary loads OpenSSL 3 like any
+  # other; what still has to hold is that it starts at all.
+  if csrutil status 2>/dev/null | grep -q 'status: enabled'; then
+    if [ $((16#$hver)) -ge $((16#30000000)) ]; then
+      echo "FAIL: the hardened consumer bound OpenSSL 0x$hver with SIP on; expected the LibreSSL fallback (< 0x30000000). If macOS now admits it, update the README note." >&2
+      exit 1
+    fi
+    echo "   ok: ran on the LibreSSL fallback (0x$hver)"
+  else
+    echo "   ok: ran (0x$hver); SIP is off here, so library validation is not enforced and the fallback cannot be observed"
   fi
-  echo "   ok: ran on the LibreSSL fallback (0x$hver)"
 fi
 
 echo "== packaging check: all consumers built against the installed package =="

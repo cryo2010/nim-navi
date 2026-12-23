@@ -63,7 +63,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   then the packaging check with `--h3 --expect-openssl3 --hardened`, which builds
   consumers outside the tree and requires each to bind OpenSSL 3 with no `DYLD_*`
   set, each h3 consumer to map one libssl, and a hardened-runtime re-sign to fall
-  back to LibreSSL rather than crash. The Linux packaging and HTTP/3 legs pass
+  back to LibreSSL rather than crash (asserted where SIP is on; the runners have
+  it off, so CI checks that the signed binary starts). The Linux packaging and HTTP/3 legs pass
   `--expect-openssl3` too, and every packaging consumer now runs with the loader
   path variables unset.
 - **`distros` CI job** (`tests/packaging/distro_smoke.sh`): Debian 12, Ubuntu

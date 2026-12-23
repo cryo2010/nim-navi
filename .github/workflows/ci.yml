@@ -95,8 +95,9 @@ jobs:
       # outside the tree (so no repo config applies), with and without
       # -d:naviHttp3 -- a real clang build of the C++ h3 driver. Each must bind
       # OpenSSL 3 (>= 3.5 for h3) with no DYLD_* set, each h3 consumer must map
-      # exactly one libssl, and a hardened-runtime re-sign must fall back to
-      # LibreSSL rather than crash.
+      # exactly one libssl, and a hardened-runtime re-sign must still start. (The
+      # LibreSSL fallback itself is only asserted with SIP on; these runners
+      # have it off, so library validation is not enforced here.)
       - name: Packaging check, OpenSSL 3 from a plain consumer build
         run: bash tests/packaging/installed_build.sh --h3 --expect-openssl3 --hardened
 

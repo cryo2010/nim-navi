@@ -106,7 +106,8 @@ bash tests/packaging/installed_build.sh --h3 --expect-openssl3 --hardened
 The packaging check builds consumers outside the tree against an installed copy
 of the package and asserts each bound OpenSSL 3 with no `DYLD_*` set, that each
 h3 consumer maps exactly one libssl, and that a hardened-runtime re-sign falls
-back to LibreSSL rather than crashing. CI runs the same on `macos-latest` and
+back to LibreSSL rather than crashing (with SIP on; GitHub's runners have SIP
+off, where library validation is not enforced, so CI checks only that it starts). CI runs the same on `macos-latest` and
 `macos-15-intel` (the `macos` job in `ci.yml`).
 
 ## Linux distros
