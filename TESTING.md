@@ -90,26 +90,39 @@ nimble stress             # short smoke of all six stress workloads
 ## macOS
 
 The whole default suite, the TLS paths and HTTP/3 run natively on macOS; nothing
-here needs Docker. `config.nims` links an installed OpenSSL 3 (`--dynlibOverride`
-plus `-lssl -lcrypto`) rather than letting `std/openssl` dlopen a library by
-name, which on macOS finds Apple's LibreSSL and never Homebrew. It probes
-`NAVI_OPENSSL_DIR`, then the Homebrew prefix for the CPU (`/opt/homebrew` on
-arm64, `/usr/local` on x86_64), then MacPorts (`/opt/local/lib`); with none of
-them present the build keeps the by-name load and prints a warning naming the
-install command. So, with Homebrew:
+here needs Docker or any build configuration. `std/openssl` loads OpenSSL by
+name, and `src/navi/backend/ossl_rpath.nim` records the Homebrew and MacPorts
+OpenSSL 3 directories as rpaths so that name finds OpenSSL 3 rather than Apple's
+LibreSSL, for this repo and for every consumer alike. So, with Homebrew:
 
 ```sh
-brew install openssl@3                 # TLS; or set NAVI_OPENSSL_DIR to any
-                                       # directory holding libssl.3.dylib
+brew install openssl@3                 # TLS
 brew install brotli zstd               # the br/zstd decompression tests
 brew install libngtcp2 libnghttp3      # only for -d:naviHttp3 builds
 checkmate                              # the default suite
-nim c -r -d:naviHttp3 examples/basics/https_get.nim   # a live h3 build
+bash tests/packaging/installed_build.sh --h3 --expect-openssl3 --hardened
 ```
 
-CI runs the same on `macos-latest` (the `macos` job in `ci.yml`): the suite,
-plus a `-d:naviHttp3` build of the entry modules against the Homebrew h3 stack,
-which is the one place the C++ driver meets clang rather than gcc.
+The packaging check builds consumers outside the tree against an installed copy
+of the package and asserts each bound OpenSSL 3 with no `DYLD_*` set, that each
+h3 consumer maps exactly one libssl, and that a hardened-runtime re-sign falls
+back to LibreSSL rather than crashing. CI runs the same on `macos-latest` and
+`macos-15-intel` (the `macos` job in `ci.yml`).
+
+## Linux distros
+
+`tests/packaging/distro_smoke.sh` runs in a stock image with the checkout
+mounted: it installs only distro packages, builds Nim from the release tarball,
+and requires consumers of the sync and asyncdispatch entries to bind the
+distro's OpenSSL 3 by name and complete an https GET.
+
+```sh
+docker run --rm -v "$PWD:/navi:ro" debian:12 sh /navi/tests/packaging/distro_smoke.sh --remove-libssl
+docker run --rm -v "$PWD:/navi:ro" alpine:3.22 sh /navi/tests/packaging/distro_smoke.sh
+```
+
+CI (the `distros` job) covers Debian 12, Ubuntu 22.04 and 24.04, Fedora and
+Alpine.
 
 ## Windows
 
@@ -182,7 +195,7 @@ CI it runs three times: the **`test`** job over the memory-manager matrix (`orc`
 and `arc`) and the **`sanitize`** job under AddressSanitizer + UBSan (with
 `-d:useMalloc`). All tests below are covered by those three runs.
 
-Configuration: the repo-root `config.nims` adds `src` to the path and `-d:ssl`
+Configuration: the repo-root `nim.cfg` adds `src` to the path and `-d:ssl`
 (navi needs OpenSSL for https; library consumers must likewise build with
 `-d:ssl`). Shared helper: `tests/support.nim` (in-process TCP/echo server the
 end-to-end suites drive).

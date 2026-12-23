@@ -5,23 +5,26 @@
 ## extensions (SHA-NI) via libcrypto instead of the pure-Nim `checksums`
 ## fallback. The probe is **best-effort** and finds libcrypto two ways:
 ##
-## - `--dynlibOverride:crypto` (the macOS default from nim.cfg, or any static
-##   link): libcrypto is part of the process image, so the symbols come from
+## - `--dynlibOverride:crypto` (any build that links libcrypto itself):
+##   libcrypto is part of the process image, so the symbols come from
 ##   `loadLib()`, a dlopen of the program itself. Any platform.
-## - otherwise, on Linux only, a dlopen of the standard sonames. Elsewhere the
-##   by-name route is off: on macOS the unversioned `libcrypto.dylib` is an Apple
-##   stub that aborts the process ("loading libcrypto in an unsafe way"), and the
-##   gain (a hash per 401 / per ws handshake) never justified platform hacks.
+## - otherwise a dlopen of the OpenSSL sonames: on Linux the standard ones, on
+##   macOS `libcrypto.3.dylib` only, which `ossl_rpath` lets dyld find in
+##   Homebrew or MacPorts. Never the unversioned `libcrypto.dylib` there: that is
+##   an Apple stub that aborts the process ("loading libcrypto in an unsafe
+##   way"). A Mac without OpenSSL 3 just misses, and other platforms skip it.
 ##
 ## When neither applies, `evpAvailable()` is false and callers keep using
 ## `checksums`. This is strictly an optimization, never a new hard runtime
 ## dependency.
 
-const evpProbe = compileOption("dynlibOverride", "crypto") or defined(linux)
+const evpProbe = compileOption("dynlibOverride", "crypto") or defined(linux) or
+                 defined(macosx)
   ## Whether this build has a way to reach libcrypto at all (see above).
 
 when evpProbe:
   import std/dynlib
+  import ./ossl_rpath   # the rpaths the macOS libcrypto.3.dylib lookup relies on
 
 type
   MdFn = proc(): pointer {.cdecl, gcsafe, raises: [].}
@@ -70,10 +73,10 @@ proc ensureLoaded() {.gcsafe.} =
         # dlopen could miss it (macOS) or map a second copy beside it.
         lib = loadLib()
       else:
-        # Standard libcrypto sonames; the first that loads wins. On Linux loadLib
-        # of a missing name just returns nil (no abort), and libcrypto.so.3 is
-        # standard.
-        const names = ["libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so"]
+        # Standard libcrypto sonames; the first that loads wins. loadLib of a
+        # missing versioned name just returns nil (no abort).
+        const names = when defined(macosx): ["libcrypto.3.dylib"]
+                      else: ["libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so"]
         for name in names:
           lib = loadLib(name)
           if lib != nil: break
@@ -94,7 +97,7 @@ proc ensureLoaded() {.gcsafe.} =
 
 proc evpAvailable*(): bool {.gcsafe.} =
   ## True once libcrypto's EVP digest entry points are resolved (a linked
-  ## libcrypto anywhere, or the system soname on Linux).
+  ## libcrypto anywhere, the system soname on Linux, OpenSSL 3 on macOS).
   ## Cheap after the first successful call. Callers gate on this and fall back
   ## to `checksums`; a probe that has never succeeded is retried each call.
   ensureLoaded()

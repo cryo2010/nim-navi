@@ -123,27 +123,28 @@ nimble add navi
   or vcpkg -- and put them on `PATH`. `std/net` also finds CA certificates there only
   by locating a file named `cacert.pem` beside the executable or on `PATH`; there is no
   system trust-store fallback.
-- **On macOS**, link OpenSSL at build time instead of letting Nim find it by name.
-  Nim's default by-name load resolves to Apple's LibreSSL from the dyld shared
-  cache (and mixes two libcrypto generations in one process), while Homebrew's
-  OpenSSL 3 is never considered: `/opt/homebrew/lib` is off dyld's search path on
-  Apple Silicon, and SIP strips `DYLD_*` under `nim c -r`. Install `openssl@3`
-  with Homebrew and put this in your app's `nim.cfg` (use
-  `/usr/local/opt/openssl@3/lib` on Intel, or your prefix for MacPorts):
-  ```
-  @if macosx:
-    --define:"sslVersion=3"
-    --dynlibOverride:"ssl"
-    --dynlibOverride:"crypto"
-    --passL:"-L/opt/homebrew/opt/openssl@3/lib -lssl -lcrypto"
-  @end
-  ```
-  The binary then records the Homebrew path and needs no environment at run time.
-  This repo's own `config.nims` does the same with a probe: it looks for
-  `libssl.3.dylib` under `NAVI_OPENSSL_DIR`, then the Homebrew prefix for the
-  CPU, then MacPorts, and keeps the by-name load (with a warning) when none is
-  there, so copy that instead if you want the fallback. HTTP/3 works the same
-  way: `brew install libngtcp2 libnghttp3` and build with `-d:naviHttp3`.
+- **On Linux**, the distro's OpenSSL 3 is found by name: install its runtime
+  package if a slim image lacks one (`libssl3`, or `libssl3t64` on Ubuntu 24.04+; `openssl-libs` on
+  Fedora, `libssl3` on Alpine). Without it a program exits at start with
+  `could not load: libssl.so(...)`. HTTP/3 needs OpenSSL >= 3.5, which Debian 13,
+  Ubuntu 25.10, Fedora 42 and Alpine 3.22 ship; on older releases build OpenSSL,
+  ngtcp2 and nghttp3 into a prefix and put their `lib/pkgconfig` on
+  `PKG_CONFIG_PATH` at build time. navi records those library directories in the
+  binary, so it runs without `LD_LIBRARY_PATH`.
+- **On macOS**, `brew install openssl@3` (or `sudo port install openssl3`) and
+  that is all. Nim finds OpenSSL by name, which on its own lands on Apple's
+  LibreSSL; navi records the Homebrew (both prefixes) and MacPorts OpenSSL 3
+  directories in the binary as rpaths, so the same name finds OpenSSL 3 instead,
+  with no `nim.cfg` or environment. A Mac without it keeps running on LibreSSL.
+  Set `NAVI_OPENSSL_DIR` at build time to prefer another directory holding
+  `libssl.3.dylib`, or `-d:naviNoOpenSSLRpath` to opt out. For HTTP/3, also
+  `brew install libngtcp2 libnghttp3` and build with `-d:naviHttp3`. Two limits:
+  - **Hardened runtime / notarized apps**: library validation refuses a
+    Homebrew-signed OpenSSL, so such a binary silently uses LibreSSL. Add the
+    `com.apple.security.cs.disable-library-validation` entitlement, or bundle
+    OpenSSL in the app and sign it with your own identity.
+  - **`--app:staticlib`** has no link step, so the host application must add the
+    rpath (`-Wl,-rpath,/opt/homebrew/opt/openssl@3/lib`) itself.
 - For `import navi/js`: nothing beyond Nim. Compile with `nim js` and run in a browser or on Node 18+ (which provides a global `fetch`); no `-d:ssl`, since the runtime handles TLS.
 
 ## Choosing a client

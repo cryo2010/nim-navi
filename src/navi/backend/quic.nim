@@ -21,6 +21,7 @@ import ../core/altsvc
 import ../core/response   # ResponseTooLargeError, raised when a body exceeds maxResponseBytes
 import ./api              # TlsConfig: the full TLS policy the QUIC leg honours (#419)
 import ./timing           # establishMs precedence + shared timeout wording
+import ./ossl_rpath       # run-time search path for this OpenSSL + the h3 stack
 export altsvc.AltSvcEndpoint
 export api.TlsConfig
 
@@ -29,14 +30,7 @@ export api.TlsConfig
 # -d:naviHttp3 build requires ngtcp2, nghttp3, and OpenSSL >= 3.5 present.
 {.passC: "-I\"" & parentDir(currentSourcePath()) & "\"".}   # h3client.h (the NaviH3Tls struct)
 {.passC: gorge("pkg-config --cflags libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl").}
-when compileOption("dynlibOverride", "ssl"):
-  # OpenSSL is linked by whoever set the override (nim.cfg on macOS: the Homebrew
-  # openssl@3 behind -lssl -lcrypto), so naming it again here would only earn a
-  # duplicate-library warning from ld; ngtcp2's crypto library finds the same
-  # image through its own install name.
-  {.passL: gorge("pkg-config --libs libngtcp2 libngtcp2_crypto_ossl libnghttp3").}
-else:
-  {.passL: gorge("pkg-config --libs libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl libcrypto").}
+{.passL: gorge("pkg-config --libs libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl libcrypto").}
 when not defined(macosx):
   # The C++ standard library, for the C++ driver. Apple's clang++ (which Nim
   # links with once a .cpp is in the build) adds libc++ itself.

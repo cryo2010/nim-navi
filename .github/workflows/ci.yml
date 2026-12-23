@@ -53,9 +53,17 @@ jobs:
       - name: Run tests
         run: checkmate --loop=20 --loop-in-process --bail --nimflags:"--mm:${{ matrix.mm }}"
 
+  # macOS, on both CPUs: Homebrew lives under /opt/homebrew on arm64 and
+  # /usr/local on Intel, and ossl_rpath.nim has to find OpenSSL 3 under each with
+  # nothing in a consumer's config. The suite runs under the repo config; the
+  # packaging check is the part that proves what a `nimble add navi` user gets.
   macos:
-    runs-on: macos-latest
-    name: tests (macOS, linked Homebrew OpenSSL 3)
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    name: tests (${{ matrix.runner }}, Homebrew OpenSSL 3)
     steps:
       - uses: actions/checkout@v4
 
@@ -64,11 +72,10 @@ jobs:
           nim-version: "2.2.10"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # openssl@3 ships in the runner image; config.nims finds it under
-      # /opt/homebrew and links it (--dynlibOverride + -lssl -lcrypto), which is
-      # the whole point of this job: std/openssl's by-name load would otherwise
-      # bind Apple's LibreSSL and never Homebrew. brotli/zstd feed the
-      # decompression tests; libngtcp2/libnghttp3 the h3 build below.
+      # openssl@3 is keg-only, so nothing puts it on dyld's search path: the
+      # rpaths navi records are the only way std/openssl's by-name load finds it
+      # instead of Apple's LibreSSL. brotli/zstd feed the decompression tests;
+      # libngtcp2/libnghttp3 the -d:naviHttp3 consumers.
       - name: Install system libraries
         run: brew install openssl@3 brotli zstd libngtcp2 libnghttp3
 
@@ -84,14 +91,36 @@ jobs:
       - name: Run tests
         run: checkmate --bail
 
-      # A real build (not `nim check`): the h3 driver is C++ compiled by clang
-      # here, which refused the old global -std=c++20 that gcc only warned about.
-      - name: Build the h3 entries
-        run: |
-          for entry in navi navi/asyncdispatch navi/chronos; do
-            echo "== $entry (-d:naviHttp3) =="
-            nim c -d:naviHttp3 --hints:off -o:/tmp/h3_entry "src/$entry.nim"
-          done
+      # Installs the checkout as a package and builds consumers of every entry
+      # outside the tree (so no repo config applies), with and without
+      # -d:naviHttp3 -- a real clang build of the C++ h3 driver. Each must bind
+      # OpenSSL 3 (>= 3.5 for h3) with no DYLD_* set, each h3 consumer must map
+      # exactly one libssl, and a hardened-runtime re-sign must fall back to
+      # LibreSSL rather than crash.
+      - name: Packaging check, OpenSSL 3 from a plain consumer build
+        run: bash tests/packaging/installed_build.sh --h3 --expect-openssl3 --hardened
+
+  # Fresh stock images, nothing but distro packages: each builds Nim from the
+  # release tarball, compiles consumers outside the checkout and requires them to
+  # bind the distro's OpenSSL 3 by name and complete a real https GET. glibc and
+  # musl, OpenSSL 3.0 through 3.5; the Debian-family legs also remove libssl
+  # and require a clear load error.
+  distros:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", flags: "--remove-libssl" }
+          - { image: "ubuntu:22.04", flags: "" }
+          - { image: "ubuntu:24.04", flags: "--remove-libssl" }
+          - { image: "fedora:latest", flags: "" }
+          - { image: "alpine:3.22", flags: "" }
+    name: distro smoke (${{ matrix.image }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run consumers in a stock image
+        run: docker run --rm -v "$PWD:/navi:ro" "${{ matrix.image }}" sh /navi/tests/packaging/distro_smoke.sh ${{ matrix.flags }}
 
   compile:
     runs-on: ubuntu-latest
@@ -262,8 +291,10 @@ jobs:
       - name: Install chronos
         run: nimble install -y "chronos@>= 4.0.0"
 
+      # --expect-openssl3: ubuntu-latest ships OpenSSL 3, and each consumer must
+      # bind it by name with no LD_LIBRARY_PATH.
       - name: Install the checkout as a package and build consumers against it
-        run: bash tests/packaging/installed_build.sh
+        run: bash tests/packaging/installed_build.sh --expect-openssl3
 
   sanitize:
     runs-on: ubuntu-latest
@@ -891,8 +922,13 @@ jobs:
       # it takes seconds, and behind the suite a single h3 interop flake would
       # skip the only check in CI that hands the installed h3client.cpp to a C++
       # compiler, which is exactly the blind spot #465 came from.
+      #
+      # --expect-openssl3 plus the script's unset LD_LIBRARY_PATH: the image sets
+      # that variable for its own tools, and the consumers must not need it.
+      # ossl_rpath.nim records /opt/ossl and the ngtcp2/nghttp3 prefixes, so each
+      # h3 consumer must bind OpenSSL >= 3.5 and resolve libssl from /opt/ossl.
       - name: Packaging check, -d:naviHttp3 against the installed package
-        run: docker run --rm --entrypoint bash navi-h3 tests/packaging/installed_build.sh --h3
+        run: docker run --rm --entrypoint bash navi-h3 tests/packaging/installed_build.sh --h3 --expect-openssl3
 
       - name: Run the h3 interop suite
         run: docker run --rm navi-h3
