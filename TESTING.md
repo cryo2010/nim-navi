@@ -87,6 +87,46 @@ nimble stress             # short smoke of all six stress workloads
 
 ---
 
+## macOS
+
+The whole default suite, the TLS paths and HTTP/3 run natively on macOS; nothing
+here needs Docker or any build configuration. `std/openssl` loads OpenSSL by
+name, and `src/navi/backend/ossl_rpath.nim` records the Homebrew and MacPorts
+OpenSSL 3 directories as rpaths so that name finds OpenSSL 3 rather than Apple's
+LibreSSL, for this repo and for every consumer alike. So, with Homebrew:
+
+```sh
+brew install openssl@3                 # TLS
+brew install brotli zstd               # the br/zstd decompression tests
+brew install libngtcp2 libnghttp3      # only for -d:naviHttp3 builds
+checkmate                              # the default suite
+bash tests/packaging/installed_build.sh --h3 --expect-openssl3 --hardened
+```
+
+The packaging check builds consumers outside the tree against an installed copy
+of the package and asserts each bound OpenSSL 3 with no `DYLD_*` set, that each
+h3 consumer maps exactly one libssl, and that a hardened-runtime re-sign falls
+back to LibreSSL rather than crashing (with SIP on; GitHub's runners have SIP
+off, where library validation is not enforced, so CI checks only that it starts). CI runs all of it on `macos-latest` (the `macos`
+job in `ci.yml`), and on `macos-15-intel` the non-h3 packaging check alone: the
+`/usr/local` Homebrew prefix is the only CPU-specific path, and Homebrew builds
+every Intel formula from source.
+
+## Linux distros
+
+`tests/packaging/distro_smoke.sh` runs in a stock image with the checkout
+mounted: it installs only distro packages, builds Nim from the release tarball,
+and requires consumers of the sync and asyncdispatch entries to bind the
+distro's OpenSSL 3 by name and complete an https GET.
+
+```sh
+docker run --rm -v "$PWD:/navi:ro" debian:12 sh /navi/tests/packaging/distro_smoke.sh --remove-libssl
+docker run --rm -v "$PWD:/navi:ro" alpine:3.22 sh /navi/tests/packaging/distro_smoke.sh
+```
+
+CI (the `distros` job) covers Debian 12, Ubuntu 22.04 and 24.04, Fedora and
+Alpine.
+
 ## Windows
 
 CI runs a Windows leg (`.github/workflows/windows.yml`) alongside the Linux one,
@@ -158,7 +198,7 @@ CI it runs three times: the **`test`** job over the memory-manager matrix (`orc`
 and `arc`) and the **`sanitize`** job under AddressSanitizer + UBSan (with
 `-d:useMalloc`). All tests below are covered by those three runs.
 
-Configuration: the repo-root `config.nims` adds `src` to the path and `-d:ssl`
+Configuration: the repo-root `nim.cfg` adds `src` to the path and `-d:ssl`
 (navi needs OpenSSL for https; library consumers must likewise build with
 `-d:ssl`). Shared helper: `tests/support.nim` (in-process TCP/echo server the
 end-to-end suites drive).

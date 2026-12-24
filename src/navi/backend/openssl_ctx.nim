@@ -16,6 +16,7 @@ import ./api
 
 when defined(ssl):
   import std/[net, openssl, nativesockets, tables, strutils, base64, dynlib]
+  import ./ossl_rpath   # where std/openssl's by-name load finds OpenSSL 3 (macOS)
   import checksums/sha2
   # Re-export the context type + destructor so backends can own the socket and
   # handshake while still building the (verified) context through newContext.
@@ -107,13 +108,25 @@ when defined(ssl):
     paramSet1IpAsc {.threadvar.}: Set1IpAscProc
     identityApiReady {.threadvar.}: bool
 
+  const tlsLinked = compileOption("dynlibOverride", "ssl") or
+                    compileOption("dynlibOverride", "crypto")
+    ## --dynlibOverride: the program links OpenSSL into the executable itself
+    ## (dynamically or statically) rather than letting std/openssl dlopen it.
+
   proc tlsLib(pattern: string): LibHandle {.raises: [].} =
-    ## The already-loaded libssl / libcrypto: `loadLibPattern` walks the same
-    ## name list std/openssl bound to, so it returns that same handle. Wrapped
-    ## because std/dynlib forward-declares `loadLib` without a raises annotation,
-    ## which infers `Exception` and the strict async paths reject (see `certDer`);
-    ## it only ever returns nil on failure.
-    try: loadLibPattern(pattern)
+    ## The already-loaded libssl / libcrypto. When std/openssl dlopen'd it,
+    ## `loadLibPattern` walks the same name list it bound to, so it returns that
+    ## same handle (on macOS through the rpaths in `ossl_rpath`). When it is
+    ## linked instead, the process image is the one place the symbols are
+    ## certain to be: a by-name dlopen then finds nothing (macOS, where a leaf
+    ## name only matches through an rpath) or a second copy of the library, so
+    ## `loadLib()` (dlopen of the program itself) is used in that build.
+    ## Wrapped because std/dynlib forward-declares `loadLib` without a raises
+    ## annotation, which infers `Exception` and the strict async paths reject
+    ## (see `certDer`); it only ever returns nil on failure.
+    try:
+      when tlsLinked: loadLib()
+      else: loadLibPattern(pattern)
     except Exception: nil
 
   proc tlsSym(lib: LibHandle, name: cstring): pointer {.raises: [].} =

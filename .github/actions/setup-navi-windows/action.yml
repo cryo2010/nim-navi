@@ -47,9 +47,15 @@ runs:
       run: |
         $ErrorActionPreference = 'Stop'
         C:\msys64\usr\bin\pacman -Sy --noconfirm --needed `
-          mingw-w64-x86_64-openssl mingw-w64-x86_64-zlib `
-          mingw-w64-x86_64-brotli mingw-w64-x86_64-zstd `
-          mingw-w64-x86_64-ca-certificates
+          mingw-w64-x86_64-zlib mingw-w64-x86_64-brotli `
+          mingw-w64-x86_64-zstd mingw-w64-x86_64-ca-certificates
+        if ($LASTEXITCODE -ne 0) { throw "pacman -S failed ($LASTEXITCODE)" }
+        # OpenSSL pinned to the 3.x line from MSYS2's package archive: the current
+        # mingw-w64-x86_64-openssl is 4.x (libssl-4-x64.dll), which neither navi's
+        # -d:sslVersion=3-x64 nor Nim's std/openssl targets.
+        C:\msys64\usr\bin\pacman -U --noconfirm --needed `
+          https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-openssl-3.6.5-1-any.pkg.tar.zst
+        if ($LASTEXITCODE -ne 0) { throw "pacman -U (OpenSSL 3.6.5) failed ($LASTEXITCODE)" }
         New-Item -ItemType Directory -Force C:\navi-runtime | Out-Null
         foreach ($dll in 'libssl-3-x64','libcrypto-3-x64','zlib1',
                          'libbrotlidec','libbrotlicommon','libzstd') {

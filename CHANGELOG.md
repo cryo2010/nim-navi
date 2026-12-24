@@ -7,6 +7,75 @@ onward (pre-1.0, minor versions may include breaking changes).
 
 ## [Unreleased]
 
+### Fixed
+- **macOS programs now load OpenSSL 3 instead of silently running on Apple's
+  LibreSSL, with nothing in the program's own config.** `std/openssl` loads
+  libssl/libcrypto by name, and on macOS no OpenSSL 3 is on dyld's search path
+  (Homebrew's `openssl@3` is keg-only, `/opt/homebrew/lib` was never searched and
+  modern dyld skips `/usr/local/lib`), so the name resolved into the dyld shared
+  cache: `libssl.48` over `libcrypto.46` for the libssl calls and `libcrypto.41`
+  for navi's direct libcrypto calls. A bare-name dlopen does search the
+  executable's LC_RPATH entries, so the new `backend/ossl_rpath.nim`, imported by
+  every module that reaches OpenSSL, records the Homebrew (`/opt/homebrew` and
+  `/usr/local`, host CPU first) and MacPorts (`libexec/openssl3`) OpenSSL 3
+  directories as rpaths, plus `$HOMEBREW_PREFIX` and a build-time
+  `NAVI_OPENSSL_DIR` when set. Missing directories are skipped at run time, so a
+  Mac without OpenSSL 3 keeps the LibreSSL fallback and a binary built on one Mac
+  finds OpenSSL 3 on another. Only OpenSSL-only directories are used, since an
+  rpath serves every bare-name dlopen in the process. `-d:naviNoOpenSSLRpath`
+  opts out, and a build that links OpenSSL itself (`--dynlibOverride:ssl`) is
+  left alone.
+- **`-d:naviHttp3` binaries run without `LD_LIBRARY_PATH`.** The h3 link names
+  OpenSSL, ngtcp2 and nghttp3 through pkg-config but recorded no run-time path, so
+  a toolchain in a custom prefix (the interop image's `/opt/ossl`) was only found
+  through `LD_LIBRARY_PATH`, and otherwise the distro's OpenSSL 3.0 was picked up
+  without the 3.5 QUIC API. Their pkg-config library directories outside the
+  system's own are now rpaths too, libssl first, so std/openssl and ngtcp2's
+  crypto binding share one OpenSSL on Linux and macOS. On macOS navi's pkg-config
+  calls also search the keg-only Homebrew/MacPorts OpenSSL 3 `pkgconfig`
+  directories, so `brew install libngtcp2 libnghttp3` is enough, and a
+  pkg-config failure is now a compile error naming the packages instead of
+  pkg-config's advice pasted into the C compiler flags.
+- **HTTP/3 builds on macOS.** The `-std=c++20` flag for `h3client.cpp` was a
+  global `passC`, so it reached every generated C file; gcc only notes that, clang
+  refuses to compile. It is now scoped to the one C++ file via
+  `{.compile("h3client.cpp", "-std=c++20").}`, and the link no longer names
+  `-lstdc++` on macOS (clang++ adds libc++ itself).
+- **Optional OpenSSL entry points resolve when the program links OpenSSL
+  itself** (`--dynlibOverride:ssl` with `-d:sslVersion=3`; without the define,
+  std/openssl references the 1.1 name `SSL_get_peer_certificate`, which OpenSSL 3
+  only has as a macro, so the link fails, as before). `openssl_ctx` looked up
+  `SSL_set1_host`, `SSL_set_hostflags`, `SSL_get0_param`,
+  `X509_VERIFY_PARAM_set1_ip_asc` and `OPENSSL_sk_pop_free` by
+  re-opening libssl/libcrypto by name, which under `--dynlibOverride` finds
+  nothing on macOS, so pre-handshake identity binding silently fell back to the
+  post-handshake check and a PKCS#12 CA stack leaked once. Those builds now look
+  them up in the process image (`loadLib()`).
+
+### Changed
+- **EVP hardware digests are no longer Linux-only.** `evpdigest` also resolves
+  `libcrypto.3.dylib` on macOS (never the unversioned name, which aborts) and the
+  process image in builds that link libcrypto in; the `checksums` fallback stays
+  everywhere else.
+
+### Added
+- **`macos` CI job**: on `macos-latest` the default suite, then the packaging
+  check with `--h3 --expect-openssl3 --hardened`; on `macos-15-intel` (Homebrew's
+  `/usr/local` prefix, where every formula builds from source) the packaging
+  check without `--h3`. The check builds consumers outside the tree and requires
+  each to bind OpenSSL 3 with no `DYLD_*` set, each h3 consumer to map one
+  libssl, and a hardened-runtime re-sign to fall back to LibreSSL rather than
+  crash (asserted where SIP is on; the runners have it off, so CI checks that the
+  signed binary starts). The Linux packaging and HTTP/3 legs pass
+  `--expect-openssl3` too, and every packaging consumer now runs with the loader
+  path variables unset.
+- **`distros` CI job** (`tests/packaging/distro_smoke.sh`): Debian 12, Ubuntu
+  22.04 and 24.04, Fedora 43 and latest (OpenSSL 4 by default, so it runs on
+  `openssl3-libs`) and Alpine (musl) stock images build Nim from the
+  release tarball and require consumers to bind the distro's OpenSSL 3 by name
+  and complete an https GET; the Debian-family legs also remove libssl and
+  require a clear load error.
+
 ## [0.11.0] - 2026-10-25
 
 ### Added
