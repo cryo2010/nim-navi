@@ -840,28 +840,6 @@ jobs:
       - name: ${{ matrix.name }}
         run: docker run --rm navi-leakcheck ${{ matrix.run }}
 
-  # --- TLS conformance against badssl.com -----------------------------------------
-  # Asserts navi rejects invalid server certificates (expired, self-signed,
-  # wrong-host, untrusted-root) with verification on, and accepts a valid one.
-  # badssl.com is external; if it turns flaky, move this job to nightly.yml. The
-  # Windows cell lives in windows.yml. Run directly (not via nimble) so a failing
-  # check fails the job.
-  badssl:
-    runs-on: ubuntu-latest
-    name: badssl TLS conformance
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      # navi's only required Nim dep (MD5 for Digest auth); this job builds with
-      # raw `nim`, so it isn't resolved automatically.
-      - name: Install checksums
-        run: nimble install -y checksums
-      - name: Run badssl TLS checks
-        run: nim c -r --hints:off tests/interop/badssl.nim
-
   # --- Fuzzing ----------------------------------------------------------------------
   # Fast, portable, deterministic: replay the committed seed corpus under ASan.
   # Catches regressions and keeps the harnesses building.

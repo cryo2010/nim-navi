@@ -62,6 +62,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   process image in builds that link libcrypto in; the `checksums` fallback stays
   everywhere else.
 
+### Removed
+- **The badssl.com checks** (`tests/interop/badssl.nim`, `nimble badssl`, and the
+  `badssl TLS conformance` jobs in `ci.yml` and `windows.yml`). A required PR
+  check that depends on a third-party site fails whenever that site is down;
+  a self-hosted certificate-verification suite will replace it (#481).
+
 ### Added
 - **`macos` CI job**: on `macos-latest` the default suite, then the packaging
   check with `--h3 --expect-openssl3 --hardened`. The check builds consumers outside the tree and requires

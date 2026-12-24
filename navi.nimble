@@ -228,9 +228,6 @@ task stress, "Stress smoke: all six workloads, short + small (a quick everything
   for w in ["requests", "ws", "sse", "streamUpload", "streamDownload", "mixed"]:
     runStress(w)
 
-task badssl, "TLS client conformance against badssl.com (network; nightly)":
-  exec "nim c -r --hints:off tests/interop/badssl.nim"
-
 task interop, "Run the nghttpd HTTP/2 interop suite (needs nghttpd + openssl)":
   # Starts the nghttp2 reference server over TLS+h2 and runs navi against it.
   exec "bash tests/interop/run.sh"
