@@ -53,6 +53,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   them up in the process image (`loadLib()`).
 
 ### Changed
+- **Intel macOS now has limited support.** Apple dropped Intel x86_64 in macOS
+  Golden Gate, and Homebrew's Intel formulae build from source, which ran past
+  the CI job budget, so CI tests macOS on Apple Silicon only. The `/usr/local`
+  Homebrew prefix is still searched, but nothing verifies it. See TESTING.md.
 - **EVP hardware digests are no longer Linux-only.** `evpdigest` also resolves
   `libcrypto.3.dylib` on macOS (never the unversioned name, which aborts) and the
   process image in builds that link libcrypto in; the `checksums` fallback stays
@@ -60,9 +64,7 @@ onward (pre-1.0, minor versions may include breaking changes).
 
 ### Added
 - **`macos` CI job**: on `macos-latest` the default suite, then the packaging
-  check with `--h3 --expect-openssl3 --hardened`; on `macos-15-intel` (Homebrew's
-  `/usr/local` prefix, where every formula builds from source) the packaging
-  check without `--h3`. The check builds consumers outside the tree and requires
+  check with `--h3 --expect-openssl3 --hardened`. The check builds consumers outside the tree and requires
   each to bind OpenSSL 3 with no `DYLD_*` set, each h3 consumer to map one
   libssl, and a hardened-runtime re-sign to fall back to LibreSSL rather than
   crash (asserted where SIP is on; the runners have it off, so CI checks that the

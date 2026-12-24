@@ -53,10 +53,12 @@ jobs:
       - name: Run tests
         run: checkmate --loop=20 --loop-in-process --bail --nimflags:"--mm:${{ matrix.mm }}"
 
-  # macOS, on both CPUs: Homebrew lives under /opt/homebrew on arm64 and
-  # /usr/local on Intel, and ossl_rpath.nim has to find OpenSSL 3 under each with
-  # nothing in a consumer's config. The suite runs under the repo config; the
-  # packaging check is the part that proves what a `nimble add navi` user gets.
+  # macOS on Apple Silicon: Homebrew lives under /opt/homebrew, and
+  # ossl_rpath.nim has to find OpenSSL 3 there with nothing in a consumer's
+  # config. The suite runs under the repo config; the packaging check is the
+  # part that proves what a `nimble add navi` user gets. Intel macOS is not
+  # tested (limited support, see TESTING.md): Apple dropped x86_64 in macOS
+  # Golden Gate, and Homebrew's Tier 3 Intel builds ran past the job budget.
   macos:
     strategy:
       fail-fast: false
@@ -67,15 +69,6 @@ jobs:
             brew: openssl@3 brotli zstd libngtcp2 libnghttp3
             suite: true
             packaging: --h3 --expect-openssl3 --hardened
-          # Intel: only what differs by CPU, Homebrew's /usr/local prefix. Its
-          # Intel support is Tier 3 (no bottles), so every formula builds from
-          # source: the full list took 48 minutes, openssl@3 alone is the cost
-          # of the one thing this leg exists to check. The suite and the h3
-          # driver are CPU-independent and run on arm64.
-          - runner: macos-15-intel
-            brew: openssl@3
-            suite: false
-            packaging: --expect-openssl3 --hardened
     runs-on: ${{ matrix.runner }}
     name: tests (${{ matrix.runner }}, Homebrew OpenSSL 3)
     steps:

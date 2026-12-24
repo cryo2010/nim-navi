@@ -108,9 +108,14 @@ of the package and asserts each bound OpenSSL 3 with no `DYLD_*` set, that each
 h3 consumer maps exactly one libssl, and that a hardened-runtime re-sign falls
 back to LibreSSL rather than crashing (with SIP on; GitHub's runners have SIP
 off, where library validation is not enforced, so CI checks only that it starts). CI runs all of it on `macos-latest` (the `macos`
-job in `ci.yml`), and on `macos-15-intel` the non-h3 packaging check alone: the
-`/usr/local` Homebrew prefix is the only CPU-specific path, and Homebrew builds
-every Intel formula from source.
+job in `ci.yml`), which is Apple Silicon.
+
+**Intel Macs: limited support.** Apple dropped Intel x86_64 in macOS Golden
+Gate, and Homebrew's Intel support is Tier 3 (no bottles, every formula builds
+from source, which ran past the CI job budget), so Intel macOS is not tested in
+CI. navi may still work there, since `ossl_rpath.nim` still records the
+`/usr/local` Homebrew prefix, but nothing verifies it. Reports and fixes are
+welcome; they are not prioritized.
 
 ## Linux distros
 
