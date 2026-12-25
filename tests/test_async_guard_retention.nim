@@ -139,7 +139,10 @@ suite "asyncdispatch guard retention":
                $(longTotalMs div 1000) & " s total, vs " & $(free.bytes div reqCount) &
                " B with no total timeout (allowed " & $reqSlack & " B more each)"
     if memAccounted():
-      check bound.bytes < free.bytes + reqCount * reqSlack + absSlack
+      # A window can end below where it began, when a collection inside it frees what
+      # came before. That is noise in the control, not a tighter allowance: without the
+      # clamp a bounded run that retained nothing failed for shrinking less than it.
+      check bound.bytes < max(free.bytes, 0) + reqCount * reqSlack + absSlack
     else:
       echo "  note: -d:useMalloc leaves getOccupiedMem() at 0, so the byte bound " &
            "cannot be measured here; the timer-heap check above still ran"
