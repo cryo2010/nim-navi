@@ -107,6 +107,9 @@ nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/alpn_chronos_te
 kill "$NOALPN_PID" 2>/dev/null || true
 trap - EXIT
 
+echo ">>> building and running the h3 certificate verification suite (#481, all three clients)"
+bash "$DIR/verify.sh"
+
 echo ">>> building and running the transparent h3 dispatch test (sync client)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/dispatch_test "$DIR/dispatch_test.nim"
 /tmp/dispatch_test
