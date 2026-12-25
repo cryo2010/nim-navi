@@ -15,9 +15,10 @@ fall into six groups:
 
 The **CI** column says which check runs it on every PR (see
 `.github/workflows/`). "local" means it is not wired into per-PR CI and is run on
-demand; "nightly" runs on a schedule. A green PR is **97 checks** from
-`ci.yml` (66 of them the leak-check matrix and its image build, 10 fuzz, 1
-HTTP/3, 1 packaging) plus the `windows.yml` jobs; `nightly.yml` and
+demand; "nightly" runs on a schedule. A green PR is **106 checks** from
+`ci.yml` (66 of them the leak-check matrix and its image build, 10 fuzz, 6
+distro images, 1 TLS conformance, 1 HTTP/3, 1 packaging, 1 macOS) plus the 15
+from `windows.yml`; `nightly.yml` and
 `stress-chaos.yml` run on a schedule only.
 
 ## Running at a glance
@@ -46,6 +47,9 @@ nimble tlsFallback        # handshake-aware address fallback (needs openssl + py
 nimble tlsVersion         # TLS min/max version pinning (needs openssl w/ TLS 1.3)
 nimble happyEyeballs      # RFC 8305 address racing (needs openssl)
 nimble cipherSuite        # cipher / ciphersuite selection (needs openssl w/ TLS 1.3)
+nimble tlsConformance     # certificate verification: one local server per defect (needs OpenSSL 3 + python3 + chronos)
+nimble tlsSabotage        # prove tlsConformance fails when verification is broken (slow; nightly)
+nimble caVerify           # private CA via caFile + SAN/CN identity rules + session resumption (needs openssl + chronos)
 nimble tlsPinning         # in-memory CA + SPKI pinning + verify callback + rejected-session eviction (needs openssl)
 nimble tlsWriteClose      # a TLS write racing a close, asyncdispatch client (needs openssl + python3)
 nimble tlsReadDuringWrite # the chronos TLS pump reads while its own write is in flight (needs openssl + python3 + chronos)
@@ -164,12 +168,17 @@ What the Windows leg covers, and why each part is there:
 | `test`, `compile` | The Windows-only branches. The suite is plain-TCP, but `openssl_ctx` resolves its dynlib symbols at module init, so a missing or misplaced declaration fails every binary that links it -- at startup, not on first call. |
 | `examples`, `streaming`, `leak` | Real 3 MiB streamed round trips, hash-verified, and heap growth. |
 | `wss` | TLS handshake plus WebSocket framing on each native client. |
-| `interop-tls` | The **certificate-verification** path. `verifyPeer` returns early when verify is off, so nothing else reaches `X509_check_host` / `SSL_get_peer_certificate`. The badssl.com cases (expired, wrong host, self-signed, untrusted root, a valid public chain through the default trust store) are gone for now: the expired-certificate and default-store cases have no local equivalent until the self-hosted replacement lands (#481). |
+| `tls-conformance` | The **certificate-verification** suite (below), as on Linux. Its default-trust-store case is Windows-specific: `std/net` reads a `cacert.pem` beside the executable first, so the test CA goes into a private copy there and never into the shared `C:\navi-runtime\cacert.pem`. |
+| `interop-tls` | `caFile`, mTLS, version and cipher pinning, and the SPKI pin, in-memory `caBundle` and verify callback, which go through Windows-only FFI declarations. |
+
+The nightly `windows: live server/CDN interop` job adds the one thing local
+certificates cannot: a real public chain through `cacert.pem`.
 
 Not runnable on a Windows runner, and staying on Linux CI: everything Docker-based
 (GitHub's Windows runners cannot run Linux containers, and `jobs.<id>.container` /
 `services:` require a Linux runner), everything needing nghttpd (no Windows build),
-and Valgrind/ASan/LSan. `tls_fallback.sh` needs python3 and *exits 127 silently* when
+and Valgrind/ASan/LSan. Of the scripts that need python3, only `tls_conformance.sh` is
+written to run here. `tls_fallback.sh` needs python3 and *exits 127 silently* when
 it is missing, so it is deliberately excluded rather than allowed to pass vacuously;
 `happy_eyeballs.sh` assumes a blackhole address hangs, which Windows may instead fail
 fast as "network unreachable"; `connect_abandon.sh` needs python3 and a dual-homed
@@ -272,9 +281,11 @@ way its consumers will build it. These jobs are compile-only unless noted.
 Each stands up a real server (openssl `s_server`, the nghttp2 reference, or
 containers) and runs navi's client against it, exiting non-zero on failure. The
 per-PR ones live in the **`interop`**, **`multiserver`**, and **`httpbin`** CI
-jobs; the `interop` job runs the first seven rows below as sequential steps under
-`set -e`, so any one failing turns the single `nghttpd interop (http/2)` check
-red (read the job log for the failing step). File streaming additionally has its
+jobs, plus **`tls-conformance`** and **`tls-transports`**; the `interop` job runs its
+rows as sequential steps, so any one failing turns the single `nghttpd interop
+(http/2)` check red (read the job log for the failing step). A script whose chronos
+leg is optional skips it with a note when the package is missing, except under CI
+(`CI` set), where that is a failure. File streaming additionally has its
 own **`streaming`** matrix job (four separate checks) — see the row below and the
 [File streaming](#file-streaming) coverage summary.
 
@@ -283,11 +294,17 @@ own **`streaming`** matrix job (four separate checks) — see the row below and 
 | `run.sh` → `nghttpd_{sync,async}.nim` | **yes** (`interop`) | HTTP/2 against nghttpd (nghttp2 reference): navi's HPACK **encoder**, ALPN, real h2 wire framing, multiplexing, receive-side flow control, PADDED-flag handling (a second nghttpd runs with `-b` padding), and a streamed body upload (`body = producer`) over h2 (sync and the async mux) |
 | `mtls.sh` → `mtls.nim`, `tls_clear_secrets.nim` | **yes** (`interop`) | Mutual TLS: an `openssl s_server -Verify 1` rejects clients without a CA-signed cert, exercising `TlsConfig.certFile`/`keyFile` in every accepted encoding (PEM, encrypted PEM, PKCS#12, DER, encrypted PKCS#8 DER, in-memory PEM). The same server then drives `clearTlsSecrets` (#438) on all three native backends: the in-memory credential (plain and encrypted, plus a file-based one with a passphrase) is wiped out of a LIVE client and every request is made afterwards, so a server that mandates a client certificate proves the eagerly built contexts are what keeps mTLS working -- covering both ALPN shapes, the no-op with no credential (which must still be refused by the server), and a malformed credential raising while leaving the material intact |
 | `tls_fallback.sh` → `tls_fallback.nim` | **yes** (`interop`) | Handshake-aware address fallback (sync): a dead endpoint (accepts TCP then drops the handshake) plus a good TLS server on the same port; navi falls through to the good address |
-| `tls_version.sh` → `tls_version.nim` | **yes** (`interop`) | TLS version pinning: TLS-1.2-only and TLS-1.3-only servers; a `minVersion`/`maxVersion` pin excluding the server's version fails the handshake |
+| `tls_version.sh` → `tls_version{,_async}.nim` | **yes** (`interop`) | TLS version pinning: TLS-1.2-only and TLS-1.3-only servers; a `minVersion`/`maxVersion` pin excluding the server's version fails the handshake, on all three native clients |
 | `happy_eyeballs.sh` → `happy_eyeballs.nim` | **yes** (`interop`) | Happy Eyeballs (RFC 8305): a blackholed first address (192.0.2.1, SYN dropped) plus a good server; navi races the addresses and reaches the good one in ~the attempt delay instead of stalling |
 | `connect_abandon.sh` → `connect_abandon.nim` | **yes** (`interop`) | An abandoned connect (#443), asyncdispatch and chronos: `deaf_tcp_server.py` accepts and never speaks on both loopback families on one port, so `localhost` is a two-address Happy-Eyeballs pool whose winner stalls the TLS handshake. When `connectMs` fires, exactly one connection may ever have reached the origin: the abandoned `establish` must stop rather than drop that address and re-race the rest with a fresh TCP connect and SSL_CTX/handshake. The chronos leg is the control (structured cancellation). Needs a dual-homed localhost (127.0.0.1 + ::1) |
-| `cipher_suite.sh` → `cipher_suite.nim` | **yes** (`interop`) | Cipher selection: servers pinned to one TLS 1.2 cipher and one TLS 1.3 ciphersuite; `TlsConfig.ciphers`/`cipherSuites` honored (matching name connects, non-matching fails the handshake) |
-| `ca_verify.sh` → `ca_verify.nim` | **yes** (`interop`) | Private-CA verification (sync): a server cert signed by a throwaway CA; navi trusts it via `TlsConfig.caFile` and rejects the same server without the CA (system trust lacks that root) |
+| `cipher_suite.sh` → `cipher_suite{,_async}.nim` | **yes** (`interop`) | Cipher selection: servers pinned to one TLS 1.2 cipher and one TLS 1.3 ciphersuite; `TlsConfig.ciphers`/`cipherSuites` honored (matching name connects, non-matching fails the handshake), on all three native clients |
+| `tls_conformance.sh` → `tls_conformance.nim` | **yes** (`TLS conformance`; `windows: TLS conformance`; a step of the `macos` job) | Certificate verification against a throwaway PKI, on all three native clients: see [Certificate verification](#certificate-verification) |
+| `tls_sabotage.sh` | nightly (`TLS conformance sabotage`) | That the suite above can fail: it runs against copies of `src/` with parts of the verification removed, and must fail in the cases each one breaks |
+| `ca_verify.sh` → `ca_verify.nim`, `host_verify.nim`, `host_wildcard.nim`, `tls_resume.nim` | **yes** (`interop`) | Private-CA verification: a server cert signed by a throwaway CA; navi (sync) trusts it via `TlsConfig.caFile` and rejects the same server without the CA (system trust lacks that root). Then the identity rules: a matching subject CN must not rescue a SAN mismatch (all three native clients) and partial wildcards are refused (sync). Then TLS session resumption on the second connection (all three) |
+| `http_connect.sh` → `http_connect{,_async}.nim` | **yes** (`TLS transport interop`) | HTTP CONNECT to a verified TLS origin, all three native clients: a 200 split across two TCP segments, one larger than a single read, and a 407, which must surface as the proxy's status line |
+| `socks5.sh` → `socks5{,_async}.nim` | **yes** (`TLS transport interop`) | SOCKS5 with no auth, user/pass and wrong credentials, all three native clients. The origin is plain http: this covers the SOCKS handshake, not TLS behind it |
+| `unixsocket.sh` → `unixsocket{,_async,_tls,_tls_leak}.nim` | **yes** (`TLS transport interop`) | Unix domain sockets: plain http on all three native clients; TLS on chronos, where a certificate for another name must be refused with the TLS reason (#420); and on asyncdispatch, 40 failed handshakes that must leak no descriptor (#427, needs `/proc`, so Linux) |
+| `tls_stall.sh` → `tls_stall.nim` | **yes** (`TLS transport interop`) | Cancellation through the chronos TLS pump (#430): a server that handshakes and never answers; the read and total timeouts must reach the caller, with no request replayed on a second connection |
 | `tls_pin.sh` → `tls_pin.nim`, `tls_reject_resume.nim` | **yes** (`interop`) | SPKI pinning, an in-memory `caBundle` and the `verifyCallback` against a private-CA server, plus session hygiene after a rejection (#440): on all three native backends, pinned to TLS 1.2 and to TLS 1.3, two sequential requests through one client where the FIRST is refused post-handshake (wrong pin, or a callback that refuses once) must leave the second doing a FULL handshake -- `openssl s_server -www` names the session state in the page it serves, and a control scenario that rejects nothing must report `Reused` so a `New` really is the eviction |
 | `highfd.sh` → `highfd.nim` | **yes** (`interop`) | Readiness waits above `FD_SETSIZE` (sync, POSIX): the client burns ~1100 descriptors with `dup(2)` so its socket lands above 1024, then requests with a read timeout armed (the only case that reaches the readiness wait). Built fortified, so the pre-#429 `select()` wait aborts in glibc's `FD_SET` instead of corrupting memory quietly. Needs room above 1024 descriptors (`docker run --ulimit nofile=4096:4096` if the image's hard limit is lower) |
 | `tls_truncate.sh` → `tls_truncate.nim` | **yes** (`interop`) | Unclean TLS close (#426), all three native clients: a python TLS server answers with a body delimited only by the close and then cuts the connection with a RST or a bare FIN instead of a `close_notify`; navi must raise rather than return the short body, on the buffered drain and on the streamed reader. The same run checks the regression side: the same body ended with `unwrap()` is delivered, a short `Content-Length` body still reports the parser truncation, a keep-alive pair is unaffected, and an `openssl s_server -www` page (until-close, closed cleanly) still arrives |
@@ -298,10 +315,62 @@ own **`streaming`** matrix job (four separate checks) — see the row below and 
 | `streaming_concurrent/` (`nimble streamConcurrent`) | local | Concurrent streaming (navi/asyncdispatch): fires N (default 50, `NAVI_CONCURRENT_N`) simultaneous streamed downloads, then uploads, then a mixed batch, over one h2 connection against the FastAPI server; verifies every transfer by SHA-1 and asserts they all multiplexed onto a single connection (`openedConnections == 1`). Docker compose, one command |
 | `sse/` (`nimble sse`) | **yes** (`SSE reconnect interop`) | SSE reconnection (navi/asyncdispatch): a FastAPI SSE server drops the connection after 3 events per request, so the client must reconnect and resume from Last-Event-ID to receive all 10 events in order over the h2 mux. Also exercises the SSE client shutdown (close joins the mux). Docker compose, one command |
 | `ws_h3/run.sh` → `client{,_chronos,_sync}.nim` + `client_noconnect{,_chronos,_sync}.nim` | local (h3 image) | WebSocket over HTTP/3 Extended CONNECT (RFC 9220) against an aioquic h3 origin, on all three native clients. Two halves: the normal path opens the CONNECT tunnel and echoes frames, and a second origin whose SETTINGS advertises `ENABLE_CONNECT_PROTOCOL=0` (it would still answer a CONNECT with 200) proves navi waits for the peer's SETTINGS and refuses to submit the CONNECT at all, failing fast with the same `ProtocolError` the h2 path raises (#393). Needs a `-d:naviHttp3` toolchain + aioquic, so run it inside the h3 image (`tests/stress/Dockerfile.h3`); see the header of `run.sh` for the one-liner |
-| `http3/run.sh` → `*_test.nim` | **yes** (`HTTP/3 interop`) | The whole HTTP/3 leg (`-d:naviHttp3`) against a Caddy h3 origin: verified GETs, SPKI pins and `verifyCallback`, IP-literal origins (iPAddress SAN, no SNI), transparent Alt-Svc dispatch, request trailers, multiplexing, streaming, the shared `SSL_CTX` cache, and an fd/heap leak check that also runs under ASan+UBSan. The ALPN gate probes (`alpn_test.nim`, `alpn_async_test.nim`, `alpn_chronos_test.nim`, #445) additionally need a peer Caddy cannot be -- an aioquic listener that completes the handshake and selects no ALPN protocol (`noalpn_server.py`) -- and assert, once per opener (each drives its own handshake loop and teardown), that navi refuses it pre-submit as a plain `QuicError` and closes with crypto_error(no_application_protocol). Build and run it as one image: `docker build -f tests/interop/http3/Dockerfile -t navi-h3 . && docker run --rm navi-h3` |
+| `http3/run.sh` → `*_test.nim` | **yes** (`HTTP/3 interop`) | The whole HTTP/3 leg (`-d:naviHttp3`) against a Caddy h3 origin: verified GETs, SPKI pins and `verifyCallback`, IP-literal origins (iPAddress SAN, no SNI), transparent Alt-Svc dispatch, request trailers, multiplexing, streaming, the shared `SSL_CTX` cache, and an fd/heap leak check that also runs under ASan+UBSan. Certificate verification has its own suite here (`verify.sh`, below). The ALPN gate probes (`alpn_test.nim`, `alpn_async_test.nim`, `alpn_chronos_test.nim`, #445) additionally need a peer Caddy cannot be -- an aioquic listener that completes the handshake and selects no ALPN protocol (`noalpn_server.py`) -- and assert, once per opener (each drives its own handshake loop and teardown), that navi refuses it pre-submit as a plain `QuicError` and closes with crypto_error(no_application_protocol). Build and run it as one image: `docker build -f tests/interop/http3/Dockerfile -t navi-h3 . && docker run --rm navi-h3` |
 | `httpbin.sh` → `httpbin_test.nim`, `httpbin_js.nim` | **yes** (`httpbin`) | Full httpbin breadth (every method, bodies, auth, redirects, decompression, cookies) behind Caddy (TLS+h2) across all four clients; also streaming download via `stream()`/`each` on all four and streamed body upload (`body = producer`) on the native clients (buffered on js); offline (never published to the host) |
-| `chronos_cafile.sh` → `chronos_cafile.nim` | local | Custom-CA verification for chronos/BearSSL (`TlsConfig.caFile`): a server cert signed by a private CA is verified against that CA (uses a dNSName SAN, which BearSSL matches) |
-| `live.nim` (`nightly.yml`) | nightly | Real public servers/CDNs (Google, Cloudflare, …) to catch h2/TLS bugs only independent stacks provoke. Network; never a per-PR gate |
+| `chronos_cafile.sh` → `chronos_cafile.nim` | **yes** (`TLS transport interop`; `interop-tls` on Windows) | Custom-CA verification on chronos (`TlsConfig.caFile`): a server cert signed by a private CA is accepted with that CA and refused without it, and a connect timeout must not swallow the TLS reason (#420) |
+| `live.nim` (`nightly.yml`) | nightly (Linux and Windows) | Real public servers/CDNs (Google, Cloudflare, …) to catch h2/TLS bugs only independent stacks provoke, and the only check of public chains against the default trust store on Windows. Network noise is a SKIP; a rejected certificate is a failure, and so is a run in which no site was OK. Never a per-PR gate |
+
+### Certificate verification
+
+`tls_conformance.sh` replaces the badssl.com checks (#481) with servers of its own,
+so it needs no network. It builds a new PKI on every run, one defect per certificate,
+and confirms with `openssl verify` that each certificate is bad for exactly the
+intended reason before it starts.
+
+- **Chain and validity:** valid through an intermediate (accepted), expired, not yet
+  valid, self-signed, untrusted root, missing intermediate, expired intermediate,
+  an issuer that is not a CA, a client-only EKU, an altered signature, a weak leaf.
+- **Identity:** wrong DNS name, wrong IP address; SNI sent for names and not for IP
+  literals.
+- **Paths that open a TLS connection of their own:** through a CONNECT proxy, over
+  `wss`, after a redirect from a good origin, and with a verify-off and a verify-on
+  client in one process.
+- **Trust store:** `caFile` replaces the default roots, `SSL_CERT_FILE` is ignored on
+  these clients, and a private CA added to the default store is accepted with no
+  `caFile` while the same binary refuses it with the store unmodified.
+
+"The request raised" is not accepted as proof, since a dead server raises too. Every
+bad server must first answer 200 with verification off. With it on, navi must report
+the exact X509 code, and the server must have seen one connection attempt, the
+expected TLS alert, and not one byte of application data (the request carries an
+`Authorization` header). The number of cases executed is asserted.
+
+Set `NAVI_OPENSSL` to choose the `openssl` binary (3.0 or later; LibreSSL will not do).
+The default-store case never edits a real store. On Linux it bind-mounts a bundle over
+the system one inside a private mount namespace, which needs root or `sudo`; on
+Windows it uses a `cacert.pem` beside a copy of the test binary; macOS has no isolated
+way to do it, so the case is an explicit SKIP there and stays untested.
+`NAVI_TLS_REQUIRE_DEFAULT_STORE=1`, which the Linux and Windows jobs set, turns a skip
+into a failure.
+
+**Sabotage.** `tls_sabotage.sh` checks the checker: it breaks one part of a temporary
+copy of `src/` at a time and requires the suite to fail in the cases that part protects.
+navi checks the certificate's name and chain twice, inside the handshake and again after
+it in `verifyPeer`. Hard-wiring only the later host check to "match" therefore changes
+nothing a server can observe, and no end-to-end suite catches it; both name checks have
+to go before a wrong host is accepted. Dropping only the in-handshake name check is
+caught, because the server then no longer sees the handshake refused. The later layer
+is covered by unit tests that call `verifyPeer` on a session whose handshake checked
+nothing. One gap remains: a client that stopped calling `verifyPeer` while its
+in-handshake check still worked would pass everything.
+
+**HTTP/3** verifies in separate C++ code, after the QUIC handshake, so the results above
+say nothing about it. `tests/interop/http3/verify.sh`, part of the `HTTP/3 interop` job,
+runs the expired, not-yet-valid, wrong-name, missing-intermediate, non-CA issuer,
+untrusted-root and self-signed cases on all three clients. Each needs the X509 code in the `QuicTlsError`
+and an origin that saw no request. It also checks the default store, where this leg
+does honour `SSL_CERT_FILE`, and that a refused h3 origin falls back to a verified h2
+one.
 
 ### File streaming
 

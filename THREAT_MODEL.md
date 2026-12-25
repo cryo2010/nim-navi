@@ -95,11 +95,16 @@ hostname are checked before the h3 session is bound, and the pins/verify callbac
 from Nim on the exported leaf before the connection carries a request or is pooled
 (#419). Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
-**Verified by:** `ca_verify.sh` with `host_verify.nim` (private-CA chain accepted
-with `caFile` and rejected without it, hostname and wildcard rules, on every
-native client), `mtls.sh` (client-certificate handshake). The expired-certificate
-and default-trust-store cases badssl.com covered are not verified until the
-self-hosted replacement lands (#481).
+**Verified by:** `tls_conformance.sh` on Linux, Windows and macOS (expired, not yet
+valid, wrong name or address, self-signed, untrusted and malformed chains, each
+refused by every native client with the expected X509 error and before any
+application data is sent; also through a CONNECT proxy, over `wss` and after a
+redirect), including acceptance through the default trust store on Linux and Windows
+but not macOS; `tls_sabotage.sh`, nightly, which removes parts of the verification and
+requires that suite to fail; `tests/interop/http3/verify.sh` for the QUIC path;
+`ca_verify.sh` with `host_verify.nim` and `host_wildcard.nim` (SAN, CN and wildcard
+rules); `tls_pin.sh` (SPKI pins and the verify callback); `mtls.sh`
+(client-certificate handshake). TESTING.md lists what these cannot catch.
 
 **Residual risk:** SPKI/public-key pinning (`tls.pinnedKeys`) and a custom verify
 callback (`tls.verifyCallback`) are available but off by default; revocation is
