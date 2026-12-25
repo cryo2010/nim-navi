@@ -23,6 +23,8 @@ when defined(ssl):
     ChronosTls* = ref object
       transport: StreamTransport
       sslp: SslPtr
+      host: string          ## who the peer has to prove to be, for the error text
+      verify: bool          ## whether a certificate problem fails the handshake
       rbio, wbio: BIO       ## owned by `sslp` (freed by SSL_free); handles for pumping
       slot: SessionSlot     ## resumption slot, retained for the ssl's lifetime: its
                             ## address lives in the SSL's ex_data, and the new-session
@@ -62,7 +64,8 @@ when defined(ssl):
     ## identity (when `verify` is on) and any cached session are set here; the
     ## caller then `await`s `handshake`.
     let (ssl, rbio, wbio) = newClientSslMem(ctx, host, verify, slot)
-    ChronosTls(transport: transport, sslp: ssl, rbio: rbio, wbio: wbio,
+    ChronosTls(transport: transport, sslp: ssl, host: host, verify: verify,
+               rbio: rbio, wbio: wbio,
                slot: slot, writeLock: newAsyncLock(),
                inBuf: newStringUninit(tlsBufSize))   # overwritten by every readOnce
 
@@ -195,7 +198,7 @@ when defined(ssl):
       of SSL_ERROR_WANT_WRITE:
         await t.flushOut()
       else:
-        raise newException(IOError, "navi: TLS handshake failed")
+        raise tlsHandshakeError(IOError, t.sslp, t.host, t.verify)
 
   proc write*(t: ChronosTls, data: string) {.async.} =
     ## Encrypt and send `data`. Serialized so concurrent h2 streams (and the mux

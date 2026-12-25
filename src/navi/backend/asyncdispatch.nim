@@ -253,7 +253,8 @@ proc waitWrite(fd: AsyncFD): owned(Future[void]) =
 # --- TLS over the owned fd (ssl only) ----------------------------------
 
 when defined(ssl):
-  proc driveHandshake(ssl: SslPtr, fd: AsyncFD, host: string) {.async.} =
+  proc driveHandshake(ssl: SslPtr, fd: AsyncFD, host: string,
+                      verify: bool) {.async.} =
     ## Non-blocking SSL_connect, awaiting readiness only when OpenSSL asks.
     while true:
       ErrClearError()   # see `sslRead`: SSL_get_error is only reliable on an empty queue
@@ -262,7 +263,7 @@ when defined(ssl):
       case SSL_get_error(ssl, r)
       of SSL_ERROR_WANT_READ: await waitRead(fd)
       of SSL_ERROR_WANT_WRITE: await waitWrite(fd)
-      else: raise newException(ValueError, "navi: TLS handshake failed for " & host)
+      else: raise tlsHandshakeError(ValueError, ssl, host, verify)
 
   proc sslWrite(c: Conn, data: string) {.async.} =
     var off = 0
@@ -585,7 +586,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             conn.slot = resumeSlot(cfg, host & ":" & $port)
             conn.ssl = newClientSsl(conn.ctx, conn.fd.SocketHandle, host,
                                     cfg.wantsVerify, conn.slot)
-            await driveHandshake(conn.ssl, conn.fd, host)
+            await driveHandshake(conn.ssl, conn.fd, host, cfg.wantsVerify)
             verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)
             postHandshakeVerify(conn.ssl, host, cfg, conn.slot)
             conn.protocol = negotiatedProtocol(conn.ssl)
@@ -644,7 +645,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             conn.slot = resumeSlot(cfg, host & ":" & $port)
             conn.ssl = newClientSsl(conn.ctx, fd.SocketHandle, host,
                                     cfg.wantsVerify, conn.slot)
-            await driveHandshake(conn.ssl, fd, host)
+            await driveHandshake(conn.ssl, fd, host, cfg.wantsVerify)
             # The slot makes a rejection evict this peer's cached session (#440).
             verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)
             postHandshakeVerify(conn.ssl, host, cfg, conn.slot)  # SPKI pin + callback

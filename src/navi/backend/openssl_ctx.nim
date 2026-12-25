@@ -956,6 +956,38 @@ when defined(ssl):
 
   # --- per-connection handshake ------------------------------------------
 
+  proc X509_verify_cert_error_string(n: clong): cstring
+    {.cdecl, dynlib: DLLUtilName, importc.}
+
+  proc verifyResult(ssl: SslPtr): clong {.raises: [].} =
+    ## `SSL_get_verify_result` at its C type. std/openssl declares the `long` it
+    ## returns as `int`, which on 64-bit Windows is twice as wide: the upper half of
+    ## the register is then unspecified, so keep only the half the C ABI defines.
+    cast[clong](SSL_get_verify_result(ssl))
+
+  proc certFailureReason(code: clong): string {.raises: [].} =
+    ## The suffix every certificate failure carries, e.g. ": certificate verification
+    ## failed: certificate has expired (10)". The text is OpenSSL's fixed string for
+    ## the X509_V_ERR code, never anything the peer sent, so it is safe to log.
+    ": certificate verification failed: " &
+      $X509_verify_cert_error_string(code) & " (" & $code & ")"
+
+  type CertRejection = object of CatchableError
+    ## Never raised: it is the `parent` of an error that means the peer's certificate
+    ## was refused, so the address-fallback loops can tell that from any other failed
+    ## attempt without changing the exception type callers catch.
+
+  proc isCertRejection*(e: ref Exception): bool {.raises: [].} =
+    ## Whether `e` reports that the peer's certificate was refused: by the chain or
+    ## identity check, an SPKI pin, or the verify callback.
+    not e.isNil and not e.parent.isNil and e.parent of CertRejection
+
+  proc markCertRejection(e: ref CatchableError) {.raises: [].} =
+    # A verify callback may raise an error of its own that already has a cause, or
+    # raise the same object twice: keep that cause below the mark, and mark once.
+    if not e.isCertRejection:
+      e.parent = newException(CertRejection, "certificate rejected", e.parent)
+
   proc checkCertName(ssl: SslPtr, host: string) =
     ## Match the peer certificate's SAN (or, for a SAN-less certificate, its
     ## subject CN) against `host` with X509_check_host. Redundant once
@@ -1086,13 +1118,30 @@ when defined(ssl):
     if not verify: return
     requireVerifiableHost(host, verify)
     try:
-      if SSL_get_verify_result(ssl) != X509_V_OK:
-        fail("certificate verification failed for " & host)
+      let code = verifyResult(ssl)
+      if code != X509_V_OK:
+        fail("certificate verification failed for " & host & certFailureReason(code))
       if isIpAddress(host): checkCertIp(ssl, host)   # match the iPAddress SAN
       else: checkCertName(ssl, host)
-    except CatchableError:
+    except CatchableError as e:
       rejectSession(slot)
+      e.markCertRejection()
       raise
+
+  proc tlsHandshakeError*[E: CatchableError](kind: typedesc[E], ssl: SslPtr,
+                                             host: string, verify: bool): ref E
+      {.raises: [].} =
+    ## The error for a handshake `ssl` just failed, in the exception type the calling
+    ## backend raises. When verification is on and OpenSSL recorded a certificate
+    ## problem the message says which one (`certFailureReason`) and the error is marked
+    ## as a rejection; any other failure (a reset, a protocol error, an alert from the
+    ## peer) keeps the bare message. Call it before `SSL_free`.
+    result = newException(E, "navi: TLS handshake failed for " & host)
+    if verify:
+      let code = verifyResult(ssl)
+      if code != X509_V_OK:
+        result.msg.add certFailureReason(code)
+        result.markCertRejection()
 
   proc certDer(cert: PX509): string =
     ## DER encoding of `cert`, via the pointer-form i2d_X509 (std/openssl's string
@@ -1146,8 +1195,9 @@ when defined(ssl):
         X509_free(cert)
         if not cfg.verifyCallback(der):
           fail("the verify callback rejected the certificate for " & host)
-    except CatchableError:
+    except CatchableError as e:
       rejectSession(slot)
+      e.markCertRejection()
       raise
 
   type TlsWait* = proc(fd: SocketHandle, forWrite: bool): bool {.closure, gcsafe,
@@ -1181,7 +1231,7 @@ when defined(ssl):
       ErrClearError()   # SSL_get_error / the error text below are only reliable on an
                         # empty per-thread queue (see the backends' read loops)
       if SSL_connect(result) != 1:
-        fail("TLS handshake failed for " & host)
+        raise tlsHandshakeError(ValueError, result, host, verify)
     else:
       fd.setBlocking(false)
       defer: fd.setBlocking(true)   # every other path here expects a blocking socket
@@ -1197,6 +1247,6 @@ when defined(ssl):
           if not wait(fd, err == SSL_ERROR_WANT_WRITE):
             fail("TLS handshake timed out for " & host)
         else:
-          fail("TLS handshake failed for " & host)
+          raise tlsHandshakeError(ValueError, result, host, verify)
     verifyPeer(result, host, verify, slot)   # a rejection also evicts the session
     ok = true
