@@ -11,8 +11,8 @@
 #
 # The copy is the whole tracked tree, not just src/: nim.cfg says --path:"src",
 # which beats --path on the command line, so a suite started from the checkout would
-# compile the checkout's own, unmutated source and every mutation would look caught
-# by nothing. For the same reason no directory above the copy may hold a nim config.
+# compile the checkout's own, unmutated source and every mutation would seem to
+# survive. For the same reason no directory above the copy may hold a nim config.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
