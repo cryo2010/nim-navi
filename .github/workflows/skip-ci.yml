@@ -18,6 +18,11 @@ name: CI (docs-only skip)
 
 on:
   pull_request:
+    # Results attach to the commit, not to the base it was judged against. Without
+    # this, a docs-only PR against a branch that holds code would collect the stubs
+    # and keep them when retargeted to main. (Retargeting triggers nothing: push or
+    # reopen the PR to get the stubs there.)
+    branches: [main]
     paths:
       - '**.md'
       - '.claude/**'
@@ -42,9 +47,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          total="$(gh api "repos/$REPO/pulls/$PR" --jq .changed_files)"
+          read -r total head base < <(gh api "repos/$REPO/pulls/$PR" \
+            --jq '"\(.changed_files) \(.head.sha) \(.base.ref)"')
+          # A rerun of an old run must not judge a newer file list, or another base.
+          if [ "$head" != "$HEAD" ] || [ "$base" != main ]; then
+            echo "the PR moved on (head $head, base $base); not reporting for $HEAD"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[]
             | [.filename, .previous_filename // empty]
             | all(endswith(".md") or startswith(".claude/"))' > ignored.txt
