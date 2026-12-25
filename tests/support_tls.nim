@@ -25,17 +25,18 @@ type
     domain: Domain
     kind: PeerKind
     cert, key: string
-    accepts, served, abandoned: ptr Atomic[int]
+    accepts, served, abandoned, acceptError: ptr Atomic[int]
     stop: ptr Atomic[bool]
 
   TlsPeer* = ref object
     port*: int
     domain: Domain
-    accepted, served, abandoned: Atomic[int]
+    accepted, served, abandoned, acceptError: Atomic[int]
     stop: Atomic[bool]
     thread: Thread[PeerCtx]
 
 when defined(windows):
+  from std/winlean import accept
   var SO_RCVTIMEO {.importc, header: "winsock2.h".}: cint   # winlean lacks it
 else:
   import std/posix
@@ -151,6 +152,18 @@ proc serveTls(ctx: SslContext, client: Socket): bool =
     discard
   (getMonoTime() - start).inMilliseconds < clientPatienceMs
 
+proc acceptFrom(listener: Socket, domain: Domain): Socket =
+  ## Accept one client, without asking for its address. std/net's `accept` always asks,
+  ## with room for a 16-byte `SockAddr`. An IPv6 peer needs 28, and Winsock then fails
+  ## the call with WSAEFAULT and drops the client, where POSIX only truncates. Both
+  ## allow the address to be left out.
+  while true:
+    let fd = accept(listener.getFd, nil, nil)
+    if fd != osInvalidSocket: return newSocket(fd, domain, SOCK_STREAM, IPPROTO_TCP)
+    let err = osLastError()
+    # A client that hung up while still in the backlog says nothing about the listener.
+    if not {SocketFlag.SafeDisconn}.isDisconnectionError(err): raiseOSError(err)
+
 proc servePeer(ctx: PeerCtx) {.thread.} =
   {.cast(gcsafe).}:
     let server = newSocket(ctx.fd, ctx.domain, SOCK_STREAM, IPPROTO_TCP)
@@ -161,8 +174,10 @@ proc servePeer(ctx: PeerCtx) {.thread.} =
     var held: seq[Socket]
     while true:
       var client: Socket
-      try: server.accept(client)
-      except CatchableError: break
+      try: client = server.acceptFrom(ctx.domain)
+      except OSError as e:
+        ctx.acceptError[].store(e.errorCode.int)      # reported by `stop`
+        break
       if ctx.stop[].load:                # the connection `stop` unblocks us with
         client.close()
         break
@@ -200,7 +215,8 @@ proc start(listener: Socket, domain: Domain, port: int, kind: PeerKind,
   createThread(result.thread, servePeer, PeerCtx(fd: listener.getFd, domain: domain,
     kind: kind, cert: (if cert.len > 0: pki.path(cert) else: ""),
     key: pki.dir / "leaf.key", accepts: addr result.accepted, served: addr result.served,
-    abandoned: addr result.abandoned, stop: addr result.stop))
+    abandoned: addr result.abandoned, acceptError: addr result.acceptError,
+    stop: addr result.stop))
 
 proc startPeer*(kind: PeerKind, cert = ""): TlsPeer =
   ## One peer on 127.0.0.1, on an ephemeral port.
@@ -246,6 +262,9 @@ proc stop*(peer: TlsPeer) =
   except CatchableError: discard
   poke.close()
   joinThread(peer.thread)
+  let acceptError = peer.acceptError.load
+  doAssert acceptError == 0, "the test server stopped accepting: " &
+    osErrorMsg(OSErrorCode(acceptError))
   doAssert peer.abandoned.load == 0,
     "a client neither spoke nor hung up for " & $clientPatienceMs &
     " ms: its connection was leaked"
