@@ -26,6 +26,7 @@ CTX = "src/navi/backend/openssl_ctx.nim"
 API = "src/navi/backend/api.nim"
 ASYNC = "src/navi/backend/asyncdispatch.nim"
 CHRONOS = "src/navi/backend/chronos.nim"
+CHRONOS_TLS = "src/navi/backend/chronos_tls.nim"
 
 # Case names are the labels tls_conformance.nim prints.
 IDENTITY = {"wrong-name", "wrong-ip", "proxy", "unix"}
@@ -100,18 +101,16 @@ def async_identity(fd, comment):
 
 def chronos_identity(indent):
     line = "\n" + " " * indent
-    ssl = line + "let tlsc = newChronosTls(transport, ctx, host, "
-    return [
-        (CHRONOS, ssl + "cfg.wantsVerify, slot)", ssl + "false, slot)"),
-        (CHRONOS, line + "verifyPeer(tlsc.sslPtr, host, cfg.wantsVerify, slot)",
-         line + "discard")]
+    return (CHRONOS, line + "verifyPeer(tlsc.sslPtr, host, cfg.wantsVerify, slot)",
+            line + "discard")
 
 
 # name: (edits, failing cases, backends, whether the bad certificates end up
 #        ACCEPTED rather than refused too late or for another reason)
 MUTATIONS = {
     "verification-always-off": (
-        [(API, "bool = not tls.insecureSkipVerify", "bool = false")],
+        [(API, "proc wantsVerify*(tls: TlsConfig): bool = not tls.insecureSkipVerify",
+          "proc wantsVerify*(tls: TlsConfig): bool = false")],
         EVERY_DEFECT, BACKENDS, True),
     "no-identity-check": (
         NO_BINDING + NO_NAME_CHECK, IDENTITY, BACKENDS, True),
@@ -131,7 +130,10 @@ MUTATIONS = {
                              "peer's cached session (#440).\n"),
         IDENTITY, ("asyncdispatch",), True),
     "no-identity-check-chronos": (
-        chronos_identity(12) + chronos_identity(14), IDENTITY, ("chronos",), True),
+        [(CHRONOS_TLS, "newClientSslMem(ctx, host, verify, slot)",
+          "newClientSslMem(ctx, host, false, slot)"),
+         chronos_identity(12), chronos_identity(14)],
+        IDENTITY, ("chronos",), True),
     # The next three still refuse every bad certificate, but after the handshake, or
     # for want of any CA. Only the exact error and the server's record show it.
     "context-verify-none": (
@@ -212,7 +214,8 @@ def judge(status, out, expected, backends, accepted):
 
 def check_canary(tree, cache):
     """The files edited here must be the ones compiled, on every backend."""
-    for name, users in ((CTX, 3), (API, 3), (ASYNC, 1), (CHRONOS, 1)):
+    for name, users in ((CTX, 3), (API, 3), (ASYNC, 1), (CHRONOS, 1),
+                        (CHRONOS_TLS, 1)):
         marker = "sabotage canary in " + os.path.basename(name)
         path = os.path.join(tree, name)
         with open(path, encoding="utf-8") as source:
@@ -236,6 +239,9 @@ def main():
     if unknown:
         raise Fatal("no such mutation: %s (have: %s)"
                     % (" ".join(unknown), " ".join(MUTATIONS)))
+
+    for name in chosen:   # a pattern that no longer fits is better found now than halfway
+        restore(apply(tree, MUTATIONS[name][0]))
 
     status, out = run_suite(tree, cache)
     if status != 0:
