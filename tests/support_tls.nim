@@ -7,7 +7,7 @@
 ## OpenSSL 3.4, and every subject comes from a config file, because an MSYS shell
 ## rewrites a `/CN=...` argument into a path.
 import std/[atomics, exitprocs, nativesockets, net, os, osproc, streams, strutils,
-            tempfiles, times]
+            tempfiles, monotimes, times]
 
 type
   TestPki* = object
@@ -25,17 +25,19 @@ type
     domain: Domain
     kind: PeerKind
     cert, key: string
-    accepts: ptr Atomic[int]
+    accepts, abandoned: ptr Atomic[int]
     stop: ptr Atomic[bool]
 
   TlsPeer* = ref object
     port*: int
     domain: Domain
-    accepted: Atomic[int]
+    accepted, abandoned: Atomic[int]
     stop: Atomic[bool]
     thread: Thread[PeerCtx]
 
-when defined(posix):
+when defined(windows):
+  var SO_RCVTIMEO {.importc, header: "winsock2.h".}: cint   # winlean lacks it
+else:
   import std/posix
   # A peer that writes to a client which has just refused it takes a SIGPIPE, and
   # Nim's default handler turns that into an exit.
@@ -121,17 +123,33 @@ proc path*(pki: TestPki, name: string): string = pki.dir / name & ".pem"
 
 # --- peers ---------------------------------------------------------------
 
-proc serveTls(ctx: SslContext, client: Socket) =
-  ## Answer one client: handshake, then hold the connection until it hangs up. Any
-  ## failure is the client's verdict on the certificate, which the client side of the
-  ## test asserts.
+const clientPatienceMs = 10_000
+  ## How long a peer waits for a client to say something or hang up. A test never keeps
+  ## a connection that long, so a client that does has leaked it.
+
+proc limitReads(client: Socket) =
+  ## Bound every blocking read on `client`, those inside OpenSSL included.
+  when defined(windows):
+    setSockOptInt(client.getFd, SOL_SOCKET.int, SO_RCVTIMEO.int, clientPatienceMs)
+  else:
+    var limit = Timeval(tv_sec: posix.Time(clientPatienceMs div 1000))
+    doAssert setsockopt(client.getFd, SOL_SOCKET, SO_RCVTIMEO, addr limit,
+                        SockLen(sizeof(limit))) == 0
+
+proc serveTls(ctx: SslContext, client: Socket): bool =
+  ## Answer one client: handshake, then hold the connection until it hangs up. False
+  ## when it never did. Any other failure is the client's verdict on the certificate,
+  ## which the client side of the test asserts.
   var byte = '.'
+  let start = getMonoTime()
   try:
+    client.limitReads()
     ctx.wrapConnectedSocket(client, handshakeAsServer)
     discard client.send(addr byte, 1)
     while client.recv(addr byte, 1) > 0: discard
   except CatchableError:
     discard
+  (getMonoTime() - start).inMilliseconds < clientPatienceMs
 
 proc servePeer(ctx: PeerCtx) {.thread.} =
   {.cast(gcsafe).}:
@@ -151,7 +169,7 @@ proc servePeer(ctx: PeerCtx) {.thread.} =
       let first = ctx.accepts[].fetchAdd(1) == 0
       case (if ctx.kind == pkTlsOnce: (if first: pkTls else: pkDrop) else: ctx.kind)
       of pkTls, pkTlsOnce:
-        serveTls(tls, client)
+        if not serveTls(tls, client): discard ctx.abandoned[].fetchAdd(1)
         # The close_notify can fail on a client that is already gone; the fd is closed
         # either way.
         try: client.close()
@@ -180,7 +198,8 @@ proc start(listener: Socket, domain: Domain, port: int, kind: PeerKind,
   result = TlsPeer(port: port, domain: domain)
   createThread(result.thread, servePeer, PeerCtx(fd: listener.getFd, domain: domain,
     kind: kind, cert: (if cert.len > 0: pki.path(cert) else: ""),
-    key: pki.dir / "leaf.key", accepts: addr result.accepted, stop: addr result.stop))
+    key: pki.dir / "leaf.key", accepts: addr result.accepted,
+    abandoned: addr result.abandoned, stop: addr result.stop))
 
 proc startPeer*(kind: PeerKind, cert = ""): TlsPeer =
   ## One peer on 127.0.0.1, on an ephemeral port.
@@ -222,3 +241,6 @@ proc stop*(peer: TlsPeer) =
   except CatchableError: discard
   poke.close()
   joinThread(peer.thread)
+  doAssert peer.abandoned.load == 0,
+    "a client neither spoke nor hung up for " & $clientPatienceMs &
+    " ms: its connection was leaked"
