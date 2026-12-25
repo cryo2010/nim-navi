@@ -41,6 +41,7 @@ const
 type
   Case = object
     name: string
+    host: string             # what the URL would name, and so what the peer must prove
     port: int
     code: int                # the X509 verify code a verifying client reports; 0 = OK
   Reply = tuple[status: int, body: string]
@@ -49,22 +50,24 @@ var
   passed = 0
   failures: seq[string]
 
-proc exchange(port: int, tls: TlsConfig): Reply =
-  ## Open a connection as https://localhost and send one request carrying `secret`.
+proc exchange(c: Case, tls: TlsConfig): Reply =
+  ## Open a connection as https://<c.host> and send one request carrying `secret`.
+  let (host, port) = (c.host, c.port)
+  let address = if host == "localhost": "127.0.0.1" else: host
   when defined(useAsync) or defined(useChronos):
     proc run(): Future[Reply] {.async.} =
       when defined(useAsync):
-        let c = await openConnAsync("127.0.0.1", port, "localhost", tls,
+        let c = await openConnAsync(address, port, host, tls,
                                     connectMs = budgetMs)
       else:
-        let c = await openConnChronos("127.0.0.1", port, "localhost", tls,
+        let c = await openConnChronos(address, port, host, tls,
                                       connectMs = budgetMs)
       let r = await c.requestOnConn("GET", "/", @[("authorization", secret)], "")
       await c.closeConn()
       return (r.status, r.body)
     waitFor run()
   else:
-    let c = h3Open("127.0.0.1", port, sni = "localhost", tls = tls,
+    let c = h3Open(address, port, sni = host, tls = tls,
                    connectMs = budgetMs)
     try:
       let r = c.request("GET", headers = [("authorization", secret)],
@@ -125,7 +128,7 @@ template check(name: string, body: untyped) =
 
 proc checkAccepted(c: Case, tls: TlsConfig) =
   var r: Reply
-  let events = seenByOrigin: r = exchange(c.port, tls)
+  let events = seenByOrigin: r = exchange(c, tls)
   doAssert r == (200, "case=" & c.name), "unexpected response: " & $r
   assertServed(events, c.name, "GET")
 
@@ -133,7 +136,7 @@ proc checkRejected(c: Case, tls: TlsConfig, code: int) =
   var outcome = ""
   let events = seenByOrigin:
     try:
-      outcome = "accepted, status " & $exchange(c.port, tls).status
+      outcome = "accepted, status " & $exchange(c, tls).status
     except QuicTlsError as e:
       outcome = x509Reason(e.msg)
       if outcome.len == 0: outcome = "no X509 reason in: " & e.msg
@@ -148,7 +151,8 @@ proc checkRejected(c: Case, tls: TlsConfig, code: int) =
 proc loadCases(): seq[Case] =
   for line in lines(getEnv("NAVI_H3V_CASES")):
     let f = line.splitWhitespace()
-    result.add Case(name: f[0], port: parseInt(f[1]), code: parseInt(f[2]))
+    result.add Case(name: f[0], host: f[1], port: parseInt(f[2]),
+                    code: parseInt(f[3]))
 
 proc findCase(name: string): Case =
   for c in loadCases():

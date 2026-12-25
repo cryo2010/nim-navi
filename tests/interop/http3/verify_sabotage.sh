@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proves that verify.sh can fail: breaks the h3 leg's certificate verification in eight
+# Proves that verify.sh can fail: breaks the h3 leg's certificate verification in ten
 # ways, one at a time, and requires verify.sh to fail in exactly the cases that depend
 # on what was broken, on all three backends. Runs in the toolchain image:
 #   docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify_sabotage.sh
@@ -36,16 +36,19 @@ def refused(what, code):
 TIME = [refused("expired", 10), refused("notyetvalid", 9),
         "Alt-Svc to an expired h3 origin: the POST falls back to h2, nothing sent on h3"]
 NAME = [refused("wrongname", 62)]
+IP6 = [refused("wrongip6", 64)]
+IP = [refused("wrongip", 64)] + IP6
 NONCA = [refused("noncaissuer", 79)]
 REPLACES = [refused("SSL_CERT_FILE=root.pem caFile=otherroot.pem", 20)]
 UNTRUSTED = [refused("nointer", 20), refused("untrusted", 19), refused("selfsigned", 18),
              refused("SSL_CERT_FILE=otherroot.pem caFile=(unset)", 20),
              refused("SSL_CERT_FILE=(unset) caFile=(unset)", 20)] + REPLACES
-ALL = TIME + NAME + NONCA + UNTRUSTED
+ALL = TIME + NAME + IP + NONCA + UNTRUSTED
 
 RESULT = "    long vr = SSL_get_verify_result(c->ssl);   // chain + hostname (SSL_set1_host)\n"
 NO_VERIFY = "  SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);\n"
 CA_FILE = "    if (is_set(t->ca_file)) {\n"
+BIND_IP = "        if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c->ssl),\n"
 WANTS = "proc wantsVerify*(tls: TlsConfig): bool = "
 
 # (what is broken, file, text, replacement, the checks that must fail)
@@ -58,6 +61,11 @@ MUTANTS = [
      "    if (vr != X509_V_OK) {", "    if (false && vr != X509_V_OK) {", ALL),
     ("no expected hostname", CPP,
      "if (SSL_set1_host(c->ssl, sni) != 1) {", "if (false) {", NAME),
+    ("no expected IP address", CPP,
+     BIND_IP, BIND_IP.replace("if (", "if (false && "), IP),
+    ("no expected address for an IPv6 literal", CPP,
+     BIND_IP, BIND_IP.replace("if (", "if (ip_host.find(':') == std::string::npos && "),
+     IP6),
     ("no validity period check", CPP, NO_VERIFY,
      NO_VERIFY + "  X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx.get()), "
      "X509_V_FLAG_NO_CHECK_TIME);\n", TIME),

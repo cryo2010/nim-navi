@@ -56,26 +56,34 @@ cert valid        inter     -1  30 "${LEAF[@]}" "$HERE"
 cert expired      inter     -60 -30 "${LEAF[@]}" "$HERE"
 cert notyetvalid  inter     30  60 "${LEAF[@]}" "$HERE"
 cert wrongname    inter     -1  30 "${LEAF[@]}" "subjectAltName=DNS:wrong.test"
+cert wrongip      inter     -1  30 "${LEAF[@]}" "$HERE,IP:127.0.0.2"
+cert validip6     inter     -1  30 "${LEAF[@]}" "$HERE,IP:::1"
+cert wrongip6     inter     -1  30 "${LEAF[@]}" "$HERE,IP:127.0.0.1,IP:::2"
 cert nointer      inter     -1  30 "${LEAF[@]}" "$HERE"
 cert noncaissuer  notca     -1  30 "${LEAF[@]}" "$HERE"
 cert untrusted    otherroot -1  30 "${LEAF[@]}" "$HERE"
 cert selfsigned   self      -1  30 "${LEAF[@]}" "$HERE"
 
-# The matrix: <case> <port> <X509 code> <certificates sent after the leaf>. The
+# The matrix: <case> <host the client asks for> <port> <X509 code> <certificates sent
+# after the leaf>. The origins listen on 127.0.0.1, and on ::1 for the IPv6 literals:
+# without IPv6 loopback they do not start and the suite fails, rather than skip. The
 # untrusted origin sends its root, which gives it a code of its own (19) where a chain
 # that merely stops short gets 20.
 SPECS=()
 CASES=0
 add_case() {
-  local name=$1 port=$2 code=$3 pem out codes
-  shift 3
+  local name=$1 host=$2 port=$3 code=$4 pem out codes
+  shift 4
   : >"$WORK/$name.rest"
   for pem in "$@"; do cat "$WORK/$pem.pem" >>"$WORK/$name.rest"; done
   cat "$WORK/$name.pem" "$WORK/$name.rest" >"$WORK/$name.chain"
   # Preflight: the openssl CLI finds that defect in the chain and no other. Without
   # -purpose, which reports CA:FALSE on an issuer a second time under another code.
-  local args=(-no-CAfile -no-CApath -no-CAstore -trusted "$WORK/root.pem"
-    -verify_hostname localhost)
+  local args=(-no-CAfile -no-CApath -no-CAstore -trusted "$WORK/root.pem")
+  case $host in
+    localhost) args+=(-verify_hostname "$host") ;;
+    *) args+=(-verify_ip "$host") ;;
+  esac
   [ $# -eq 0 ] || args+=(-untrusted "$WORK/$name.rest")
   if out=$(OPENSSL_CONF=/dev/null "$OSSL/bin/openssl" verify "${args[@]}" \
       "$WORK/$name.pem" 2>&1); then
@@ -85,25 +93,28 @@ add_case() {
   fi
   [ "$codes" = "$code" ] || die "the $name chain is not the test it claims to be:" \
     "expected X509 code $code, openssl verify said: $out"
-  echo "$name $port $code" >>"$WORK/cases"
-  SPECS+=("$name=$port=$WORK/$name.chain=$WORK/$name.key")
+  echo "$name $host $port $code" >>"$WORK/cases"
+  SPECS+=("$name=${host/localhost/127.0.0.1}=$port=$WORK/$name.chain=$WORK/$name.key")
   CASES=$((CASES + 1))
 }
-add_case valid        4450 0  inter
-add_case expired      4451 10 inter
-add_case notyetvalid  4452 9  inter
-add_case wrongname    4453 62 inter
-add_case nointer      4454 20
-add_case noncaissuer  4455 79 notca
-add_case untrusted    4456 19 otherroot
-add_case selfsigned   4457 18
+add_case valid        localhost 4450 0  inter
+add_case expired      localhost 4451 10 inter
+add_case notyetvalid  localhost 4452 9  inter
+add_case wrongname    localhost 4453 62 inter
+add_case nointer      localhost 4454 20
+add_case noncaissuer  localhost 4455 79 notca
+add_case untrusted    localhost 4456 19 otherroot
+add_case selfsigned   localhost 4457 18
+add_case wrongip      127.0.0.1 4458 64 inter
+add_case validip6     ::1       4459 0  inter
+add_case wrongip6     ::1       4462 64 inter
 echo "h3 verify: $CASES chains generated and preflighted"
 
 # wait_for <what> <pid> <log> <command...>: until the command succeeds, or die.
 wait_for() {
   local what=$1 pid=$2 log=$3
   shift 3
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 300); do
     if "$@" 2>/dev/null; then return 0; fi
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.1
@@ -163,9 +174,9 @@ for PROBE in sync async chronos; do
 done
 
 [ "$FAILED" -eq 0 ] || die "FAILED, see the FAIL lines above"
-# A probe that quietly ran less than it should must not pass: 8 cases with verification
+# A probe that quietly ran less than it should must not pass: 11 cases with verification
 # off and on, 4 trust-store steps and 2 fallback steps, on 3 backends.
-EXPECTED=$(((8 * 2 + 4 + 2) * 3))
+EXPECTED=$(((11 * 2 + 4 + 2) * 3))
 RAN=$(sed -n 's/^checks=//p' "$WORK/results" | awk '{ n += $1 } END { print n + 0 }')
 [ "$RAN" -eq "$EXPECTED" ] || die "$RAN checks ran, expected $EXPECTED"
 echo "NAVI HTTP/3 VERIFY OK ($RAN checks)"
