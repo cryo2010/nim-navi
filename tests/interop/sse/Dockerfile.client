@@ -3,6 +3,8 @@
 # available to the compiler.
 FROM nimlang/nim:2.2.10 AS build
 WORKDIR /build
+COPY tests/packaging/nimble_seed.sh ./
+RUN sh nimble_seed.sh   # so nimble needs no index from another site
 RUN nimble install -y checksums          # navi's SHA/MD5 dependency (Digest auth)
 COPY src ./src
 COPY tests/interop/sse/client.nim ./

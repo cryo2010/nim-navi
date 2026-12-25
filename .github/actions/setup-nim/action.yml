@@ -72,11 +72,9 @@ runs:
           printf '%s\n' "$HOME/.nimble/bin" "$bin" >> "$GITHUB_PATH"
         fi
 
-        # nimble asks nim-lang.org for the list of Nim releases before resolving any
-        # package, and waits 20 s each time the site is down (18 minutes for chronos).
-        # This is its own one-day cache of that list, holding only the pinned release,
-        # so nimble neither asks nor picks another Nim to download.
-        printf '[{"version":"%s"}]\n' "$NIM_VERSION" > "$HOME/.nimble/official-nim-releases.json"
+        # Packages then come from their own repositories, with no index from another site.
+        cd "$GITHUB_WORKSPACE"
+        sh tests/packaging/nimble_seed.sh
 
         "$bin/nim" -v
         "$bin/nimble" -v

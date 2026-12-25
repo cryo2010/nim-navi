@@ -27,10 +27,7 @@ RUN pip3 install --no-cache-dir --break-system-packages \
 
 WORKDIR /navi
 COPY . .
-# nimble's own cache of the Nim release list, so it does not ask nim-lang.org and wait
-# 20 s per package when that site is down. It lists only the Nim this image has.
-RUN mkdir -p /root/.nimble \
-    && printf '[{"version":"2.2.10"}]\n' > /root/.nimble/official-nim-releases.json
+RUN sh tests/packaging/nimble_seed.sh   # so nimble needs no index from another site
 RUN nimble install -y checksums   # navi's MD5/SHA-256 dependency (Digest auth)
 RUN nimble install -y "chronos@>= 4.0.0"   # for the navi/chronos backend cells
 
