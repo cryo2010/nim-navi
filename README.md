@@ -398,7 +398,7 @@ records why (including the X509 verify error text) and `navi/backend/quic` raise
 unchanged -- whose message names the cause. The driver never writes to stderr, so a
 daemon's log stays its own. Only the `-d:naviHttp3` h3 leg has this type; the TCP
 backends report a failed handshake as `ValueError` (`IOError` on chronos), and when the
-server's certificate was refused the message ends with the same X509 reason and its
+server's certificate was refused the message contains the same X509 reason and its
 code, e.g. `certificate verification failed: certificate has expired (10)`. When a host
 has several addresses and all of them fail, that rejection is the error you get, even if
 the last address merely refused the connection (a connect timeout still reports as a
