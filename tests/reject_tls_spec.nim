@@ -1,0 +1,142 @@
+## Shared spec: what a client reports when it refuses a server's certificate (#481),
+## and which failure it reports when a host has several addresses. Instantiated by
+## test_tls_reject.nim (sync), test_tls_reject_async.nim and test_tls_reject_chronos.nim:
+## each imports its own backend, defines `backendName`, the `HandshakeFailure` type that
+## backend raises, and a blocking `dial` that connects and hangs up, then `include`s
+## this. Not named `t*`, so the runner does not compile it alone.
+
+proc trusting(ca = "ca"): TlsConfig =
+  result = defaultTls()
+  result.caFile = testPki().path(ca)
+
+proc failure(host: string, port: int, cfg: TlsConfig, connectMs = 0): ref CatchableError =
+  ## What dialling fails with; nil when it connects.
+  try: dial(host, port, cfg, connectMs)
+  except CatchableError as e: result = e
+
+proc isRejection(e: ref CatchableError, host: string, code: int): bool =
+  ## Whether `e` is this backend's handshake failure, naming `host` and X509 `code`.
+  if e.isNil: return false
+  result = e of HandshakeFailure and
+    e.msg.startsWith("navi: TLS handshake failed for " & host &
+                     ": certificate verification failed: ") and
+    "(" & $code & ")" in e.msg
+  if not result: echo "  got ", e.name, ": ", e.msg
+
+proc dualHomed(): bool =
+  ## Whether `localhost` gives the two addresses a fallback needs. On a host without
+  ## them the case is reported as skipped, not as passed.
+  result = hasIpv6Loopback() and resolveAddrs("localhost", 1).len >= 2
+  if not result: echo "  note: localhost is single-homed here"
+
+when defined(posix):
+  import std/posix
+  proc openFds(): int =
+    for fd in 0.cint ..< 1024.cint:
+      if fcntl(fd, F_GETFD) != -1: inc result
+
+suite "certificate rejection, " & backendName:
+  test "a valid certificate should be accepted by address and by name":
+    let peer = startPeer(pkTls, "valid")
+    check failure("127.0.0.1", peer.port, trusting()).isNil
+    check failure("localhost", peer.port, trusting()).isNil
+    peer.stop()
+
+  test "each defect should be reported with its own X509 code":
+    for (cert, code) in {"expired": 10, "notyet": 9, "untrusted": 20,
+                         "selfsigned": 18, "wrongname": 64}:
+      checkpoint cert
+      let peer = startPeer(pkTls, cert)
+      let e = failure("127.0.0.1", peer.port, trusting())
+      check e.isRejection("127.0.0.1", code)
+      check e.isCertRejection
+      check "navi-test-" notin e.msg      # nothing out of the peer's certificate
+      # The same server is fine once verification is off, so the certificate was the
+      # only thing wrong with it.
+      check failure("127.0.0.1", peer.port, TlsConfig(insecureSkipVerify: true)).isNil
+      peer.stop()
+
+  test "a DNS name mismatch should be reported as one":
+    let peer = startPeer(pkTls, "wrongname")
+    check failure("localhost", peer.port, trusting()).isRejection("localhost", 62)
+    peer.stop()
+
+  test "a peer that hangs up should not be reported as a certificate problem":
+    let peer = startPeer(pkDrop)
+    let e = failure("127.0.0.1", peer.port, trusting())
+    check not e.isNil
+    if not e.isNil:
+      check "certificate" notin e.msg
+      check not e.isCertRejection
+    peer.stop()
+
+suite "address fallback after a certificate rejection, " & backendName:
+  test "a later refused connect should not replace the rejection":
+    if not dualHomed(): skip()
+    else:
+      for domain in [Domain.AF_INET, Domain.AF_INET6]:
+        checkpoint $domain
+        let peer = startPeerBeside(domain, "expired")
+        check failure("localhost", peer.port, trusting()).isRejection("localhost", 10)
+        peer.stop()
+
+  test "a later broken handshake should not replace the rejection":
+    if not dualHomed(): skip()
+    else:
+      for badOnV4 in [true, false]:
+        checkpoint "expired on v4: " & $badOnV4
+        let (v4, v6) =
+          if badOnV4: startPeerPair(pkTls, pkDrop, certV4 = "expired")
+          else: startPeerPair(pkDrop, pkTls, certV6 = "expired")
+        check failure("localhost", v4.port, trusting()).isRejection("localhost", 10)
+        check v4.accepts >= 1 and v6.accepts >= 1    # both really were tried
+        v4.stop()
+        v6.stop()
+
+  test "a later good address should still be reached":
+    if not dualHomed(): skip()
+    else:
+      var rejections = 0
+      for badOnV4 in [true, false]:
+        checkpoint "expired on v4: " & $badOnV4
+        let (v4, v6) =
+          if badOnV4: startPeerPair(pkTls, pkTls, "expired", "valid")
+          else: startPeerPair(pkTls, pkTls, "valid", "expired")
+        check failure("localhost", v4.port, trusting()).isNil
+        rejections += (if badOnV4: v4 else: v6).accepts
+        v4.stop()
+        v6.stop()
+      check rejections >= 1        # one of the two orders met the bad address first
+
+  test "the connect timeout should still win over an earlier rejection":
+    if not dualHomed(): skip()
+    else:
+      for badOnV4 in [true, false]:
+        checkpoint "expired on v4: " & $badOnV4
+        let (v4, v6) =
+          if badOnV4: startPeerPair(pkTls, pkStall, certV4 = "expired")
+          else: startPeerPair(pkStall, pkTls, certV6 = "expired")
+        let e = failure("localhost", v4.port, trusting(), connectMs = 700)
+        check e of naviresp.TimeoutError
+        v4.stop()
+        v6.stop()
+
+  test "a rejected connect should hand back its sockets":
+    when defined(posix):
+      if not dualHomed(): skip()
+      else:
+        let peer = startPeerBeside(Domain.AF_INET, "expired")
+        check not failure("localhost", peer.port, trusting()).isNil  # opens the loop
+        let before = openFds()
+        for _ in 1 .. 10:
+          check not failure("localhost", peer.port, trusting()).isNil
+        # The peer closes its own end on its own thread, so give it a moment.
+        var after = openFds()
+        for _ in 1 .. 100:
+          if after <= before: break
+          os.sleep(20)
+          after = openFds()
+        check after <= before
+        peer.stop()
+    else:
+      skip()
