@@ -302,7 +302,7 @@ own **`streaming`** matrix job (four separate checks) — see the row below and 
 | `tls_sabotage.sh` | nightly (`TLS conformance sabotage`) | That the suite above can fail: it runs against copies of `src/` with parts of the verification removed, and must fail in the cases each one breaks |
 | `ca_verify.sh` → `ca_verify.nim`, `host_verify.nim`, `host_wildcard.nim`, `tls_resume.nim` | **yes** (`interop`) | Private-CA verification: a server cert signed by a throwaway CA; navi (sync) trusts it via `TlsConfig.caFile` and rejects the same server without the CA (system trust lacks that root). Then the identity rules: a matching subject CN must not rescue a SAN mismatch (all three native clients) and partial wildcards are refused (sync). Then TLS session resumption on the second connection (all three) |
 | `http_connect.sh` → `http_connect{,_async}.nim` | **yes** (`TLS transport interop`) | HTTP CONNECT to a verified TLS origin, all three native clients: a 200 split across two TCP segments, one larger than a single read, and a 407, which must surface as the proxy's status line |
-| `socks5.sh` → `socks5{,_async}.nim` | **yes** (`TLS transport interop`) | SOCKS5 with no auth, user/pass and wrong credentials, all three native clients. The origin is plain http: this covers the SOCKS handshake, not TLS behind it |
+| `socks5.sh` → `socks5{,_async}.nim` | **yes** (`TLS transport interop`) | SOCKS5 with no auth, user/pass and wrong credentials, all three native clients. The origin is plain http: this covers the SOCKS handshake; `tls_conformance.sh` covers TLS behind it |
 | `unixsocket.sh` → `unixsocket{,_async,_tls,_tls_leak}.nim` | **yes** (`TLS transport interop`) | Unix domain sockets: plain http on all three native clients; TLS on chronos, where a certificate for another name must be refused with the TLS reason (#420); and on asyncdispatch, 40 failed handshakes that must leak no descriptor (#427, needs `/proc`, so Linux) |
 | `tls_stall.sh` → `tls_stall.nim` | **yes** (`TLS transport interop`) | Cancellation through the chronos TLS pump (#430): a server that handshakes and never answers; the read and total timeouts must reach the caller, with no request replayed on a second connection |
 | `tls_pin.sh` → `tls_pin.nim`, `tls_reject_resume.nim` | **yes** (`interop`) | SPKI pinning, an in-memory `caBundle` and the `verifyCallback` against a private-CA server, plus session hygiene after a rejection (#440): on all three native backends, pinned to TLS 1.2 and to TLS 1.3, two sequential requests through one client where the FIRST is refused post-handshake (wrong pin, or a callback that refuses once) must leave the second doing a FULL handshake -- `openssl s_server -www` names the session state in the page it serves, and a control scenario that rejects nothing must report `Reused` so a `New` really is the eviction |
@@ -332,8 +332,8 @@ intended reason before it starts.
   an issuer that is not a CA, a client-only EKU, an altered signature, a weak leaf.
 - **Identity:** wrong DNS name, wrong IP address; SNI sent for names and not for IP
   literals.
-- **Paths that open a TLS connection of their own:** through a CONNECT proxy, over
-  `wss`, after a redirect from a good origin, and with a verify-off and a verify-on
+- **Paths that open a TLS connection of their own:** through a CONNECT or a
+  SOCKS5 proxy, over a Unix socket, over `wss`, after a redirect from a good origin, and with a verify-off and a verify-on
   client in one process.
 - **Trust store:** `caFile` replaces the default roots, `SSL_CERT_FILE` is ignored on
   these clients, and a private CA added to the default store is accepted with no
@@ -370,7 +370,9 @@ runs the expired, not-yet-valid, wrong-name, missing-intermediate, non-CA issuer
 untrusted-root and self-signed cases on all three clients. Each needs the X509 code in the `QuicTlsError`
 and an origin that saw no request. It also checks the default store, where this leg
 does honour `SSL_CERT_FILE`, and that a refused h3 origin falls back to a verified h2
-one.
+one. `verify_sabotage.sh` is its sabotage check, also nightly. The image's toolchain is
+pinned by commit, version and digest so an upstream release cannot break the check;
+bump the pins by hand.
 
 ### File streaming
 

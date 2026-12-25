@@ -563,7 +563,8 @@ jobs:
         run: bash tests/interop/http_connect.sh
 
       # SOCKS5 with no auth, user/pass auth and wrong credentials (plain http
-      # behind the proxy, so this covers the SOCKS handshake and not TLS).
+      # behind the proxy: this covers the SOCKS handshake, `TLS conformance` the TLS
+      # behind it).
       - name: Run the SOCKS5 proxy test
         run: bash tests/interop/socks5.sh
 
