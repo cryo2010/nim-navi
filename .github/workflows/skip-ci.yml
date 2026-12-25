@@ -7,9 +7,13 @@
 # Job names here must match the required contexts (all ci.yml jobs) exactly. Add a
 # new stub here BEFORE its context becomes required in the ruleset, and remove one
 # only after: a required context nobody reports blocks every PR.
-# When a PR touches both docs and code, both workflows report the same context
-# and GitHub keeps the most recently completed run, so the real (slower) result
-# wins.
+#
+# The path filter alone is not enough: it also matches a PR that touches docs AND
+# code, and then these stubs would report every required context green before the
+# real jobs had started. So `scope` first asks GitHub for the PR's whole file list
+# and the stubs run only when every file is one ci.yml ignores. Otherwise the stub
+# job is skipped before its matrix expands and reports none of the required names,
+# which leaves them to ci.yml. If `scope` fails, nothing is reported (fail closed).
 name: CI (docs-only skip)
 
 on:
@@ -18,8 +22,44 @@ on:
       - '**.md'
       - '.claude/**'
 
+permissions: {}
+
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    name: docs-only scope
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.files.outputs.docs_only }}
+    steps:
+      # A rename counts under both names. The count guards against the API's
+      # 3000-file cap: a truncated list must not pass for the whole PR. Keep the
+      # pattern equal to ci.yml's paths-ignore.
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          total="$(gh api "repos/$REPO/pulls/$PR" --jq .changed_files)"
+          gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[]
+            | [.filename, .previous_filename // empty]
+            | all(endswith(".md") or startswith(".claude/"))' > ignored.txt
+          listed="$(wc -l < ignored.txt)"
+          if [ "$total" -gt 0 ] && [ "$listed" -eq "$total" ] && ! grep -qv '^true$' ignored.txt; then
+            docs_only=true
+          else
+            docs_only=false
+          fi
+          echo "changed files: $total, listed: $listed, docs only: $docs_only"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
   skip:
+    needs: scope
+    if: needs.scope.outputs.docs_only == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
