@@ -29,7 +29,7 @@ CHRONOS = "src/navi/backend/chronos.nim"
 CHRONOS_TLS = "src/navi/backend/chronos_tls.nim"
 
 # Case names are the labels tls_conformance.nim prints.
-IDENTITY = {"wrong-name", "wrong-ip", "proxy", "unix"}
+IDENTITY = {"wrong-name", "wrong-ip", "proxy", "socks5", "unix"}
 TIME = {"expired", "not-yet-valid", "expired-intermediate", "wss", "redirect",
         "two-clients", "store-expired"}
 UNTRUSTED = {"self-signed", "untrusted-root", "untrusted-root-omitted",
@@ -39,7 +39,8 @@ EVERY_DEFECT = IDENTITY | TIME | UNTRUSTED | {
     "non-ca-issuer", "client-eku", "bad-signature", "weak-digest"}
 # Cases a good certificate passes only because a CA was loaded.
 NEEDS_CA = {"valid", "wrong-name-control", "wrong-ip-control", "untrusted-root-control",
-            "self-signed-control", "unix-control", "store-accept"}
+            "self-signed-control", "proxy-valid", "socks5-valid", "unix-control",
+            "store-accept"}
 # Run only where the default store can be replaced (not on macOS).
 STORE_ACCEPT = {"store-accept", "store-untrusted-root", "store-expired",
                 "store-replaced"}

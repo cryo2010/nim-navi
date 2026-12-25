@@ -144,8 +144,8 @@ run_client() { # backend mode expected-checks command...
 work_native="$(navi_path "$work")"
 client() { navi_bin "$work/bin/$1/client"; }
 
-cases_checks=69
-[ -z "$navi_on_windows" ] || cases_checks=65    # no Unix sockets
+cases_checks=78
+[ -z "$navi_on_windows" ] || cases_checks=74    # no Unix sockets
 reject_checks=3
 accept_checks=8
 

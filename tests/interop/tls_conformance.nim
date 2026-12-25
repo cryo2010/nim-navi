@@ -239,23 +239,28 @@ proc runCases(s: Suite): Future[void] {.async.} =
   await s.checkServed("self-signed-control", "self-signed",
                       s.config(ca = "self-signed.crt"), s.url("self-signed", bareIp))
 
-  # Through a CONNECT proxy. The certificate does cover 127.0.0.1, the proxy's own
-  # address, so checking the proxy's identity instead of the origin's would accept.
-  block:
+  # Through an HTTP CONNECT and a SOCKS5 proxy, to a good origin and to a bad one.
+  # The bad certificate does cover 127.0.0.1, the proxy's own address, so checking
+  # the proxy's identity instead of the origin's would accept it.
+  for (kind, scheme) in [("proxy", "http"), ("socks5", "socks5")]:
     let b = bad("wrong-name")
-    let target = s.url(b.name, b.host)
-    for verify in [false, true]:
-      var cfg = s.config(verify = verify)
-      cfg.proxy = "http://" & bareIp & ":" & s.server["proxy"]
-      if verify: await s.checkRejected("proxy", b.name, b, cfg, target)
-      else: await s.checkServed("proxy-control", b.name, cfg, target)
-      var problem = ""
-      let tunnels = s.take("proxy")
-      if tunnels.len == 0: problem = "the proxy was not used"
+    for step in ["-valid", "-control", ""]:
+      let origin = if step == "-valid": "valid" else: b.name
+      let target = s.url(origin, dnsName)
+      var cfg = s.config(verify = step != "-control")
+      cfg.proxy = scheme & "://" & bareIp & ":" & s.server[kind]
+      if step.len > 0: await s.checkServed(kind & step, origin, cfg, target)
+      else: await s.checkRejected(kind, b.name, b, cfg, target)
+      # It went through the proxy, which was given the origin and nothing secret.
+      let wanted = dnsName & ":" & s.server["port." & origin]
+      let tunnels = s.take(kind)
+      var problem = if tunnels.len in 1 .. maxTries: "" else: $tunnels
       for t in tunnels:
-        if t.getOrDefault("hs") != "tunnel" or t.getOrDefault("secret") != "false":
-          problem = "proxy record " & $t
-      s.verdict("proxy-tunnel", problem)
+        if t.getOrDefault("hs") != "tunnel" or t.getOrDefault("path") != wanted or
+            t.getOrDefault("secret") != "false":
+          problem = $t
+      if problem.len > 0: problem = "expected a tunnel to " & wanted & ", got " & problem
+      s.verdict(kind & "-tunnel", problem)
 
   # wss, which has its own entry point.
   block:

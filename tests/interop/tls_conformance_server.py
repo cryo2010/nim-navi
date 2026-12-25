@@ -12,7 +12,7 @@ evidence that navi rejected the certificate, and that it did so before sending
 anything.
 
 The ready file is written once everything listens, as `name=value` lines:
-`port.<case>`, `unix.<case>`, `proxy` and `control`. The control port speaks one
+`port.<case>`, `unix.<case>`, `proxy`, `socks5` and `control`. The control port speaks one
 line per connection: `take <case>` waits until that case has a record and no
 connection still in progress, then returns and forgets its records; `drain`
 does the same for every case, without requiring a record. Replies are one record
@@ -242,36 +242,80 @@ def pump(source, sink):
         pass
 
 
-def serve_proxy(rec, sock, own_ports):
-    """An HTTP CONNECT proxy that only ever reaches this process's own ports."""
-    upstream = None
+def recv_until(sock, done):
+    """Everything received up to the first time `done(data)` holds."""
+    data = b""
+    while not done(data):
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise Closed("eof")
+        data += chunk
+    return data
+
+
+def tunnel(rec, sock, own_ports, target, preamble, accept, refuse):
+    """Relay to `target`, which may only be one of this process's own ports."""
+    path = target.decode("latin-1")
+    port = int(path.rsplit(":", 1)[1])
+    if port not in own_ports:
+        rec.report(hs="refused", path=path)
+        sock.sendall(refuse)
+        return
+    upstream = socket.create_connection(("127.0.0.1", port))
     try:
-        head = b""
-        while b"\r\n\r\n" not in head:
-            data = sock.recv(65536)
-            if not data:
-                return
-            head += data
-        verb, target = head.split(b" ", 2)[:2]
-        port = int(target.rsplit(b":", 1)[1])
-        if verb != b"CONNECT" or port not in own_ports:
-            rec.report(hs="refused", path=target.decode("latin-1"))
-            sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-            return
-        upstream = socket.create_connection(("127.0.0.1", port))
-        rec.report(hs="tunnel", path=target.decode("latin-1"), app=len(head),
-                   secret=SECRET in head)
-        sock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        rec.report(hs="tunnel", path=path, app=len(preamble), secret=SECRET in preamble)
+        sock.sendall(accept)
         back = threading.Thread(target=pump, args=(upstream, sock), daemon=True)
         back.start()
         pump(sock, upstream)
         back.join()
-    except (OSError, ValueError, IndexError):
+    finally:
+        upstream.close()
+
+
+def connect_request(rec, sock, own_ports):
+    """HTTP CONNECT (RFC 9110 9.3.6)."""
+    head = recv_until(sock, lambda d: b"\r\n\r\n" in d)
+    verb, target = head.split(b" ", 2)[:2]
+    if verb != b"CONNECT":
+        raise ValueError("not a CONNECT")
+    tunnel(rec, sock, own_ports, target, head,
+           b"HTTP/1.1 200 Connection established\r\n\r\n",
+           b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+
+
+def socks5_request(rec, sock, own_ports):
+    """SOCKS5 CONNECT without authentication (RFC 1928)."""
+    greeting = recv_until(sock, lambda d: len(d) >= 2 and len(d) >= 2 + d[1])
+    if greeting[0] != 5 or 0 not in greeting[2:]:
+        raise ValueError("not a SOCKS5 greeting without authentication")
+    sock.sendall(b"\x05\x00")
+
+    def size(d):   # of the whole request, once its address type is known
+        return 6 + {1: 4, 4: 16}.get(d[3], 1 + d[4])
+    request = recv_until(sock, lambda d: len(d) >= 5 and len(d) >= size(d))
+    if request[:3] != b"\x05\x01\x00":
+        raise ValueError("not a SOCKS5 CONNECT")
+    if request[3] == 1:
+        host = socket.inet_ntoa(request[4:8]).encode()
+    elif request[3] == 3:
+        host = request[5:5 + request[4]]
+    else:
+        raise ValueError("unexpected SOCKS5 address type")
+    port = int.from_bytes(request[-2:], "big")
+    tail = b"\x00\x01\x00\x00\x00\x00\x00\x00"
+    tunnel(rec, sock, own_ports, b"%s:%d" % (host, port), greeting + request,
+           b"\x05\x00" + tail, b"\x05\x02" + tail)
+
+
+def serve_proxy(rec, sock, arg):
+    request, own_ports = arg
+    try:
+        request(rec, sock, own_ports)
+    except (Closed, OSError, ValueError, IndexError):
         pass
     finally:
         rec.finish(hs="error", detail="proxy error")
-        if upstream is not None:
-            upstream.close()
         sock.close()
 
 
@@ -386,9 +430,10 @@ def main():
             listener.listen(16)
             lines.append("unix.%s=%s" % (case, path))
             start(listener, serve_tls, "unix-" + case, contexts[case])
-    proxy = socket.create_server(("127.0.0.1", 0), backlog=64)
-    lines.append("proxy=%d" % proxy.getsockname()[1])
-    start(proxy, serve_proxy, "proxy", own_ports)
+    for name, request in (("proxy", connect_request), ("socks5", socks5_request)):
+        proxy = socket.create_server(("127.0.0.1", 0), backlog=64)
+        lines.append("%s=%d" % (name, proxy.getsockname()[1]))
+        start(proxy, serve_proxy, name, (request, own_ports))
     control = socket.create_server(("127.0.0.1", 0), backlog=64)
     lines.append("control=%d" % control.getsockname()[1])
     start(control, serve_control)
