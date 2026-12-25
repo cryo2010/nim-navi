@@ -1,11 +1,13 @@
-## TLS version pinning enforcement on the chronos backend. The chronos analog of
-## tls_version.nim, driven by the same tls_version.sh servers (TLS 1.2 on one
-## port, TLS 1.3 on another). Now that chronos runs OpenSSL it can negotiate TLS
-## 1.3 -- impossible under its old BearSSL stack -- so it honors both the min and
-## max version pins exactly like the sync/asyncdispatch backends.
+## TLS version pinning enforcement on the async backends. Built twice (asyncdispatch
+## and, with -d:useChronos, chronos) against the same tls_version.sh servers as
+## tls_version.nim (TLS 1.2 on one port, TLS 1.3 on another).
 import std/[os, strutils]
-import pkg/chronos
-import navi/chronos
+when defined(useChronos):
+  import navi/chronos
+  const backend = "chronos"
+else:
+  import navi/asyncdispatch
+  const backend = "asyncdispatch"
 
 let p12 = parseInt(getEnv("NAVI_TV_PORT12"))   # server that speaks only TLS 1.2
 let p13 = parseInt(getEnv("NAVI_TV_PORT13"))   # server that speaks only TLS 1.3
@@ -32,16 +34,16 @@ proc main() {.async.} =
     "min=tls12 should connect to the TLS 1.2 server"
   doAssert not (await connects(p12, minV = tls13)),
     "min=tls13 must be rejected by the TLS 1.2 server"
-  echo "OK  minVersion enforced (chronos): TLS 1.2 server rejects min=tls13, accepts min=tls12"
+  echo "OK  minVersion enforced (", backend, "): TLS 1.2 server rejects min=tls13, accepts min=tls12"
 
-  # maxVersion, against the TLS 1.3-only server (BearSSL could never reach here)
+  # maxVersion, against the TLS 1.3-only server
   doAssert (await connects(p13)), "default should connect to the TLS 1.3 server"
   doAssert (await connects(p13, maxV = tls13)),
     "max=tls13 should connect to the TLS 1.3 server"
   doAssert not (await connects(p13, maxV = tls12)),
     "max=tls12 must be rejected by the TLS 1.3 server"
-  echo "OK  maxVersion enforced (chronos): TLS 1.3 server rejects max=tls12, accepts max=tls13"
+  echo "OK  maxVersion enforced (", backend, "): TLS 1.3 server rejects max=tls12, accepts max=tls13"
 
-  echo "== tls version pinning passed (chronos) =="
+  echo "== tls version pinning passed (", backend, ") =="
 
 waitFor main()
