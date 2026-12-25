@@ -189,21 +189,20 @@ else
 fi
 { if [ -n "$store" ]; then cat "$store"; echo; fi; cat pki/ca.crt; } > bundle.pem
 # A directory OpenSSL can look a CA up in: <subject hash>.0.
-mkdir hashed empty
+mkdir hashed
 cp pki/ca.crt "hashed/$("$openssl" x509 -subject_hash -noout -in pki/ca.crt | tr -d '\r').0"
 
-# Each control below offers the test CA one way only. OpenSSL's own default lookup,
-# which honours both variables, must accept what it is offered; otherwise navi's
-# refusal would say nothing about navi. With neither it must refuse.
-from_file=(SSL_CERT_FILE="$work_native/bundle.pem" SSL_CERT_DIR="$work_native/empty")
-from_dir=(SSL_CERT_FILE="$work_native/absent.pem" SSL_CERT_DIR="$work_native/hashed")
-from_none=(SSL_CERT_FILE="$work_native/absent.pem" SSL_CERT_DIR="$work_native/empty")
+# Each control below offers the test CA through one variable, with the other unset.
+# OpenSSL's own default lookup, which honours both, must accept what it is offered;
+# otherwise navi's refusal would say nothing about navi. With neither it must refuse.
+from_file=(SSL_CERT_FILE="$work_native/bundle.pem")
+from_dir=(SSL_CERT_DIR="$work_native/hashed")
 openssl_accepts() {
   env "$@" "$openssl" verify -no-CAstore -untrusted pki/int.crt pki/valid.crt >verify.log 2>&1
 }
 openssl_accepts "${from_file[@]}" || { cat verify.log >&2; abort "the SSL_CERT_FILE control is void"; }
 openssl_accepts "${from_dir[@]}" || { cat verify.log >&2; abort "the SSL_CERT_DIR control is void"; }
-! openssl_accepts "${from_none[@]}" || abort "openssl trusts the test CA without being told to"
+! openssl_accepts || abort "openssl trusts the test CA without being told to"
 
 store_control() { # mode description [environment assignments]
   local mode="$1"
