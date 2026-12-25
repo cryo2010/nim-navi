@@ -330,14 +330,18 @@ intended reason before it starts.
 - **Chain and validity:** valid through an intermediate (accepted), expired, not yet
   valid, self-signed, untrusted root, missing intermediate, expired intermediate,
   an issuer that is not a CA, a client-only EKU, an altered signature, a weak leaf.
-- **Identity:** wrong DNS name, wrong IP address; SNI sent for names and not for IP
-  literals.
-- **Paths that open a TLS connection of their own:** through a CONNECT or a
-  SOCKS5 proxy, over a Unix socket, over `wss`, after a redirect from a good origin, and with a verify-off and a verify-on
-  client in one process.
-- **Trust store:** `caFile` replaces the default roots, `SSL_CERT_FILE` is ignored on
-  these clients, and a private CA added to the default store is accepted with no
-  `caFile` while the same binary refuses it with the store unmodified.
+- **Identity:** wrong DNS name, wrong IPv4 address, wrong IPv6 address, and the right
+  one of each accepted; SNI sent for names and not for IP literals.
+- **Other ways to open a connection:** through a CONNECT proxy, through a SOCKS5 proxy,
+  over `wss`, over a Unix socket (not on Windows), after a redirect from a good origin,
+  with no timeouts set (the sync client then runs a different, blocking handshake), and
+  with a verify-off and a verify-on client in one process. Each of these is tested with
+  two bad certificates, a wrong DNS name and an expired one, not with the whole list.
+- **Trust store:** `caFile` replaces the default roots, `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` are each ignored on these clients (`openssl verify` first confirms
+  that what they offer would be accepted if honoured), and a private CA added to the
+  default store is accepted with no `caFile` while the same binary refuses it with the
+  store unmodified.
 
 "The request raised" is not accepted as proof, since a dead server raises too. Every
 bad server must first answer 200 with verification off. With it on, navi must report
@@ -351,7 +355,12 @@ the system one inside a private mount namespace, which needs root or `sudo`; on
 Windows it uses a `cacert.pem` beside a copy of the test binary; macOS has no isolated
 way to do it, so the case is an explicit SKIP there and stays untested.
 `NAVI_TLS_REQUIRE_DEFAULT_STORE=1`, which the Linux and Windows jobs set, turns a skip
-into a failure.
+into a failure. A machine without IPv6 loopback prints a SKIP for the IPv6 cases, and
+fails under CI.
+
+On Windows a client's TLS alert can be lost when the connection resets, so there the
+suite retries up to three times when the server recorded a reset. Only the server's
+record gets that second chance: the client's own error must be right every time.
 
 **Sabotage.** `tls_sabotage.sh` checks the checker: it breaks one part of a temporary
 copy of `src/` at a time and requires the suite to fail in the cases that part protects.
@@ -366,7 +375,8 @@ in-handshake check still worked would pass everything.
 
 **HTTP/3** verifies in separate C++ code, after the QUIC handshake, so the results above
 say nothing about it. `tests/interop/http3/verify.sh`, part of the `HTTP/3 interop` job,
-runs the expired, not-yet-valid, wrong-name, missing-intermediate, non-CA issuer,
+runs the expired, not-yet-valid, wrong-name, wrong-address (IPv4 and IPv6),
+missing-intermediate, non-CA issuer,
 untrusted-root and self-signed cases on all three clients. Each needs the X509 code in the `QuicTlsError`
 and an origin that saw no request. It also checks the default store, where this leg
 does honour `SSL_CERT_FILE`, and that a refused h3 origin falls back to a verified h2

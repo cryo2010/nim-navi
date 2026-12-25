@@ -96,10 +96,12 @@ from Nim on the exported leaf before the connection carries a request or is pool
 (#419). Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
 **Verified by:** `tls_conformance.sh` on Linux, Windows and macOS (expired, not yet
-valid, wrong name or address, self-signed, untrusted and malformed chains, each
-refused by every native client with the expected X509 error and before any
-application data is sent; also through a CONNECT proxy, over `wss` and after a
-redirect), including acceptance through the default trust store on Linux and Windows
+valid, wrong DNS name, wrong IPv4 or IPv6 address, self-signed, untrusted root, missing
+or expired intermediate, non-CA issuer, client-only EKU, altered signature and MD5
+signature, each refused by every native client on a direct connection with the expected
+X509 error and before any application data is sent; for a wrong DNS name and an expired
+certificate also through a CONNECT and a SOCKS5 proxy, over `wss`, after a redirect,
+without timeouts, and over a Unix socket except on Windows), including acceptance through the default trust store on Linux and Windows
 but not macOS; `tls_sabotage.sh`, nightly, which removes parts of the verification and
 requires that suite to fail; `tests/interop/http3/verify.sh` for the QUIC path;
 `ca_verify.sh` with `host_verify.nim` and `host_wildcard.nim` (SAN, CN and wildcard
