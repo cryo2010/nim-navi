@@ -65,7 +65,7 @@ jobs:
   tls-sabotage:
     runs-on: ubuntu-latest
     name: TLS conformance sabotage
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,6 +84,8 @@ jobs:
 
       - name: Run the sabotage check
         run: bash tests/interop/tls_sabotage.sh
+        env:
+          NAVI_TLS_REQUIRE_DEFAULT_STORE: "1"
 
   # The same proof for the HTTP/3 verification cases: h3 checks certificates in its
   # own C++ code, so it has its own mutations. Runs in the image ci.yml's
