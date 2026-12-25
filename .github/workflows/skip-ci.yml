@@ -4,7 +4,9 @@
 # context as a trivial success, which is GitHub's documented pattern for
 # skipped-but-required checks.
 #
-# Job names here must match the required contexts (all ci.yml jobs) exactly.
+# Job names here must match the required contexts (all ci.yml jobs) exactly. Add a
+# new stub here BEFORE its context becomes required in the ruleset, and remove one
+# only after: a required context nobody reports blocks every PR.
 # When a PR touches both docs and code, both workflows report the same context
 # and GitHub keeps the most recently completed run, so the real (slower) result
 # wins.
@@ -38,6 +40,8 @@ jobs:
           - "fuzz hpack"
           - "fuzz huffman"
           - "fuzz h1"
+          - "TLS conformance"
+          - "HTTP/3 interop (Caddy h3 origin)"
     name: ${{ matrix.check }}
     steps:
       - run: echo "docs-only change, '${{ matrix.check }}' not required"

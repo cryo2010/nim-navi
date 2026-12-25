@@ -6,20 +6,31 @@ name: nightly
 # Go net/http2, nghttp2, Akamai, Apache Traffic Server). This touches the open
 # internet, so it runs nightly and on demand, never as a PR gate. The test
 # (tests/interop/live.nim) tolerates network noise and server-side rejections,
-# failing only on a genuine navi protocol/parse bug.
+# failing on a genuine navi protocol/parse bug, on a rejected certificate, and when
+# not one site answered.
+#
+# The sabotage job needs no network; it is here because it rebuilds the TLS
+# conformance suite once per deliberately broken copy of navi, which is too slow for
+# a PR.
 on:
   schedule:
     - cron: "0 6 * * *"     # 06:00 UTC nightly
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   live:
     runs-on: ubuntu-latest
     name: live server/CDN interop
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
         with:
           nim-version: "2.2.10"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -31,3 +42,45 @@ jobs:
 
       - name: Run the live interop test
         run: nim c -r --path:src -d:ssl --hints:off tests/interop/live.nim
+
+  # The only Windows check of a real public chain: the PR suite's certificates are
+  # all generated locally. Trusts MSYS2's CA bundle (setup-navi-windows puts it on
+  # PATH as cacert.pem).
+  live-windows:
+    runs-on: windows-latest
+    name: "windows: live server/CDN interop"
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-navi-windows
+      - name: Run the live interop test
+        shell: bash
+        run: nim c -r --path:src -d:ssl --hints:off tests/interop/live.nim
+
+  # Proves the TLS conformance suite can fail: it must pass against navi's own
+  # source, and fail in the expected cases against each copy with one part of the
+  # certificate verification removed.
+  tls-sabotage:
+    runs-on: ubuntu-latest
+    name: TLS conformance sabotage
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
+        with:
+          nim-version: "2.2.10"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install checksums
+        run: nimble install -y checksums
+
+      - name: Install chronos
+        run: nimble install -y "chronos@>= 4.0.0"
+
+      - name: Run the sabotage check
+        run: bash tests/interop/tls_sabotage.sh

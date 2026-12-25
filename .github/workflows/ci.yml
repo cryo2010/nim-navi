@@ -100,6 +100,14 @@ jobs:
         if: matrix.suite
         run: checkmate --bail
 
+      # Certificate verification on the OpenSSL 3 the rpaths found. macOS has no way
+      # to try a private CA in the default trust store without editing a system file,
+      # so that one case is an explicit SKIP here (Linux and Windows run it).
+      - name: Run the certificate-verification suite
+        if: matrix.suite
+        timeout-minutes: 15
+        run: NAVI_OPENSSL="$(brew --prefix openssl@3)/bin/openssl" bash tests/interop/tls_conformance.sh
+
       # Installs the checkout as a package and builds consumers of every entry
       # outside the tree (so no repo config applies), with -d:naviHttp3 too on
       # arm64 -- a real clang build of the C++ h3 driver. Each must bind
@@ -398,8 +406,8 @@ jobs:
         run: bash tests/interop/tls_fallback.sh
 
       # TLS version pinning: openssl s_server pinned to TLS 1.2 and to TLS 1.3;
-      # navi's minVersion/maxVersion must reject the excluded version. Needs an
-      # openssl that speaks TLS 1.3 (the runner's OpenSSL 3 does).
+      # navi's minVersion/maxVersion must reject the excluded version, on all three
+      # native clients. Needs an openssl that speaks TLS 1.3 (the runner's does).
       - name: Run the TLS version-pinning test
         run: bash tests/interop/tls_version.sh
 
@@ -417,7 +425,8 @@ jobs:
         run: bash tests/interop/connect_abandon.sh
 
       # Cipher-suite selection: servers pinned to a single TLS 1.2 cipher and a
-      # single TLS 1.3 ciphersuite; navi's ciphers/cipherSuites must be honored.
+      # single TLS 1.3 ciphersuite; navi's ciphers/cipherSuites must be honored, on
+      # all three native clients.
       - name: Run the cipher-suite selection test
         run: bash tests/interop/cipher_suite.sh
 
@@ -482,6 +491,97 @@ jobs:
       # requests, and the response size cap must apply per stream on it.
       - name: Run the SSE-over-h2 sharing interop test
         run: bash tests/interop/sse_h2/run.sh
+
+  # --- TLS certificate verification -----------------------------------------------
+  # The self-hosted replacement for badssl.com (#481): a throwaway PKI and one local
+  # server per certificate defect, on all three native backends, no network. Each
+  # case requires the exact X509 error, and a server that saw the handshake refused
+  # and no application data. NAVI_TLS_REQUIRE_DEFAULT_STORE makes a skipped
+  # default-trust-store case a failure: that case binds a bundle with the test CA
+  # over the system one inside a private mount namespace (`sudo unshare -m`), so
+  # nothing outside it ever trusts that CA.
+  #
+  # This job's name is meant to be a required context: rename it only together with
+  # skip-ci.yml and the "Main ruleset".
+  tls-conformance:
+    runs-on: ubuntu-latest
+    name: TLS conformance
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
+        with:
+          nim-version: "2.2.10"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install checksums
+        run: nimble install -y checksums
+
+      - name: Install chronos
+        run: nimble install -y "chronos@>= 4.0.0"
+
+      # Run directly (not `nimble tlsConformance`): nimble does not propagate a
+      # task's exit code (nim-lang/nimble#1802).
+      - name: Run the certificate-verification suite
+        run: bash tests/interop/tls_conformance.sh
+        env:
+          NAVI_TLS_REQUIRE_DEFAULT_STORE: "1"
+
+  # The TLS paths that are not a plain dial to the origin. Not steps of `interop`,
+  # which is a required check and already long.
+  tls-transports:
+    runs-on: ubuntu-latest
+    name: TLS transport interop (proxies, Unix socket, stalls)
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
+        with:
+          nim-version: "2.2.10"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install checksums
+        run: nimble install -y checksums
+
+      - name: Install chronos
+        run: nimble install -y "chronos@>= 4.0.0"
+
+      # CONNECT proxies that split the 200, pad it past one read, or answer 407:
+      # navi must reach a verified TLS origin through the first two and report the
+      # proxy's status line for the third.
+      - name: Run the HTTP CONNECT proxy test
+        run: bash tests/interop/http_connect.sh
+
+      # SOCKS5 with no auth, user/pass auth and wrong credentials (plain http
+      # behind the proxy, so this covers the SOCKS handshake and not TLS).
+      - name: Run the SOCKS5 proxy test
+        run: bash tests/interop/socks5.sh
+
+      # AF_UNIX: plain http on every backend, verified TLS on chronos (a name
+      # mismatch must be refused with the TLS reason, #420), and on asyncdispatch a
+      # failed handshake that leaks no fd, SSL or context (#427, Linux only).
+      - name: Run the Unix domain socket test
+        run: bash tests/interop/unixsocket.sh
+
+      # A server that handshakes and then never answers: a timeout must reach the
+      # caller through the chronos TLS pump, with no replayed request (#430).
+      - name: Run the TLS stall test
+        run: bash tests/interop/tls_stall.sh
+
+      # chronos against a private CA, and the TLS reason surviving a connect
+      # timeout (#420).
+      - name: Run the chronos private-CA test
+        run: bash tests/interop/chronos_cafile.sh
 
   streaming:
     runs-on: ubuntu-latest
@@ -895,6 +995,9 @@ jobs:
   http3:
     runs-on: ubuntu-latest
     name: HTTP/3 interop (Caddy h3 origin)
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Build the HTTP/3 toolchain image

@@ -18,7 +18,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: jiro4989/setup-nim-action@v2
+    - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
       with:
         nim-version: "2.2.10"
         repo-token: ${{ github.token }}

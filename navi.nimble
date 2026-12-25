@@ -253,6 +253,19 @@ task caVerify, "Private-CA (TlsConfig.caFile) verification, sync client (needs o
   # reject it without the CA (private root is not in the system trust store).
   exec "bash tests/interop/ca_verify.sh"
 
+task tlsConformance, "Certificate verification against a self-hosted PKI, all native clients (needs OpenSSL 3 + python3 + chronos)":
+  # The self-hosted replacement for badssl.com (issue #481): one local server per
+  # certificate defect (expired, not yet valid, wrong name, self-signed, untrusted
+  # root, broken chains, ...), each with a verify-off control, on the sync,
+  # asyncdispatch and chronos clients. No network, and it never edits a system trust
+  # store. NAVI_OPENSSL names the openssl binary to use.
+  exec "bash tests/interop/tls_conformance.sh"
+
+task tlsSabotage, "Prove tlsConformance can fail: run it against copies of src with verification removed (slow)":
+  # Each mutation is applied to a temporary copy of src/, and the suite must fail in
+  # the cases that mutation should break; the unmutated copy must pass.
+  exec "bash tests/interop/tls_sabotage.sh"
+
 task highFd, "Readiness waits on descriptors above FD_SETSIZE, sync client (POSIX; needs openssl)":
   # ~1100 descriptors burned so navi's socket lands above 1024, then a request
   # with a read timeout armed: the wait must poll, not select (issue #429).
