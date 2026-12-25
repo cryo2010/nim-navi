@@ -616,7 +616,14 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # SPKI pin) against the origin, once per remaining address, after the caller
       # raised TimeoutError and moved on (issue #443).
       if abandonedNow(): raise abandonedErr()
-      let (fd, idx) = await happyConnect(pool, dialPort)
+      var fd: AsyncFD
+      var idx: int
+      try:
+        (fd, idx) = await happyConnect(pool, dialPort)
+      except CatchableError as e:
+        # Nothing connected. An address that did answer and then failed says more
+        # than the ones that never did.
+        raise (if lastErr.isNil: e else: lastErr)
       # The race itself is unbounded from here, so the deadline may well have fired
       # while it ran -- with `conn.fd` still invalidFd, so `shutdownConn` had no socket
       # to shut down and this freshly won one would otherwise proceed through the full
@@ -658,7 +665,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
         # handshake would leak an unshared one), then try the remaining addresses.
         tearDownAttempt(fd)
         pool.delete(idx)
-        lastErr = e
+        lastErr.keepFailure(e)
     raise lastErr
 
   # On a connect timeout the establish future is abandoned (asyncdispatch has no

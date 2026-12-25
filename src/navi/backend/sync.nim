@@ -512,8 +512,17 @@ when defined(ssl):
     var pool = @ips
     var lastErr: ref CatchableError
     while pool.len > 0:
-      # raise = nothing connected (or the budget is spent)
-      let (fd, idx) = happyConnect(pool, port, budget.leftMs())
+      var fd: SocketHandle
+      var idx: int
+      try:
+        (fd, idx) = happyConnect(pool, port, budget.leftMs())
+      except response.TimeoutError:
+        raise                       # the budget is spent, whatever failed before
+      except CatchableError:
+        # Nothing connected. An address that did answer and then failed says more
+        # than the ones that never did.
+        if lastErr.isNil: raise
+        raise lastErr
       try:
         # A bounded handshake is driven non-blocking against the remaining budget,
         # so it needs no socket timeout; an unbounded one keeps the blocking path.
@@ -529,7 +538,7 @@ when defined(ssl):
         close(fd)
         raise
       except CatchableError as e:
-        close(fd); lastErr = e
+        close(fd); lastErr.keepFailure(e)
         pool.delete(idx)   # TLS failed on this address; re-race the rest
     raise lastErr
 

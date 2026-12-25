@@ -35,3 +35,33 @@ proc resolveAddrs*(host: string, port: int): seq[string] =
     raw.add getAddrString(it.ai_addr)
     it = it.ai_next
   interleaveFamilies(raw)
+
+# --- which failure to report when every address failed ------------------
+#
+# A backend that loses an address after connecting to it (a refused certificate, a
+# broken handshake) tries the ones left, and may then fail on those too, often with a
+# plain "connection refused". Reporting whichever came last hid the one that matters:
+# an intercepted or misconfigured server looked like a server that was down.
+
+type CertRejection = object of CatchableError
+  ## Never raised: it is the `parent` of an error that means the peer's certificate
+  ## was refused, so the address-fallback loops can tell that from any other failed
+  ## attempt without changing the exception type callers catch.
+
+proc isCertRejection*(e: ref Exception): bool {.raises: [].} =
+  ## Whether `e` reports that the peer's certificate was refused: by the chain or
+  ## identity check, an SPKI pin, or the verify callback.
+  not e.isNil and not e.parent.isNil and e.parent of CertRejection
+
+proc markCertRejection*(e: ref CatchableError) {.raises: [].} =
+  ## Mark `e` as a certificate rejection. A verify callback may raise an error of its
+  ## own that already has a cause, or raise the same object twice, so that cause is
+  ## kept below the mark and the mark is added once.
+  if not e.isCertRejection:
+    e.parent = newException(CertRejection, "certificate rejected", e.parent)
+
+proc keepFailure*(kept: var ref CatchableError, e: ref CatchableError)
+    {.raises: [].} =
+  ## Record that an attempt on one address failed with `e`. The latest failure is the
+  ## one kept, except that a certificate rejection only gives way to another one.
+  if not kept.isCertRejection or e.isCertRejection: kept = e

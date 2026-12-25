@@ -16,6 +16,7 @@ import ./api
 
 when defined(ssl):
   import std/[net, openssl, nativesockets, tables, strutils, base64, dynlib]
+  import ./happyeyeballs   # markCertRejection
   import ./ossl_rpath   # where std/openssl's by-name load finds OpenSSL 3 (macOS)
   import checksums/sha2
   # Re-export the context type + destructor so backends can own the socket and
@@ -971,22 +972,6 @@ when defined(ssl):
     ## the X509_V_ERR code, never anything the peer sent, so it is safe to log.
     ": certificate verification failed: " &
       $X509_verify_cert_error_string(code) & " (" & $code & ")"
-
-  type CertRejection = object of CatchableError
-    ## Never raised: it is the `parent` of an error that means the peer's certificate
-    ## was refused, so the address-fallback loops can tell that from any other failed
-    ## attempt without changing the exception type callers catch.
-
-  proc isCertRejection*(e: ref Exception): bool {.raises: [].} =
-    ## Whether `e` reports that the peer's certificate was refused: by the chain or
-    ## identity check, an SPKI pin, or the verify callback.
-    not e.isNil and not e.parent.isNil and e.parent of CertRejection
-
-  proc markCertRejection(e: ref CatchableError) {.raises: [].} =
-    # A verify callback may raise an error of its own that already has a cause, or
-    # raise the same object twice: keep that cause below the mark, and mark once.
-    if not e.isCertRejection:
-      e.parent = newException(CertRejection, "certificate rejected", e.parent)
 
   proc checkCertName(ssl: SslPtr, host: string) =
     ## Match the peer certificate's SAN (or, for a SAN-less certificate, its
