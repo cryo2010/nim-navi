@@ -13,7 +13,11 @@
 ##             or a server-side rejection (4xx/5xx, e.g. rate limiting). Tolerated.
 ##   * FAIL  - navi itself misbehaved: an h2/HPACK/frame/decompress parse error, a
 ##             malformed response, empty body, or unparseable JSON. Fails the run.
-## Only FAIL sets a nonzero exit code.
+## A certificate rejection is always FAIL, never SKIP: these are valid public
+## chains checked against the default trust store.
+##
+## The exit code is nonzero on any FAIL, and also when no target at all was OK: a
+## run that only skipped has tested nothing.
 
 import std/[strutils, json]
 import navi
@@ -45,10 +49,14 @@ const skipMarkers = [
   # A peer that drops the connection during/after the handshake is network noise
   # (overloaded host, WAF, idle-conn reap), not a navi parse bug.
   "closed prematurely", "connection closed", "eof",
+  # Winsock's wording for the same conditions (the Windows nightly leg).
+  "no such host", "hostname resolution", "actively refused", "forcibly closed",
+  "did not properly respond", "connection was aborted",
 ]
 
 proc isNetworkNoise(msg: string): bool =
   let m = msg.toLowerAscii
+  if "certificate verification failed" in m: return false
   for marker in skipMarkers:
     if marker in m: return true
   false
@@ -108,9 +116,13 @@ for t in targets:
       say "FAIL " & t.name & ": " & e.msg
 
 echo ""
-echo "live interop: ", targets.len - failures.len - skips.len, " OK, ",
+let okCount = targets.len - failures.len - skips.len
+echo "live interop: ", okCount, " OK, ",
   skips.len, " skipped, ", failures.len, " failed"
 if failures.len > 0:
   echo "failures:"
   for f in failures: echo "  - ", f
+  quit(1)
+if okCount == 0:
+  echo "no target was OK, so this run verified nothing"
   quit(1)
