@@ -17,6 +17,7 @@
 #   NAVI_OPENSSL, NAVI_PYTHON         the programs to use
 #   NAVI_TLS_REQUIRE_DEFAULT_STORE=1  fail, not skip, if the default trust store
 #                                     cannot be tested here (set in CI)
+#   CI=true (set by GitHub)           fail, not skip, without IPv6 loopback
 #   NAVI_TLS_SKIP_CHRONOS=1           leave chronos out (local use only)
 #   NAVI_TLS_NIMCACHE=<dir>           keep nim's caches between runs
 #
@@ -66,7 +67,7 @@ for candidate in "${NAVI_PYTHON:-}" python3 python; do
   if "$candidate" -I -c 'import ssl, sys
 sys.exit(sys.version_info < (3, 8) or not ssl.OPENSSL_VERSION.startswith("OpenSSL"))' \
       >/dev/null 2>&1; then
-    python="$candidate"; break
+    python="$(command -v "$candidate")"; break   # sudo may have another PATH
   fi
 done
 [ -n "$python" ] || abort "needs Python 3.8 or newer with an OpenSSL-based ssl module"
@@ -122,7 +123,25 @@ done
 [ -s ready ] || { cat server.log >&2; abort "the server did not start"; }
 tr -d '\r' <server.log
 
+has_ip6=1
+if ! grep -q '^port.valid-ip6=' ready; then
+  has_ip6=""
+  [ -z "$require_store" ] && [ "${CI:-}" != true ] \
+    || abort "IPv6 literals must be tested here, but ::1 cannot be bound"
+  echo "SKIP: certificate checks for IPv6 literals are NOT tested: ::1 cannot be bound"
+fi
+
 # --- running the client -------------------------------------------------------
+# Some cases set no timeout on purpose, so every client runs under this.
+cat > bounded.py <<'PY'
+import subprocess
+import sys
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit("the client was still running after %s s" % sys.argv[1])
+PY
+bounded=("$python" -I "$work/bounded.py" 180)
 total=0
 failed=0
 run_client() { # backend mode expected-checks command...
@@ -144,14 +163,15 @@ run_client() { # backend mode expected-checks command...
 work_native="$(navi_path "$work")"
 client() { navi_bin "$work/bin/$1/client"; }
 
-cases_checks=78
-[ -z "$navi_on_windows" ] || cases_checks=74    # no Unix sockets
+cases_checks=114
+[ -z "$navi_on_windows" ] || cases_checks=$((cases_checks - 7))   # no Unix sockets
+[ -n "$has_ip6" ] || cases_checks=$((cases_checks - 5))
 reject_checks=3
 accept_checks=8
 
 echo "== certificate defects, trust from caFile =="
 for b in "${backends[@]}"; do
-  run_client "$b" cases "$cases_checks" "$(client "$b")"
+  run_client "$b" cases "$cases_checks" "${bounded[@]}" "$(client "$b")"
 done
 
 # --- the default trust store --------------------------------------------------
@@ -168,22 +188,36 @@ else
   store=/etc/ssl/cert.pem
 fi
 { if [ -n "$store" ]; then cat "$store"; echo; fi; cat pki/ca.crt; } > bundle.pem
-"$openssl" verify -no-CApath -no-CAstore -CAfile bundle.pem -untrusted pki/int.crt \
-  pki/valid.crt >verify.log 2>&1 \
-  || { cat verify.log >&2; abort "the store with the test CA does not verify the valid chain"; }
+# A directory OpenSSL can look a CA up in: <subject hash>.0.
+mkdir hashed empty
+cp pki/ca.crt "hashed/$("$openssl" x509 -subject_hash -noout -in pki/ca.crt | tr -d '\r').0"
 
-store_control() { # description [environment assignments]
-  echo "== default store, $1: must reject =="
-  shift
+# Each control below offers the test CA one way only. OpenSSL's own default lookup,
+# which honours both variables, must accept what it is offered; otherwise navi's
+# refusal would say nothing about navi. With neither it must refuse.
+from_file=(SSL_CERT_FILE="$work_native/bundle.pem" SSL_CERT_DIR="$work_native/empty")
+from_dir=(SSL_CERT_FILE="$work_native/absent.pem" SSL_CERT_DIR="$work_native/hashed")
+from_none=(SSL_CERT_FILE="$work_native/absent.pem" SSL_CERT_DIR="$work_native/empty")
+openssl_accepts() {
+  env "$@" "$openssl" verify -no-CAstore -untrusted pki/int.crt pki/valid.crt >verify.log 2>&1
+}
+openssl_accepts "${from_file[@]}" || { cat verify.log >&2; abort "the SSL_CERT_FILE control is void"; }
+openssl_accepts "${from_dir[@]}" || { cat verify.log >&2; abort "the SSL_CERT_DIR control is void"; }
+! openssl_accepts "${from_none[@]}" || abort "openssl trusts the test CA without being told to"
+
+store_control() { # mode description [environment assignments]
+  local mode="$1"
+  echo "== default store, $2: must reject =="
+  shift 2
   for b in "${backends[@]}"; do
-    run_client "$b" store-reject "$reject_checks" env "$@" "$(client "$b")"
+    run_client "$b" "$mode" "$reject_checks" env "$@" "${bounded[@]}" "$(client "$b")"
   done
 }
-store_control "without the test CA"
+store_control store-reject "without the test CA"
 # navi's TCP backends do not let the environment replace the trust store. A change
 # there is a policy change, and this is where it shows.
-store_control "SSL_CERT_FILE and SSL_CERT_DIR naming the test CA" \
-  SSL_CERT_FILE="$work_native/bundle.pem" SSL_CERT_DIR="$work_native/pki"
+store_control store-env-file "SSL_CERT_FILE offering the test CA" "${from_file[@]}"
+store_control store-env-dir "SSL_CERT_DIR offering the test CA" "${from_dir[@]}"
 
 skipped() { # reason
   [ -z "$require_store" ] || abort "default-store acceptance is required here, but $1"
@@ -196,7 +230,8 @@ if [ -n "$navi_on_windows" ]; then
     mkdir -p "trusted/$b"
     cp "$(client "$b")" "trusted/$b/"
     cp bundle.pem "trusted/$b/cacert.pem"
-    run_client "$b" store-accept "$accept_checks" "$(navi_bin "$work/trusted/$b/client")"
+    run_client "$b" store-accept "$accept_checks" \
+      "${bounded[@]}" "$(navi_bin "$work/trusted/$b/client")"
   done
 elif [ "$(uname -s)" = Linux ]; then
   as_root=(env)
@@ -222,10 +257,11 @@ elif [ "$(uname -s)" = Linux ]; then
     for b in "${backends[@]}"; do
       run_client "$b" store-accept "$accept_checks" \
         "${as_root[@]}" unshare -m sh -c "$in_namespace" sh "$work/bundle.pem" "$store" \
-        "$(id -u)" "$(id -g)" env ${library_path[@]+"${library_path[@]}"} "$(client "$b")"
+        "$(id -u)" "$(id -g)" env ${library_path[@]+"${library_path[@]}"} \
+        "${bounded[@]}" "$(client "$b")"
     done
     [ "$before" = "$(sha256sum "$store")" ] || abort "the system trust store changed"
-    store_control "after the namespace is gone"
+    store_control store-reject "after the namespace is gone"
   fi
 else
   echo "SKIP: default-store acceptance is NOT tested on macOS, where the store cannot be" \

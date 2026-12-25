@@ -95,6 +95,16 @@ basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
 subjectAltName = DNS:localhost,IP:127.0.0.2
+[leaf_ip6]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:::1
+[leaf_wrong_ip6]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1,IP:::2
 [leaf_client_eku]
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
@@ -139,6 +149,8 @@ leaf expired int leaf "$past_from" "$past_to"
 leaf not-yet-valid int leaf "$future_from" "$future_to"
 leaf wrong-name int leaf_wrong_name "$now_from" "$now_to"
 leaf wrong-ip int leaf_wrong_ip "$now_from" "$now_to"
+leaf valid-ip6 int leaf_ip6 "$now_from" "$now_to"
+leaf wrong-ip6 int leaf_wrong_ip6 "$now_from" "$now_to"
 leaf untrusted rogue leaf "$now_from" "$now_to"
 leaf expired-intermediate expired-int leaf "$now_from" "$now_to"
 leaf non-ca-issuer non-ca leaf "$now_from" "$now_to"
@@ -157,8 +169,8 @@ der[-5] ^= 1
 open("bad-signature.crt", "w").write(ssl.DER_cert_to_PEM_cert(bytes(der)))'
 
 # What each server sends: the leaf, then whatever intermediates belong with it.
-for name in valid expired not-yet-valid wrong-name wrong-ip client-eku weak-digest \
-            bad-signature; do
+for name in valid expired not-yet-valid wrong-name wrong-ip valid-ip6 wrong-ip6 \
+            client-eku weak-digest bad-signature; do
   cat "$name.crt" int.crt > "$name.pem"
 done
 cat expired-intermediate.crt expired-int.crt > expired-intermediate.pem
@@ -195,6 +207,9 @@ verify "62" wrong-name "${chain[@]}" -verify_hostname localhost
 verify ""   wrong-name "${chain[@]}" -verify_ip 127.0.0.1
 verify "64" wrong-ip "${chain[@]}" -verify_ip 127.0.0.1
 verify ""   wrong-ip "${chain[@]}" -verify_hostname localhost
+verify ""   valid-ip6 "${chain[@]}" -verify_ip ::1
+verify "64" wrong-ip6 "${chain[@]}" -verify_ip ::1
+verify ""   wrong-ip6 "${chain[@]}" -verify_ip 127.0.0.1
 verify "18" self-signed -CAfile ca.crt -verify_ip 127.0.0.1
 verify ""   self-signed -CAfile self-signed.crt -verify_ip 127.0.0.1
 verify "19" untrusted -CAfile ca.crt -untrusted rogue.crt -verify_ip 127.0.0.1

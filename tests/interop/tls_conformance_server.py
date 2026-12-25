@@ -4,7 +4,7 @@
   python3 -I tls_conformance_server.py <pki-dir> <ready-file> <work-dir>
 
 One process, stdlib only. Every case listens on its own ephemeral 127.0.0.1 port
-and serves that case's certificate chain. For every connection it accepts it
+(::1 for the IPv6 cases, which are left out where there is no IPv6 loopback) and serves that case's certificate chain. For every connection it accepts it
 records what the client did: the SNI it sent, how the handshake ended, the TLS
 alert it raised, and how many application bytes it sent. A client that merely
 "raised an error" proves little (a dead port does that too); this record is the
@@ -41,7 +41,8 @@ CASES = (
     "untrusted-root-omitted missing-intermediate expired-intermediate non-ca-issuer "
     "client-eku bad-signature weak-digest"
 ).split()
-UNIX_CASES = ("valid", "wrong-name")
+IP6_CASES = ("valid-ip6", "wrong-ip6")
+UNIX_CASES = ("valid", "wrong-name", "expired")
 KEYS = {"self-signed": "self-signed.key"}   # every other leaf shares server.key
 MAX_LIFETIME = 900   # seconds; never outlive a suite that was killed uncleanly
 TAKE_TIMEOUT = 15
@@ -395,6 +396,14 @@ def loopback_listener():
     raise SystemExit("no port free on both 127.0.0.1 and ::1")
 
 
+def ip6_listener():
+    """An ephemeral ::1 port, or None on a machine without IPv6 loopback."""
+    try:
+        return socket.create_server(("::1", 0), family=socket.AF_INET6, backlog=64)
+    except OSError:
+        return None
+
+
 def make_context(pki, case):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     if case == "weak-digest":
@@ -415,9 +424,11 @@ def main():
     watchdog.start()
 
     lines, own_ports = [], set()
-    contexts = {case: make_context(pki, case) for case in CASES}
-    for case in CASES:
-        listener = loopback_listener()
+    contexts = {case: make_context(pki, case) for case in CASES + list(IP6_CASES)}
+    for case in contexts:
+        listener = ip6_listener() if case in IP6_CASES else loopback_listener()
+        if listener is None:
+            continue
         port = listener.getsockname()[1]
         own_ports.add(port)
         lines.append("port.%s=%d" % (case, port))

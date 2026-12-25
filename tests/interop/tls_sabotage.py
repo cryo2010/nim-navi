@@ -28,23 +28,27 @@ ASYNC = "src/navi/backend/asyncdispatch.nim"
 CHRONOS = "src/navi/backend/chronos.nim"
 CHRONOS_TLS = "src/navi/backend/chronos_tls.nim"
 
-# Case names are the labels tls_conformance.nim prints.
-IDENTITY = {"wrong-name", "wrong-ip", "proxy", "socks5", "unix"}
-TIME = {"expired", "not-yet-valid", "expired-intermediate", "wss", "redirect",
-        "two-clients", "store-expired"}
+# Case names are the labels tls_conformance.nim prints. Every way of opening a
+# connection refuses one certificate for its name and one for its dates.
+PATHS = ("proxy", "socks5", "wss", "redirect", "two-clients", "unbounded", "unix")
+IDENTITY = {"wrong-name", "wrong-ip", "wrong-ip6"} | {p + "-wrong-name" for p in PATHS}
+TIME = {"expired", "not-yet-valid", "expired-intermediate",
+        "store-expired"} | {p + "-expired" for p in PATHS}
+STORE_REJECT = {"store-reject", "store-env-file", "store-env-dir"}
 UNTRUSTED = {"self-signed", "untrusted-root", "untrusted-root-omitted",
-             "missing-intermediate", "store-reject", "store-untrusted-root",
-             "store-replaced"}
+             "missing-intermediate", "store-untrusted-root", "store-replaced"} | STORE_REJECT
 EVERY_DEFECT = IDENTITY | TIME | UNTRUSTED | {
     "non-ca-issuer", "client-eku", "bad-signature", "weak-digest"}
 # Cases a good certificate passes only because a CA was loaded.
-NEEDS_CA = {"valid", "wrong-name-control", "wrong-ip-control", "untrusted-root-control",
-            "self-signed-control", "proxy-valid", "socks5-valid", "unix-control",
-            "store-accept"}
-# Run only where the default store can be replaced (not on macOS).
-STORE_ACCEPT = {"store-accept", "store-untrusted-root", "store-expired",
-                "store-replaced"}
-NO_STORE = "SKIP: default-store acceptance"
+NEEDS_CA = {"valid", "valid-ip6", "wrong-name-control", "wrong-ip-control",
+            "untrusted-root-control", "self-signed-control", "proxy-valid",
+            "socks5-valid", "wss-valid", "unbounded-valid", "unix-valid", "store-accept"}
+# What a machine cannot run it says so about, and then it is not expected to fail.
+SKIPPABLE = {
+    "SKIP: default-store acceptance": {
+        "store-accept", "store-untrusted-root", "store-expired", "store-replaced"},
+    "SKIP: certificate checks for IPv6": {"valid-ip6", "wrong-ip6"},
+}
 
 # --- edits --------------------------------------------------------------------
 # Declarations for the edits that reach into the finished SSL_CTX.
@@ -69,6 +73,13 @@ def on_context(statement):
     """Run `statement` on every new context, after its CAs are loaded."""
     return [(CTX, NEW_CONTEXT, HOOKS + NEW_CONTEXT),
             (CTX, CONTEXT_DONE, "    " + statement + "\n" + CONTEXT_DONE)]
+
+
+def load_from_env(arguments):
+    """Add a CA location named by the environment to every verifying context."""
+    return [(CTX, "  import std/[net, openssl,", "  import std/[os, net, openssl,")] + on_context(
+        "if cfg.wantsVerify: discard SSL_CTX_load_verify_locations(result.context, "
+        + arguments + ")")
 
 
 VERIFY_NONE = on_context("sabVerify(result.context, 0, nil)")
@@ -135,6 +146,18 @@ MUTATIONS = {
           "newClientSslMem(ctx, host, false, slot)"),
          chronos_identity(12), chronos_identity(14)],
         IDENTITY, ("chronos",), True),
+    "no-identity-check-in-the-blocking-handshake": (
+        # The sync client without timeouts; `wait` is what drives a bounded handshake.
+        [(CTX, old, old.replace("verify,", "verify and not wait.isNil,"))
+         for _, old, _ in SYNC_IDENTITY],
+        {"unbounded-wrong-name"}, ("sync",), True),
+    "no-identity-check-for-ipv6": (
+        [(CTX, "    if isIpAddress(host):\n      if paramSet1IpAsc",
+          "    if ':' in host: return true\n"
+          "    if isIpAddress(host):\n      if paramSet1IpAsc"),
+         (CTX, NO_NAME_CHECK[0][1], "      if ':' in host: discard\n      el" +
+          NO_NAME_CHECK[0][1].lstrip())],
+        {"wrong-ip6"}, BACKENDS, True),
     # The next three still refuse every bad certificate, but after the handshake, or
     # for want of any CA. Only the exact error and the server's record show it.
     "context-verify-none": (
@@ -145,7 +168,13 @@ MUTATIONS = {
     "environment-replaces-the-store": (
         [(CTX, VERIFY_MODE, "verifyMode = if cfg.wantsVerify: "
                             "CVerifyPeerUseEnvVars else: CVerifyNone,")],
-        {"store-reject"}, BACKENDS, True),
+        {"store-env-file", "store-env-dir"}, BACKENDS, True),
+    "ssl-cert-file-honoured": (
+        load_from_env('getEnv("SSL_CERT_FILE").cstring, nil'),
+        {"store-env-file"}, BACKENDS, True),
+    "ssl-cert-dir-honoured": (
+        load_from_env('nil, getEnv("SSL_CERT_DIR").cstring'),
+        {"store-env-dir"}, BACKENDS, True),
     "no-sni": (
         [(CTX, "discard SSL_set_tlsext_host_name(result, host.cstring)", "discard"),
          (CTX, "discard SSL_set_tlsext_host_name(ssl, host.cstring)", "discard")],
@@ -196,8 +225,9 @@ def judge(status, out, expected, backends, accepted):
     failures = {b: {} for b in BACKENDS}
     for backend, case, detail in re.findall(r"(?m)^FAIL \[(\w+)\] ([\w-]+): (.*)$", out):
         failures[backend].setdefault(case, []).append(detail)
-    if NO_STORE in out:
-        expected = expected - STORE_ACCEPT
+    for notice, cases in SKIPPABLE.items():
+        if notice in out:
+            expected = expected - cases
     problems = []
     for backend in BACKENDS:
         got = failures[backend]
@@ -247,9 +277,10 @@ def main():
     status, out = run_suite(tree, cache)
     if status != 0:
         raise Fatal("the unmutated baseline must pass, but exited %d:\n%s" % (status, out))
-    print("baseline: passes unmutated" +
-          (" (default-store acceptance not covered here)" if NO_STORE in out else ""),
-          flush=True)
+    print("baseline: passes unmutated", flush=True)
+    for line in out.splitlines():
+        if line.startswith("SKIP: "):
+            print("  " + line, flush=True)
     check_canary(tree, cache)
     print("canary: the mutated files are the ones compiled", flush=True)
 

@@ -8,7 +8,9 @@
 ##   tls_conformance <mode> <server ready file> <pki dir>
 ##
 ## Modes: `cases` (trust comes from caFile), `store-reject` (no caFile, and the
-## default store does not hold the test CA) and `store-accept` (it does).
+## default store does not hold the test CA), `store-env-file` and `store-env-dir`
+## (the same, while SSL_CERT_FILE or SSL_CERT_DIR offers it) and `store-accept` (the
+## default store does hold it).
 ##
 ## A rejection only counts when all of this holds, so that neither a dead server
 ## nor a disabled check can pass for one:
@@ -38,6 +40,7 @@ else:
 const
   secret = "navi-tls-conformance-secret"   # as in tls_conformance_server.py
   bareIp = "127.0.0.1"
+  bareIp6 = "::1"
   dnsName = "localhost"
 
 type
@@ -64,6 +67,7 @@ const badCases = [
   Bad(name: "not-yet-valid", host: bareIp, code: 9, alert: "bad_certificate"),
   Bad(name: "wrong-name", host: dnsName, code: 62, alert: "bad_certificate"),
   Bad(name: "wrong-ip", host: bareIp, code: 64, alert: "bad_certificate"),
+  Bad(name: "wrong-ip6", host: bareIp6, code: 64, alert: "bad_certificate"),
   Bad(name: "self-signed", host: bareIp, code: 18, alert: "unknown_ca"),
   Bad(name: "untrusted-root", host: bareIp, code: 19, alert: "unknown_ca"),
   Bad(name: "untrusted-root-omitted", host: bareIp, code: 20, alert: "unknown_ca"),
@@ -75,6 +79,10 @@ const badCases = [
   Bad(name: "bad-signature", host: bareIp, code: 7, alert: "decrypt_error"),
   Bad(name: "weak-digest", host: bareIp, code: 68, alert: "bad_certificate"),
 ]
+
+const pathCases = ["wrong-name", "expired"]
+  ## What every further way of opening a connection must refuse: one certificate that
+  ## fails the identity check and one that fails the chain check.
 
 proc bad(name: string): Bad =
   for b in badCases:
@@ -103,7 +111,8 @@ proc ask(s: Suite, command: string): seq[Record] =
 proc take(s: Suite, name: string): seq[Record] = s.ask("take " & name)
 
 proc url(s: Suite, name, host: string, scheme = "https"): string =
-  scheme & "://" & host & ":" & s.server["port." & name] & "/"
+  let authority = if ':' in host: "[" & host & "]" else: host
+  scheme & "://" & authority & ":" & s.server["port." & name] & "/"
 
 # --- verdicts -----------------------------------------------------------------
 
@@ -143,15 +152,19 @@ proc recordProblem(records: seq[Record], b: Bad): string =
 
 # --- requests -----------------------------------------------------------------
 
-proc config(s: Suite, verify = true, ca = "ca.crt"): NaviConfig =
+proc config(s: Suite, verify = true, ca = "ca.crt", bounded = true): NaviConfig =
   ## `ca` names a file in the PKI directory; "" leaves the default trust store.
+  ## `bounded = false` sets no timeouts, which on sync selects another handshake loop.
   result = initNaviConfig()
   if ca.len > 0: result.tls.caFile = s.pki / ca
   result.tls.verify = verify
   result.retry.limit = 0
   result.throwHttpErrors = false
-  result.timeouts.connect = 15_000
-  result.timeouts.total = 20_000
+  if bounded:
+    result.timeouts.connect = 15_000
+    result.timeouts.total = 20_000
+  else:
+    result.timeouts = default(typeof(result.timeouts))
   result.headers["Authorization"] = "Bearer " & secret
 
 proc errorText(e: ref CatchableError): string =
@@ -195,36 +208,44 @@ const maxTries = when defined(windows): 3 else: 1
   ## A client that rejects us closes with unread data, so the connection resets,
   ## and Windows discards an alert that arrived but was not yet read. That loss is
   ## the platform's, so there (only) a rejection whose record says "reset" is tried
-  ## again. An accepted certificate, a wrong alert or a clean close never is.
+  ## again. What the client raised must be right in every round: only the server's
+  ## record gets another chance, and never after an accepted certificate, a wrong
+  ## alert or a clean close.
 
 proc checkRejected(s: Suite, label, record: string, b: Bad, cfg: NaviConfig,
                    url: string, ws = false): Future[void] {.async.} =
   ## Two checks: what the client raised, and what the server saw.
   var outcome: Outcome
   var records: seq[Record]
+  var problem = ""
   for round in 1 .. maxTries:
     if ws: outcome = await attemptWs(cfg, url)
     else: outcome = await attempt(cfg, url)
     records = s.take(record)
-    if outcome.err.len == 0 or records.len != 1 or
+    problem = errorProblem(outcome, b)
+    if problem.len > 0 or records.len != 1 or
         records[0].getOrDefault("hs") != "reset":
       break
     if round < maxTries: echo "note: alert lost to a reset, retrying ", label
-  s.verdict(label, errorProblem(outcome, b))
+  s.verdict(label, problem)
   s.verdict(label, recordProblem(records, b))
 
 proc runCases(s: Suite): Future[void] {.async.} =
   # A chain through an intermediate, by address and by name. SNI goes out for a
   # name and never for an address (RFC 6066 3).
-  for (host, sni) in [(bareIp, ""), (dnsName, dnsName)]:
-    let outcome = await attempt(s.config(), s.url("valid", host))
-    let records = s.take("valid")
-    s.verdict("valid", servedProblem(outcome, records))
+  let hasIp6 = "port.valid-ip6" in s.server
+  for (name, host, sni) in [("valid", bareIp, ""), ("valid", dnsName, dnsName),
+                            ("valid-ip6", bareIp6, "")]:
+    if name == "valid-ip6" and not hasIp6: continue   # the caller reports the gap
+    let outcome = await attempt(s.config(), s.url(name, host))
+    let records = s.take(name)
+    s.verdict(name, servedProblem(outcome, records))
     let seen = if records.len == 1: records[0].getOrDefault("sni", "?") else: "?"
     s.verdict("sni", if seen == sni: "" else: "expected SNI '" & sni & "' for " &
                                              host & ", got '" & seen & "'")
 
   for b in badCases:
+    if b.host == bareIp6 and not hasIp6: continue
     let target = s.url(b.name, b.host)
     await s.checkServed(b.name & "-control", b.name, s.config(verify = false), target)
     await s.checkRejected(b.name, b.name, b, s.config(), target)
@@ -239,20 +260,21 @@ proc runCases(s: Suite): Future[void] {.async.} =
   await s.checkServed("self-signed-control", "self-signed",
                       s.config(ca = "self-signed.crt"), s.url("self-signed", bareIp))
 
-  # Through an HTTP CONNECT and a SOCKS5 proxy, to a good origin and to a bad one.
-  # The bad certificate does cover 127.0.0.1, the proxy's own address, so checking
-  # the proxy's identity instead of the origin's would accept it.
+  # Through an HTTP CONNECT and a SOCKS5 proxy. The wrong-name certificate does cover
+  # 127.0.0.1, the proxy's own address, so checking the proxy's identity instead of
+  # the origin's would accept it.
   for (kind, scheme) in [("proxy", "http"), ("socks5", "socks5")]:
-    let b = bad("wrong-name")
-    for step in ["-valid", "-control", ""]:
-      let origin = if step == "-valid": "valid" else: b.name
-      let target = s.url(origin, dnsName)
-      var cfg = s.config(verify = step != "-control")
+    for (name, verify) in [("valid", true), ("wrong-name", false), ("wrong-name", true),
+                           ("expired", false), ("expired", true)]:
+      let host = if name == "valid": dnsName else: bad(name).host
+      let label = kind & "-" & name
+      var cfg = s.config(verify = verify)
       cfg.proxy = scheme & "://" & bareIp & ":" & s.server[kind]
-      if step.len > 0: await s.checkServed(kind & step, origin, cfg, target)
-      else: await s.checkRejected(kind, b.name, b, cfg, target)
+      if name == "valid": await s.checkServed(label, name, cfg, s.url(name, host))
+      elif verify: await s.checkRejected(label, name, bad(name), cfg, s.url(name, host))
+      else: await s.checkServed(label & "-control", name, cfg, s.url(name, host))
       # It went through the proxy, which was given the origin and nothing secret.
-      let wanted = dnsName & ":" & s.server["port." & origin]
+      let wanted = host & ":" & s.server["port." & name]
       let tunnels = s.take(kind)
       var problem = if tunnels.len in 1 .. maxTries: "" else: $tunnels
       for t in tunnels:
@@ -264,21 +286,26 @@ proc runCases(s: Suite): Future[void] {.async.} =
 
   # wss, which has its own entry point.
   block:
-    let b = bad("expired")
+    let outcome = await attemptWs(s.config(), s.url("valid", dnsName, scheme = "wss"))
+    s.verdict("wss-valid", servedProblem(outcome, s.take("valid"), wantStatus = 101))
+  for name in pathCases:
+    let b = bad(name)
     let target = s.url(b.name, b.host, scheme = "wss")
     let control = await attemptWs(s.config(verify = false), target)
-    s.verdict("wss-control", servedProblem(control, s.take(b.name), wantStatus = 101))
-    await s.checkRejected("wss", b.name, b, s.config(), target, ws = true)
+    s.verdict("wss-" & name & "-control",
+              servedProblem(control, s.take(b.name), wantStatus = 101))
+    await s.checkRejected("wss-" & name, b.name, b, s.config(), target, ws = true)
 
   # A good origin redirecting to a bad one: nothing may reach the second. The
   # control also shows Authorization being dropped, since the port differs.
-  block:
-    let b = bad("expired")
+  for name in pathCases:
+    let b = bad(name)
+    let label = "redirect-" & name
     let start = s.url("valid", bareIp) & "redirect?" & s.url(b.name, b.host) & "landed"
     let control = await attempt(s.config(verify = false), start)
     let first = s.take("valid")
     let landed = s.take(b.name)
-    s.verdict("redirect-control",
+    s.verdict(label & "-control",
       if control.err.len > 0 or control.status != 200: "outcome " & $control
       elif first.len != 1 or first[0].getOrDefault("secret") != "true":
         "first hop " & $first
@@ -286,45 +313,57 @@ proc runCases(s: Suite): Future[void] {.async.} =
           landed[0].getOrDefault("secret") != "false":
         "second hop " & $landed
       else: "")
-    await s.checkRejected("redirect", b.name, b, s.config(), start)
+    await s.checkRejected(label, b.name, b, s.config(), start)
     let hops = s.take("valid")   # it was the second origin that failed, not this one
     var problem = if hops.len in 1 .. maxTries: "" else: "first hop " & $hops
     for hop in hops:
       if hop.getOrDefault("hs") != "ok": problem = "first hop " & $hops
-    s.verdict("redirect", problem)
+    s.verdict(label, problem)
 
   # Two clients in one process, verification off then on: neither the trust
   # decision nor the kept-alive connection of the first may leak into the second.
-  block:
-    let b = bad("expired")
+  for name in pathCases:
+    let b = bad(name)
+    let label = "two-clients-" & name
     let target = s.url(b.name, b.host) & "keep"
     let lax = newNavi(s.config(verify = false))
     for round in 1 .. 2:
       let outcome = await lax.attempt(target)
-      s.verdict("two-clients-control", servedProblem(outcome, s.take(b.name)))
-    await s.checkRejected("two-clients", b.name, b, s.config(), target)
+      s.verdict(label & "-control", servedProblem(outcome, s.take(b.name)))
+    await s.checkRejected(label, b.name, b, s.config(), target)
     let again = await lax.attempt(target)   # and the second did not disturb the first
-    s.verdict("two-clients-control", servedProblem(again, s.take(b.name)))
+    s.verdict(label & "-control", servedProblem(again, s.take(b.name)))
     await lax.close()
+
+  # No timeouts: the sync client then drives a blocking handshake in a loop of its
+  # own. Nothing here bounds these, so the caller bounds the whole process.
+  await s.checkServed("unbounded-valid", "valid", s.config(bounded = false),
+                      s.url("valid", dnsName))
+  for name in pathCases:
+    let b = bad(name)
+    await s.checkRejected("unbounded-" & name, b.name, b, s.config(bounded = false),
+                          s.url(b.name, b.host))
 
   # TLS over a Unix socket is a separate connect path on the async backends.
   if "unix.valid" in s.server:
-    let b = bad("wrong-name")
-    let target = "https://" & dnsName & "/"
     var cfg = s.config()
     cfg.unixSocket = s.server["unix.valid"]
-    await s.checkServed("unix-control", "unix-valid", cfg, target)
-    cfg = s.config(verify = false)
-    cfg.unixSocket = s.server["unix.wrong-name"]
-    await s.checkServed("unix-control", "unix-wrong-name", cfg, target)
-    cfg = s.config()
-    cfg.unixSocket = s.server["unix.wrong-name"]
-    await s.checkRejected("unix", "unix-wrong-name", b, cfg, target)
+    await s.checkServed("unix-valid", "unix-valid", cfg, "https://" & dnsName & "/")
+    for name in pathCases:
+      let b = bad(name)
+      let record = "unix-" & name
+      let target = "https://" & b.host & "/"
+      cfg = s.config(verify = false)
+      cfg.unixSocket = s.server["unix." & name]
+      await s.checkServed(record & "-control", record, cfg, target)
+      cfg = s.config()
+      cfg.unixSocket = s.server["unix." & name]
+      await s.checkRejected(record, record, b, cfg, target)
 
-proc runStoreReject(s: Suite): Future[void] {.async.} =
-  ## The control for `store-accept`, and for SSL_CERT_FILE being ignored.
+proc runStoreReject(s: Suite, label: string): Future[void] {.async.} =
+  ## The control for `store-accept`, and for SSL_CERT_FILE/DIR being ignored.
   let b = Bad(name: "valid", host: bareIp, code: 20, alert: "unknown_ca")
-  await s.checkRejected("store-reject", b.name, b, s.config(ca = ""),
+  await s.checkRejected(label, b.name, b, s.config(ca = ""),
                         s.url(b.name, b.host))
 
 proc runStoreAccept(s: Suite): Future[void] {.async.} =
@@ -346,7 +385,7 @@ proc main(): Future[void] {.async.} =
     s.server[line[0 ..< eq]] = line[eq + 1 .. ^1]
   case mode
   of "cases": await s.runCases()
-  of "store-reject": await s.runStoreReject()
+  of "store-reject", "store-env-file", "store-env-dir": await s.runStoreReject(mode)
   of "store-accept": await s.runStoreAccept()
   else: quit("unknown mode " & mode, 3)
   let strays = s.ask("drain")
