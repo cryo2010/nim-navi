@@ -222,5 +222,6 @@ of "fallback": runFallback(ca, paramStr(2), paramStr(3))
 else: quit "unknown mode: " & paramStr(1)
 
 if failures.len > 0:
-  quit "NAVI HTTP/3 VERIFY FAILED (" & backend & "): " & failures.join("; ")
+  echo "NAVI HTTP/3 VERIFY FAILED (", backend, "): ", failures.len, " checks"
+  quit 1
 echo "checks=", passed

@@ -3,8 +3,7 @@
 # in their certificate, on the sync, asyncdispatch and chronos clients. Called by
 # run.sh inside the toolchain image; also runs on its own there:
 #   docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify.sh
-# To check that it fails when verification is broken, run it from a modified copy of the
-# whole tree: the repository's nim.cfg puts its own src/ ahead of any --path given here.
+# verify_sabotage.sh checks that it fails when verification is broken.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -132,11 +131,12 @@ wait_for "the h2 origins" "$CADDY_PID" "$WORK/caddy.out" port_open 4461
 export NAVI_H3V_CASES="$WORK/cases" NAVI_H3V_LOG="$WORK/origin.log"
 FAILED=0
 # probe <caFile name or ""> <args...>: one process, so a step that changes the default
-# store through SSL_CERT_FILE is not answered from an SSL_CTX cached by another.
+# store through SSL_CERT_FILE is not answered from an SSL_CTX cached by another. stderr
+# joins the pipe so that it cannot land in the middle of a line verify_sabotage.sh reads.
 probe() {
   local ca=$1
   shift
-  NAVI_H3V_CA="${ca:+$WORK/$ca.pem}" timeout 180 "$WORK/$PROBE" "$@" \
+  NAVI_H3V_CA="${ca:+$WORK/$ca.pem}" timeout 180 "$WORK/$PROBE" "$@" 2>&1 \
     | tee -a "$WORK/results" || FAILED=1
 }
 
