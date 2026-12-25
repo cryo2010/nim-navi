@@ -510,7 +510,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -519,11 +519,12 @@ jobs:
           nim-version: "2.2.10"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install checksums
-        run: nimble install -y checksums
-
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
+      # Exact versions, dependencies first so that chronos finds them satisfied: the
+      # same list as tests/interop/http3/Dockerfile. Bump them together.
+      - name: Install checksums and chronos
+        run: >-
+          nimble install -y checksums@0.2.2 unittest2@0.3.1 results@0.5.1 stew@0.7.0
+          bearssl@0.2.15 httputils@0.6.0 chronos@4.6.0
 
       # Run directly (not `nimble tlsConformance`): nimble does not propagate a
       # task's exit code (nim-lang/nimble#1802).
@@ -541,7 +542,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -550,11 +551,12 @@ jobs:
           nim-version: "2.2.10"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install checksums
-        run: nimble install -y checksums
-
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
+      # Exact versions, dependencies first so that chronos finds them satisfied: the
+      # same list as tests/interop/http3/Dockerfile. Bump them together.
+      - name: Install checksums and chronos
+        run: >-
+          nimble install -y checksums@0.2.2 unittest2@0.3.1 results@0.5.1 stew@0.7.0
+          bearssl@0.2.15 httputils@0.6.0 chronos@4.6.0
 
       # CONNECT proxies that split the 200, pad it past one read, or answer 407:
       # navi must reach a verified TLS origin through the first two and report the
