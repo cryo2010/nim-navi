@@ -15,6 +15,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   so a possible interception looked like an outage. The certificate rejection is now
   the error raised when every address fails. Falling back to a later good address,
   timeouts and cancellation are unchanged (#481).
+- **sync: `expectContinueMs` longer than `timeouts.total` no longer sends the body
+  at the deadline.** When the wait for `100 Continue` was cut short by the total
+  deadline and the poll woke a few milliseconds early (seen on Windows), the client
+  took it for the gate expiring and sent the body instead of raising
+  `TimeoutError` (#481).
 - **macOS programs now load OpenSSL 3 instead of silently running on Apple's
   LibreSSL, with nothing in the program's own config.** `std/openssl` loads
   libssl/libcrypto by name, and on macOS no OpenSSL 3 is on dyld's search path

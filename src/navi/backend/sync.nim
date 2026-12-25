@@ -852,13 +852,18 @@ proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
   ## `recvSome` raises when a read runs the budget out.
   if ms <= 0: return (true, "")
   var waitMs = ms
+  var clamped = false                 # the deadline, not `ms`, is what ends this wait
   if c.bounded:
     let remaining = remainingMs(c.deadline)
     if remaining <= 0: c.readTimedOut()      # no budget left: never start the wait
+    clamped = remaining < ms
     waitMs = min(waitMs, remaining)
   let deadline = getMonoTime() + initDuration(milliseconds = waitMs)
   if not c.waitReadable(waitMs):
-    if c.bounded and remainingMs(c.deadline) <= 0: c.readTimedOut()   # the clamp, not `ms`
+    # Decided by which bound was armed, not only by re-reading the clock: a poll can
+    # wake a few ms early, and the time apparently left on the deadline would then pass
+    # for the caller's own bound expiring, sending a body the gate should hold back.
+    if clamped or (c.bounded and remainingMs(c.deadline) <= 0): c.readTimedOut()
     return (true, "")
   var bounded = c                   # a value copy: the caller's timeouts are untouched
   # The poll above already spent part of the wait; the read gets the remainder of it
@@ -868,7 +873,10 @@ proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
   try:
     result = (false, bounded.recvSome())
   except response.TimeoutError:
-    if c.bounded and remainingMs(c.deadline) <= 0: raise   # the whole-request deadline
+    # `clamped` speaks for this read only if it was given the rest of the wait, and not
+    # a shorter per-read stall limit.
+    if (clamped and bounded.readMs == left) or
+       (c.bounded and remainingMs(c.deadline) <= 0): raise   # the whole-request deadline
     result = (true, "")
 
 proc close*(c: Conn) =

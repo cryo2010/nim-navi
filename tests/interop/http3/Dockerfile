@@ -77,6 +77,10 @@ ENV LD_LIBRARY_PATH=$OSSL/lib:$NGHTTP3/lib:$NGTCP2/lib
 
 WORKDIR /navi
 COPY . .
+# nimble's own cache of the Nim release list, so it does not ask nim-lang.org and wait
+# 20 s per package when that site is down. It lists only the Nim this image has.
+RUN mkdir -p /root/.nimble \
+    && printf '[{"version":"2.2.10"}]\n' > /root/.nimble/official-nim-releases.json
 # Dependencies first, so chronos finds them satisfied. The directory name nimble gives a
 # package ends in a hash of its contents: listing them checks the versions and the bytes.
 RUN nimble install -y checksums@0.2.2 unittest2@0.3.1 results@0.5.1 stew@0.7.0 \
