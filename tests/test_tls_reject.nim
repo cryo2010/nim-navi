@@ -28,16 +28,20 @@ proc verdict(ctx: SslContext, cert, host: string): string =
   let sock = newSocket()
   sock.connect("127.0.0.1", Port(peer.port))
   let ssl = newClientSsl(ctx, sock.getFd, host, verify = false)
-  doAssert SSL_connect(ssl) == 1, "the handshake itself should have been accepted"
-  try: verifyPeer(ssl, host, verify = true)
+  try:
+    doAssert SSL_connect(ssl) == 1, "the handshake itself should have been accepted"
+    verifyPeer(ssl, host, verify = true)
   except ValueError as e:
     result = e.msg
     doAssert e.isCertRejection
-  SSL_free(ssl)
-  sock.close()
+  finally:
+    SSL_free(ssl)
+    sock.close()
   peer.stop()
 
 suite "verifyPeer on its own":
+  teardown: stopLeftovers()
+
   test "it should refuse a name the handshake was not told to check":
     let ctx = newTlsContext(trusting())       # the chain is verified, no name is bound
     check verdict(ctx, "valid", "127.0.0.1") == ""
@@ -111,6 +115,18 @@ suite "recognising a refused certificate in the error queue":
     check not isCertVerifyFailure(0x80000086.culong, 0x30000000'u)   # errno 134
     check not isCertVerifyFailure(0x0B06F086.culong, 0x1010107f'u)
     check not isCertVerifyFailure(0.culong, 0x30000000'u)
+
+suite "peers of a test that raised":
+  test "they should be ended with their memory still intact":
+    # Dropping the only reference right after the start is what a raising test does.
+    for kind in [pkTls, pkStall, pkDrop]:
+      for _ in 1 .. 8:
+        proc abandon() = discard startPeer(kind, "valid")
+        abandon()
+    GC_fullCollect()
+    check leftovers() == 24
+    stopLeftovers()                          # fails the test if a peer had trouble
+    check leftovers() == 0
 
 suite "which failed address to report":
   proc rejected(msg: string): ref CatchableError =

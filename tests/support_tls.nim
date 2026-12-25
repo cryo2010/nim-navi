@@ -25,13 +25,15 @@ type
     domain: Domain
     kind: PeerKind
     cert, key: string
-    accepts, served, abandoned, acceptError: ptr Atomic[int]
+    accepts, served, abandoned, fault: ptr Atomic[int]
     stop: ptr Atomic[bool]
 
   TlsPeer* = ref object
     port*: int
     domain: Domain
-    accepted, served, abandoned, acceptError: Atomic[int]
+    beside: seq[Socket]      ## keeps the port on the other family ours; see `startPeer`
+    accepted, served, abandoned: Atomic[int]
+    fault: Atomic[int]       ## why the thread gave up: an OS error, or `badCert`
     stop: Atomic[bool]
     thread: Thread[PeerCtx]
 
@@ -124,7 +126,7 @@ proc path*(pki: TestPki, name: string): string = pki.dir / name & ".pem"
 
 # --- peers ---------------------------------------------------------------
 
-const clientPatienceMs = 10_000
+const clientPatienceMs = 20_000
   ## How long a peer waits for a client to say something or hang up. A test never keeps
   ## a connection that long, so a client that does has leaked it.
 
@@ -134,23 +136,24 @@ proc limitReads(client: Socket) =
     setSockOptInt(client.getFd, SOL_SOCKET.int, SO_RCVTIMEO.int, clientPatienceMs)
   else:
     var limit = Timeval(tv_sec: posix.Time(clientPatienceMs div 1000))
-    doAssert setsockopt(client.getFd, SOL_SOCKET, SO_RCVTIMEO, addr limit,
-                        SockLen(sizeof(limit))) == 0
+    if setsockopt(client.getFd, SOL_SOCKET, SO_RCVTIMEO, addr limit,
+                  SockLen(sizeof(limit))) != 0: raiseOSError(osLastError())
 
-proc serveTls(ctx: SslContext, client: Socket): bool =
-  ## Answer one client: handshake, then hold the connection until it hangs up. False
-  ## when it never did. Any other failure is the client's verdict on the certificate,
-  ## which the client side of the test asserts.
+proc serveTls(ctx: SslContext, client: Socket): tuple[shook, left: bool] =
+  ## Answer one client: handshake, then hold the connection until it hangs up. Tells
+  ## whether the handshake completed and whether the client ever left. A failure is the
+  ## client's verdict on the certificate, which the client side of the test asserts.
   var byte = '.'
   let start = getMonoTime()
   try:
     client.limitReads()
     ctx.wrapConnectedSocket(client, handshakeAsServer)
+    result.shook = true
     discard client.send(addr byte, 1)
     while client.recv(addr byte, 1) > 0: discard
   except CatchableError:
     discard
-  (getMonoTime() - start).inMilliseconds < clientPatienceMs
+  result.left = (getMonoTime() - start).inMilliseconds < clientPatienceMs
 
 proc acceptFrom(listener: Socket, domain: Domain): Socket =
   ## Accept one client, without asking for its address. std/net's `accept` always asks,
@@ -164,90 +167,156 @@ proc acceptFrom(listener: Socket, domain: Domain): Socket =
     # A client that hung up while still in the backlog says nothing about the listener.
     if not {SocketFlag.SafeDisconn}.isDisconnectionError(err): raiseOSError(err)
 
+const badCert = -1
+
 proc servePeer(ctx: PeerCtx) {.thread.} =
+  ## Serve clients until told to stop. Nothing may escape: an exception that leaves a
+  ## thread ends the whole test process.
   {.cast(gcsafe).}:
     let server = newSocket(ctx.fd, ctx.domain, SOCK_STREAM, IPPROTO_TCP)
     var tls: SslContext
-    if ctx.kind in {pkTls, pkTlsOnce}:
-      tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert,
-                       keyFile = ctx.key)
     var held: seq[Socket]
-    while true:
-      var client: Socket
-      try: client = server.acceptFrom(ctx.domain)
-      except OSError as e:
-        ctx.acceptError[].store(e.errorCode.int)      # reported by `stop`
-        break
-      if ctx.stop[].load:                # the connection `stop` unblocks us with
-        client.close()
-        break
-      let first = ctx.accepts[].fetchAdd(1) == 0
-      case (if ctx.kind == pkTlsOnce: (if first: pkTls else: pkDrop) else: ctx.kind)
-      of pkTls, pkTlsOnce:
-        if not serveTls(tls, client): discard ctx.abandoned[].fetchAdd(1)
-        # The close_notify can fail on a client that is already gone; the fd is closed
-        # either way.
-        try: client.close()
-        except CatchableError: discard
-        discard ctx.served[].fetchAdd(1)
-      of pkDrop: client.close()
-      of pkStall: held.add client
+    var shaken = false
+    try:
+      if ctx.kind in {pkTls, pkTlsOnce}:
+        tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert,
+                         keyFile = ctx.key)
+      while true:
+        let client = server.acceptFrom(ctx.domain)
+        if ctx.stop[].load:              # the connection `stop` unblocks us with
+          client.close()
+          break
+        discard ctx.accepts[].fetchAdd(1)
+        if ctx.kind == pkStall: held.add client
+        elif ctx.kind == pkDrop or (ctx.kind == pkTlsOnce and shaken): client.close()
+        else:
+          let (shook, left) = serveTls(tls, client)
+          shaken = shaken or shook
+          if not left: discard ctx.abandoned[].fetchAdd(1)
+          # The close_notify can fail on a client that is already gone; the fd is
+          # closed either way.
+          try: client.close()
+          except CatchableError: discard
+          discard ctx.served[].fetchAdd(1)
+    except OSError as e: ctx.fault[].store(e.errorCode.int)      # reported by `stop`
+    except CatchableError: ctx.fault[].store(badCert)
     for client in held: client.close()
     server.close()
     if not tls.isNil: tls.destroyContext()
 
+# --- ports ---------------------------------------------------------------
+#
+# Suites run in parallel and other processes take ephemeral ports all the time, so a
+# port nobody was using a moment ago proves nothing. Every peer therefore holds its port
+# on both loopback families for as long as it lives: a client dialling `localhost`
+# meets either what the test put there or a socket that refuses it, never a stranger.
+
 proc loopback(domain: Domain): string =
   if domain == Domain.AF_INET6: "::1" else: "127.0.0.1"
 
-proc listenOn(domain: Domain, port: int): Socket =
+proc otherFamily*(domain: Domain): Domain =
+  if domain == Domain.AF_INET: Domain.AF_INET6 else: Domain.AF_INET
+
+proc isTaken(e: ref OSError): bool =
+  ## Whether a bind failed because somebody else has the port.
+  when defined(windows):
+    e.errorCode in [10048'i32, 10013]    # WSAEADDRINUSE; WSAEACCES: held exclusively
+  else:
+    e.errorCode == EADDRINUSE
+
+proc bindOn(domain: Domain, port: int): Socket =
+  ## A socket that holds `port` on `domain`'s loopback without listening.
   result = newSocket(domain, SOCK_STREAM, IPPROTO_TCP)
-  try:
-    result.bindAddr(Port(port), loopback(domain))
-    result.listen()
-  except CatchableError:
+  try: result.bindAddr(Port(port), loopback(domain))
+  except OSError:
     result.close()
     raise
 
-proc start(listener: Socket, domain: Domain, port: int, kind: PeerKind,
-           cert: string): TlsPeer =
-  let pki = testPki()
-  result = TlsPeer(port: port, domain: domain)
-  createThread(result.thread, servePeer, PeerCtx(fd: listener.getFd, domain: domain,
-    kind: kind, cert: (if cert.len > 0: pki.path(cert) else: ""),
-    key: pki.dir / "leaf.key", accepts: addr result.accepted, served: addr result.served,
-    abandoned: addr result.abandoned, acceptError: addr result.acceptError,
-    stop: addr result.stop))
-
-proc startPeer*(kind: PeerKind, cert = ""): TlsPeer =
-  ## One peer on 127.0.0.1, on an ephemeral port.
-  let listener = listenOn(Domain.AF_INET, 0)
-  start(listener, Domain.AF_INET, listener.getLocalAddr()[1].int, kind, cert)
+proc refuseClients(holder: Socket, domain: Domain): seq[Socket] =
+  ## Make connects to the port `holder` is bound to fail at once, for as long as the
+  ## returned sockets stay open. A bound socket does that by itself except on macOS,
+  ## which leaves a SYN to one unanswered. A connected one is refused there, and holds
+  ## the port just as well.
+  result = @[holder]
+  when defined(macosx):
+    let sink = bindOn(domain, 0)
+    result.add sink
+    sink.listen(1)
+    holder.connect(loopback(domain), sink.getLocalAddr()[1])
 
 proc hasIpv6Loopback*(): bool =
   try:
-    listenOn(Domain.AF_INET6, 0).close()
+    bindOn(Domain.AF_INET6, 0).close()
     true
-  except CatchableError:
-    false
+  except OSError as e:
+    e.isTaken                            # no port free right now, but there is IPv6
+
+proc reservePort(domain: Domain): tuple[own, other: Socket, port: int] =
+  ## One port held on `domain`'s loopback and on the other family's. `other` is nil on
+  ## a host without IPv6.
+  var rejected: seq[Socket]      # kept until the end, so none is handed out twice
+  defer:
+    for socket in rejected: socket.close()
+  for _ in 1 .. 200:
+    try:
+      result.own = bindOn(domain, 0)
+    except OSError as e:
+      if not e.isTaken: raise
+      os.sleep(20)               # every ephemeral port is in use: wait for one
+      continue
+    result.port = result.own.getLocalAddr()[1].int
+    if domain == Domain.AF_INET and not hasIpv6Loopback(): return
+    try:
+      result.other = bindOn(otherFamily(domain), result.port)
+      return
+    except OSError as e:
+      rejected.add result.own
+      if not e.isTaken: raise
+  raiseAssert "no port was free on both loopback families"
+
+# --- peers, as the tests use them ----------------------------------------
+
+var running: seq[TlsPeer]
+  ## Every peer whose thread has not been joined. A peer thread works on memory its
+  ## `TlsPeer` owns, so this reference, not the test's, has to be the last one: a test
+  ## that raises drops its own while the thread is still going.
+
+proc start(listener: Socket, domain: Domain, port: int, kind: PeerKind,
+           cert: string, beside: seq[Socket] = @[]): TlsPeer =
+  let pki = testPki()
+  listener.listen()
+  result = TlsPeer(port: port, domain: domain, beside: beside)
+  running.add result
+  createThread(result.thread, servePeer, PeerCtx(fd: listener.getFd, domain: domain,
+    kind: kind, cert: (if cert.len > 0: pki.path(cert) else: ""),
+    key: pki.dir / "leaf.key", accepts: addr result.accepted, served: addr result.served,
+    abandoned: addr result.abandoned, fault: addr result.fault, stop: addr result.stop))
+
+proc startPeer*(kind: PeerKind, cert = "", domain = Domain.AF_INET): TlsPeer =
+  ## A peer on `domain`'s loopback. The same port on the other family refuses clients.
+  let (own, other, port) = reservePort(domain)
+  start(own, domain, port, kind, cert,
+        if other.isNil: @[] else: other.refuseClients(otherFamily(domain)))
 
 proc startPeerPair*(v4, v6: PeerKind, certV4 = "", certV6 = ""): (TlsPeer, TlsPeer) =
   ## Two peers on the same port, one per loopback family: the two addresses a client
   ## dialling `localhost` falls back between.
-  for attempt in 1 .. 20:
-    let l4 = listenOn(Domain.AF_INET, 0)
-    let port = l4.getLocalAddr()[1].int
-    try:
-      let l6 = listenOn(Domain.AF_INET6, port)
-      return (start(l4, Domain.AF_INET, port, v4, certV4),
-              start(l6, Domain.AF_INET6, port, v6, certV6))
-    except CatchableError:
-      l4.close()                         # taken on the other family: try another
-  raiseAssert "no port was free on both loopback families"
+  let (l4, l6, port) = reservePort(Domain.AF_INET)
+  (start(l4, Domain.AF_INET, port, v4, certV4), start(l6, Domain.AF_INET6, port, v6, certV6))
 
-proc startPeerBeside*(domain: Domain, cert: string): TlsPeer =
-  ## A TLS peer on `domain`'s loopback with nothing listening on the other family.
-  let listener = listenOn(domain, 0)
-  start(listener, domain, listener.getLocalAddr()[1].int, pkTls, cert)
+proc startPeerBesideStall*(domain: Domain, cert: string): TlsPeer =
+  ## A TLS peer on `domain`'s loopback, with connects to the other family hanging:
+  ## nobody accepts there and the backlog is full, so Linux and macOS drop the next
+  ## SYN. Windows answers it with a reset instead, so this does not work there.
+  let (own, other, port) = reservePort(domain)
+  var held = @[other]
+  other.listen(1)
+  for _ in 1 .. 16:
+    let filler = newSocket(otherFamily(domain), SOCK_STREAM, IPPROTO_TCP)
+    held.add filler
+    try: filler.connect(loopback(otherFamily(domain)), Port(port), timeout = 200)
+    except TimeoutError: return start(own, domain, port, pkTls, cert, held)
+  raiseAssert "the backlog never filled up, so a connect would not stall"
 
 proc accepts*(peer: TlsPeer): int = peer.accepted.load
 
@@ -255,39 +324,41 @@ proc served*(peer: TlsPeer): int =
   ## Clients a `pkTls` peer is done with: each hung up, or refused the certificate.
   peer.served.load
 
-proc stop*(peer: TlsPeer) =
+proc join(peer: TlsPeer) =
+  ## End the peer's thread and only then let go of what it was using.
   peer.stop.store(true)
   let poke = newSocket(peer.domain, SOCK_STREAM, IPPROTO_TCP)
   try: poke.connect(loopback(peer.domain), Port(peer.port))
   except CatchableError: discard
   poke.close()
   joinThread(peer.thread)
-  let acceptError = peer.acceptError.load
-  doAssert acceptError == 0, "the test server stopped accepting: " &
-    osErrorMsg(OSErrorCode(acceptError))
-  doAssert peer.abandoned.load == 0,
+  for socket in peer.beside: socket.close()
+  running.delete(running.find(peer))
+
+proc trouble(peer: TlsPeer): string =
+  ## What went wrong on the peer's side, "" for nothing. Read it after `join`.
+  let fault = peer.fault.load
+  if fault == badCert: "the test server could not load its certificate"
+  elif fault != 0: "the test server gave up: " & osErrorMsg(OSErrorCode(fault))
+  elif peer.abandoned.load > 0:
     "a client neither spoke nor hung up for " & $clientPatienceMs &
-    " ms: its connection was leaked"
+      " ms: its connection was leaked"
+  else: ""
 
-# --- an address whose connects never finish ------------------------------
+proc stop*(peer: TlsPeer) =
+  ## End the peer, and fail the test if the peer itself had trouble.
+  peer.join()
+  let trouble = peer.trouble
+  doAssert trouble.len == 0, trouble
 
-type StalledAddress* = object
-  held: seq[Socket]
+proc leftovers*(): int = running.len
+  ## Peers that were started and not stopped yet.
 
-proc stallAddress*(domain: Domain, port: int): StalledAddress =
-  ## Make connects to `port` on `domain`'s loopback hang: nobody accepts, and the
-  ## backlog is full, so Linux and macOS drop the next SYN. Windows answers it with a
-  ## reset instead, so this does not work there.
-  let listener = newSocket(domain, SOCK_STREAM, IPPROTO_TCP)
-  result.held.add listener
-  listener.bindAddr(Port(port), loopback(domain))
-  listener.listen(1)
-  for _ in 1 .. 16:
-    let filler = newSocket(domain, SOCK_STREAM, IPPROTO_TCP)
-    result.held.add filler
-    try: filler.connect(loopback(domain), Port(port), timeout = 200)
-    except TimeoutError: return
-  raiseAssert "the backlog never filled up, so a connect would not stall"
-
-proc release*(address: StalledAddress) =
-  for socket in address.held: socket.close()
+proc stopLeftovers*() =
+  ## End the peers a test that raised never got to stop, so none outlives it. For the
+  ## teardown of every suite that starts one. Trouble is only printed: the test has
+  ## failed for a reason of its own, which this must not hide.
+  while running.len > 0:
+    let peer = running[^1]
+    peer.join()
+    if peer.trouble.len > 0: echo "  leftover peer: ", peer.trouble

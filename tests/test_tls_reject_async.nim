@@ -20,13 +20,16 @@ proc dial(host: string, port: int, cfg: TlsConfig, connectMs: int) =
 
 include ./reject_tls_spec
 
-test "a pin mismatch should not be replaced by a later refused connect":
-  if not dualHomed(): skip()
-  else:
-    let peer = startPeerBeside(Domain.AF_INET, "valid")
-    var cfg = trusting()
-    cfg.pinnedKeys = @["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
-    let e = failure("localhost", peer.port, cfg)
-    check e of ValueError
-    check "does not match any pin" in e.msg
-    peer.stop()
+suite "address fallback, asyncdispatch only":
+  teardown: stopLeftovers()
+
+  test "a pin mismatch should not be replaced by a later refused connect":
+    if not dualHomed(): skip()
+    else:
+      let peer = startPeer(pkTls, "valid")
+      var cfg = trusting()
+      cfg.pinnedKeys = @["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+      let e = failure("localhost", peer.port, cfg)
+      check e of ValueError
+      check "does not match any pin" in e.msg
+      peer.stop()

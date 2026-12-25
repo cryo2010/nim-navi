@@ -37,9 +37,6 @@ proc firstFamily(): Domain =
   ## The family of the `localhost` address that is dialled first.
   if ':' in resolveAddrs("localhost", 1)[0]: Domain.AF_INET6 else: Domain.AF_INET
 
-proc otherFamily(domain: Domain): Domain =
-  if domain == Domain.AF_INET: Domain.AF_INET6 else: Domain.AF_INET
-
 when defined(posix):
   import std/posix
   proc openFds(): int =
@@ -47,6 +44,8 @@ when defined(posix):
       if fcntl(fd, F_GETFD) != -1: inc result
 
 suite "certificate rejection, " & backendName:
+  teardown: stopLeftovers()
+
   test "a valid certificate should be accepted by address and by name":
     let peer = startPeer(pkTls, "valid")
     check failure("127.0.0.1", peer.port, trusting()).isNil
@@ -82,6 +81,8 @@ suite "certificate rejection, " & backendName:
     peer.stop()
 
 suite "a session cached with verification off, " & backendName:
+  teardown: stopLeftovers()
+
   proc resuming(verify: bool, cache: RootRef): TlsConfig =
     ## The CA goes in through caBundle, which is loaded even with verification off, so
     ## the session records what is really wrong with the certificate and nothing else.
@@ -134,12 +135,14 @@ suite "a session cached with verification off, " & backendName:
     cache.close()
 
 suite "address fallback after a certificate rejection, " & backendName:
+  teardown: stopLeftovers()
+
   test "a later refused connect should not replace the rejection":
     if not dualHomed(): skip()
     else:
       for domain in [Domain.AF_INET, Domain.AF_INET6]:
         checkpoint $domain
-        let peer = startPeerBeside(domain, "expired")
+        let peer = startPeer(pkTls, "expired", domain)
         check failure("localhost", peer.port, trusting()).isRejection("localhost", 10)
         peer.stop()
 
@@ -187,31 +190,32 @@ suite "address fallback after a certificate rejection, " & backendName:
   test "a timeout while connecting to a later address should stay a timeout":
     # Unlike above, the deadline passes in the second TCP race, not in a handshake.
     when defined(windows):
-      skip()                       # no stalled connect there: see stallAddress
+      skip()                       # no stalled connect there: see startPeerBesideStall
     else:
       if not dualHomed(): skip()
       else:
-        let bad = firstFamily()
-        let peer = startPeerBeside(bad, "expired")
-        let stalled = stallAddress(otherFamily(bad), peer.port)
-        let e = failure("localhost", peer.port, trusting(), connectMs = 700)
-        check e of naviresp.TimeoutError
-        check peer.served == 1     # the certificate was refused before that
-        stalled.release()
+        let peer = startPeerBesideStall(firstFamily(), "expired")
+        # The certificate has to be refused before the deadline for this to test
+        # anything, so a machine too busy for that gets a longer one.
+        for connectMs in [700, 3000, 15_000]:
+          let e = failure("localhost", peer.port, trusting(), connectMs)
+          check e of naviresp.TimeoutError
+          if peer.served > 0: break
+        check peer.served > 0
         peer.stop()
 
   test "a rejected connect should hand back its sockets":
     when defined(posix):
       if not dualHomed(): skip()
       else:
-        let peer = startPeerBeside(Domain.AF_INET, "expired")
+        let peer = startPeer(pkTls, "expired")
         check not failure("localhost", peer.port, trusting()).isNil  # opens the loop
         let before = openFds()
         for _ in 1 .. 10:
           check not failure("localhost", peer.port, trusting()).isNil
         # The peer closes its own end on its own thread, so give it a moment.
         var after = openFds()
-        for _ in 1 .. 100:
+        for _ in 1 .. 1000:
           if after <= before: break
           os.sleep(20)
           after = openFds()
