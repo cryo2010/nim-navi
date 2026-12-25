@@ -1,0 +1,357 @@
+## The client half of tests/interop/tls_conformance.sh: every certificate defect
+## the suite knows, against navi's three native OpenSSL backends.
+## Built three ways, like host_verify.nim:
+##   nim c ...                -> navi (sync)
+##   nim c -d:useAsync ...    -> navi/asyncdispatch
+##   nim c -d:useChronos ...  -> navi/chronos
+##
+##   tls_conformance <mode> <server ready file> <pki dir>
+##
+## Modes: `cases` (trust comes from caFile), `store-reject` (no caFile, and the
+## default store does not hold the test CA) and `store-accept` (it does).
+##
+## A rejection only counts when all of this holds, so that neither a dead server
+## nor a disabled check can pass for one:
+##   * the same server answers 200 with verification off, and its record shows the
+##     Authorization header arriving, so the detector is known to detect;
+##   * with verification on the error names the exact X509 code;
+##   * the server saw one connection, the matching TLS alert, and no application
+##     data, so navi refused during the handshake and leaked nothing.
+import std/[net, os, strutils, tables]
+when defined(useAsync):
+  import navi/asyncdispatch
+  const backend = "asyncdispatch"
+elif defined(useChronos):
+  import navi/chronos
+  const backend = "chronos"
+else:
+  import std/macros
+  import navi
+  const backend = "sync"
+  template await(x: untyped): untyped = x
+  macro async(p: untyped): untyped =
+    ## Lets the sync build share the async signatures: Future[T] becomes T.
+    result = p
+    result.params[0] = if p.params[0][1].eqIdent("void"): newEmptyNode()
+                       else: p.params[0][1]
+
+const
+  secret = "navi-tls-conformance-secret"   # as in tls_conformance_server.py
+  bareIp = "127.0.0.1"
+  dnsName = "localhost"
+
+type
+  Bad = object
+    name: string    ## server case
+    host: string    ## the host the URL names
+    code: int       ## X509_V_ERR_*
+    alert: string   ## the TLS alert OpenSSL maps that code to
+
+  Outcome = object
+    status: int     ## 0 when the request raised
+    err: string
+
+  Record = Table[string, string]
+
+  Suite = ref object
+    server: Table[string, string]
+    pki: string
+    passed: int
+    failed: int
+
+const badCases = [
+  Bad(name: "expired", host: bareIp, code: 10, alert: "certificate_expired"),
+  Bad(name: "not-yet-valid", host: bareIp, code: 9, alert: "bad_certificate"),
+  Bad(name: "wrong-name", host: dnsName, code: 62, alert: "bad_certificate"),
+  Bad(name: "wrong-ip", host: bareIp, code: 64, alert: "bad_certificate"),
+  Bad(name: "self-signed", host: bareIp, code: 18, alert: "unknown_ca"),
+  Bad(name: "untrusted-root", host: bareIp, code: 19, alert: "unknown_ca"),
+  Bad(name: "untrusted-root-omitted", host: bareIp, code: 20, alert: "unknown_ca"),
+  Bad(name: "missing-intermediate", host: bareIp, code: 20, alert: "unknown_ca"),
+  Bad(name: "expired-intermediate", host: bareIp, code: 10,
+      alert: "certificate_expired"),
+  Bad(name: "non-ca-issuer", host: bareIp, code: 79, alert: "unknown_ca"),
+  Bad(name: "client-eku", host: bareIp, code: 26, alert: "unsupported_certificate"),
+  Bad(name: "bad-signature", host: bareIp, code: 7, alert: "decrypt_error"),
+  Bad(name: "weak-digest", host: bareIp, code: 68, alert: "bad_certificate"),
+]
+
+proc bad(name: string): Bad =
+  for b in badCases:
+    if b.name == name: return b
+  raise newException(ValueError, "no such case: " & name)
+
+# --- the recording server -----------------------------------------------------
+
+proc parseRecord(line: string): Record =
+  for field in line.split('\t'):
+    let eq = field.find('=')
+    result[field[0 ..< eq]] = field[eq + 1 .. ^1]
+
+proc ask(s: Suite, command: string): seq[Record] =
+  ## One round trip on the server's control port. Always a blocking std/net
+  ## socket: this is the referee, so it must not run on the code under test.
+  {.cast(raises: [CatchableError]).}:   # std/net infers Exception; chronos forbids it
+    let sock = net.dial(bareIp, net.Port(parseInt(s.server["control"])))
+    defer: net.close(sock)
+    net.send(sock, command & "\n")
+    while true:
+      let line = net.recvLine(sock, timeout = 30_000)
+      if line.len == 0: break
+      result.add parseRecord(line)
+
+proc take(s: Suite, name: string): seq[Record] = s.ask("take " & name)
+
+proc url(s: Suite, name, host: string, scheme = "https"): string =
+  scheme & "://" & host & ":" & s.server["port." & name] & "/"
+
+# --- verdicts -----------------------------------------------------------------
+
+proc verdict(s: Suite, name, problem: string) =
+  ## Count one check: `problem` is empty when it passed. tls_sabotage.sh reads the
+  ## `FAIL [backend] <case>:` lines, so keep their shape.
+  if problem.len == 0:
+    inc s.passed
+  else:
+    inc s.failed
+    echo "FAIL [", backend, "] ", name, ": ", problem
+
+proc servedProblem(o: Outcome, records: seq[Record], wantStatus = 200): string =
+  ## The request reached the server, credentials included, over one connection.
+  if o.err.len > 0: return "raised: " & o.err
+  if o.status != wantStatus: return "status " & $o.status
+  if records.len != 1: return "expected one server record, got " & $records
+  let r = records[0]
+  if r.getOrDefault("hs") != "ok": return "handshake record " & $r
+  if r.getOrDefault("secret") != "true": return "the server did not see the secret: " & $r
+
+proc errorProblem(o: Outcome, b: Bad): string =
+  ## The client side of a rejection: the X509 code, in navi's documented form.
+  if o.err.len == 0: return "ACCEPTED with status " & $o.status
+  let prefix = "navi: TLS handshake failed for " & b.host &
+               ": certificate verification failed: "
+  if not o.err.startsWith(prefix) or not o.err.endsWith(" (" & $b.code & ")"):
+    return "expected '" & prefix & "... (" & $b.code & ")', got '" & o.err & "'"
+
+proc recordProblem(records: seq[Record], b: Bad): string =
+  ## The server side of a rejection: one attempt, the right alert, no data.
+  if records.len != 1: return "expected one server record, got " & $records
+  let r = records[0]
+  if r.getOrDefault("app") != "0": return "APPLICATION DATA SENT: " & $r
+  if r.getOrDefault("hs") != "alert" or r.getOrDefault("alert") != b.alert:
+    return "expected alert " & b.alert & ", got " & $r
+
+# --- requests -----------------------------------------------------------------
+
+proc config(s: Suite, verify = true, ca = "ca.crt"): NaviConfig =
+  ## `ca` names a file in the PKI directory; "" leaves the default trust store.
+  result = initNaviConfig()
+  if ca.len > 0: result.tls.caFile = s.pki / ca
+  result.tls.verify = verify
+  result.retry.limit = 0
+  result.throwHttpErrors = false
+  result.timeouts.connect = 15_000
+  result.timeouts.total = 20_000
+  result.headers["Authorization"] = "Bearer " & secret
+
+proc errorText(e: ref CatchableError): string =
+  ## The message without the "Async traceback:" asyncdispatch appends in debug builds.
+  let cut = e.msg.find("\nAsync traceback:")
+  result = if cut < 0: e.msg else: e.msg[0 ..< cut]
+  if result.len == 0: result = "unnamed " & $e.name
+
+proc attempt(client: Navi, url: string): Future[Outcome] {.async.} =
+  try:
+    let response = await client.get(url)
+    result.status = response.status
+  except CatchableError as e:
+    result.err = errorText(e)
+
+proc attempt(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
+  ## One request on a client of its own, so nothing is pooled or resumed.
+  let client = newNavi(cfg)
+  result = await client.attempt(url)
+  await client.close()
+
+proc attemptWs(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
+  let client = newNavi(cfg)
+  try:
+    let ws = await client.websocket(url,
+      headers = initHeaders({"Authorization": "Bearer " & secret}))
+    result.status = 101
+    await ws.close()
+  except CatchableError as e:
+    result.err = errorText(e)
+  await client.close()
+
+# --- checks -------------------------------------------------------------------
+
+proc checkServed(s: Suite, label, record: string, cfg: NaviConfig,
+                 url: string): Future[void] {.async.} =
+  let outcome = await attempt(cfg, url)
+  s.verdict(label, servedProblem(outcome, s.take(record)))
+
+const maxTries = when defined(windows): 3 else: 1
+  ## A client that rejects us closes with unread data, so the connection resets,
+  ## and Windows discards an alert that arrived but was not yet read. That loss is
+  ## the platform's, so there (only) a rejection whose record says "reset" is tried
+  ## again. An accepted certificate, a wrong alert or a clean close never is.
+
+proc checkRejected(s: Suite, label, record: string, b: Bad, cfg: NaviConfig,
+                   url: string, ws = false): Future[void] {.async.} =
+  ## Two checks: what the client raised, and what the server saw.
+  var outcome: Outcome
+  var records: seq[Record]
+  for round in 1 .. maxTries:
+    if ws: outcome = await attemptWs(cfg, url)
+    else: outcome = await attempt(cfg, url)
+    records = s.take(record)
+    if outcome.err.len == 0 or records.len != 1 or
+        records[0].getOrDefault("hs") != "reset":
+      break
+    if round < maxTries: echo "note: alert lost to a reset, retrying ", label
+  s.verdict(label, errorProblem(outcome, b))
+  s.verdict(label, recordProblem(records, b))
+
+proc runCases(s: Suite): Future[void] {.async.} =
+  # A chain through an intermediate, by address and by name. SNI goes out for a
+  # name and never for an address (RFC 6066 3).
+  for (host, sni) in [(bareIp, ""), (dnsName, dnsName)]:
+    let outcome = await attempt(s.config(), s.url("valid", host))
+    let records = s.take("valid")
+    s.verdict("valid", servedProblem(outcome, records))
+    let seen = if records.len == 1: records[0].getOrDefault("sni", "?") else: "?"
+    s.verdict("sni", if seen == sni: "" else: "expected SNI '" & sni & "' for " &
+                                             host & ", got '" & seen & "'")
+
+  for b in badCases:
+    let target = s.url(b.name, b.host)
+    await s.checkServed(b.name & "-control", b.name, s.config(verify = false), target)
+    await s.checkRejected(b.name, b.name, b, s.config(), target)
+
+  # The same servers, accepted once the one thing wrong is no longer wrong.
+  await s.checkServed("wrong-name-control", "wrong-name", s.config(),
+                      s.url("wrong-name", bareIp))
+  await s.checkServed("wrong-ip-control", "wrong-ip", s.config(),
+                      s.url("wrong-ip", dnsName))
+  await s.checkServed("untrusted-root-control", "untrusted-root-omitted",
+                      s.config(ca = "rogue.crt"), s.url("untrusted-root-omitted", bareIp))
+  await s.checkServed("self-signed-control", "self-signed",
+                      s.config(ca = "self-signed.crt"), s.url("self-signed", bareIp))
+
+  # Through a CONNECT proxy. The certificate does cover 127.0.0.1, the proxy's own
+  # address, so checking the proxy's identity instead of the origin's would accept.
+  block:
+    let b = bad("wrong-name")
+    let target = s.url(b.name, b.host)
+    for verify in [false, true]:
+      var cfg = s.config(verify = verify)
+      cfg.proxy = "http://" & bareIp & ":" & s.server["proxy"]
+      if verify: await s.checkRejected("proxy", b.name, b, cfg, target)
+      else: await s.checkServed("proxy-control", b.name, cfg, target)
+      var problem = ""
+      let tunnels = s.take("proxy")
+      if tunnels.len == 0: problem = "the proxy was not used"
+      for t in tunnels:
+        if t.getOrDefault("hs") != "tunnel" or t.getOrDefault("secret") != "false":
+          problem = "proxy record " & $t
+      s.verdict("proxy-tunnel", problem)
+
+  # wss, which has its own entry point.
+  block:
+    let b = bad("expired")
+    let target = s.url(b.name, b.host, scheme = "wss")
+    let control = await attemptWs(s.config(verify = false), target)
+    s.verdict("wss-control", servedProblem(control, s.take(b.name), wantStatus = 101))
+    await s.checkRejected("wss", b.name, b, s.config(), target, ws = true)
+
+  # A good origin redirecting to a bad one: nothing may reach the second. The
+  # control also shows Authorization being dropped, since the port differs.
+  block:
+    let b = bad("expired")
+    let start = s.url("valid", bareIp) & "redirect?" & s.url(b.name, b.host) & "landed"
+    let control = await attempt(s.config(verify = false), start)
+    let first = s.take("valid")
+    let landed = s.take(b.name)
+    s.verdict("redirect-control",
+      if control.err.len > 0 or control.status != 200: "outcome " & $control
+      elif first.len != 1 or first[0].getOrDefault("secret") != "true":
+        "first hop " & $first
+      elif landed.len != 1 or landed[0].getOrDefault("path") != "/landed" or
+          landed[0].getOrDefault("secret") != "false":
+        "second hop " & $landed
+      else: "")
+    await s.checkRejected("redirect", b.name, b, s.config(), start)
+    let hops = s.take("valid")   # it was the second origin that failed, not this one
+    var problem = if hops.len in 1 .. maxTries: "" else: "first hop " & $hops
+    for hop in hops:
+      if hop.getOrDefault("hs") != "ok": problem = "first hop " & $hops
+    s.verdict("redirect", problem)
+
+  # Two clients in one process, verification off then on: neither the trust
+  # decision nor the kept-alive connection of the first may leak into the second.
+  block:
+    let b = bad("expired")
+    let target = s.url(b.name, b.host) & "keep"
+    let lax = newNavi(s.config(verify = false))
+    for round in 1 .. 2:
+      let outcome = await lax.attempt(target)
+      s.verdict("two-clients-control", servedProblem(outcome, s.take(b.name)))
+    await s.checkRejected("two-clients", b.name, b, s.config(), target)
+    let again = await lax.attempt(target)   # and the second did not disturb the first
+    s.verdict("two-clients-control", servedProblem(again, s.take(b.name)))
+    await lax.close()
+
+  # TLS over a Unix socket is a separate connect path on the async backends.
+  if "unix.valid" in s.server:
+    let b = bad("wrong-name")
+    let target = "https://" & dnsName & "/"
+    var cfg = s.config()
+    cfg.unixSocket = s.server["unix.valid"]
+    await s.checkServed("unix-control", "unix-valid", cfg, target)
+    cfg = s.config(verify = false)
+    cfg.unixSocket = s.server["unix.wrong-name"]
+    await s.checkServed("unix-control", "unix-wrong-name", cfg, target)
+    cfg = s.config()
+    cfg.unixSocket = s.server["unix.wrong-name"]
+    await s.checkRejected("unix", "unix-wrong-name", b, cfg, target)
+
+proc runStoreReject(s: Suite): Future[void] {.async.} =
+  ## The control for `store-accept`, and for SSL_CERT_FILE being ignored.
+  let b = Bad(name: "valid", host: bareIp, code: 20, alert: "unknown_ca")
+  await s.checkRejected("store-reject", b.name, b, s.config(ca = ""),
+                        s.url(b.name, b.host))
+
+proc runStoreAccept(s: Suite): Future[void] {.async.} =
+  await s.checkServed("store-accept", "valid", s.config(ca = ""), s.url("valid", bareIp))
+  for name in ["untrusted-root", "expired"]:
+    let b = bad(name)
+    await s.checkRejected("store-" & name, name, b, s.config(ca = ""),
+                          s.url(name, b.host))
+  # caFile replaces the default roots, so a CA only they hold is not trusted.
+  let b = Bad(name: "valid", host: bareIp, code: 20, alert: "unknown_ca")
+  await s.checkRejected("store-replaced", b.name, b, s.config(ca = "rogue.crt"),
+                        s.url(b.name, b.host))
+
+proc main(): Future[void] {.async.} =
+  let mode = paramStr(1)
+  let s = Suite(pki: paramStr(3))
+  for line in lines(paramStr(2)):
+    let eq = line.find('=')
+    s.server[line[0 ..< eq]] = line[eq + 1 .. ^1]
+  case mode
+  of "cases": await s.runCases()
+  of "store-reject": await s.runStoreReject()
+  of "store-accept": await s.runStoreAccept()
+  else: quit("unknown mode " & mode, 3)
+  let strays = s.ask("drain")
+  s.verdict("strays", if strays.len == 0: "" else: "unexpected connections: " & $strays)
+  # The caller checks these numbers: a run that stops early must not look clean.
+  echo "tls_conformance [", backend, "] ", mode, ": ", s.passed, " passed, ",
+       s.failed, " failed"
+  if s.failed > 0: quit(1)
+
+when defined(useAsync) or defined(useChronos):
+  waitFor main()
+else:
+  main()

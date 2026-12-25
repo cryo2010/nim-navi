@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# TLS certificate conformance for navi's native TCP backends (sync, asyncdispatch
+# and chronos): a local stand-in for badssl.com. A throwaway PKI, one recording
+# server, and every certificate defect that must be refused, plus the default
+# trust store. Entirely offline. HTTP/3 has its own verification path and its own
+# suite (tests/interop/http3).
+#
+#   bash tests/interop/tls_conformance.sh
+#
+# What makes a check count is described in tls_conformance.nim; tls_sabotage.sh
+# proves the suite fails when verification is broken. Exit status: 0 all passed,
+# 1 a check failed, 3 the suite could not run (a certificate, the server, a build,
+# or a missing prerequisite), which is never a pass.
+#
+# Needs OpenSSL 3 or newer, Python 3.8 or newer (built against OpenSSL) and the
+# chronos package. Knobs:
+#   NAVI_OPENSSL, NAVI_PYTHON         the programs to use
+#   NAVI_TLS_REQUIRE_DEFAULT_STORE=1  fail, not skip, if the default trust store
+#                                     cannot be tested here (set in CI)
+#   NAVI_TLS_SKIP_CHRONOS=1           leave chronos out (local use only)
+#   NAVI_TLS_NIMCACHE=<dir>           keep nim's caches between runs
+#
+# The default store never gets modified, on any machine:
+#   Linux    the client runs in a private mount namespace where the system bundle
+#            plus the test CA is bound, read-only, over the bundle std/net reads.
+#            Takes root or passwordless sudo.
+#   Windows  std/net reads cacert.pem beside the executable, so a copy of the
+#            client gets one of its own.
+#   macOS    there is no isolated way, so acceptance is SKIPPED; rejection runs.
+set -euo pipefail
+umask 077
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$root/tests/interop/_win.sh"
+
+abort() { echo "tls_conformance: $*" >&2; exit 3; }
+
+# The ambient environment must not take part: navi reads the proxy variables, and
+# the helper programs read the OpenSSL ones.
+unset SSL_CERT_FILE SSL_CERT_DIR OPENSSL_CONF http_proxy https_proxy all_proxy \
+      no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+
+require_store="${NAVI_TLS_REQUIRE_DEFAULT_STORE:-}"
+backends=(sync asyncdispatch chronos)
+if [ -n "${NAVI_TLS_SKIP_CHRONOS:-}" ]; then
+  [ -z "$require_store" ] || abort "NAVI_TLS_SKIP_CHRONOS is not allowed in CI"
+  echo "NOTE: chronos left out by NAVI_TLS_SKIP_CHRONOS; its verification is NOT tested"
+  backends=(sync asyncdispatch)
+fi
+
+# --- prerequisites ------------------------------------------------------------
+openssl="${NAVI_OPENSSL:-}"
+if [ -z "$openssl" ] && command -v brew >/dev/null 2>&1; then
+  openssl="$(brew --prefix openssl@3 2>/dev/null)/bin/openssl"   # Apple's is LibreSSL
+  [ -x "$openssl" ] || openssl=""
+fi
+[ -n "$openssl" ] || openssl=openssl
+case "$("$openssl" version 2>&1 | tr -d '\r')" in
+  "OpenSSL "[3-9]*) ;;
+  *) abort "needs OpenSSL 3 or newer, but '$openssl' is: $("$openssl" version 2>&1 || true)" ;;
+esac
+
+python=""
+for candidate in "${NAVI_PYTHON:-}" python3 python; do
+  [ -n "$candidate" ] || continue
+  if "$candidate" -I -c 'import ssl, sys
+sys.exit(sys.version_info < (3, 8) or not ssl.OPENSSL_VERSION.startswith("OpenSSL"))' \
+      >/dev/null 2>&1; then
+    python="$candidate"; break
+  fi
+done
+[ -n "$python" ] || abort "needs Python 3.8 or newer with an OpenSSL-based ssl module"
+
+work="$(mktemp -d)"
+server=""
+cleanup() {
+  [ -n "$server" ] && kill "$server" 2>/dev/null || true
+  cd "$root"          # Windows cannot remove the shell's own cwd
+  navi_rmtree "$work"   # takes the private keys with it
+}
+trap cleanup EXIT
+cd "$work"
+
+# --- build --------------------------------------------------------------------
+cache="${NAVI_TLS_NIMCACHE:-$work/nimcache}"
+echo "== building the client: ${backends[*]} =="
+pids=()
+for b in "${backends[@]}"; do
+  define="-d:naviTlsSync"
+  [ "$b" = asyncdispatch ] && define="-d:useAsync"
+  [ "$b" = chronos ] && define="-d:useChronos"
+  mkdir -p "bin/$b"
+  nim c --hints:off -d:ssl "$define" --path:"$root/src" --nimcache:"$cache/$b" \
+    -o:"$work/bin/$b/client" "$root/tests/interop/tls_conformance.nim" \
+    >"build-$b.log" 2>&1 </dev/null &
+  pids+=($!)
+done
+built=1
+for i in "${!backends[@]}"; do
+  if ! wait "${pids[$i]}"; then
+    built=""
+    echo "--- the ${backends[$i]} client did not build:" >&2
+    tail -n 40 "build-${backends[$i]}.log" >&2
+  fi
+done
+[ -n "$built" ] || abort "build failed (chronos is required: nimble install chronos)"
+
+# --- certificates and server --------------------------------------------------
+echo "== certificates and server =="
+bash "$root/tests/interop/tls_conformance_pki.sh" pki "$openssl" "$python" \
+  || abort "certificate generation failed"
+
+"$python" -I "$root/tests/interop/tls_conformance_server.py" pki ready "$work" \
+  >server.log 2>&1 </dev/null &
+server=$!
+disown 2>/dev/null || true
+for _ in $(seq 1 300); do
+  [ -s ready ] && break
+  kill -0 "$server" 2>/dev/null || break
+  sleep 0.1
+done
+[ -s ready ] || { cat server.log >&2; abort "the server did not start"; }
+tr -d '\r' <server.log
+
+# --- running the client -------------------------------------------------------
+total=0
+failed=0
+run_client() { # backend mode expected-checks command...
+  local backend="$1" mode="$2" want="$3" status=0 line counts
+  shift 3
+  "$@" "$mode" "$work_native/ready" "$work_native/pki" >client.log 2>&1 </dev/null || status=$?
+  tr -d '\r' <client.log
+  line="$(tr -d '\r' <client.log | grep -F "tls_conformance [$backend] $mode: " || true)"
+  counts="$(printf '%s\n' "$line" \
+              | sed -n 's/^.*: \([0-9]*\) passed, \([0-9]*\) failed$/\1 \2/p')"
+  # No summary, or a different number of checks than this script expects, means
+  # the client crashed or skipped something. A pass must not be able to hide that.
+  [ -n "$counts" ] || abort "the $backend client did not finish '$mode' (exit $status)"
+  [ $((${counts% *} + ${counts#* })) -eq "$want" ] \
+    || abort "the $backend client ran $((${counts% *} + ${counts#* })) '$mode' checks, not $want"
+  if [ "$status" -ne 0 ] || [ "${counts#* }" -ne 0 ]; then failed=1; fi
+  total=$((total + want))
+}
+work_native="$(navi_path "$work")"
+client() { navi_bin "$work/bin/$1/client"; }
+
+cases_checks=69
+[ -z "$navi_on_windows" ] || cases_checks=65    # no Unix sockets
+reject_checks=3
+accept_checks=8
+
+echo "== certificate defects, trust from caFile =="
+for b in "${backends[@]}"; do
+  run_client "$b" cases "$cases_checks" "$(client "$b")"
+done
+
+# --- the default trust store --------------------------------------------------
+# std/net's own search order; the Linux and Windows halves below rely on it.
+store=""
+if [ -n "$navi_on_windows" ]; then
+  while IFS= read -r dir; do
+    if [ -f "$dir/cacert.pem" ]; then store="$dir/cacert.pem"; break; fi
+  done < <(printf '%s\n' "$PATH" | tr ':' '\n')
+elif [ "$(uname -s)" = Linux ]; then
+  store=/etc/ssl/certs/ca-certificates.crt
+  [ -f "$store" ] || store=""
+else
+  store=/etc/ssl/cert.pem
+fi
+{ if [ -n "$store" ]; then cat "$store"; echo; fi; cat pki/ca.crt; } > bundle.pem
+"$openssl" verify -no-CApath -no-CAstore -CAfile bundle.pem -untrusted pki/int.crt \
+  pki/valid.crt >verify.log 2>&1 \
+  || { cat verify.log >&2; abort "the store with the test CA does not verify the valid chain"; }
+
+store_control() { # description [environment assignments]
+  echo "== default store, $1: must reject =="
+  shift
+  for b in "${backends[@]}"; do
+    run_client "$b" store-reject "$reject_checks" env "$@" "$(client "$b")"
+  done
+}
+store_control "without the test CA"
+# navi's TCP backends do not let the environment replace the trust store. A change
+# there is a policy change, and this is where it shows.
+store_control "SSL_CERT_FILE and SSL_CERT_DIR naming the test CA" \
+  SSL_CERT_FILE="$work_native/bundle.pem" SSL_CERT_DIR="$work_native/pki"
+
+skipped() { # reason
+  [ -z "$require_store" ] || abort "default-store acceptance is required here, but $1"
+  echo "SKIP: default-store acceptance is NOT tested: $1"
+}
+
+if [ -n "$navi_on_windows" ]; then
+  echo "== default store holding the test CA (cacert.pem beside the executable) =="
+  for b in "${backends[@]}"; do
+    mkdir -p "trusted/$b"
+    cp "$(client "$b")" "trusted/$b/"
+    cp bundle.pem "trusted/$b/cacert.pem"
+    run_client "$b" store-accept "$accept_checks" "$(navi_bin "$work/trusted/$b/client")"
+  done
+elif [ "$(uname -s)" = Linux ]; then
+  as_root=(env)
+  [ "$(id -u)" -eq 0 ] || as_root=(sudo -n)
+  if [ -z "$store" ]; then
+    skipped "/etc/ssl/certs/ca-certificates.crt does not exist"
+  elif ! "${as_root[@]}" unshare -m sh -c \
+      'mount --bind "$1" "$2" && command -v setpriv >/dev/null' \
+      sh "$work/bundle.pem" "$store" >probe.log 2>&1; then
+    cat probe.log
+    skipped "no private mount namespace (needs root or passwordless sudo, and setpriv)"
+  else
+    echo "== default store holding the test CA (private mount namespace) =="
+    before="$(sha256sum "$store")"
+    library_path=()   # sudo drops it, and it may be how the client finds OpenSSL
+    [ -z "${LD_LIBRARY_PATH:-}" ] || library_path=(LD_LIBRARY_PATH="$LD_LIBRARY_PATH")
+    # Root only sets the namespace up; the client runs as the original user.
+    in_namespace='set -e
+      mount --bind "$1" "$2"
+      mount -o remount,bind,ro "$2"
+      uid="$3"; gid="$4"; shift 4
+      exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs "$@"'
+    for b in "${backends[@]}"; do
+      run_client "$b" store-accept "$accept_checks" \
+        "${as_root[@]}" unshare -m sh -c "$in_namespace" sh "$work/bundle.pem" "$store" \
+        "$(id -u)" "$(id -g)" env ${library_path[@]+"${library_path[@]}"} "$(client "$b")"
+    done
+    [ "$before" = "$(sha256sum "$store")" ] || abort "the system trust store changed"
+    store_control "after the namespace is gone"
+  fi
+else
+  echo "SKIP: default-store acceptance is NOT tested on macOS, where the store cannot be" \
+       "replaced for one process and must not be modified"
+fi
+
+[ "$failed" -eq 0 ] || { echo "tls_conformance: FAILED ($total checks ran)"; exit 1; }
+echo "tls_conformance: all $total checks passed (${backends[*]})"
