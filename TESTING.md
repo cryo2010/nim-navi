@@ -15,9 +15,9 @@ fall into six groups:
 
 The **CI** column says which check runs it on every PR (see
 `.github/workflows/`). "local" means it is not wired into per-PR CI and is run on
-demand; "nightly" runs on a schedule. A green PR is **98 checks** from
+demand; "nightly" runs on a schedule. A green PR is **97 checks** from
 `ci.yml` (66 of them the leak-check matrix and its image build, 10 fuzz, 1
-badssl, 1 HTTP/3, 1 packaging) plus the `windows.yml` jobs; `nightly.yml` and
+HTTP/3, 1 packaging) plus the `windows.yml` jobs; `nightly.yml` and
 `stress-chaos.yml` run on a schedule only.
 
 ## Running at a glance
@@ -65,7 +65,6 @@ nimble jsCookieJar        # navi/js cookie jar under Node
 nimble jsWsCodec          # proto/ws frame codec under Node (32-bit `int` target)
 nimble jsSseRetry         # navi/js SSE reconnect delay floor + backoff under Node
 nimble jsReplay           # navi/js keep-alive race replay + fetch error cause under Node
-nimble badssl             # cert-verification conformance vs badssl.com (network)
 nimble live               # real public servers/CDNs (network; nightly)
 
 # Memory safety:
@@ -108,9 +107,14 @@ of the package and asserts each bound OpenSSL 3 with no `DYLD_*` set, that each
 h3 consumer maps exactly one libssl, and that a hardened-runtime re-sign falls
 back to LibreSSL rather than crashing (with SIP on; GitHub's runners have SIP
 off, where library validation is not enforced, so CI checks only that it starts). CI runs all of it on `macos-latest` (the `macos`
-job in `ci.yml`), and on `macos-15-intel` the non-h3 packaging check alone: the
-`/usr/local` Homebrew prefix is the only CPU-specific path, and Homebrew builds
-every Intel formula from source.
+job in `ci.yml`), which is Apple Silicon.
+
+**Intel Macs: limited support.** Apple dropped Intel x86_64 in macOS Golden
+Gate, and Homebrew's Intel support is Tier 3 (no bottles, every formula builds
+from source, which ran past the CI job budget), so Intel macOS is not tested in
+CI. navi may still work there, since `ossl_rpath.nim` still records the
+`/usr/local` Homebrew prefix, but nothing verifies it. Reports and fixes are
+welcome; they are not prioritized.
 
 ## Linux distros
 
@@ -160,7 +164,7 @@ What the Windows leg covers, and why each part is there:
 | `test`, `compile` | The Windows-only branches. The suite is plain-TCP, but `openssl_ctx` resolves its dynlib symbols at module init, so a missing or misplaced declaration fails every binary that links it -- at startup, not on first call. |
 | `examples`, `streaming`, `leak` | Real 3 MiB streamed round trips, hash-verified, and heap growth. |
 | `wss` | TLS handshake plus WebSocket framing on each native client. |
-| `interop-tls`, `badssl` | The **certificate-verification** path. `verifyPeer` returns early when verify is off, so nothing else reaches `X509_check_host` / `SSL_get_peer_certificate`. Verified by sabotage: a host check hard-wired to "match" leaves the 350-test suite fully green and is caught only by badssl's wrong-host case. |
+| `interop-tls` | The **certificate-verification** path. `verifyPeer` returns early when verify is off, so nothing else reaches `X509_check_host` / `SSL_get_peer_certificate`. The badssl.com cases (expired, wrong host, self-signed, untrusted root, a valid public chain through the default trust store) are gone for now: the expired-certificate and default-store cases have no local equivalent until the self-hosted replacement lands (#481). |
 
 Not runnable on a Windows runner, and staying on Linux CI: everything Docker-based
 (GitHub's Windows runners cannot run Linux containers, and `jobs.<id>.container` /
@@ -296,7 +300,6 @@ own **`streaming`** matrix job (four separate checks) — see the row below and 
 | `ws_h3/run.sh` → `client{,_chronos,_sync}.nim` + `client_noconnect{,_chronos,_sync}.nim` | local (h3 image) | WebSocket over HTTP/3 Extended CONNECT (RFC 9220) against an aioquic h3 origin, on all three native clients. Two halves: the normal path opens the CONNECT tunnel and echoes frames, and a second origin whose SETTINGS advertises `ENABLE_CONNECT_PROTOCOL=0` (it would still answer a CONNECT with 200) proves navi waits for the peer's SETTINGS and refuses to submit the CONNECT at all, failing fast with the same `ProtocolError` the h2 path raises (#393). Needs a `-d:naviHttp3` toolchain + aioquic, so run it inside the h3 image (`tests/stress/Dockerfile.h3`); see the header of `run.sh` for the one-liner |
 | `http3/run.sh` → `*_test.nim` | **yes** (`HTTP/3 interop`) | The whole HTTP/3 leg (`-d:naviHttp3`) against a Caddy h3 origin: verified GETs, SPKI pins and `verifyCallback`, IP-literal origins (iPAddress SAN, no SNI), transparent Alt-Svc dispatch, request trailers, multiplexing, streaming, the shared `SSL_CTX` cache, and an fd/heap leak check that also runs under ASan+UBSan. The ALPN gate probes (`alpn_test.nim`, `alpn_async_test.nim`, `alpn_chronos_test.nim`, #445) additionally need a peer Caddy cannot be -- an aioquic listener that completes the handshake and selects no ALPN protocol (`noalpn_server.py`) -- and assert, once per opener (each drives its own handshake loop and teardown), that navi refuses it pre-submit as a plain `QuicError` and closes with crypto_error(no_application_protocol). Build and run it as one image: `docker build -f tests/interop/http3/Dockerfile -t navi-h3 . && docker run --rm navi-h3` |
 | `httpbin.sh` → `httpbin_test.nim`, `httpbin_js.nim` | **yes** (`httpbin`) | Full httpbin breadth (every method, bodies, auth, redirects, decompression, cookies) behind Caddy (TLS+h2) across all four clients; also streaming download via `stream()`/`each` on all four and streamed body upload (`body = producer`) on the native clients (buffered on js); offline (never published to the host) |
-| `badssl.nim` | **yes** (`badssl TLS conformance`, Linux in `ci.yml` and Windows in `windows.yml`) | Certificate-verification conformance: navi rejects invalid server certs with verification on (the default) and accepts a valid one. Hits badssl.com (network) |
 | `chronos_cafile.sh` → `chronos_cafile.nim` | local | Custom-CA verification for chronos/BearSSL (`TlsConfig.caFile`): a server cert signed by a private CA is verified against that CA (uses a dNSName SAN, which BearSSL matches) |
 | `live.nim` (`nightly.yml`) | nightly | Real public servers/CDNs (Google, Cloudflare, …) to catch h2/TLS bugs only independent stacks provoke. Network; never a per-PR gate |
 

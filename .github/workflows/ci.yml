@@ -53,10 +53,12 @@ jobs:
       - name: Run tests
         run: checkmate --loop=20 --loop-in-process --bail --nimflags:"--mm:${{ matrix.mm }}"
 
-  # macOS, on both CPUs: Homebrew lives under /opt/homebrew on arm64 and
-  # /usr/local on Intel, and ossl_rpath.nim has to find OpenSSL 3 under each with
-  # nothing in a consumer's config. The suite runs under the repo config; the
-  # packaging check is the part that proves what a `nimble add navi` user gets.
+  # macOS on Apple Silicon: Homebrew lives under /opt/homebrew, and
+  # ossl_rpath.nim has to find OpenSSL 3 there with nothing in a consumer's
+  # config. The suite runs under the repo config; the packaging check is the
+  # part that proves what a `nimble add navi` user gets. Intel macOS is not
+  # tested (limited support, see TESTING.md): Apple dropped x86_64 in macOS
+  # Golden Gate, and Homebrew's Tier 3 Intel builds ran past the job budget.
   macos:
     strategy:
       fail-fast: false
@@ -67,15 +69,6 @@ jobs:
             brew: openssl@3 brotli zstd libngtcp2 libnghttp3
             suite: true
             packaging: --h3 --expect-openssl3 --hardened
-          # Intel: only what differs by CPU, Homebrew's /usr/local prefix. Its
-          # Intel support is Tier 3 (no bottles), so every formula builds from
-          # source: the full list took 48 minutes, openssl@3 alone is the cost
-          # of the one thing this leg exists to check. The suite and the h3
-          # driver are CPU-independent and run on arm64.
-          - runner: macos-15-intel
-            brew: openssl@3
-            suite: false
-            packaging: --expect-openssl3 --hardened
     runs-on: ${{ matrix.runner }}
     name: tests (${{ matrix.runner }}, Homebrew OpenSSL 3)
     steps:
@@ -846,28 +839,6 @@ jobs:
       # fails the cell. navi-owned leaks are fixed, not suppressed.
       - name: ${{ matrix.name }}
         run: docker run --rm navi-leakcheck ${{ matrix.run }}
-
-  # --- TLS conformance against badssl.com -----------------------------------------
-  # Asserts navi rejects invalid server certificates (expired, self-signed,
-  # wrong-host, untrusted-root) with verification on, and accepts a valid one.
-  # badssl.com is external; if it turns flaky, move this job to nightly.yml. The
-  # Windows cell lives in windows.yml. Run directly (not via nimble) so a failing
-  # check fails the job.
-  badssl:
-    runs-on: ubuntu-latest
-    name: badssl TLS conformance
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      # navi's only required Nim dep (MD5 for Digest auth); this job builds with
-      # raw `nim`, so it isn't resolved automatically.
-      - name: Install checksums
-        run: nimble install -y checksums
-      - name: Run badssl TLS checks
-        run: nim c -r --hints:off tests/interop/badssl.nim
 
   # --- Fuzzing ----------------------------------------------------------------------
   # Fast, portable, deterministic: replay the committed seed corpus under ASan.

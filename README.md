@@ -141,6 +141,8 @@ nimble add navi
   LibreSSL; navi records the Homebrew (both prefixes) and MacPorts OpenSSL 3
   directories in the binary as rpaths, so the same name finds OpenSSL 3 instead,
   with no `nim.cfg` or environment. A Mac without it keeps running on LibreSSL.
+  Apple Silicon is what CI tests; Intel Macs have limited support (see
+  [TESTING.md](TESTING.md#macos)).
   Set `NAVI_OPENSSL_DIR` at build time to prefer another directory holding
   `libssl.3.dylib`, or `-d:naviNoOpenSSLRpath` to opt out. For HTTP/3, also
   `brew install libngtcp2 libnghttp3` and build with `-d:naviHttp3`; navi adds

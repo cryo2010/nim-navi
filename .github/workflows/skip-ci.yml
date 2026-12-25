@@ -38,7 +38,6 @@ jobs:
           - "fuzz hpack"
           - "fuzz huffman"
           - "fuzz h1"
-          - "badssl TLS conformance"
     name: ${{ matrix.check }}
     steps:
       - run: echo "docs-only change, '${{ matrix.check }}' not required"

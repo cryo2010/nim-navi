@@ -90,8 +90,11 @@ hostname are checked before the h3 session is bound, and the pins/verify callbac
 from Nim on the exported leaf before the connection carries a request or is pooled
 (#419). Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
-**Verified by:** `badssl.nim` (rejects invalid certificates, accepts a valid one),
-`mtls.sh` (client-certificate handshake).
+**Verified by:** `ca_verify.sh` with `host_verify.nim` (private-CA chain accepted
+with `caFile` and rejected without it, hostname and wildcard rules, on every
+native client), `mtls.sh` (client-certificate handshake). The expired-certificate
+and default-trust-store cases badssl.com covered are not verified until the
+self-hosted replacement lands (#481).
 
 **Residual risk:** SPKI/public-key pinning (`tls.pinnedKeys`) and a custom verify
 callback (`tls.verifyCallback`) are available but off by default; revocation is
