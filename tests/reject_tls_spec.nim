@@ -29,6 +29,13 @@ proc dualHomed(): bool =
   result = hasIpv6Loopback() and resolveAddrs("localhost", 1).len >= 2
   if not result: echo "  note: localhost is single-homed here"
 
+proc firstFamily(): Domain =
+  ## The family of the `localhost` address that is dialled first.
+  if ':' in resolveAddrs("localhost", 1)[0]: Domain.AF_INET6 else: Domain.AF_INET
+
+proc otherFamily(domain: Domain): Domain =
+  if domain == Domain.AF_INET: Domain.AF_INET6 else: Domain.AF_INET
+
 when defined(posix):
   import std/posix
   proc openFds(): int =
@@ -172,6 +179,22 @@ suite "address fallback after a certificate rejection, " & backendName:
         check e of naviresp.TimeoutError
         v4.stop()
         v6.stop()
+
+  test "a timeout while connecting to a later address should stay a timeout":
+    # Unlike above, the deadline passes in the second TCP race, not in a handshake.
+    when defined(windows):
+      skip()                       # no stalled connect there: see stallAddress
+    else:
+      if not dualHomed(): skip()
+      else:
+        let bad = firstFamily()
+        let peer = startPeerBeside(bad, "expired")
+        let stalled = stallAddress(otherFamily(bad), peer.port)
+        let e = failure("localhost", peer.port, trusting(), connectMs = 700)
+        check e of naviresp.TimeoutError
+        check peer.served == 1     # the certificate was refused before that
+        stalled.release()
+        peer.stop()
 
   test "a rejected connect should hand back its sockets":
     when defined(posix):

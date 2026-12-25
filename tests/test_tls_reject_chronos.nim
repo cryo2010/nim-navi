@@ -33,7 +33,7 @@ test "a pin mismatch should not be replaced by a later refused connect":
     check "does not match any pin" in e.msg
     peer.stop()
 
-test "a cancel after a rejection should stay a cancel":
+test "a cancel during a later address's handshake should stay a cancel":
   if not dualHomed(): skip()
   else:
     # The bad certificate goes on the address dialled first, so the cancel lands while
@@ -54,3 +54,24 @@ test "a cancel after a rejection should stay a cancel":
     check fut.cancelled
     v4.stop()
     v6.stop()
+
+test "a cancel while connecting to a later address should stay a cancel":
+  when defined(windows):
+    skip()                           # no stalled connect there: see stallAddress
+  else:
+    if not dualHomed(): skip()
+    else:
+      let bad = firstFamily()
+      let peer = startPeerBeside(bad, "expired")
+      let stalled = stallAddress(otherFamily(bad), peer.port)
+      let fut = be.connect("localhost", peer.port, true, trusting(), ProxyTarget())
+      for _ in 1 .. 250:
+        if peer.served > 0: break
+        waitFor sleepAsync(chronos.milliseconds(20))
+      check peer.served == 1         # refused, so the second TCP race comes next
+      waitFor sleepAsync(chronos.milliseconds(100))
+      check not fut.finished
+      waitFor fut.cancelAndWait()
+      check fut.cancelled
+      stalled.release()
+      peer.stop()

@@ -25,13 +25,13 @@ type
     domain: Domain
     kind: PeerKind
     cert, key: string
-    accepts, abandoned: ptr Atomic[int]
+    accepts, served, abandoned: ptr Atomic[int]
     stop: ptr Atomic[bool]
 
   TlsPeer* = ref object
     port*: int
     domain: Domain
-    accepted, abandoned: Atomic[int]
+    accepted, served, abandoned: Atomic[int]
     stop: Atomic[bool]
     thread: Thread[PeerCtx]
 
@@ -174,6 +174,7 @@ proc servePeer(ctx: PeerCtx) {.thread.} =
         # either way.
         try: client.close()
         except CatchableError: discard
+        discard ctx.served[].fetchAdd(1)
       of pkDrop: client.close()
       of pkStall: held.add client
     for client in held: client.close()
@@ -198,7 +199,7 @@ proc start(listener: Socket, domain: Domain, port: int, kind: PeerKind,
   result = TlsPeer(port: port, domain: domain)
   createThread(result.thread, servePeer, PeerCtx(fd: listener.getFd, domain: domain,
     kind: kind, cert: (if cert.len > 0: pki.path(cert) else: ""),
-    key: pki.dir / "leaf.key", accepts: addr result.accepted,
+    key: pki.dir / "leaf.key", accepts: addr result.accepted, served: addr result.served,
     abandoned: addr result.abandoned, stop: addr result.stop))
 
 proc startPeer*(kind: PeerKind, cert = ""): TlsPeer =
@@ -234,6 +235,10 @@ proc startPeerBeside*(domain: Domain, cert: string): TlsPeer =
 
 proc accepts*(peer: TlsPeer): int = peer.accepted.load
 
+proc served*(peer: TlsPeer): int =
+  ## Clients a `pkTls` peer is done with: each hung up, or refused the certificate.
+  peer.served.load
+
 proc stop*(peer: TlsPeer) =
   peer.stop.store(true)
   let poke = newSocket(peer.domain, SOCK_STREAM, IPPROTO_TCP)
@@ -244,3 +249,26 @@ proc stop*(peer: TlsPeer) =
   doAssert peer.abandoned.load == 0,
     "a client neither spoke nor hung up for " & $clientPatienceMs &
     " ms: its connection was leaked"
+
+# --- an address whose connects never finish ------------------------------
+
+type StalledAddress* = object
+  held: seq[Socket]
+
+proc stallAddress*(domain: Domain, port: int): StalledAddress =
+  ## Make connects to `port` on `domain`'s loopback hang: nobody accepts, and the
+  ## backlog is full, so Linux and macOS drop the next SYN. Windows answers it with a
+  ## reset instead, so this does not work there.
+  let listener = newSocket(domain, SOCK_STREAM, IPPROTO_TCP)
+  result.held.add listener
+  listener.bindAddr(Port(port), loopback(domain))
+  listener.listen(1)
+  for _ in 1 .. 16:
+    let filler = newSocket(domain, SOCK_STREAM, IPPROTO_TCP)
+    result.held.add filler
+    try: filler.connect(loopback(domain), Port(port), timeout = 200)
+    except TimeoutError: return
+  raiseAssert "the backlog never filled up, so a connect would not stall"
+
+proc release*(address: StalledAddress) =
+  for socket in address.held: socket.close()
