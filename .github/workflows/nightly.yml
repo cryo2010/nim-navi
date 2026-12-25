@@ -84,3 +84,19 @@ jobs:
 
       - name: Run the sabotage check
         run: bash tests/interop/tls_sabotage.sh
+
+  # The same proof for the HTTP/3 verification cases: h3 checks certificates in its
+  # own C++ code, so it has its own mutations. Runs in the image ci.yml's
+  # `HTTP/3 interop` job builds.
+  h3-sabotage:
+    runs-on: ubuntu-latest
+    name: HTTP/3 verification sabotage
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the HTTP/3 toolchain image
+        run: docker build -f tests/interop/http3/Dockerfile -t navi-h3 .
+      - name: Run the sabotage check
+        run: docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify_sabotage.sh
