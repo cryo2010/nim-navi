@@ -26,7 +26,7 @@ jobs:
     name: live server/CDN interop
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -51,7 +51,7 @@ jobs:
     name: "windows: live server/CDN interop"
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
@@ -67,7 +67,7 @@ jobs:
     name: TLS conformance sabotage
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -76,11 +76,11 @@ jobs:
           nim-version: "2.2.10"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install checksums
-        run: nimble install -y checksums
-
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
+      # The versions ci.yml's `TLS conformance` job uses.
+      - name: Install checksums and chronos
+        run: >-
+          nimble install -y checksums@0.2.2 unittest2@0.3.1 results@0.5.1 stew@0.7.0
+          bearssl@0.2.15 httputils@0.6.0 chronos@4.6.0
 
       - name: Run the sabotage check
         run: bash tests/interop/tls_sabotage.sh
@@ -95,7 +95,7 @@ jobs:
     name: HTTP/3 verification sabotage
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Build the HTTP/3 toolchain image

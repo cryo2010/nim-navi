@@ -1002,7 +1002,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build the HTTP/3 toolchain image
         run: docker build -f tests/interop/http3/Dockerfile -t navi-h3 .
 

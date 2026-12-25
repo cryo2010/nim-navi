@@ -26,12 +26,15 @@ runs:
     # navi's only required Nim dependency (MD5 + SHA-256 for Digest auth).
     - name: Install checksums
       shell: bash
-      run: nimble install -y checksums
+      run: nimble install -y checksums@0.2.2
 
     - name: Install chronos
       if: inputs.chronos == 'true'
       shell: bash
-      run: nimble install -y "chronos@>= 4.0.0"
+      # Exact versions, dependencies first, matching ci.yml's `TLS conformance` job.
+      run: >-
+        nimble install -y unittest2@0.3.1 results@0.5.1 stew@0.7.0
+        bearssl@0.2.15 httputils@0.6.0 chronos@4.6.0
 
     # The Windows counterpart of Linux CI's `apt-get install libbrotli1 libzstd1`.
     # It has to cover more ground: Linux gets zlib and OpenSSL from the system,
