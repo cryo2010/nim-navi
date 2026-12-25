@@ -14,7 +14,9 @@ type
     dir*: string
 
   PeerKind* = enum
-    pkTls          ## completes a handshake with the given certificate, then waits
+    pkTls          ## completes a handshake with the given certificate, sends one byte
+                   ## (which carries any TLS 1.3 ticket along), then waits for the client
+    pkTlsOnce      ## `pkTls` for the first client, `pkDrop` for the rest
     pkDrop         ## accepts TCP, then hangs up without speaking TLS
     pkStall        ## accepts TCP and never answers
 
@@ -123,9 +125,10 @@ proc serveTls(ctx: SslContext, client: Socket) =
   ## Answer one client: handshake, then hold the connection until it hangs up. Any
   ## failure is the client's verdict on the certificate, which the client side of the
   ## test asserts.
-  var byte: char
+  var byte = '.'
   try:
     ctx.wrapConnectedSocket(client, handshakeAsServer)
+    discard client.send(addr byte, 1)
     while client.recv(addr byte, 1) > 0: discard
   except CatchableError:
     discard
@@ -134,7 +137,7 @@ proc servePeer(ctx: PeerCtx) {.thread.} =
   {.cast(gcsafe).}:
     let server = newSocket(ctx.fd, ctx.domain, SOCK_STREAM, IPPROTO_TCP)
     var tls: SslContext
-    if ctx.kind == pkTls:
+    if ctx.kind in {pkTls, pkTlsOnce}:
       tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert,
                        keyFile = ctx.key)
     var held: seq[Socket]
@@ -145,11 +148,14 @@ proc servePeer(ctx: PeerCtx) {.thread.} =
       if ctx.stop[].load:                # the connection `stop` unblocks us with
         client.close()
         break
-      discard ctx.accepts[].fetchAdd(1)
-      case ctx.kind
-      of pkTls:
+      let first = ctx.accepts[].fetchAdd(1) == 0
+      case (if ctx.kind == pkTlsOnce: (if first: pkTls else: pkDrop) else: ctx.kind)
+      of pkTls, pkTlsOnce:
         serveTls(tls, client)
-        client.close()
+        # The close_notify can fail on a client that is already gone; the fd is closed
+        # either way.
+        try: client.close()
+        except CatchableError: discard
       of pkDrop: client.close()
       of pkStall: held.add client
     for client in held: client.close()

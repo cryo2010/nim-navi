@@ -70,6 +70,58 @@ suite "certificate rejection, " & backendName:
       check not e.isCertRejection
     peer.stop()
 
+suite "a session cached with verification off, " & backendName:
+  proc resuming(verify: bool, cache: RootRef): TlsConfig =
+    ## The CA goes in through caBundle, which is loaded even with verification off, so
+    ## the session records what is really wrong with the certificate and nothing else.
+    result = TlsConfig(insecureSkipVerify: not verify, resumeSessions: true,
+                       sessionCache: cache, caBundle: readFile(testPki().path("ca")))
+    result.maxVersion = tls12      # the session is then cached inside the handshake
+
+  test "it should not satisfy verification later":
+    for (cert, needle) in {"expired": "(10)", "untrusted": "(20)", "selfsigned": "(18)",
+                           "wrongname": "certificate does not match IP 127.0.0.1"}:
+      checkpoint cert
+      let cache = newTlsSessionCache()
+      let peer = startPeer(pkTls, cert)
+      let origin = "127.0.0.1:" & $peer.port
+      check failure("127.0.0.1", peer.port, resuming(false, cache)).isNil
+      check cache.hasSession(origin)
+      let e = failure("127.0.0.1", peer.port, resuming(true, cache))
+      check e.isCertRejection
+      if not e.isNil:
+        check needle in e.msg
+        # A full handshake would have been refused halfway. This one completed, so the
+        # session was resumed and only the check that follows stood in the way.
+        check "TLS handshake failed" notin e.msg
+      check not cache.hasSession(origin)       # and it is not offered again
+      peer.stop()
+      cache.close()
+
+  test "a valid certificate's session should still be resumed":
+    let cache = newTlsSessionCache()
+    let peer = startPeer(pkTls, "valid")
+    check failure("127.0.0.1", peer.port, resuming(false, cache)).isNil
+    check cache.sessionCount == 1
+    check failure("127.0.0.1", peer.port, resuming(true, cache)).isNil
+    peer.stop()
+    cache.close()
+
+  test "its verdict should not be blamed for an unrelated failure":
+    # Presenting the session copies its verify result into the new connection, which
+    # this peer then drops.
+    let cache = newTlsSessionCache()
+    let peer = startPeer(pkTlsOnce, "expired")
+    check failure("127.0.0.1", peer.port, resuming(false, cache)).isNil
+    check cache.sessionCount == 1
+    let e = failure("127.0.0.1", peer.port, resuming(true, cache))
+    check not e.isNil
+    if not e.isNil:
+      check "certificate" notin e.msg
+      check not e.isCertRejection
+    peer.stop()
+    cache.close()
+
 suite "address fallback after a certificate rejection, " & backendName:
   test "a later refused connect should not replace the rejection":
     if not dualHomed(): skip()

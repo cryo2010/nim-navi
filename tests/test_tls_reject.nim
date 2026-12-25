@@ -65,6 +65,53 @@ suite "verifyPeer on its own":
       "navi: certificate does not match IP 127.0.0.1"
     ctx.destroyContext()
 
+  test "it should refuse a TLS 1.3 session cached with verification off":
+    proc SSL_session_reused(ssl: SslPtr): cint {.cdecl, dynlib: DLLSSLName, importc.}
+    let ca = readFile(testPki().path("ca"))
+    for cert in ["valid", "expired", "wrongname"]:
+      checkpoint cert
+      let cache = newTlsSessionCache()
+      let peer = startPeer(pkTls, cert)
+      let slot = cache.newSlot("127.0.0.1:" & $peer.port)
+      for verify in [false, true]:
+        let ctx = newTlsContext(TlsConfig(insecureSkipVerify: not verify, caBundle: ca,
+                                          minVersion: tls13))
+        ctx.enableResumption(cache)
+        let sock = newSocket()
+        sock.connect("127.0.0.1", Port(peer.port))
+        let ssl = newClientSsl(ctx, sock.getFd, "127.0.0.1", verify, slot)
+        check SSL_connect(ssl) == 1
+        check SSL_session_reused(ssl) == cint(ord(verify))
+        if not verify:
+          var byte: char
+          check SSL_read(ssl, addr byte, 1) == 1     # takes the ticket in as well
+          check cache.sessionCount == 1
+        elif cert == "valid":
+          verifyPeer(ssl, "127.0.0.1", true, slot)
+        else:
+          expect ValueError: verifyPeer(ssl, "127.0.0.1", true, slot)
+          check cache.sessionCount == 0
+        discard SSL_shutdown(ssl)       # or SSL_free would spoil the cached session
+        SSL_free(ssl)
+        sock.close()
+        ctx.destroyContext()
+      peer.stop()
+      cache.close()
+
+suite "recognising a refused certificate in the error queue":
+  test "both packings of an OpenSSL error should be understood":
+    check isCertVerifyFailure(0x0A000086.culong, 0x30000000'u)       # OpenSSL 3.0
+    check isCertVerifyFailure(0x0A000086.culong, 0x40000000'u)       # OpenSSL 4
+    check isCertVerifyFailure(0x1416F086.culong, 0x1010107f'u)       # OpenSSL 1.1.1
+    check isCertVerifyFailure(0x14007086.culong, 0x20000000'u)       # LibreSSL
+
+  test "other errors should not be taken for one":
+    check not isCertVerifyFailure(0x0A000126.culong, 0x30000000'u)   # unexpected eof
+    check not isCertVerifyFailure(0x05800086.culong, 0x30000000'u)   # not libssl's 134
+    check not isCertVerifyFailure(0x80000086.culong, 0x30000000'u)   # errno 134
+    check not isCertVerifyFailure(0x0B06F086.culong, 0x1010107f'u)
+    check not isCertVerifyFailure(0.culong, 0x30000000'u)
+
 suite "which failed address to report":
   proc rejected(msg: string): ref CatchableError =
     result = newException(ValueError, msg)

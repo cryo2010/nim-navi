@@ -966,6 +966,34 @@ when defined(ssl):
     ## the register is then unspecified, so keep only the half the C ABI defines.
     cast[clong](SSL_get_verify_result(ssl))
 
+  proc isCertVerifyFailure*(err: culong, version: uint): bool {.raises: [].} =
+    ## Whether `err`, an OpenSSL error-queue entry, is libssl's "certificate verify
+    ## failed". `version` is the library's OPENSSL_VERSION_NUMBER: OpenSSL 3.0 moved
+    ## the library number and widened the reason, while LibreSSL (which reports
+    ## 0x20000000) kept the older packing. Exported so that both can be unit-tested.
+    const
+      ERR_LIB_SSL = 20
+      SSL_R_CERTIFICATE_VERIFY_FAILED = 134
+    let e = uint(err)
+    if version >= 0x30000000'u:
+      # Bit 31 marks a system errno, which has no library or reason.
+      (e and 0x80000000'u) == 0 and ((e shr 23) and 0xFF) == ERR_LIB_SSL and
+        (e and 0x7FFFFF) == SSL_R_CERTIFICATE_VERIFY_FAILED
+    else:
+      ((e shr 24) and 0xFF) == ERR_LIB_SSL and
+        (e and 0xFFF) == SSL_R_CERTIFICATE_VERIFY_FAILED
+
+  proc refusedCertificate(): bool {.raises: [].} =
+    ## Whether the SSL call that just failed did so because it refused the peer's
+    ## certificate. Drains the thread's error queue, which every caller emptied before
+    ## that call, so nothing older can be in it. The whole queue is searched because
+    ## sending the alert can queue an error after the one that matters.
+    let version = osslVersionNumber()
+    while true:
+      let err = ERR_get_error()
+      if err == 0: break
+      if isCertVerifyFailure(err, version): result = true
+
   proc certFailureReason(code: clong): string {.raises: [].} =
     ## The suffix every certificate failure carries, e.g. ": certificate verification
     ## failed: certificate has expired (10)". The text is OpenSSL's fixed string for
@@ -1117,12 +1145,17 @@ when defined(ssl):
                                              host: string, verify: bool): ref E
       {.raises: [].} =
     ## The error for a handshake `ssl` just failed, in the exception type the calling
-    ## backend raises. When verification is on and OpenSSL recorded a certificate
-    ## problem the message says which one (`certFailureReason`) and the error is marked
-    ## as a rejection; any other failure (a reset, a protocol error, an alert from the
-    ## peer) keeps the bare message. Call it before `SSL_free`.
+    ## backend raises. When verification is on and the handshake failed because the
+    ## certificate was refused, the message says why (`certFailureReason`) and the error
+    ## is marked as a rejection; any other failure (a reset, a protocol error, an alert
+    ## from the peer) keeps the bare message.
+    ##
+    ## The verify result alone does not say that: `SSL_set_session` copies in the one
+    ## stored with a cached session, so a reset during a resumption can carry the verdict
+    ## of an earlier connection. Hence `refusedCertificate`, which reads this handshake's
+    ## error queue: call this right after the failed SSL call, and before `SSL_free`.
     result = newException(E, "navi: TLS handshake failed for " & host)
-    if verify:
+    if verify and refusedCertificate():
       let code = verifyResult(ssl)
       if code != X509_V_OK:
         result.msg.add certFailureReason(code)
