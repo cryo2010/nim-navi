@@ -25,9 +25,13 @@ proc isRejection(e: ref CatchableError, host: string, code: int): bool =
 
 proc dualHomed(): bool =
   ## Whether `localhost` gives the two addresses a fallback needs. On a host without
-  ## them the case is reported as skipped, not as passed.
+  ## them the case is reported as skipped, not as passed; CI has them, and must not
+  ## drop these cases quietly if that ever changes.
   result = hasIpv6Loopback() and resolveAddrs("localhost", 1).len >= 2
-  if not result: echo "  note: localhost is single-homed here"
+  if not result:
+    doAssert getEnv("CI").len == 0,
+      "localhost is single-homed here, so CI would skip the address fallback tests"
+    echo "  note: localhost is single-homed here"
 
 proc firstFamily(): Domain =
   ## The family of the `localhost` address that is dialled first.
