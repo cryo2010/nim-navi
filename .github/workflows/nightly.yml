@@ -30,10 +30,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # navi's only required Nim dep (MD5 for Digest auth); this job builds with
       # raw `nim`, so it isn't resolved automatically.
@@ -71,10 +68,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # The versions ci.yml's `TLS conformance` job uses.
       - name: Install checksums and chronos

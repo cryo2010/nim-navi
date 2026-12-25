@@ -55,7 +55,15 @@ case "$ID" in
 esac
 
 echo "-- building Nim $nim_version from the release tarball"
-curl -fsSL "https://nim-lang.org/download/nim-$nim_version.tar.xz" | tar -xJ -C "$work"
+# The Nim project's own source archive for the release commit, from GitHub: nim-lang.org
+# is one more site whose outage would fail this. Same pin as .github/actions/setup-nim.
+nim_build="2026-04-24-version-2-2-bfeb3146d1638b39f69007a4ae5a23e23ae4e5ef"
+nim_sha256="7957b7ed004206bcf10bcc4f3b4744153878e62f2431552a9a8e9d3f40e8d5d5"
+curl -fsSL --retry 5 --retry-connrefused -o "$work/nim.tar.xz" \
+  "https://github.com/nim-lang/nightlies/releases/download/$nim_build/nim-$nim_version.tar.xz"
+echo "$nim_sha256  $work/nim.tar.xz" | sha256sum -c - >/dev/null || {
+  echo "FAIL: the Nim archive does not match its pinned SHA-256" >&2; exit 1; }
+tar -xJf "$work/nim.tar.xz" -C "$work"
 ( cd "$work/nim-$nim_version" && sh build.sh >"$work/nim-build.log" 2>&1 ) || {
   tail -30 "$work/nim-build.log"; echo "FAIL: Nim did not build" >&2; exit 1; }
 PATH="$work/nim-$nim_version/bin:$PATH"

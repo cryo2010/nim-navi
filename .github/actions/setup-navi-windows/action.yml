@@ -18,10 +18,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
-      with:
-        nim-version: "2.2.10"
-        repo-token: ${{ github.token }}
+    - uses: ./.github/actions/setup-nim
 
     # navi's only required Nim dependency (MD5 + SHA-256 for Digest auth).
     - name: Install checksums

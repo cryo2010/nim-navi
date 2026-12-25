@@ -22,10 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # Only needed for the navi/chronos entry and its test.
       - name: Install chronos
@@ -74,10 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # openssl@3 is keg-only, so nothing puts it on dyld's search path: the
       # rpaths navi records are the only way std/openssl's by-name load finds it
@@ -151,10 +145,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # Only needed for the navi/chronos entry.
       - name: Install chronos
@@ -197,10 +188,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # The js entry is guarded to the JavaScript backend, so it must be built
       # with `nim js`; this is the only CI job that compiles it.
@@ -295,10 +283,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # navi `requires` checksums; every other navi-compiling job installs it up
       # front rather than leaving it to a transitive resolve, so a registry
@@ -321,10 +306,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # Only needed for the navi/chronos entry and its test.
       - name: Install chronos
@@ -364,10 +346,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # The WebSocket-over-h2 Extended CONNECT interop uses a Node h2 TLS server.
       - uses: actions/setup-node@v4
@@ -514,10 +493,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # Exact versions, dependencies first so that chronos finds them satisfied: the
       # same list as tests/interop/http3/Dockerfile. Bump them together.
@@ -546,10 +522,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: jiro4989/setup-nim-action@ffdfa74c59695df1548c2048caf44dc1c60220a3 # v2.5.2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # Exact versions, dependencies first so that chronos finds them satisfied: the
       # same list as tests/interop/http3/Dockerfile. Bump them together.
@@ -597,10 +570,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       - name: Install checksums
         run: nimble install -y checksums
@@ -621,10 +591,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       - name: Install checksums
         run: nimble install -y checksums
@@ -646,10 +613,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # checksums provides the MD5 used by digest auth (exercised by this suite).
       - name: Install checksums
@@ -704,10 +668,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # navi's only required Nim dependency (MD5 for Digest auth).
       - name: Install checksums
@@ -748,10 +709,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # clang provides the ASan/LeakSanitizer runtime; the codec libs are dlopened.
       - name: Install clang + brotli/zstd
@@ -955,10 +913,7 @@ jobs:
     name: replay ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
       - run: bash tests/fuzz/run.sh ${{ matrix.target }} replay
 
   # Coverage-guided libFuzzer, time-boxed to 120s per target.
@@ -971,10 +926,7 @@ jobs:
     name: fuzz ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
       - name: Install clang (libFuzzer runtime)
         run: sudo apt-get update && sudo apt-get install -y clang
       - name: Fuzz ${{ matrix.target }} for 120s

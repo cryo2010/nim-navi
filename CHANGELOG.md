@@ -97,6 +97,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   on Linux before; `tls_pin.sh` now also runs on Windows; version and cipher pinning
   gained asyncdispatch legs. Under CI a script now fails, instead of skipping, when
   chronos is missing (#481).
+- **CI installs Nim from the Nim project's builds on GitHub, pinned by SHA-256**
+  (`.github/actions/setup-nim`), instead of an unverified download from nim-lang.org,
+  whose outages failed every job (#481).
 - **The nightly live-server check also runs on Windows**, and fails when no site
   answered or when a public certificate is rejected (#481).
 - **`macos` CI job**: on `macos-latest` the default suite, then the packaging
