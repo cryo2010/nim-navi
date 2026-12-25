@@ -61,7 +61,7 @@ onward (pre-1.0, minor versions may include breaking changes).
 
 ### Changed
 - **TLS errors say why the certificate was rejected.** On the sync, asyncdispatch and
-  chronos clients a failed verification now ends in `certificate verification failed:
+  chronos clients a failed verification now includes `certificate verification failed:
   <OpenSSL's reason> (<X509 code>)`, for example `certificate has expired (10)`, as the
   HTTP/3 client already did; before, every cause was the same bare `TLS handshake
   failed`. The chronos message also names the host now. Exception types are
