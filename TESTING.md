@@ -381,8 +381,8 @@ untrusted-root and self-signed cases on all three clients. Each needs the X509 c
 and an origin that saw no request. It also checks the default store, where this leg
 does honour `SSL_CERT_FILE`, and that a refused h3 origin falls back to a verified h2
 one. `verify_sabotage.sh` is its sabotage check, also nightly. The image's toolchain is
-pinned by commit, version and digest so an upstream release cannot break the check;
-bump the pins by hand.
+pinned by commit, version and digest so an upstream release cannot break the check (see
+[Pinned inputs](#pinned-inputs)).
 
 ### File streaming
 
@@ -522,6 +522,56 @@ docker run --rm navi-leakcheck valgrind asyncdispatch streamdownc
 docker run --rm navi-leakcheck sanitize sync http1s
 docker run --rm navi-leakcheck js wss
 ```
+
+---
+
+## Pinned inputs
+
+CI and the Docker images build from fixed inputs, so a run changes only when a commit
+does, and an upstream account that is taken over cannot put new code into them. Nothing
+is downloaded from nim-lang.org.
+
+| Input | Pinned by | Where | Moved by |
+|---|---|---|---|
+| GitHub Actions | commit | `.github/workflows/`, `.github/actions/` | Dependabot |
+| Base images | digest | every `Dockerfile` and `docker-compose.yml` | Dependabot |
+| Python packages | version and hash | `requirements.txt`, locked from `requirements.in` | Dependabot |
+| Nim | build and SHA-256; digest for the `nimlang/nim` image | `setup-nim`, `distro_smoke.sh`, the Dockerfiles | `pins.py bump nim`, `nim-image` |
+| Nim packages | commit | `tests/packaging/nimble_deps.sh`, and nowhere else | `pins.py bump <package>` |
+| OpenSSL, nghttp3, ngtcp2 | commit | the three HTTP/3 Dockerfiles | `pins.py bump <library>` |
+| actionlint; MSYS2's OpenSSL | digest; version | `ci.yml`; `setup-navi-windows` | `pins.py bump actionlint`, `msys2-openssl` |
+
+**Who bumps, and when.** Once a month, Dependabot opens at most one pull request per group
+(actions, images, compose images, Python), for releases at least a week old, and the
+`pins` workflow lists everything else that has a newer release in one issue. To act on it:
+
+```sh
+python3 tests/packaging/pins.py outdated      # the same list, with a link to each diff
+python3 tests/packaging/pins.py bump openssl  # rewrites every place that repeats the pin
+```
+
+Read the diff, then open a pull request: CI is the test of the bump. Nothing merges by
+itself, and no workflow has a token that could. Do not wait for the month when a pinned
+input gets a security fix.
+
+- `nimble_deps.sh` is how every job and image installs a Nim package. It fetches the
+  pinned commit, installs it with nimble offline, and fails unless exactly that commit is
+  there afterwards. `nimble install` alone exits 0 when it installed nothing and takes
+  whatever a tag, or a dependency's newest release, points at.
+- CI builds with Nim 2.2.10, the oldest version `navi.nimble` accepts, so moving that pin
+  leaves the declared minimum untested unless the minimum moves too.
+- vortex is left out of the list: its commit is part of what stress numbers are compared
+  under, so it moves only on purpose (`bump vortex <commit>`).
+- To change a Python requirement, edit `requirements.in` and run, in its directory and
+  with the Python its image has, `pip-compile --allow-unsafe --generate-hashes
+  --strip-extras requirements.in`.
+- Not pinned: distro packages from apt, Homebrew and MSYS2 (OpenSSL aside), and the stock
+  images of the `distros` job, whose point is what users have today.
+
+`pins.py check` runs on every pull request (`pinned inputs and workflow lint`). It fails
+for an input that is not pinned and for two places that disagree; `pins_test.py` proves
+that it does. When a pull request changes what they are built from, the `images` workflow
+builds the images no other job does, with nim-lang.org unreachable.
 
 ---
 

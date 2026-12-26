@@ -1,0 +1,66 @@
+name: images
+
+# Builds the Docker images that ci.yml does not: the stress and benchmark images, the
+# local fuzzing image, the demos. When a pull request changes what they are built from
+# (Dependabot's do), nothing else would notice that one no longer builds. Not a required
+# check: the path filter means most pull requests never report it.
+#
+# nim-lang.org and raw.githubusercontent.com resolve to the runner itself, so an image
+# that starts to depend on either fails here and not during their next outage (#486).
+on:
+  pull_request:
+    paths:
+      - '**/Dockerfile*'
+      - '**/requirements.txt'
+      - 'tests/packaging/nimble_deps.sh'
+      - 'tests/bench/clients/rust_client/Cargo.*'
+      - '.github/workflows/images.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - tests/stress/Dockerfile
+          - tests/stress/Dockerfile.h3
+          - tests/bench/Dockerfile
+          - tests/bench/Dockerfile.h3
+          - tests/fuzz/Dockerfile
+          - tests/interop/streaming_concurrent/Dockerfile.client
+          - demos/hello/Dockerfile.client
+          - demos/sse/Dockerfile.client
+          - demos/streaming/Dockerfile.client
+          - demos/websocket/Dockerfile
+    name: build ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: >-
+          docker build --add-host nim-lang.org:127.0.0.1
+          --add-host raw.githubusercontent.com:127.0.0.1 -f "$IMAGE" .
+
+  # Their build context is their own directory.
+  demo-servers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: build demo servers
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the images
+        run: |
+          for demo in hello sse streaming; do
+            docker build -f "demos/$demo/Dockerfile.server" "demos/$demo"
+          done

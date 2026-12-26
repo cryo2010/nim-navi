@@ -1,0 +1,50 @@
+name: pins
+
+# Once a month, list the pinned inputs Dependabot cannot move (the Nim build and packages,
+# the HTTP/3 toolchain, actionlint, MSYS2's OpenSSL) that have a newer release, in one
+# issue. A person then runs `python3 tests/packaging/pins.py bump ...` and opens the PR.
+#
+# Why an issue and not a pull request: opening one takes a token that can write to the
+# repository, and GitHub does not run CI on a pull request opened with the workflow's own
+# token, so it could not show whether the bump works. This job can write issues, nothing
+# else, and it only reads version lists: it neither downloads nor runs a new release.
+#
+# No spam: the one issue is edited in place, which notifies nobody, and closed when
+# nothing is outdated. Closing it by hand silences it until the list changes.
+on:
+  schedule:
+    - cron: "0 7 1 * *"     # 07:00 UTC on the 1st
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: pins
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    name: report outdated pins
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A failed lookup fails the job rather than shortening the list.
+      - name: Look for newer releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tests/packaging/pins.py outdated > "$RUNNER_TEMP/outdated.md"
+          cat "$RUNNER_TEMP/outdated.md" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash tests/packaging/pins_issue.sh "$RUNNER_TEMP/outdated.md"

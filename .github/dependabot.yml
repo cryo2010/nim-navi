@@ -1,0 +1,88 @@
+# Dependabot moves the pins it understands: at most one pull request a month for each of
+# the four groups. The rest (the Nim build and packages, the HTTP/3 toolchain, ...) is
+# reported by .github/workflows/pins.yml and moved with tests/packaging/pins.py.
+#
+# It cannot merge anything: its pull requests run CI with a read-only token and no
+# secrets, and wait for a person. `cooldown` leaves a new release a week in which to be
+# found bad and withdrawn. `pins.py check` fails for a directory missing here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: docker
+    directories:
+      - /demos/hello
+      - /demos/sse
+      - /demos/streaming
+      - /demos/websocket
+      - /tests/bench
+      - /tests/fuzz
+      - /tests/interop/http3
+      - /tests/interop/sse
+      - /tests/interop/streaming_concurrent
+      - /tests/leakcheck
+      - /tests/stress
+      - /tests/valgrind
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      images:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+    ignore:
+      # Moves together with setup-nim and distro_smoke.sh: `pins.py bump nim`.
+      - dependency-name: nimlang/nim
+      # The requirements.txt files are locked for this Python, and the benchmark's Go
+      # follows its go.mod. Rebuilds of the same version still arrive.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: golang
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: docker-compose
+    directories:
+      - /tests/interop/httpbin
+      - /tests/interop/servers
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      compose-images:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  # requirements.in is what we ask for; requirements.txt is locked by version and hash.
+  - package-ecosystem: pip
+    directories:
+      - /demos/hello
+      - /demos/sse
+      - /demos/streaming
+      - /tests/bench
+      - /tests/interop/http3
+      - /tests/interop/sse
+      - /tests/leakcheck
+      - /tests/stress
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
