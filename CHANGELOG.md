@@ -60,6 +60,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A request is not sent again once its h2 response has begun**, whatever the server says
   afterwards. A GOAWAY or REFUSED_STREAM that came after the headers made it count as
   unprocessed, so that a POST could be processed several times.
+- **asyncdispatch, chronos: a streamed upload that is given up can no longer look complete.**
+  If the request was cancelled in the moment between the response headers and the handle, the
+  body, or its late trailers, could be ended in an orderly way, so that the server took the
+  part it had for all of it.
 - **asyncdispatch, chronos: a `stream()` given up while nobody reads it sends no more of its
   body.** After a cancelled token or `timeouts.total` the upload went on as soon as the
   server took data again, and was completed: always over h2 if the body was a string, and

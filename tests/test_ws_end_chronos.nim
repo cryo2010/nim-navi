@@ -24,10 +24,12 @@ suite "a cancelled receive on a WebSocket, chronos":
           if not streamed: return (await ws.receive()).data
           let r = await ws.stream()            # a whole frame, so nothing is awaited here
           if r.kind != wmClose: return await r.readChunk()
+        var attempts = 0
         while true:
           let taking = take()
+          inc attempts
           # Until about the moment the next piece is due: both orders come up.
-          for _ in 0 .. result[1] mod 5:
+          for _ in 0 .. attempts mod 5:
             if not taking.finished: await sleepAsync(1.milliseconds)
           if not taking.finished:
             await taking.cancelAndWait()
