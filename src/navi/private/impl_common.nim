@@ -47,7 +47,7 @@ type
       ## connections are opened, so change those by building a new client (or
       ## `extend`), not in place.
     pool*: Pool[PooledConn[Conn]]
-    jar*: CookieJar
+    jar*: CookieJar      ## nil: cookies are neither kept nor sent
     muxes: TableRef[string, H2Mux]              ## live shared h2 connections
     pendingMux: TableRef[string, Future[H2Mux]] ## in-flight connects (coalescing)
     sseMuxes: TableRef[string, H2Mux]           ## the same, for this client's SSE
@@ -138,7 +138,7 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
                                                      # the parent's cache
   result = Navi(config: merged,
        pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs),
-       jar: newCookieJar(),
+       jar: (if client.jar == nil: nil else: newCookieJar()),
        muxes: newTable[string, H2Mux](),
        pendingMux: newTable[string, Future[H2Mux]](),
        sseMuxes: newTable[string, H2Mux](),

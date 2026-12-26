@@ -332,8 +332,9 @@ proc awaitPeerSettings(qc: QuicConn) {.async.} =
     await waitProgress(qc, settingsWaitId)
 
 proc openConnect*(qc: QuicConn, path: string, headers: seq[(string, string)],
-                  protocol: string): Future[tuple[sid: int64, status: int]] {.async.} =
-  ## Open an Extended CONNECT tunnel with `:protocol` and await its :status. The
+                  protocol: string): Future[tuple[sid: int64, status: int,
+                                headers: seq[(string, string)]]] {.async.} =
+  ## Open an Extended CONNECT tunnel with `:protocol` and await its response head. The
   ## stream is left open for tunnelSend/tunnelRecv.
   ##
   ## Waits for the peer's SETTINGS and requires SETTINGS_ENABLE_CONNECT_PROTOCOL
@@ -355,8 +356,8 @@ proc openConnect*(qc: QuicConn, path: string, headers: seq[(string, string)],
   qc.unread.incl sid
   wake(qc)
   try:
-    let (status, _) = await qc.awaitHeaders(sid)
-    return (sid, status)
+    let (status, fields) = await qc.awaitHeaders(sid)
+    return (sid, status, fields)
   except CatchableError:
     qc.freeStream(sid)   # reset before headers (#277): free the C stream, don't leak it
     raise
@@ -375,10 +376,13 @@ proc tunnelRecv*(qc: QuicConn, sid: int64): Future[string] =
   qc.readStreamBody(sid)
 
 proc tunnelClose*(qc: QuicConn, sid: int64) {.async.} =
-  ## Half-close the send side, then drop the stream.
+  ## Half-close the send side, then drop the stream. What `tunnelSend` queued goes out
+  ## first: the caller closes the connection right after this, and the reader, which
+  ## would have sent it, ends without another cycle. A WebSocket's close frame was
+  ## lost that way.
   if qc.alive and qc.c != nil:
     discard navi_h3_tunnel_close(qc.c, sid)
-    wake(qc)
+    discard navi_h3_flush(qc.c)
   qc.freeStream(sid)
 
 proc closeConn*(qc: QuicConn): Future[void] {.async.} =

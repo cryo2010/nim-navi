@@ -8,6 +8,12 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- **The HTTP cache middleware respects repeated headers.** A `Vary` on a request header
+  with several values looked at the first only, and could serve the answer to another
+  request; a 304 with a repeated header kept only its last value (vortex #432).
+- **A refused WebSocket over HTTP/2 reports its status on the sync client** also when the
+  refusal ends the stream at once, as it usually does. It was "tunnel closed before it
+  opened" (vortex #432).
 - HTTP/3: what a server sent before it closed the connection is delivered, however late
   it is read. The asyncdispatch and chronos clients dropped the unread rest of a response,
   its trailers, or a WebSocket's last messages and close frame; the sync WebSocket lost
@@ -35,6 +41,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   process shares there. If another thread formatted an address at that moment, which any
   `accept` does, the sync and asyncdispatch clients failed with "nodename nor servname
   provided" or connected to the wrong address.
+- **`ws.close` over HTTP/3 sends its close frame** on the asyncdispatch and chronos
+  clients. The connection was closed before the frame was on the wire, so the server
+  saw an abnormal end (1006) instead of the code and reason.
+- **A request header given several times is sent several times.** `initHeaders({"x":
+  "1", "x": "2"})` passed to a request reached the server as `x: 2` only, on every
+  backend and protocol.
 - **A rejected certificate is no longer reported as "connection refused".** When a
   host has several addresses (`localhost` is `127.0.0.1` and `::1`) and one of them
   answered with a certificate navi refused, the sync, asyncdispatch and chronos
@@ -130,10 +142,17 @@ onward (pre-1.0, minor versions may include breaking changes).
   self-hosted `TLS conformance` suite replaces them (#481).
 
 ### Added
+- **`api.jar = nil` turns cookies off** on the native clients, for one that acts for
+  several users, such as a proxy. It crashed before (vortex #432).
 - **`retry.noReplay`** turns off the one re-send that `retry.limit` does not cover: that
   of an idempotent or keyed request whose pooled connection turned out to be closed. The
   error is raised instead, for `request()` and `stream()` on every protocol. The default
   is unchanged.
+- **WebSocket handshake responses are visible** on the three native clients:
+  `ws.headers`, `ws.protocol` (the subprotocol the server selected) and, when it
+  refuses, `WsHandshakeError` with its `status` and `headers` (still an `IOError`).
+  `ws.abort()` drops the connection without a close frame. A proxy needs all of them
+  to relay a WebSocket faithfully (vortex #432).
 - **`TLS conformance`, a self-hosted certificate-verification suite**
   (`tests/interop/tls_conformance.sh`, `nimble tlsConformance`), as CI jobs on Linux
   and Windows and a step of the macOS one. It covers what badssl.com did and more

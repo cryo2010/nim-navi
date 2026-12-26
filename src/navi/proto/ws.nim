@@ -539,6 +539,32 @@ proc hasToken(value, token: string): bool =
     if cmpIgnoreCase(part.strip(), token) == 0: return true
   false
 
+type
+  WsHandshakeError* = object of IOError
+    ## The server answered the opening handshake with something other than a
+    ## WebSocket: its status and headers, for a caller that has to tell a 401 from a
+    ## 404. The body, if any, is not read.
+    status*: int
+    headers*: Headers
+
+proc rejected*(status: int, headers: Headers, how: string): ref WsHandshakeError =
+  result = newException(WsHandshakeError, "navi: " & how)
+  result.status = status
+  result.headers = headers
+
+proc parseHandshake*(responseHead: string): tuple[status: int, headers: Headers] =
+  ## The status and the fields of an HTTP/1.1 handshake response; status 0 when the
+  ## status line is not one.
+  let lines = responseHead.splitLines
+  if lines.len == 0: return
+  let words = lines[0].split(' ', 2)
+  if words.len >= 2:
+    try: result.status = parseInt(words[1])
+    except ValueError: discard
+  for line in lines[1 .. ^1]:
+    let (name, value, ok) = parseHeaderLine(line)
+    if ok: result.headers.add(name, value)
+
 proc validate101*(responseHead, key: string): bool =
   ## True when `responseHead` (the status line + headers) completes the opening
   ## handshake (RFC 6455 4.1): a 101 status, a Sec-WebSocket-Accept matching

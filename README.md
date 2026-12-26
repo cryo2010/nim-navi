@@ -720,6 +720,10 @@ for c in api.cookies:
 echo api.jar
 ```
 
+A client that acts for several users, as a proxy does, must not mix up their cookies. Set
+`api.jar = nil` and it neither keeps nor sends any of its own; a `Cookie` header you pass
+is sent as ever. (Native clients only.)
+
 > [!NOTE]
 > `__Host-` and `__Secure-` name-prefixed cookies are enforced per RFC 6265bis (rejected unless Secure over https, and for `__Host-` also host-only with `Path=/`).
 
@@ -1274,6 +1278,12 @@ frame: navi's echo of a codeless close is itself a close frame with an empty bod
 `close(code)` rejects 1005/1006/1015 while a frame would still go out. Mirroring a
 received code back on teardown (`ws.close(msg.closeCode)`) is a safe no-op: the socket
 is already closed by then, so nothing is sent.
+
+To negotiate a subprotocol, offer it in the `headers` argument and read the server's
+choice from `ws.protocol` ("" for none); `ws.headers` has the whole handshake response.
+A server that refuses the handshake raises `WsHandshakeError` (an `IOError`) with its
+`status` and `headers`. `ws.abort()` drops the connection without a close frame, which
+the server sees as 1006. (Native clients only.)
 
 Pass `maxMessageBytes` to bound a reassembled message; a peer can otherwise grow a
 single message without limit via continuation frames. When a message exceeds the cap,
