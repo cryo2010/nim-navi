@@ -426,12 +426,29 @@ the connection is used. QUIC is TLS 1.3 only, so a `maxVersion` below TLS 1.3 ru
 h3 out: navi skips the advertised endpoint and stays on h2/h1 rather than failing
 the request.
 
-The QUIC handshake is bounded by `connectMs` (then `totalMs`, else 30 s) for all
-addresses of the endpoint together: they are raced 250 ms apart, so a dead one does not
-use up the budget. An h3
-endpoint whose handshake fails before anything is submitted is marked broken for a
-doubling backoff window (RFC 7838 2.4), so a network that drops UDP/443 costs one
-stalled handshake rather than one per request.
+The QUIC handshake is bounded for all addresses of the endpoint together: they are
+raced 250 ms apart, so a dead one does not use up the budget. The bound is
+`timeouts.connect` or, if that is unset or would leave nothing of the request's budget,
+half of what `timeouts.attempt` and `timeouts.total` leave, so that a network that drops
+UDP still has time for the h2/h1 fallback; with none of them set it is 30 s.
+`timeouts.read` does not bound the handshake, as it does not bound a TCP connect. A
+WebSocket over h3 has no fallback, so its open gets all of `connect`, else `total`.
+
+At most 16 addresses of an endpoint are tried, each with one UDP socket, since an origin
+chooses them through Alt-Svc and DNS. Once one of them has presented a certificate navi
+refuses and all have been started, the others get 2 s more before the rejection is
+reported. ICMP and other socket errors end an attempt only until the first authentic
+packet from the server; a forged one cannot break a connection after that.
+
+An h3 endpoint whose handshake fails before anything is submitted, or whose certificate a
+pin or the verify callback refuses, is marked broken for a doubling backoff window
+(RFC 7838 2.4), so a network that drops UDP/443 costs one stalled handshake rather than
+one per request. A refused pin or callback is still an error for the request that met it,
+never a silent fallback; later requests go over TCP, where the pins are checked again.
+
+On the async clients a failed h3 connect leaks its exception, about 1 KB or less: chronos
+4.6 does not free one that crosses an async proc, and std/asyncdispatch (Nim 2.2.10) one
+that an async proc catches, as the fallback does. The backoff keeps that rare.
 
 ### Proxy
 

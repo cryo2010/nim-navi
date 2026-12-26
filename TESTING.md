@@ -407,12 +407,16 @@ alert for that defect; so do a wrong pin, a refusing verify callback, an empty
 certificate list and a signature by another key. The suite then gives one host several
 addresses, some silent, some refusing, some with an expired certificate, and checks which
 one is used, how long that takes, which error is reported when none works, and that
-nothing is left open after a win, a timeout or a cancellation. `run.sh` runs all of it a
-second time under ASan+UBSan. It also checks the default store, where this leg
-does honour `SSL_CERT_FILE`, and that a refused h3 origin falls back to a verified h2
-one. `verify_sabotage.sh` is its sabotage check, also nightly. The image's toolchain is
-pinned by commit, version and digest so an upstream release cannot break the check (see
-[Pinned inputs](#pinned-inputs)).
+nothing is left open after a win, a timeout or a cancellation. An origin that asks for a
+client certificate must get it once accepted and never when refused. `socket_faults.c`
+makes the UDP socket fail with EPERM, EMSGSIZE and ECONNREFUSED before and after the
+server has answered, and origins that go silent, reset or hang up check the time limits.
+`run.sh` runs all of it a second time under ASan+UBSan with leak detection, which only
+the asyncdispatch fallback step goes without (its comment says why). It also checks the
+default store, where this leg does honour `SSL_CERT_FILE`, and that a refused h3 origin
+falls back to a verified h2 one. `verify_sabotage.sh` is its sabotage check, also
+nightly. The image's toolchain is pinned by commit, version and digest so an upstream
+release cannot break the check (see [Pinned inputs](#pinned-inputs)).
 
 ### File streaming
 

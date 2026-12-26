@@ -653,6 +653,7 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 - **read** also ends a request, or a WebSocket send, whose data the peer has stopped taking. The wait for an answer starts once the peer's system has taken all of the upload, on Linux and macOS; elsewhere navi cannot see that, and it starts with the last write. What the peer's own system has taken but its application has not read yet is visible to nobody, and it announces room in steps (up to about 1 MB), so keep `read` longer than the slowest peer you accept needs to work through one step and to answer.
 - **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime.
 - **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by `timeouts.h2KeepAlive` instead.
+- Over HTTP/3, **connect** bounds the QUIC handshake. Without it the handshake may take half of what **attempt** and **total** leave, so that a request on a network that drops UDP can still fall back to h2/h1 in time, and 30 seconds if neither is set. **read** does not bound a handshake, on TCP or QUIC.
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
 - On `navi/js` only **total** and **attempt** apply (via `AbortSignal.timeout` — `fetch` hides the connect/read phases).
 
@@ -1431,7 +1432,7 @@ let results = api.parallel(@[
 
 ### Happy Eyeballs
 
-When a host resolves to several addresses (typical of dual-stack IPv4/IPv6 hosts and CDN pools), navi follows [RFC 8305](https://www.rfc-editor.org/rfc/rfc8305): it interleaves the address families and **races** the connection attempts, staggered by ~250ms, using whichever completes first. A slow or blackholed address no longer stalls the whole connect for the full timeout before the next is tried. If the TLS handshake then fails on the winning address, the remaining addresses are re-raced (handshake-aware fallback). Over HTTP/3 the whole QUIC handshake, certificate check included, is what is raced, because a UDP connect on its own says nothing about whether the address answers.
+When a host resolves to several addresses (typical of dual-stack IPv4/IPv6 hosts and CDN pools), navi follows [RFC 8305](https://www.rfc-editor.org/rfc/rfc8305): it interleaves the address families and **races** the connection attempts, staggered by ~250ms, using whichever completes first. A slow or blackholed address no longer stalls the whole connect for the full timeout before the next is tried. If the TLS handshake then fails on the winning address, the remaining addresses are re-raced (handshake-aware fallback). Over HTTP/3 the whole QUIC handshake, certificate check included, is what is raced, because a UDP connect on its own says nothing about whether the address answers; at most 16 addresses are tried.
 
 > [!NOTE]
 > `navi/js` delegates connection setup to the host runtime's `fetch`.

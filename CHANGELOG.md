@@ -161,6 +161,28 @@ onward (pre-1.0, minor versions may include breaking changes).
   (`certificate_expired`, `unknown_ca`, `bad_certificate`, ...), `certificate_unknown`
   for a refused SPKI pin or verify callback, and OpenSSL's own alert when it refused the
   handshake (#484).
+- **HTTP/3 connect limits.** A certificate rejection is reported within 2 s of the last
+  attempt starting instead of after the whole connect budget when another address stays
+  silent. At most 16 addresses of an endpoint are tried, with one descriptor each instead
+  of three, which child processes no longer inherit. A timeout near `high(int)` no longer
+  raises `OverflowDefect` (#484).
+- **A refused SPKI pin or verify callback makes navi back off from the h3 endpoint**, as
+  other h3 connect failures do. The request that met it still raises; the next ones go
+  over h2/h1, which checks the pins too, instead of repeating the QUIC handshake (#484).
+- **HTTP/3 leaves time for the fallback.** With only `timeouts.total` or
+  `timeouts.attempt` set, a network that drops UDP used up the whole budget, or 30 s on
+  the sync client whatever `timeouts.attempt` said; the QUIC handshake now gets half of
+  it. On the sync client the handshake, the request and the fallback share one budget,
+  and `stream()` over h3 honours `timeouts.read` and `timeouts.total`, which it ignored
+  (#484).
+- **HTTP/3 socket errors are treated alike on all clients.** Before the server has
+  answered, an error that is not transient (unreachable, EPERM, EMSGSIZE) ends the
+  attempt at once, on asyncdispatch and chronos too; afterwards none does, so an ICMP
+  error can no longer break a handshake in progress, or an open sync connection (#484).
+- **sync WebSocket over h3: one budget for the whole open.** The wait for SETTINGS and
+  the CONNECT response started a second one, and could overrun it by up to 15 s. A server
+  that resets the CONNECT stream or closes is noticed at once. On all clients, a stream
+  the server resets while navi's side is still open now ends instead of hanging (#484).
 - **HTTP/3 requests name the origin in `:authority`.** They carried the port of the
   Alt-Svc alternative instead of the origin's, and an IPv6 literal without brackets.
 - **A rejected certificate is no longer reported as "connection refused".** When a
