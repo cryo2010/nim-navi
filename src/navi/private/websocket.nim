@@ -123,8 +123,8 @@ proc h2Close(w: WsH2) =
 # --threads:on one, so the else branches are reached only on a misconfigured call.
 const wsH3Available = defined(naviHttp3) and compileOption("threads")
 const wsH3Unavailable = "navi: h3 WebSocket without -d:naviHttp3 and --threads:on"
-proc h3Send(ws: WebSocket, data: string) =
-  when wsH3Available: wsSend(ws.tr.pump, data)
+proc h3Send(ws: WebSocket, data: string, control: bool) =
+  when wsH3Available: wsSend(ws.tr.pump, data, control, ws.sendMs)
   else: raise newException(ValueError, wsH3Unavailable)
 proc h3Recv(ws: WebSocket): string =
   when wsH3Available: wsRecv(ws.tr.pump)
@@ -132,6 +132,8 @@ proc h3Recv(ws: WebSocket): string =
 proc h3DataWaiting(ws: WebSocket, ms: int): bool =
   when wsH3Available: wsDataWaiting(ws.tr.pump, ms)
   else: false
+proc h3Goodbye(tr: WsTransport) =
+  when wsH3Available: wsGoodbye(tr.pump, 1000)
 proc h3Close(tr: WsTransport) =
   when wsH3Available: wsClose(tr.pump)
   else: discard
@@ -157,10 +159,10 @@ proc abort*(ws: WebSocket) =
     of wkH3: h3Close(ws.tr)
   except CatchableError: discard
 
-proc sendRaw(ws: WebSocket, data: string) =
+proc sendRaw(ws: WebSocket, data: string, control = false) =
   ## Write raw bytes to the transport (an encoded WS frame), within `sendMs` and
   ## without the peer stalling for the read limit. A send that times out ends the
-  ## WebSocket.
+  ## WebSocket. Over h3 a `control` frame is left to the pump thread, see `wsSend`.
   template bounded(conn, body: untyped) =
     conn.armDeadline(ws.sendMs)
     try: body
@@ -171,13 +173,17 @@ proc sendRaw(ws: WebSocket, data: string) =
   case ws.tr.kind
   of wkH1: bounded(ws.tr.conn, ws.tr.conn.sendAll(data))
   of wkH2: bounded(ws.tr.h2c.sock, h2Send(ws.tr.h2c, data))
-  of wkH3: h3Send(ws, data)
+  of wkH3:
+    try: h3Send(ws, data, control)
+    except TimeoutError:
+      ws.abort()
+      raise
 
 proc sendControl(ws: WebSocket, opcode: Opcode, payload: string) =
   ## Send a ping or pong. A failure is left to the read side: the peer may have gone, and
   ## the frames that arrived before that must still reach the caller. Not a timeout: that
   ## one has ended the WebSocket.
-  try: ws.sendRaw(encodeFrame(opcode, payload))
+  try: ws.sendRaw(encodeFrame(opcode, payload), control = true)
   except TimeoutError: raise
   except CatchableError: discard
 
@@ -203,6 +209,7 @@ proc closeRaw(ws: WebSocket) =
   if ws.closed: return
   ws.closed = true
   disarm(ws.guard)
+  if ws.tr.kind == wkH3: h3Goodbye(ws.tr)     # the close frame may still wait for room
   closeTransport(ws.tr)
 
 proc transportGuard(tr: WsTransport): StreamGuard =
@@ -368,7 +375,7 @@ when defined(naviHttp3):
         raise rejected(status, initHeaders(fields),
           "WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, pump: pump), open: true,
-                         headers: initHeaders(fields),
+                         sendMs: client.config.totalMs, headers: initHeaders(fields),
                          maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
       result.guard = transportGuard(result.tr)
 
@@ -420,7 +427,7 @@ proc send*(ws: WebSocket, data: string, binary = false) =
 proc ping*(ws: WebSocket, data = "") =
   ## Send a ping. Raises `IOError` on a closed WebSocket (see `send`).
   if not ws.open: raise newException(IOError, "navi: ping on a closed WebSocket")
-  ws.sendRaw(encodeFrame(opPing, data))
+  ws.sendRaw(encodeFrame(opPing, data), control = true)
 
 proc kaRecv(ws: WebSocket): string =
   ## One read chunk. With keepalive off, a plain (blocking) read. With it on, poll
@@ -444,7 +451,7 @@ proc failClose(ws: WebSocket, code: uint16) =
   ## over the error that triggered it, so a caller can `raise` straight after.
   if ws.open:
     ws.open = false
-    try: ws.sendRaw(encodeFrame(opClose, closePayload(code)))
+    try: ws.sendRaw(encodeFrame(opClose, closePayload(code)), control = true)
     except CatchableError: discard
   try: ws.closeRaw()
   except CatchableError: discard
@@ -496,7 +503,7 @@ proc receive*(ws: WebSocket): WsMessage =
       ws.sendControl(opPong, o.replyPayload)
     of wrCloseEcho:
       if ws.open:
-        try: ws.sendRaw(encodeFrame(opClose, o.replyPayload))
+        try: ws.sendRaw(encodeFrame(opClose, o.replyPayload), control = true)
         except CatchableError: discard
         ws.open = false
         ws.closeRaw()
@@ -523,7 +530,7 @@ proc close*(ws: WebSocket, code = closeNormal, reason = "") =
       raise newException(ValueError, "navi: WebSocket close code " & $code &
         " is reserved and must never be sent (RFC 6455 7.4.1)")
     ws.open = false
-    try: ws.sendRaw(encodeFrame(opClose, closePayload(code, reason)))
+    try: ws.sendRaw(encodeFrame(opClose, closePayload(code, reason)), control = true)
     except CatchableError: discard
   ws.closeRaw()
 
@@ -589,7 +596,7 @@ proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
 proc closeOnFrame(ws: WebSocket, f: Frame) =
   ## Echo a peer close and drop the transport (used when a close interrupts a stream).
   if ws.open:
-    try: ws.sendRaw(encodeFrame(opClose, f.payload))
+    try: ws.sendRaw(encodeFrame(opClose, f.payload), control = true)
     except CatchableError: discard
     ws.open = false
     ws.closeRaw()

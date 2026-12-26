@@ -11,6 +11,9 @@
 ##   /byte     one byte, 50 ms later
 ##   /bye      the end of the connection
 ##   /cut      the end of the connection, over TLS without a close_notify
+##   /first    nothing, but only the first request of a connection is answered: later ones
+##             get the end of the connection
+##   /half     the end of the connection, in the middle of the answer
 ##   /ticket   over TLS a new session ticket, 50 ms later
 ##
 ## A HEAD is answered with the head and, wrongly and 50 ms later, the body.
@@ -42,6 +45,7 @@ proc response(body: string): string =
 
 proc serve(c: Socket, arg: Conn) =
   # `{}`: with the default SafeDisconn, a send to a client that left is tried forever.
+  var served = 0
   while true:
     answers false
     var head = ""
@@ -54,6 +58,12 @@ proc serve(c: Socket, arg: Conn) =
       discard c.recv(parseInt($head.toLowerAscii.split("content-length: ")[1][0]))
     answers true
     let answer = response($arg.number & " " & path)
+    inc served
+    if path == "/half": c.send(answer[0 .. ^2], {})
+    if path == "/half" or (path == "/first" and served > 1):
+      when defined(ssl):
+        if arg.tls: discard SSL_shutdown(c.sslHandle)
+      return
     if head.startsWith("HEAD"):
       let stop = answer.find("\r\n\r\n") + 4
       c.send(answer[0 ..< stop], {})

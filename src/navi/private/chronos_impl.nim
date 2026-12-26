@@ -20,6 +20,7 @@ from std/times import Duration, initDuration, inMilliseconds  # deadline (sync p
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic_chronos
+  from navi/backend/timing import readTimeoutMsg, writeTimeoutMsg
 
 claimEntry("navi/chronos")
 export public, chronos
