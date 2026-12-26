@@ -412,7 +412,9 @@ client certificate must get it once accepted and never when refused. `socket_fau
 makes the UDP socket fail with EPERM, EMSGSIZE and ECONNREFUSED before and after the
 server has answered, and origins that go silent, reset or hang up check the time limits.
 `run.sh` runs all of it a second time under ASan+UBSan with leak detection, which only
-the asyncdispatch fallback step goes without (its comment says why). It also checks the
+the asyncdispatch fallback and close steps go without (a comment there says why). A
+closed client must open no QUIC connection, cache no TLS context and give up the connects
+under way. It also checks the
 default store, where this leg does honour `SSL_CERT_FILE`, and that a refused h3 origin
 falls back to a verified h2 one. `verify_sabotage.sh` is its sabotage check, also
 nightly. The image's toolchain is pinned by commit, version and digest so an upstream

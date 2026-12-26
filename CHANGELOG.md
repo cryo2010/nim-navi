@@ -245,10 +245,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A closed native client opens no new connection.** A later request used to connect as
   if nothing had happened, on contexts that nobody freed. Now it raises
   `ClientClosedError` (an `IOError`, never retried), and on asyncdispatch and chronos so
-  does a TCP or TLS connect that is still under way, at once and without sending anything
-  more. An SSE stream ends instead of reconnecting. Connections already handed out, such
-  as an open WebSocket or a request in progress on http/1.1, carry on. HTTP/3 connects are
-  not covered.
+  does a connect that is still under way, over TCP, TLS or QUIC, at once and without
+  sending any request. An SSE stream ends instead of reconnecting. Connections already
+  handed out, such as an open WebSocket or a request in progress on http/1.1, carry on.
 - **asyncdispatch, chronos: `close` ends h2 requests in progress with
   `ClientClosedError`**, still an `IOError`.
 - **`CancelToken`'s `armHook` and `disarmHook` are no longer exported.** They were an
