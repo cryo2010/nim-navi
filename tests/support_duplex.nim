@@ -18,6 +18,9 @@
 ##   /stall/ID    200 and "hi" at once; the body is not read (h2: gets no window) until
 ##                `/release/ID`, and then treated like /echo.
 ##   /slow/ID     (h1) like /sink, reading some 3 MB/s.
+##   /cut/ID      (h1) a complete 413 at once, then the connection is closed for good:
+##                more of the body is answered with a reset.
+##   /lazy/ID     (h1) "early" at once, then like /slow.
 ##   /hold/ID     nothing: the body is read, and never answered.
 ##   /hangup/ID   the connection is closed once the first body bytes are in.
 ##   /last/ID     (h1) like /early, then the connection is closed without notice.
@@ -175,6 +178,10 @@ proc serveH1(c: Socket, first: string) =
         while not isReleased(id) and waited < 20_000: (sleep(10); waited += 10)
     of "raw": c.put("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
     of "early": c.respond("200 OK", "early")
+    of "lazy": c.respond("200 OK", "early")
+    of "cut":
+      c.respond("413 Content Too Large", "cut", "connection: close\r\n")
+      raise newException(IOError, "cut")
     of "last":
       c.respond("200 OK", "last")
       return
@@ -203,7 +210,7 @@ proc serveH1(c: Socket, first: string) =
       if got.data.len == 0:
         return
       body.buf.add got.data
-      if route == "slow": sleep(5)
+      if route in ["slow", "lazy"]: sleep(5)
     finish(id, "complete", fields(body.trailers))
     case route
     of "echo", "stall":
@@ -389,6 +396,7 @@ type Descriptor = tuple[fd: SocketHandle, tls: bool]
 proc connection(arg: Descriptor) {.thread.} =
   {.cast(gcsafe).}:
     let c = newSocket(arg.fd, buffered = false)
+    var abrupt = false
     try:
       when defined(ssl):
         if arg.tls:
@@ -400,11 +408,11 @@ proc connection(arg: Descriptor) {.thread.} =
           ctx.wrapConnectedSocket(c, handshakeAsServer)
       let first = c.more(20_000).data
       if first.startsWith("PRI"): serveH2(c, first) else: serveH1(c, first)
-    except CatchableError: discard
+    except CatchableError as e: abrupt = e.msg == "cut"
     # What the client has sent and nobody read would turn the close into a reset, which
     # may discard a response the client has not read yet.
     try:
-      if not arg.tls:
+      if not arg.tls and not abrupt:
         discard shutdown(c.getFd(), cint(1))
         while c.more(200).data.len > 0: discard
     except CatchableError: discard

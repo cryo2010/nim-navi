@@ -158,7 +158,7 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
       let n = min(uploadSliceSize, pending.len - at)
       let slice = if n == pending.len: move(pending) else: pending[at ..< at + n]
       at += n
-      await sendAll(conn, if chunked: encodeChunk(slice) else: slice)
+      await sendBody(conn, if chunked: encodeChunk(slice) else: slice)
       inc up.writes
     pending.setLen(0)
   try:
@@ -171,7 +171,7 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
         var tail = if chunked: encodeChunk(pending) else: pending
         if chunked: tail.add finalChunk(up.lastTrailers())
         up.ending = true
-        if tail.len > 0: await sendAll(conn, tail)
+        if tail.len > 0: await sendBody(conn, tail)
         up.sent = true
         return
       if pending.len + chunk.len > h1CoalesceSize: flush()

@@ -615,6 +615,42 @@ proc duplexSpec(leg: Leg) =
           check not sr.bodySent
           await api.close()
 
+      test "a body the server reset is not counted as sent":
+        # The answer is in before the body starts, so no reset can take it away.
+        scenario:
+          let api = newApi(leg)
+          var heard = false
+          var made = 0
+          let body = chunks(30):
+            while not heard and not syncClient: await nap(1)
+            await nap(5)
+            inc made
+          let sr = await api.stream(POST, "/cut/" & fresh(), body = body)
+          heard = true
+          check sr.status == 413
+          when not syncClient: await nap(600)     # time to "send" it all
+          check readAll(sr) == "cut"
+          check not sr.bodySent
+          check made < 30
+          await api.close()
+
+      when not syncClient:       # (which has written the last bytes when it reads the end)
+        test "a last write still going out when the response ends counts as sent":
+          scenario:
+            let api = newApi(leg)
+            let id = fresh()
+            var ending = false
+            let sr = await api.stream(POST, "/lazy/" & id, body = blobs(600, repeat('x', 15_000)),
+              trailersAtEnd = proc(): Headers =    # too much for one write
+                ending = true
+                result = initHeaders()
+                for i in 0 ..< 50: result.add("x-" & $i, repeat('t', 8_000)))
+            while not ending: await nap(1)         # the server is still well behind
+            check readAll(sr) == "early"
+            check sr.bodySent
+            check api.outcome(id, "complete").startsWith("1 complete 9000000 x-0=")
+            await api.close()
+
       test "a failed upload is not taken for the end of an undelimited response":
         scenario:
           let api = newApi(leg)

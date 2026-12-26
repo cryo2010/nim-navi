@@ -535,24 +535,8 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
     streamResolved(client, verb, target, headers, params, cancel, toBody(body),
                    trailers, trailersAtEnd)
 
-proc settle(sr: StreamResponse): Future[bool] {.async.} =
-  ## The response has ended: end the upload with it. True when the whole request went
-  ## out, so an http/1.1 connection may be reused; false leaves it with a request cut
-  ## short, which only closing it can end. The end marker's own write can finish a loop
-  ## turn after the response it provoked, so one in flight is given a few turns.
-  if sr.up == nil: return true
-  var turns = 0
-  while sr.up.ending and not sr.up.sent and turns < 5:
-    await sleep(0)
-    inc turns
-  stop(sr.up)
-  return sr.up.sent
-
-proc checkUpload(sr: StreamResponse) =
-  ## Raise the upload's error once the response has ended. Its connection was shut down
-  ## to cut the request short, which a response delimited by the end of the connection
-  ## takes for its regular end.
-  if sr.up.failure != nil: raise sr.up.failure
+const lastWriteMs = 1_000
+  ## How long a response that has ended waits for the last write of its request.
 
 proc remainingMs(sr: StreamResponse): int =
   ## Milliseconds left on the whole-exchange deadline for a body read; a positive
@@ -561,6 +545,31 @@ proc remainingMs(sr: StreamResponse): int =
   if not sr.bounded: return int.high
   result = (sr.deadline - getMonoTime()).inMilliseconds.int
   if result <= 0: result = 0    # spent; the caller turns this into a timeout
+
+proc settle(sr: StreamResponse): Future[bool] {.async.} =
+  ## The response has ended: end the upload with it. True when the whole request went
+  ## out, so an http/1.1 connection may be reused; false leaves it with a request cut
+  ## short, which only closing it can end.
+  ##
+  ## The write of the last bytes can be reported done well after the response they
+  ## provoked (Windows completes the two in either order), so one in flight is waited
+  ## for. It is not done within `lastWriteMs` only if the server answered without reading
+  ## the whole request, and then the request did not go out.
+  if sr.up == nil: return true
+  var patience = lastWriteMs
+  if sr.bounded: patience = min(patience, sr.remainingMs() div 2)
+  let start = getMonoTime()
+  while sr.up.ending and not sr.up.sent and not sr.up.stopped and
+        (getMonoTime() - start).inMilliseconds < patience:
+    await sleep(1)
+  stop(sr.up)
+  return sr.up.sent
+
+proc checkUpload(sr: StreamResponse) =
+  ## Raise the upload's error once the response has ended. Its connection was shut down
+  ## to cut the request short, which a response delimited by the end of the connection
+  ## takes for its regular end.
+  if sr.up.failure != nil: raise sr.up.failure
 
 proc uploadCancel(sr: StreamResponse): CancelToken =
   ## The token that aborts a read of a response whose upload may still be running.
