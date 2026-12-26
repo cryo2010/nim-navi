@@ -338,8 +338,8 @@ intended reason before it starts.
   with a verify-off and a verify-on client in one process. Each of these is tested with
   two bad certificates, a wrong DNS name and an expired one, not with the whole list.
 - **After the handshake:** a session cached with verification off is resumed with it on,
-  over each of the ways above and with a wrong DNS name and an expired certificate (plus
-  a wrong IP address on a direct connection). A resumed handshake carries no certificate,
+  directly, without timeouts, through both proxies, over `wss` and over a Unix socket, with
+  a wrong DNS name and an expired certificate (plus a wrong IP address, directly). A resumed handshake carries no certificate,
   so OpenSSL checks nothing in it and only navi's own `verifyPeer` is left to refuse. The
   server confirms that the session was resumed and that no application data followed. A
   good certificate's session is accepted. SPKI pins are also checked over a Unix socket.
