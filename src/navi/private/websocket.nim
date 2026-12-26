@@ -190,6 +190,7 @@ proc `=destroy`(o: var WebSocketObj) =
   `=destroy`(o.tr)          # h1: destructs the Conn value, closing its fd
   `=destroy`(o.dec)
   `=destroy`(o.asmb)
+  `=destroy`(o.headers)     # a custom `=destroy` leaves every field to us
 
 proc websocketH1(client: Navi, u: Url, headers: Headers,
                  maxMessageBytes, keepAlive: int): WebSocket =
