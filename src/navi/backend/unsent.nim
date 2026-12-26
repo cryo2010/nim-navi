@@ -34,8 +34,11 @@ const
     ## What an async backend hands over at a time where it cannot write to the socket
     ## itself (Windows). A finished piece is the only progress there is to see there,
     ## so a peer has to take one within the limit: not too large, then.
-  maxSend* {.intdefine: "naviMaxSend".} = 1 shl 30
-    ## The most to hand to one write call: SSL_write and Winsock take a C int.
+  maxSend* {.intdefine: "naviMaxSend".} = when defined(windows): 64 * 1024 else: 1 shl 30
+    ## The most to hand to one write call: SSL_write and Winsock take a C int. Windows
+    ## accepts one write of any size, whole, as long as its send buffer has any room at
+    ## all. That write can then neither be seen to stall nor be taken back when the
+    ## request is given up, so there it only gets small ones.
   chatter = 16 * 1024
     ## What a peer may be about to acknowledge at any moment (pings, small requests).
     ## Only more than this says that it is still busy with an upload.
