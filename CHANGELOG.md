@@ -35,6 +35,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   process shares there. If another thread formatted an address at that moment, which any
   `accept` does, the sync and asyncdispatch clients failed with "nodename nor servname
   provided" or connected to the wrong address.
+- **A request header given several times is sent several times.** `initHeaders({"x":
+  "1", "x": "2"})` passed to a request reached the server as `x: 2` only, on every
+  backend and protocol.
 - **A rejected certificate is no longer reported as "connection refused".** When a
   host has several addresses (`localhost` is `127.0.0.1` and `::1`) and one of them
   answered with a certificate navi refused, the sync, asyncdispatch and chronos

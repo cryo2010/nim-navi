@@ -106,6 +106,15 @@ suite "toBody arm selection":
   test "a nil ref body should serialize to JSON null":
     check toBody(PointRef(nil)).content == "null"
 
+suite "headers of a request over the client's defaults":
+  test "a name should replace the default and keep every value it is given":
+    let cfg = NaviConfigBase(headers: initHeaders({"x-a": "default", "x-b": "default"}))
+    let h = buildRequest(cfg, GET, "http://x.test/",
+                         initHeaders({"X-A": "1", "x-c": "2", "x-a": "3"})).headers
+    check h.getAll("x-a") == @["1", "3"]
+    check h.getAll("x-b") == @["default"]
+    check h.getAll("x-c") == @["2"]
+
 suite "toBody through buildRequest":
   proc build(body: ResolvedBody, headers = initHeaders(),
              form: seq[(string, string)] = @[]): Request =

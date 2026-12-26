@@ -130,10 +130,18 @@ iterator pairs*(h: Headers): (string, string) =
     yield kv
 
 proc merge*(base: Headers, overrides: Headers): Headers =
-  ## Copy `base`, then apply `overrides` with replace semantics.
+  ## Copy `base`, then apply `overrides` with replace semantics: a name in
+  ## `overrides` replaces every field of that name in `base`. One that occurs
+  ## several times in `overrides` keeps all its values.
   result = base
-  for (k, v) in overrides.fields:
-    result[k] = v
+  for i, (k, v) in overrides.fields:
+    var repeated = false
+    for j in 0 ..< i:
+      if cmpIgnoreCase(overrides.fields[j][0], k) == 0:
+        repeated = true
+        break
+    if repeated: result.add(k, v)
+    else: result[k] = v
 
 const forbiddenTrailerNames* = ["connection", "content-length", "host", "keep-alive",
                                 "proxy-connection", "te", "trailer",
