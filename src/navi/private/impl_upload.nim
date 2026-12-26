@@ -41,7 +41,7 @@ type
     up: StreamUpload    ## nil when the request body went out with the request
     readMs: int         ## `timeouts.read`, 0 = none
 
-const uploadSliceSize = 64 * 1024   ## write size for a buffered body
+const uploadSliceSize = 64 * 1024   ## most of a body to write at once
 
 proc newUpload(req: Request, producer: AsyncBodyProducer,
                trailersAtEnd: TrailerProducer, cancel: CancelToken,
@@ -151,11 +151,16 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
   ## A sync producer cannot say whether its next chunk is ready, so each goes out alone.
   var pending = ""
   template flush() =
-    if pending.len > 0:
-      let wire = if chunked: encodeChunk(pending) else: pending
-      pending.setLen(0)
-      await sendAll(conn, wire)
+    # In slices, whatever size the producer deals in: each write done is a sign that the
+    # server is taking the body, which `recvBounded` looks for.
+    var at = 0
+    while at < pending.len and not up.stopped:
+      let n = min(uploadSliceSize, pending.len - at)
+      let slice = if n == pending.len: move(pending) else: pending[at ..< at + n]
+      at += n
+      await sendAll(conn, if chunked: encodeChunk(slice) else: slice)
       inc up.writes
+    pending.setLen(0)
   try:
     while not up.stopped:
       let pull = up.nextChunk()

@@ -17,6 +17,7 @@
 ##   /slam/ID     (h1) a complete 413 at once, then the connection is closed unread.
 ##   /stall/ID    200 and "hi" at once; the body is not read (h2: gets no window) until
 ##                `/release/ID`, and then treated like /echo.
+##   /slow/ID     (h1) like /sink, reading some 3 MB/s.
 ##   /hold/ID     nothing: the body is read, and never answered.
 ##   /hangup/ID   the connection is closed once the first body bytes are in.
 ##   /drop/ID     the connection is closed at once, with no answer.
@@ -195,6 +196,7 @@ proc serveH1(c: Socket, first: string) =
       if got.data.len == 0:
         return
       body.buf.add got.data
+      if route == "slow": sleep(5)
     finish(id, "complete", fields(body.trailers))
     case route
     of "echo", "stall":
@@ -205,7 +207,7 @@ proc serveH1(c: Socket, first: string) =
     of "hold":
       while c.more(20_000).data.len > 0: discard
       return
-    of "sink":
+    of "sink", "slow":
       upload(id): c.respond("200 OK", $u.bytes)
     else: discard
     buf = body.buf

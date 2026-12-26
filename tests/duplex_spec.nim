@@ -623,6 +623,14 @@ proc duplexSpec(leg: Leg) =
           check not sr.bodySent
           await api.close()
 
+      test "the read timeout does not count the time a server takes over a big chunk":
+        scenario:
+          let api = newApi(leg, readMs = 1_000)
+          let sr = await api.stream(POST, "/slow/" & fresh(),
+                                    body = blobs(1, repeat('x', 10_000_000)))
+          check readAll(sr) == "10000000"
+          await api.close()
+
       test "the read timeout does not count the time a producer takes":
         scenario:
           let api = newApi(leg, readMs = 250)
