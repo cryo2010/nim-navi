@@ -22,8 +22,9 @@ type
                                ## persisted across body reads for sync parity; see
                                ## `bounded`
     bounded: bool              ## whether `deadline` is active (totalMs configured)
-    phase: StreamPhase         ## spOpen -> spDrained (body fully read) or spClosed
-                               ## (disposed without draining); see StreamPhase
+    phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
+                               ## spClosed (disposed without draining); see StreamPhase
+    failed: ref CatchableError ## the error that ended the exchange; see `fail`
     guard: StreamGuard         ## closes/resets if the handle is dropped before
                                ## drain/close (see navi/private/streamguard)
     capped: CappedDecoder      ## h1/h3 decode + size-cap state carried across
@@ -140,20 +141,7 @@ proc openH2(client: Navi, mux: H2Mux, req: Request, up: StreamUpload,
   ## (`up` is nil) is the mux's to send.
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
-  throwIfCancelled(req.abort)
-  let stream =
-    if up == nil: mux.openRequest(h2HeaderList(req), req.body, h2TrailerList(req), cap = cap)
-    else: mux.openRequest(h2HeaderList(req), "", produced = true, cap = cap)
-  if up != nil:
-    up.stream = stream
-    spawnTask(h2Upload(mux, up))
-  let hook = if up == nil: 0 else: onAbort(req.abort, stop(up))
-  defer: req.abort.disarmHook(hook)
-  try:
-    await mux.awaitHeaders(stream, req.abort)
-  except CatchableError as e:
-    stop(up)
-    raiseUpload(up, e)
+  let stream = await mux.h2OpenDuplex(req, up, cap)
   return StreamResponse(kind: skH2, mux: mux, stream: stream,
     guard: muxGuard(mux, stream, up),
     resp: toResponse(stream.respSnapshot), client: client, key: origin, up: up,
@@ -467,29 +455,73 @@ proc checkUpload(sr: StreamResponse) =
 proc h1Side(sr: StreamResponse): H1Side =
   H1Side(conn: sr.transport, up: sr.up, readMs: sr.client.config.readMs)
 
-proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
-  ## Pull the next decoded body chunk, or "" once the body is fully read. At end an
-  ## h1 connection is returned to the pool (or closed) and an h2 stream is dropped
-  ## on the shared connection, and the guard is disarmed; a cap breach or h2 reset
-  ## closes/drops and reraises. The guard stays armed across the incremental reads,
-  ## so a handle dropped before EOF is still cleaned up by it.
-  if sr.phase != spOpen: return ""
+proc cutOff(sr: StreamResponse) =
+  ## End the exchange on the wire at once, under a read that nobody waits for any more.
+  if sr.phase != spOpen: return
+  stop(sr.up)
   case sr.kind
-  of skH2:
-    try:
+  of skH1: shutdownConn(sr.transport)
+  of skH2: sr.mux.dropStream(sr.stream)
+  of skH3:
+    when defined(naviHttp3): sr.qc.freeStream(sr.h3sid)
+    else: discard
+
+proc lasting(e: ref CatchableError): ref CatchableError =
+  ## `e` as later reads raise it too. A cancellation is raised to the one who was
+  ## cancelled only; to anyone else it would claim that they were.
+  when declared(CancelledError):
+    if e of CancelledError:
+      return newException(RequestCancelledError,
+                          "navi: a read was cancelled, which ended the stream", e)
+  e
+
+proc fail(sr: StreamResponse, e: ref CatchableError) {.async.} =
+  ## End the exchange with an error, which every later read raises as well: the body is
+  ## incomplete, and "" would say the opposite.
+  if sr.phase == spOpen: sr.phase = spDrained
+  stop(sr.up)
+  disarm(sr.guard)
+  if sr.failed == nil and sr.phase != spClosed: sr.failed = lasting(e)
+  case sr.kind
+  of skH1: await closeExchange(sr.transport, sr.up)
+  of skH2: sr.mux.dropStream(sr.stream)       # the shared connection stays up
+  of skH3:
+    when defined(naviHttp3): sr.qc.freeStream(sr.h3sid)
+    else: discard
+
+proc failWith(sr: StreamResponse, e: ref CatchableError) {.async.} =
+  ## End the exchange with `e`, or with the upload's failure that it came from, and raise
+  ## that. The read has seen to its own errors, and to its cancellation on chronos. What
+  ## is left is an exchange that is still open: asyncdispatch cannot take a read back, so
+  ## closing is what ends one; and a chunk that chronos drops, since the caller was
+  ## cancelled just as it arrived, is a hole in the body.
+  if sr.phase == spOpen: await sr.fail(e)
+  try: raiseUpload(sr.up, e)
+  except CatchableError as seen:
+    if sr.phase != spClosed: sr.failed = lasting(seen)     # not what followed from it
+    raise seen
+
+proc unreadable(sr: StreamResponse): ref CatchableError =
+  ## Why there is nothing more to read.
+  if sr.failed != nil: sr.failed
+  else: newException(IOError, "navi: stream already drained or closed")
+
+proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
+  ## `readChunk` without the limits. At the end an h1 connection is returned to the pool
+  ## (or closed), an h2 or h3 stream is dropped on the shared connection, and the guard is
+  ## disarmed. It stays armed across the incremental reads, so a handle dropped before
+  ## that is still cleaned up by it.
+  if sr.phase != spOpen: raise sr.unreadable
+  try:
+    case sr.kind
+    of skH2:
       result = await sr.mux.readChunk(sr.stream)
       if result.len == 0:                 # stream ended; readChunk dropped it
         sr.phase = spDrained
         disarm(sr.guard)
         stop(sr.up)
         sr.resp.trailers = initHeaders(sr.stream.trailers)
-    except CatchableError as e:
-      if sr.phase == spOpen: sr.phase = spDrained
-      stop(sr.up)
-      disarm(sr.guard)                    # readChunk dropped the stream; mux stays up
-      raiseUpload(sr.up, e)
-  of skH1:
-    try:
+    of skH1:
       result = h1ReadChunk(sr.h1Side, sr.parser, sr.capped)
       if result.len == 0:                 # end of body: we own the teardown now
         sr.phase = spDrained
@@ -500,17 +532,10 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
           await closeExchange(sr.transport, sr.up)
         sr.checkUpload()
         sr.resp.trailers = sr.parser.trailers
-    except CatchableError as e:
-      if sr.phase == spOpen: sr.phase = spDrained
-      stop(sr.up)
-      disarm(sr.guard)
-      await closeExchange(sr.transport, sr.up)
-      raiseUpload(sr.up, e)
-  of skH3:
-    when defined(naviHttp3):
-      # h3 body arrives raw; apply the same streamed decode + size-cap as h1, then
-      # free the stream at EOF (a reset surfaces as an error). The mux stays live.
-      try:
+    of skH3:
+      when defined(naviHttp3):
+        # h3 body arrives raw; apply the same streamed decode + size-cap as h1, then
+        # free the stream at EOF (a reset surfaces as an error). The mux stays live.
         while true:
           let raw = await sr.qc.readStreamBody(sr.h3sid)
           if raw.len == 0:                # EOF
@@ -536,41 +561,36 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
             if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
           if decoded.len == 0: continue   # decoder buffered input; pull more
           return decoded
-      except CatchableError as e:
-        if sr.phase == spOpen: sr.phase = spDrained
-        stop(sr.up)
-        disarm(sr.guard)
-        sr.qc.freeStream(sr.h3sid)
-        raiseUpload(sr.up, e)
-    else: discard
+      else: discard
+  except CatchableError as e:
+    await sr.fail(e)
+    raiseUpload(sr.up, e)
 
 proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
-  ## Pull the next decoded body chunk, or "" once the body is fully read. At end an
-  ## h1 connection is returned to the pool (or closed) and an h2 stream is dropped
-  ## on the shared connection, and the guard is disarmed; a cap breach or h2 reset
-  ## closes/drops and reraises. The guard stays armed across the incremental reads,
-  ## so a handle dropped before EOF is still cleaned up by it.
+  ## Pull the next decoded body chunk, or "" once the body is fully read. The connection
+  ## then goes back to the pool or, on h2 and h3, on without this stream.
+  ##
+  ## An error ends the exchange: a cap breach, a reset, a timeout, a cancellation. So "" is
+  ## only ever the real end of the body: a read after an error raises that error again. A
+  ## handle that the caller has closed gives "".
   ##
   ## Each read is bounded by what remains of the stream's total deadline (set from
   ## `totalMs` at open), so a wedged peer trips TimeoutError rather than hanging the
   ## body forever -- matching the sync backend, whose `Conn` deadline persists from
   ## connect across every body read. Unbounded (totalMs == 0) reads plainly.
-  if sr.phase != spOpen: return ""
-  if not sr.bounded and sr.cancel.isNil:
-    return await readChunkRaw(sr)
-  let budget = if sr.bounded: sr.remainingMs() else: 0
-  if sr.bounded and budget <= 0 or sr.cancel.cancelled:
-    await sr.close()              # as a read that timed out or was cancelled would
-    throwIfCancelled(sr.cancel)
-    raise newException(TimeoutError, "navi: request timed out")
-  let read = readChunkRaw(sr)
-  if read.finished: return await read       # no need to arm anything
-  try: return await guard(budget, read, sr.cancel)
-  except CatchableError as e:
-    # On chronos the read was cancelled, and has taken the connection down. On
-    # asyncdispatch it is still parked on it: closing is what ends it.
-    if e of TimeoutError or e of RequestCancelledError: await sr.close()
-    raise
+  if sr.phase != spOpen:
+    if sr.failed != nil: raise sr.failed
+    return ""
+  try:
+    let budget = if sr.bounded: sr.remainingMs() else: 0
+    if sr.bounded and budget <= 0 or sr.cancel.cancelled:
+      throwIfCancelled(sr.cancel)
+      raise newException(TimeoutError, "navi: request timed out")
+    let read = readChunkRaw(sr)
+    # With no limits, or if it is done, there is nothing to arm.
+    if read.finished or (not sr.bounded and sr.cancel.isNil): return await read
+    return await guard(budget, read, sr.cancel)
+  except CatchableError as e: await sr.failWith(e)
 
 proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## Deliver the response body to `sink` as it arrives (decoded and size-capped),
@@ -578,86 +598,30 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## http/1.1 connection to the pool (or close it if it cannot be reused); an h2
   ## stream just finishes on the shared connection. Consumes the handle: call once.
   ## On error the connection is closed/reset and the error re-raised. Prefer `each`.
-  if sr.phase != spOpen:
-    raise newException(IOError, "navi: stream already drained or closed")
-  if sr.cancel.cancelled:
-    await sr.close()
-    throwIfCancelled(sr.cancel)
-  disarm(sr.guard)                      # from here `drain` owns the teardown
+  if sr.phase != spOpen: raise sr.unreadable
   # Bound the whole body drain by what remains of the total deadline (sync parity):
   # guard the draining future by the remaining budget, and by the stream's token.
   let budget = if sr.bounded: max(sr.remainingMs(), 1) else: 0    # 0 is no limit
   let guarded = sr.bounded or not sr.cancel.isNil
   let abort = newAbort(budget, sr.cancel)
-  let sink =
-    if abort.isNil: sink
-    else: BodySink(proc(data: string): Future[void] {.async.} =
+  let hook = onAbort(abort, sr.cutOff())
+  defer: abort.disarmHook(hook)
+  proc pour(): Future[bool] {.async.} =
+    # (`guard` is generic over the guarded future's result and has no void arm.)
+    while true:
+      let chunk = await sr.readChunkRaw()
+      if chunk.len == 0:
+        abort.disarmHook(hook)           # the connection may serve someone else by now
+        return true
       throwIfCancelled(abort)            # given up: the sink gets nothing more
       {.cast(gcsafe).}:
         {.cast(raises: [CatchableError]).}:
-          await sink(data))
-  case sr.kind
-  of skH2:
-    let hook = onAbort(abort, (stop(sr.up); sr.mux.dropStream(sr.stream)))
-    defer: abort.disarmHook(hook)
-    try:
-      # `guard` is generic over the guarded future's result and has no void arm, so
-      # give the drain a bool result to bound it by the remaining budget.
-      proc drainH2(): Future[bool] {.async.} =
-        await sr.mux.drainDownload(sr.stream, sink); return true
-      if guarded: discard await guard(budget, drainH2(), sr.cancel, abort)
-      else: discard await drainH2()
-      sr.phase = spDrained                 # drainDownload freed the stream
-      stop(sr.up)
-      sr.resp.trailers = initHeaders(sr.stream.trailers)
-    except CatchableError as e:
-      sr.phase = spDrained                 # ...on error too, so the guard won't double-free
-      stop(sr.up)
-      raiseUpload(sr.up, e)
-  of skH1:
-    let hook = onAbort(abort, (stop(sr.up); shutdownConn(sr.transport)))
-    defer: abort.disarmHook(hook)
-    try:
-      var keep = false
-      proc drainH1(): Future[bool] {.async.} =
-        h1DrainBody(sr.h1Side, sr.parser, sink, keep, sr.decompress, sr.cap); return true
-      if guarded: discard await guard(budget, drainH1(), sr.cancel, abort)
-      else: discard await drainH1()
-      sr.phase = spDrained
-      abort.disarmHook(hook)          # before the connection can serve anyone else
-      let whole = await sr.settle()
-      if not sr.client.poolIdle(sr.key, sr.transport, whole and keep):
-        await closeExchange(sr.transport, sr.up)
-      sr.checkUpload()
-      sr.resp.trailers = sr.parser.trailers
-    except CatchableError as e:
-      if sr.phase == spOpen: sr.phase = spDrained
-      stop(sr.up)
-      await closeExchange(sr.transport, sr.up)
-      raiseUpload(sr.up, e)
-  of skH3:
-    when defined(naviHttp3):
-      # `readChunkRaw` decodes, applies the cap and frees the stream at its end or on an
-      # error of its own. A sink that raises, or is given up, leaves that to this proc, the
-      # guard being disarmed.
-      let hook = onAbort(abort, (stop(sr.up); sr.qc.freeStream(sr.h3sid)))
-      defer: abort.disarmHook(hook)
-      proc drainH3(): Future[bool] {.async.} =
-        while true:
-          let chunk = await sr.readChunkRaw()
-          if chunk.len == 0: return true
-          {.cast(gcsafe).}:
-            {.cast(raises: [CatchableError]).}:
-              await sink(chunk)
-      try:
-        if guarded: discard await guard(budget, drainH3(), sr.cancel, abort)
-        else: discard await drainH3()
-      except CatchableError:
-        if sr.phase == spOpen: sr.phase = spDrained
-        stop(sr.up)
-        sr.qc.freeStream(sr.h3sid)
-        raise
-    else: discard
+          await sink(chunk)
+  try:
+    throwIfCancelled(sr.cancel)
+    if guarded: discard await guard(budget, pour(), sr.cancel, abort)
+    else: discard await pour()
+  except CatchableError as e: await sr.failWith(e)
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each decoded chunk with `chunk`

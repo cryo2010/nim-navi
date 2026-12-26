@@ -319,7 +319,7 @@ proc serveH2(c: Socket, first: string) =
       connWindow -= n
     s.reply.setLen(0)
     s.at = 0
-    if s.finishing and not s.closed:
+    if s.finishing and not s.closed and (s.route != "stall" or isReleased(s.id)):
       s.closed = true
       var tail: seq[(string, string)]
       if s.route in ["echo", "stall"]:

@@ -421,6 +421,16 @@ when defined(naviHttp3):
   proc h3ConnCount*(client: Navi): int = client.h3conns.len
     ## Live multiplexed HTTP/3 connections; for tests/introspection.
 
+proc poolIdle(client: Navi, key: string, conn: Conn, keep: bool): bool =
+  ## Hand `conn` to the pool after a clean exchange. If this returns false (the exchange
+  ## does not leave it reusable, or the pool is full) the caller has to close it. Every
+  ## put goes through here. `keep` is about the exchange alone: whoever gave the request up
+  ## at its last moment may have shut the connection down under it, which the pool's own
+  ## check (`quiet`) sees.
+  keep and pushIdle(client.pool, key, PooledConn[Conn](transport: conn))
+
+include navi/private/impl_upload
+
 proc muxRequest(client: Navi, mux: H2Mux, req: Request,
                 sink: BodySink,
                 asyncStream: AsyncBodyProducer = nil,
@@ -431,7 +441,7 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   # `asyncStream` (when set) streams the request body up, awaited chunk by chunk.
   #
   # `userSink`/`gate` (when set) are the buffered `request()` gated-sink path. The real
-  # h2 mux streaming path is sendAndReadHeaders + drainDownload, so route it here: read
+  # h2 mux streaming path is h2OpenDuplex + drainDownload, so route it here: read
   # headers, snapshot, then either drain to the gated sink (gate wants this response) or
   # buffer via an accumulator sink for the policy layer. `mux.readChunk` returns DECODED
   # bytes (per-stream CappedDecoder), so a buffered body is already plaintext -- mark it
@@ -443,16 +453,19 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   # applies it per stream.
   if userSink.isNil or gate.isNil:
     # The buffered request path: `sink` is always nil here (stream() drains via the
-    # handle's own sendAndReadHeaders, not muxRequest), so this buffers into r.body.
+    # handle's own h2OpenDuplex, not muxRequest), so this buffers into r.body.
     result = toResponse(await mux.request(h2HeaderList(req), req.body, req.bodyStream,
                                           h2TrailerList(req), asyncStream,
                                           client.config.maxResponseBytes, req.abort))
     return
-  let stream = await mux.sendAndReadHeaders(h2HeaderList(req), req.body, req.bodyStream,
-                                            h2TrailerList(req), false, asyncStream,
-                                            client.config.maxResponseBytes, req.abort)
-  let hook = onAbort(req.abort, mux.dropStream(stream))
+  let up =
+    if asyncStream != nil or req.bodyStream != nil:
+      newUpload(req, StreamSource(producer: asyncStream, cancel: req.abort))
+    else: nil
+  let stream = await mux.h2OpenDuplex(req, up, client.config.maxResponseBytes)
+  let hook = onAbort(req.abort, (stop(up); mux.dropStream(stream)))
   defer: req.abort.disarmHook(hook)
+  defer: stop(up)                      # the response has ended, and the request with it
   var snap = toResponse(stream.respSnapshot)
   let eff = (if gate.wantsDelivery(snap.httpVersion, snap.status, snap.headers):
                userSink else: BodySink(nil))
@@ -463,6 +476,7 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
       snap.bodyTruncated = true
       snap.body = ""
       return snap
+    except CatchableError as e: raiseUpload(up, e)
     snap.body = ""
     snap.trailers = initHeaders(stream.trailers)
     return snap
@@ -471,21 +485,12 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   var buf = ""
   let acc: BodySink = proc(data: string): Future[void] {.async.} =
     buf.add data
-  await mux.drainDownload(stream, acc)
+  try: await mux.drainDownload(stream, acc)
+  except CatchableError as e: raiseUpload(up, e)
   snap.body = buf
   snap.trailers = initHeaders(stream.trailers)
   markStreamDecoded(snap)                   # readChunk already decoded content-encoding
   result = snap
-
-proc poolIdle(client: Navi, key: string, conn: Conn, keep: bool): bool =
-  ## Hand `conn` to the pool after a clean exchange. If this returns false (the exchange
-  ## does not leave it reusable, or the pool is full) the caller has to close it. Every
-  ## put goes through here. `keep` is about the exchange alone: whoever gave the request up
-  ## at its last moment may have shut the connection down under it, which the pool's own
-  ## check (`quiet`) sees.
-  keep and pushIdle(client.pool, key, PooledConn[Conn](transport: conn))
-
-include navi/private/impl_upload
 
 proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
               sink: BodySink,

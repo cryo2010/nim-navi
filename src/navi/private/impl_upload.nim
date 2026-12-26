@@ -310,6 +310,27 @@ proc h2Upload(mux: H2Mux, up: StreamUpload) {.async.} =
     else: up.err = nil
   finally: up.release()
 
+proc h2OpenDuplex(mux: H2Mux, req: Request, up: StreamUpload,
+                  cap: int): Future[H2Stream] {.async.} =
+  ## Send a request on a stream of a shared h2 connection, and wait for the response
+  ## headers while its body goes out. A body that is there (`up` is nil) is the mux's to
+  ## send. If this fails, the stream is dropped.
+  throwIfCancelled(req.abort)
+  let stream =
+    if up == nil: mux.openRequest(h2HeaderList(req), req.body, h2TrailerList(req), cap = cap)
+    else: mux.openRequest(h2HeaderList(req), "", produced = true, cap = cap)
+  if up != nil:
+    up.stream = stream
+    spawnTask(h2Upload(mux, up))
+  let hook = if up == nil: 0 else: onAbort(req.abort, stop(up))
+  defer: req.abort.disarmHook(hook)
+  try:
+    await mux.awaitHeaders(stream, req.abort)
+  except CatchableError as e:
+    stop(up)
+    raiseUpload(up, e)
+  return stream
+
 when defined(naviHttp3):
   proc h3Upload(qc: QuicConn, sid: int64, up: StreamUpload) {.async.} =
     ## Send the body on an h3 stream, with at most `h3UploadWindow` bytes in the driver.

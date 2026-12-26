@@ -369,6 +369,8 @@ proc giveUp(mux: H2Mux, st: H2Stream, error: ref CatchableError) {.gcsafe, raise
     if not st.over and st.id != 0 and mux.alive:
       mux.noteSent(st)
       mux.control.add mux.h2.resetStream(st.id)
+    # A body that is not read to its end has not ended well, even if all of it had come.
+    if st.over and st.sink and st.error.isNil: st.error = error
     mux.settle(st, error, discardBody = true)
     mux.kick()
   except Exception: discard                # completing a future can raise on asyncdispatch
