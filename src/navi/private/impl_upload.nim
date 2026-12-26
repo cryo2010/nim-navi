@@ -32,7 +32,8 @@ type
     err: ref CatchableError   ## what ended the upload early: the producer's own error,
                               ## the caller's cancellation, or the deadline
     pulling: Future[string]   ## the producer's pending chunk
-    writes: int         ## writes completed (h1), as a sign of life for `recvSome`
+    movedAt: MonoTime   ## when the server last took some of the body, or the producer came
+                        ## up with more of it (h1). The read timeout counts from here.
 
   H1Side = object
     ## The response side of an http/1.1 exchange, standing in for the `Conn` in the
@@ -116,14 +117,15 @@ proc recvBounded(h: H1Side): Future[string] {.async.} =
   ## notice a silent server, so a wait counts only if the server was the one waited for:
   ## not while the producer has yet to come up with a chunk, nor while the server was
   ## taking the body.
+  var since = getMonoTime()
   while not (h.up.sent or h.up.stopped):
-    let writes = h.up.writes
-    let got = await recvWithin(h.conn, h.readMs)
-    if not got.timedOut: return got.data
-    let waitedForServer = h.up.pulling == nil and h.up.writes == writes and
-                          not h.up.sent and not h.up.stopped
-    if waitedForServer:
+    if h.up.pulling != nil: since = getMonoTime()
+    elif h.up.movedAt > since: since = h.up.movedAt
+    let left = h.readMs - (getMonoTime() - since).inMilliseconds.int
+    if left <= 0:
       raise newException(TimeoutError, "navi: read timed out after " & $h.readMs & " ms")
+    let got = await recvWithin(h.conn, left)
+    if not got.timedOut: return got.data
   return await recvSome(h.conn)
 
 proc recvSome(h: H1Side): Future[string] =
@@ -159,13 +161,14 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
       let slice = if n == pending.len: move(pending) else: pending[at ..< at + n]
       at += n
       await sendBody(conn, if chunked: encodeChunk(slice) else: slice)
-      inc up.writes
+      up.movedAt = getMonoTime()
     pending.setLen(0)
   try:
     while not up.stopped:
       let pull = up.nextChunk()
       if not pull.finished: flush()
       let chunk = await pull
+      up.movedAt = getMonoTime()
       if up.stopped: return                    # the connection is no longer ours
       if chunk.len == 0:
         var tail = if chunked: encodeChunk(pending) else: pending

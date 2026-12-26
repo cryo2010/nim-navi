@@ -124,7 +124,14 @@ proc recvSome(d: Duplex): string =
   ## The next bytes of the response, sending the request body meanwhile.
   while d.pending or d.uploading:
     d.conn.checkDeadline()
-    if not d.pending and (d.h2 == nil or d.h2.sendDrained(d.sid)): d.queueNext()
+    if not d.pending and (d.h2 == nil or d.h2.sendDrained(d.sid)):
+      d.queueNext()
+      if d.up.bodyStream != nil:
+        # The server may have answered while the producer was at work. Read that before
+        # writing again: if it has closed too, the write draws a reset, and a reset can
+        # take an answer that nobody has read (on Windows it does).
+        let got = d.conn.tryRecv()
+        if not got.blocked: return got.data
     let moved = d.flushSome()
     let got = d.conn.tryRecv()
     if not got.blocked: return got.data
@@ -137,7 +144,8 @@ proc finish(d: Duplex): bool =
   ## The response has ended: end the upload with it. True when the connection has nothing
   ## of this exchange left to write, so it may carry another request.
   d.up.stopped = true
-  while d.flushSome(): discard
+  if d.h2 != nil or d.up.ended:        # else this connection is done for in any case
+    while d.flushSome(): discard
   not d.pending and not d.broken
 
 proc h1OpenDuplex(conn: Conn, req: Request, up: UploadBody,

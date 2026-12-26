@@ -336,7 +336,7 @@ proc duplexSpec(leg: Leg) =
 
     test "giving up while the server takes no more of the body is quick and clean":
       scenario:
-        let chunk = repeat('x', 256 * 1024)
+        let chunk = repeat('x', 64 * 1024)
         # "stall" withholds the h2 window, "wedge" leaves the TCP connection unread.
         for (route, how) in [("stall", "close"), ("stall", "read timeout"),
                              ("stall", "deadline"), ("stall", "cancel"),
@@ -345,12 +345,12 @@ proc duplexSpec(leg: Leg) =
           if route == "wedge" and leg.version != "HTTP/2": continue
           if how == "cancel" and syncClient: continue      # (cooperative there)
           if how == "read timeout" and leg.version == "HTTP/3": continue   # (none there)
-          let api = newApi(leg, readMs = (if how == "read timeout": 700 else: 0),
+          let api = newApi(leg, readMs = (if how == "read timeout": 2_000 else: 0),
                            totalMs = (if how == "deadline": 900 else: 0))
           let id = fresh()
           let token = newCancelToken()
           let sr = await api.stream(POST, "/" & route & "/" & id, cancel = token,
-                                    body = blobs(400, chunk))
+                                    body = blobs(1600, chunk))
           var got = await sr.readChunk()
           var late = 0.0
           if how == "close":
@@ -375,7 +375,10 @@ proc duplexSpec(leg: Leg) =
             if how != "cancel":
               let why = failureOf: got.add readAll(sr)
               check why.len > 0
-              late = epochTime() - t0 - 0.9
+              # The read timeout runs from the last sign of life, and the system may take
+              # another chunk now and then for a while.
+              late = epochTime() - (if how == "deadline": t0 + 0.9
+                                    else: max(t0, pulledAt) + 2.0)
           checkpoint route & ", " & how & " took " & $late
           check late < 0.8
           if leg.version == "HTTP/3": check got.startsWith("hi")   # (its first window
@@ -703,14 +706,15 @@ proc duplexSpec(leg: Leg) =
           await api.close()
 
       test "a body the server reset is not counted as sent":
-        # The answer is in before the body starts, so no reset can take it away.
+        # The answer is read before the body starts, so no reset can take it away.
         scenario:
           let api = newApi(leg)
           var heard = false
           var made = 0
           let body = chunks(30):
             while not heard and not syncClient: await nap(1)
-            await nap(5)
+            # (The sync client looks for an answer after each chunk it is given.)
+            await nap(if syncClient and i == 0: 300 else: 5)
             inc made
           let sr = await api.stream(POST, "/cut/" & fresh(), body = body)
           heard = true
@@ -720,6 +724,18 @@ proc duplexSpec(leg: Leg) =
           check not sr.bodySent
           check made < 30
           await api.close()
+
+      if syncClient:
+        test "an answer that came while the producer was busy is read before more is sent":
+          scenario:
+            let api = newApi(leg)
+            let id = fresh()
+            let sr = await api.stream(POST, "/early/" & id, body = chunks(3, await nap(200)))
+            check readAll(sr) == "early"
+            check not sr.bodySent
+            await sr.close()
+            check api.outcome(id, "aborted").startsWith("1 aborted 0 ")
+            await api.close()
 
       # Not promised where the reset may take an unread answer with it: on Windows, and
       # over TLS (about every other time there).
@@ -779,6 +795,25 @@ proc duplexSpec(leg: Leg) =
           check made == 0
           check not sr.bodySent
           await api.close()
+
+      when not syncClient:       # (which waits for one thing at a time)
+        test "the read timeout runs from the last chunk the server took":
+          scenario:
+            let api = newApi(leg, readMs = 3_000)
+            let id = fresh()
+            let sr = await api.stream(POST, "/stall/" & id,
+                                      body = blobs(1, repeat('x', 24_000_000), pauseMs = 500))
+            check (await sr.readChunk()) == "hi"
+            let t0 = epochTime()
+            let why = failureOf: discard await sr.readChunk()
+            let took = epochTime() - t0
+            checkpoint "took " & $took
+            check "timed out" in why
+            check took > 2.9
+            check took < 5.0     # 3.5, and some if the system goes on taking bytes for a
+                                 # while, but not a whole second wait
+            discard await newApi(leg).get("/release/" & id)
+            await api.close()
 
       test "the read timeout does not count the time a server takes over a big chunk":
         scenario:

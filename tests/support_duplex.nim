@@ -17,7 +17,7 @@
 ##   /slam/ID     (h1) a complete 413 at once, then the connection is closed unread.
 ##   /stall/ID    200 and "hi" at once; the body is not read (h2: gets no window) until
 ##                `/release/ID`, and then treated like /echo.
-##   /slow/ID     (h1) like /sink, reading some 3 MB/s for two seconds, then all the rest.
+##   /slow/ID     (h1) like /sink, reading 5 MB/s for two seconds, then all the rest.
 ##   /cut/ID      (h1) a complete 413 at once, then the connection is closed for good:
 ##                more of the body is answered with a reset.
 ##   /lazy/ID     (h1) "early" at once, then like /sink at some 3 MB/s.
@@ -63,6 +63,8 @@ template upload(id: string, body: untyped) =
       var u {.inject.} = table[].getOrDefault(id)
       body
       table[][id] = u
+
+var pulledAt* = 0.0    ## when a `blobs` body was last asked for a chunk
 
 proc begin(id: string) =
   upload(id): (inc u.attempts; u.state = "pending"; u.bytes = 0; u.trailers = "")
@@ -211,7 +213,9 @@ proc serveH1(c: Socket, first: string) =
       if got.data.len == 0:
         return
       body.buf.add got.data
-      if route == "lazy" or (route == "slow" and epochTime() - began < 2): sleep(5)
+      if route == "lazy": sleep(5)
+      if route == "slow":          # by the clock: a sleep takes far longer on a busy machine
+        while epochTime() - began < min(2.0, body.buf.len / 5_000_000): sleep(2)
     finish(id, "complete", fields(body.trailers))
     case route
     of "echo", "stall":

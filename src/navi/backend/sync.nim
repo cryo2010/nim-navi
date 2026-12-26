@@ -837,8 +837,8 @@ proc recvSome*(c: Conn): string =
 # thread serves both directions, so neither call may block on its own.
 
 proc trySend*(c: Conn, data: string, off: int): int =
-  ## Write as much of `data[off..^1]` as goes out without waiting, one TLS record at
-  ## most: the count written, 0 when the socket takes nothing now. Raises IOError when
+  ## Write as much of `data[off..^1]` as goes out without waiting, 64 KiB or one TLS
+  ## record at most: the count written, 0 when the socket takes nothing now. Raises IOError when
   ## the connection is gone. After a 0 the next write must offer the same bytes again
   ## (more may follow them, and the string may have moved).
   let left = data.len - off
@@ -858,7 +858,9 @@ proc trySend*(c: Conn, data: string, off: int): int =
         if wouldBlock: return 0
       else: discard
       raise newException(IOError, "navi: SSL_write failed")
-  result = sysSend(c.fd, unsafeAddr data[off], left)
+  # In slices: Windows takes a write of any size into its buffers whole, and then there is
+  # no telling a server that is busy with it from one that has gone silent.
+  result = sysSend(c.fd, unsafeAddr data[off], min(left, 64 * 1024))
   if result < 0 and lastIoTimedOut(): return 0
   if result <= 0: raise newException(IOError, "navi: socket write failed")
 

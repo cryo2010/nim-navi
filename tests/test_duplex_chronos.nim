@@ -3,6 +3,7 @@
 import unittest
 import std/json
 import navi/chronos
+from std/times import epochTime
 import ./support_duplex
 
 const
@@ -27,10 +28,13 @@ template chunks(n: int, body: untyped): untyped =
       return "chunk " & $i & ";"
 template chunks(n: int): untyped =
   chunks(n): discard
-proc blobs(n: int, chunk: string): AsyncBodyProducer =
+proc blobs(n: int, chunk: string, pauseMs = 0): AsyncBodyProducer =
+  ## `n` times `chunk`, the first after `pauseMs`.
   var left = n
   proc next(): Future[string] {.async.} =
+    pulledAt = epochTime()
     if left == 0: return ""
+    if left == n and pauseMs > 0: await nap(pauseMs)
     dec left
     return chunk
   next

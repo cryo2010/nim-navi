@@ -14,7 +14,7 @@ import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[asyncdispatch, h2mux]
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
-from std/monotimes import getMonoTime, MonoTime, `+`, `-`  # stream whole-exchange
+from std/monotimes import getMonoTime, MonoTime, `+`, `-`, `<`  # stream whole-exchange
 from std/times import Duration, initDuration, inMilliseconds  # deadline (sync parity)
 when defined(naviHttp3):
   import navi/core/altsvc

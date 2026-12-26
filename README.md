@@ -1080,7 +1080,13 @@ front. `trailersAtEnd` is called once, after the producer has reported end of bo
   challenge, and a 307/308 is handed to you as it is. A buffered body can be replayed.
 - `timeouts.read` bounds the wait for the server, so on h1 it does not run while the
   producer is the slow one. On h2 it is a bound on the whole connection: leave it off, or
-  above the longest pause of your producer.
+  above the longest pause of your producer. A server that is slow to take the body is not
+  silent, but navi sees only what the system tells it, which comes in steps of a megabyte
+  or two: allow for that much at the slowest rate you expect.
+- **A server that answers early and closes** should read on for a moment first (RFC 9112,
+  9.6). If it does not, its reset ends the upload. An answer navi has read by then is
+  good. One it has not is discarded by Windows, and often lost over TLS elsewhere; the call
+  then fails as it does for any broken connection.
 
 The **sync** client has no background task. The thread that reads the response also sends
 the body, a step at a time, so the upload moves only while you are inside `readChunk`,
