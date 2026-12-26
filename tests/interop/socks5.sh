@@ -55,3 +55,5 @@ nim c -r --hints:off -d:ssl --path:"$root/src" -o:"$work/socks5" "$root/tests/in
 # The async backends have their own SOCKS read loops; exercise both.
 nim c -r --hints:off -d:ssl --path:"$root/src" -o:"$work/socks5_ad" "$root/tests/interop/socks5_async.nim"
 nim c -r --hints:off -d:ssl -d:useChronos --path:"$root/src" -o:"$work/socks5_ch" "$root/tests/interop/socks5_async.nim"
+# A build without OpenSSL takes a connect path of its own on chronos (#483).
+nim c -r --hints:off -u:ssl -d:useChronos --path:"$root/src" -o:"$work/socks5_ch_nossl" "$root/tests/interop/socks5_async.nim"

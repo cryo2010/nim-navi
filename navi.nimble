@@ -329,6 +329,12 @@ task httpConnect, "HTTP CONNECT proxy tunnelling, all native clients (needs open
   # status line for the third, on the sync, asyncdispatch and chronos clients.
   exec "bash tests/interop/http_connect.sh"
 
+task httpsProxy, "TLS to an https:// proxy, all native clients (needs openssl + python3)":
+  # Proxies with a good and with every kind of bad certificate in front of TLS and
+  # plain origins: navi must verify the proxy before it sends a byte, then the target
+  # inside the tunnel, on the sync, asyncdispatch and chronos clients.
+  exec "bash tests/interop/https_proxy.sh"
+
 task unixSocket, "Unix domain socket transport, all native clients (POSIX; needs python3 + openssl)":
   # An AF_UNIX HTTP server that echoes the Host header: navi must dial the socket
   # path, send the URL host as Host, and reject an over-long path, on the sync,

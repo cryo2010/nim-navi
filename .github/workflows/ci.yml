@@ -518,6 +518,16 @@ jobs:
       - name: Run the HTTP CONNECT proxy test
         run: bash tests/interop/http_connect.sh
 
+      # An https:// proxy: verified before a byte is sent to it, then the target's own
+      # TLS inside the tunnel (#483). The second step runs good and failing connections
+      # under Valgrind, since two sessions with one owner are easy to leak or free twice.
+      - name: Run the https:// proxy test
+        run: bash tests/interop/https_proxy.sh
+      - name: Run the https:// proxy leak check
+        run: |
+          sudo apt-get update && sudo apt-get install -y valgrind
+          bash tests/interop/https_proxy.sh leaks
+
       # SOCKS5 with no auth, user/pass auth and wrong credentials (plain http
       # behind the proxy: this covers the SOCKS handshake, `TLS conformance` the TLS
       # behind it).

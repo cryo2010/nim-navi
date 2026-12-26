@@ -154,6 +154,23 @@ echo ">>> building and running the SSE-over-h3 test (#466, chronos client)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/sse_chronos_test "$DIR/sse_chronos_test.nim"
 /tmp/sse_chronos_test
 
+echo ">>> building and running the proxy-keeps-h3-off test (#483, all three clients)"
+MODE=split python3 "$ROOT/tests/interop/http_connect_proxy.py" 4436 >/tmp/h3proxy.log 2>&1 &
+H3PROXY_PID=$!
+trap 'kill "$H3PROXY_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 100); do
+  if grep -q ready /tmp/h3proxy.log; then break; fi
+  sleep 0.1
+done
+export NAVI_H3_PROXY=http://127.0.0.1:4436
+for client in useSync useAsync useChronos; do
+  nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 "-d:$client" \
+    -o:"/tmp/proxy_test_$client" "$DIR/proxy_test.nim"
+  "/tmp/proxy_test_$client"
+done
+kill "$H3PROXY_PID" 2>/dev/null || true
+trap - EXIT
+
 echo ">>> building and running the h3 SSL_CTX cache test (sharing, release, bound)"
 # A PKCS#12 client credential for the benchmark below: decoding one is the slowest
 # part of building the context, which is what #454 stopped doing per connection.
