@@ -1,6 +1,6 @@
 ## Shared spec for the h2 mux's PER-STREAM response size cap (#466), instantiated by
 ## test_h2_cap.nim (asyncdispatch) and test_h2_cap_chronos.nim. Each imports its own
-## backend, defines `h2BackendName`, `h2CapBasePort`, `connectCapMux` and `napMs`,
+## backend, defines `h2BackendName`, `connectCapMux` and `napMs`,
 ## then `include`s this. A test added here runs under BOTH backends. Not named
 ## `t*`/`test_*`, so the runner does not compile it alone.
 ##
@@ -69,8 +69,8 @@ suite "http/2 per-stream size cap (" & h2BackendName & ", #466)":
     # asks for no cap must deliver a body many times that size, while a request on
     # the same connection that asks for the cap still trips it.
     var th: Thread[CapPeerArg]
-    let port = h2CapBasePort + 0
-    startCapPeer(th, CapPeerArg(port: port, script: "qf", quietMs: 80,
+    var port = 0
+    startCapPeer(th, port, CapPeerArg(script: "qf", quietMs: 80,
                                 body: "okokokokok", events: @[evOne, evTwo]))
     proc run(): Future[(seq[string], string)] {.async.} =
       let mux = await connectCapMux(port, maxBody = 5)
@@ -89,8 +89,8 @@ suite "http/2 per-stream size cap (" & h2BackendName & ", #466)":
     # would open it with). A request must still be capped at its own
     # `maxResponseBytes` -- a connection-wide cap of 0 would let the body through.
     var th: Thread[CapPeerArg]
-    let port = h2CapBasePort + 1
-    startCapPeer(th, CapPeerArg(port: port, script: "f", quietMs: 0,
+    var port = 0
+    startCapPeer(th, port, CapPeerArg(script: "f", quietMs: 0,
                                 body: "okokokokok", events: @[]))
     proc run(): Future[string] {.async.} =
       let mux = await connectCapMux(port, maxBody = 0)
@@ -108,9 +108,9 @@ suite "http/2 per-stream size cap (" & h2BackendName & ", #466)":
     # its frames passed the cap in total. It now builds the mux with cap 0, which
     # must let a tunnel carry any number of bytes; `maxMessageBytes` is the bound.
     var th: Thread[CapPeerArg]
-    let port = h2CapBasePort + 2
+    var port = 0
     let frames = repeat("ws-frame-bytes|", 300)         # 4500 bytes, > 4x the cap
-    startCapPeer(th, CapPeerArg(port: port, script: "t", body: frames))
+    startCapPeer(th, port, CapPeerArg(script: "t", body: frames))
     proc run(): Future[(string, string)] {.async.} =
       let mux = await connectCapMux(port, tunnel = true)   # doWebsocketH2's mux
       var got, failed: string
@@ -133,9 +133,9 @@ suite "http/2 per-stream size cap (" & h2BackendName & ", #466)":
     # The control: the tunnel stream inherits a mux's connection-wide default, so the
     # pre-fix construction (`newH2Mux(conn, maxResponseBytes)`) RSTs it mid-stream.
     var th: Thread[CapPeerArg]
-    let port = h2CapBasePort + 3
+    var port = 0
     let frames = repeat("ws-frame-bytes|", 300)
-    startCapPeer(th, CapPeerArg(port: port, script: "t", body: frames))
+    startCapPeer(th, port, CapPeerArg(script: "t", body: frames))
     proc run(): Future[(int, string)] {.async.} =
       let mux = await connectCapMux(port, maxBody = 1024)
       var got = 0
@@ -162,8 +162,8 @@ suite "http/2 per-stream size cap (" & h2BackendName & ", #466)":
     # layer (and `maxMessageBytes`) sees a byte. The tunnel mux never decodes, so
     # the gzip bytes arrive verbatim, as on the sync, h1 and h3 legs.
     var th: Thread[CapPeerArg]
-    let port = h2CapBasePort + 4
-    startCapPeer(th, CapPeerArg(port: port, script: "t", body: gzipZeros,
+    var port = 0
+    startCapPeer(th, port, CapPeerArg(script: "t", body: gzipZeros,
                                 encoding: "gzip"))
     proc run(): Future[(string, string)] {.async.} =
       let mux = await connectCapMux(port, tunnel = true)   # doWebsocketH2's mux
@@ -177,8 +177,8 @@ suite "http/2 per-stream size cap (" & h2BackendName & ", #466)":
     # The control: the construction #470 first shipped, `newH2Mux(conn, 0,
     # wantsDecompress)`, runs the tunnel bytes through an uncapped decoder.
     var th: Thread[CapPeerArg]
-    let port = h2CapBasePort + 5
-    startCapPeer(th, CapPeerArg(port: port, script: "t", body: gzipZeros,
+    var port = 0
+    startCapPeer(th, port, CapPeerArg(script: "t", body: gzipZeros,
                                 encoding: "gzip"))
     proc run(): Future[(string, string)] {.async.} =
       let mux = await connectCapMux(port, maxBody = 0, decompress = true)

@@ -5,9 +5,10 @@
 ## end cleanly, once its queue is empty.
 ##
 ## Included by `test_h2_close_drain` (asyncdispatch) and `test_h2_close_drain_chronos`,
-## which define `connectMux`, `napMs`, `backendName` and `basePort`. Adapted from the
+## which define `connectMux`, `napMs` and `backendName`. Adapted from the
 ## #461 review's repro.
 import std/[monotimes, times, strutils]
+import ./support_port
 
 const bodyBytes = 2_000_000
 
@@ -18,10 +19,11 @@ proc spin(us: int) =
 proc closeHeaders(): seq[(string, string)] =
   @[(":method", "GET"), (":scheme", "http"), (":authority", "127.0.0.1"), (":path", "/x")]
 
-proc runCase(port: int, goaway: bool, spinUs: int, awaitMs = 0,
+proc runCase(goaway: bool, spinUs: int, awaitMs = 0,
              endStream = true): (int, string) =
   var th: Thread[ClosePeerArg]
-  createThread(th, runClosePeer, (port, bodyBytes, 150, goaway, endStream))
+  createThread(th, runClosePeer, (bodyBytes, 150, goaway, endStream))
+  let port = awaitPort()
   proc run(): Future[(int, string)] {.async.} =
     let mux = await connectMux(port)
     let sid = await mux.sendAndReadHeaders(closeHeaders(), "")
@@ -44,24 +46,24 @@ proc runCase(port: int, goaway: bool, spinUs: int, awaitMs = 0,
 
 suite "h2 complete response vs server close (" & backendName & ")":
   test "EOF after the full body, CPU-bound consumer":
-    let (got, err) = runCase(basePort, false, 2000)
+    let (got, err) = runCase(false, 2000)
     checkpoint "got=" & $got & " err=" & err
     check got == bodyBytes
     check err == ""
   test "GOAWAY + EOF after the full body, CPU-bound consumer":
-    let (got, err) = runCase(basePort + 1, true, 2000)
+    let (got, err) = runCase(true, 2000)
     checkpoint "got=" & $got & " err=" & err
     check got == bodyBytes
     check err == ""
   test "EOF after the full body, consumer that awaits between chunks":
-    let (got, err) = runCase(basePort + 2, false, 0, 3)
+    let (got, err) = runCase(false, 0, 3)
     checkpoint "got=" & $got & " err=" & err
     check got == bodyBytes
     check err == ""
   test "EOF with no END_STREAM: every queued byte, then the connection error":
     # A tunnel peer's last frames (a WebSocket Close) must reach the consumer before
     # the connection death does.
-    let (got, err) = runCase(basePort + 3, false, 0, 3, endStream = false)
+    let (got, err) = runCase(false, 0, 3, endStream = false)
     checkpoint "got=" & $got & " err=" & err
     check got == bodyBytes
     check err.startsWith("navi: http/2 connection closed")  # asyncdispatch appends

@@ -8,8 +8,6 @@ import navi/asyncdispatch
 import navi/asyncdispatch/mw
 import ./support                     # CacheSrv / startCache
 
-const
-  mwBackendName = "asyncdispatch"
-  mwCachePort = 9130
+const mwBackendName = "asyncdispatch"
 
 include ./mw_batteries_spec

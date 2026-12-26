@@ -48,9 +48,10 @@ var blackholeThread, pingThread: Thread[PeerArg]
 
 suite "http/2 PING keepalive":
   test "a request should fail over when the connection stops answering pings":
-    startPeer(blackholeThread, 9330, answerPings = false)
+    var port = 0
+    startPeer(blackholeThread, port, answerPings = false)
     proc run(): Future[float] {.async.} =
-      let mux = await connectMux(9330)
+      let mux = await connectMux(port)
       let start = epochTime()
       let reqFut = requestTornDown(mux)
       let finished = await withTimeout(reqFut, 5000)   # false => it hung: keepalive dead
@@ -65,9 +66,10 @@ suite "http/2 PING keepalive":
     joinThread(blackholeThread)
 
   test "a request should stay parked when the peer keeps answering pings":
-    startPeer(pingThread, 9331, answerPings = true)
+    var port = 0
+    startPeer(pingThread, port, answerPings = true)
     proc run() {.async.} =
-      let mux = await connectMux(9331)
+      let mux = await connectMux(port)
       let reqFut = requestTornDown(mux)
       # 1.5s is > 7 keepalive intervals: a false teardown would have fired long ago.
       let finished = await withTimeout(reqFut, 1500)

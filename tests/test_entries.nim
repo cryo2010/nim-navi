@@ -9,8 +9,6 @@ from std/asyncfutures import Future  # only the type, for the async-producer rej
 from navi/proto/h1 import h1CoalesceSize  # the streamed-upload write-buffer cap
 import ./support
 
-var serverReady: bool
-
 # Middleware are closures, so config is captured by a factory (no module globals).
 proc authMw(headerValue: string, observed: ref int): NaviMiddleware =
   result = proc(ctx: NaviContext) =
@@ -21,12 +19,12 @@ proc cannedMw(status: int, body: string): NaviMiddleware =
   result = proc(ctx: NaviContext) =                  # short-circuit: never calls next
     ctx.res = initResponse(status, "Short", "", initHeaders(), body)
 
-proc serve(port: int) {.thread.} =
+proc serve(portOut: ptr int) {.thread.} =
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
-  serverReady = true
+  portOut[] = server.getLocalAddr()[1].int
   var client: Socket
   server.accept(client)
   var req = ""
@@ -41,10 +39,10 @@ proc serve(port: int) {.thread.} =
 
 suite "sync entry end to end":
   test "get should return a parsed response":
-    const port = 8971
-    var th: Thread[int]
-    createThread(th, serve, port)
-    while not serverReady: sleep(5)
+    var port = 0
+    var th: Thread[ptr int]
+    createThread(th, serve, addr port)
+    while port == 0: sleep(5)
 
     let api = newNavi()
     let res = api.get("http://127.0.0.1:" & $port & "/")
@@ -57,11 +55,10 @@ suite "sync entry end to end":
   test "a strict http={H2} request should raise ProtocolError on an h1 origin":
     # A plaintext origin cannot negotiate h2 (no ALPN), so the request is served
     # over HTTP/1.1; strict selection (config.http = {H2}) rejects the downgrade.
-    const port = 8972
-    serverReady = false
-    var th: Thread[int]
-    createThread(th, serve, port)
-    while not serverReady: sleep(5)
+    var port = 0
+    var th: Thread[ptr int]
+    createThread(th, serve, addr port)
+    while port == 0: sleep(5)
 
     var c = initNaviConfig()
     c.http = {H2}
@@ -159,7 +156,7 @@ suite "sync entry end to end":
     check accepts == 1                            # sent once, never replayed
 
   test "a buffered request raises on a premature close mid-body (length-delimited)":
-    const port = 9260
+    var port = 0
     var th: Thread[ServerCtx]
     startTruncated(th, port, bodyBytes = 10)     # declares CL 100, sends 10, then closes
     var cfg = initNaviConfig()
@@ -170,7 +167,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "a buffered request raises on a truncated chunked body":
-    const port = 9261
+    var port = 0
     var th: Thread[ServerCtx]
     startTruncatedChunked(th, port)              # one chunk, no terminating 0-chunk, close
     var cfg = initNaviConfig()
@@ -181,7 +178,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "a streaming request raises (not hangs) on a premature close mid-body":
-    const port = 9262
+    var port = 0
     var th: Thread[ServerCtx]
     startTruncated(th, port, bodyBytes = 10)
     let api = newNavi()
@@ -306,7 +303,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "stream should expose headers before the body and deliver it via each":
-    const port = 8975
+    var port = 0
     var th: Thread[ServerCtx]
     startServer(th, port)  # responds with {"ok":true}, content-length 11
 
@@ -391,7 +388,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "sse should parse events from an event-stream and end when the server closes":
-    const port = 9003
+    var port = 0
     let payload = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" &
                   "Connection: close\r\n\r\n" &
                   "retry: 1000\n" &
@@ -413,7 +410,7 @@ suite "sync entry end to end":
     check s.lastEventId() == "7"
 
   test "sse should reject a non-event-stream response":
-    const port = 9004
+    var port = 0
     let payload = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" &
                   "Content-Length: 2\r\nConnection: close\r\n\r\nhi"
     var th: Thread[ServerCtx]
@@ -425,7 +422,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "sse each should support break":
-    const port = 9005
+    var port = 0
     let payload = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" &
                   "Connection: close\r\n\r\ndata: 1\n\ndata: 2\n\ndata: 3\n\n"
     var th: Thread[ServerCtx]
@@ -442,7 +439,7 @@ suite "sync entry end to end":
     check got == @["1", "2"]
 
   test "streaming upload should send a chunked body the server reassembles":
-    const port = 8976
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadEcho(th, port)
 
@@ -461,7 +458,7 @@ suite "sync entry end to end":
   test "a 303 that drops a streamed upload should send the next hop bodiless (#395)":
     # The sync analog of the async producer case: once the rewrite drops the body,
     # the hop is a plain GET with no Transfer-Encoding, no Content-Length and no bytes.
-    const port = 8960
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadRedirect(th, port, 303)
 
@@ -483,7 +480,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "a 307 must not replay a streamed upload: the 3xx is surfaced (#295)":
-    const port = 8961
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadRedirect(th, port, 307)
 
@@ -502,7 +499,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "a streamed upload of many tiny chunks should coalesce into few wire chunks (#299)":
-    const port = 8957
+    var port = 0
     var th: Thread[ServerCtx]
     var chunks = 0
     startUploadEcho(th, port, addr chunks)
@@ -522,7 +519,7 @@ suite "sync entry end to end":
     check chunks == 1
 
   test "a streamed upload should send a large producer chunk unbuffered (#299)":
-    const port = 8958
+    var port = 0
     var th: Thread[ServerCtx]
     var chunks = 0
     startUploadEcho(th, port, addr chunks)
@@ -544,7 +541,7 @@ suite "sync entry end to end":
     check chunks == 3
 
   test "the coalescing buffer should never be framed above h1CoalesceSize (#299)":
-    const port = 8959
+    var port = 0
     var th: Thread[ServerCtx]
     var chunks = 0
     var biggest = 0
@@ -568,7 +565,7 @@ suite "sync entry end to end":
     check biggest == h1CoalesceSize - 1  # a framed buffer stays inside one record
 
   test "the client should connect over IPv6 loopback":
-    const port = 8977
+    var port = 0
     var th: Thread[ServerCtx]
     startServer(th, port, ipv6 = true)
 
@@ -579,7 +576,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should transparently decompress a gzip response body":
-    const port = 8978
+    var port = 0
     # gzip -n of {"ok":true}
     let gz = hexToBytes("1f8b0800000000000003ab56cacf56b22a292a4dad0500905fd4a70b000000")
     let payload = "HTTP/1.1 200 OK\r\n" &
@@ -598,7 +595,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should transparently decompress a brotli response body":
-    const port = 8968
+    var port = 0
     let br = hexToBytes("0f05807b226f6b223a747275657d03")   # brotli of {"ok":true}
     let payload = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n" &
                   "Content-Length: " & $br.len & "\r\nConnection: close\r\n\r\n" & br
@@ -611,7 +608,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should transparently decompress a zstd response body":
-    const port = 8969
+    var port = 0
     let zst = hexToBytes("28b52ffd04585900007b226f6b223a747275657d6abe13c7")  # zstd
     let payload = "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\n" &
                   "Content-Length: " & $zst.len & "\r\nConnection: close\r\n\r\n" & zst
@@ -624,7 +621,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should raise HttpError when the response is non-2xx":
-    const port = 8979
+    var port = 0
     let payload = "HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n\r\nno!"
     var th: Thread[ServerCtx]
     startRaw(th, port, payload)
@@ -641,7 +638,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should return the non-2xx response when throwHttpErrors is false":
-    const port = 8980
+    var port = 0
     let payload = "HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n\r\nno!"
     var th: Thread[ServerCtx]
     startRaw(th, port, payload)
@@ -655,7 +652,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should follow a 302 redirect to the final response":
-    const port = 8981
+    var port = 0
     var th: Thread[ServerCtx]
     startRedirect(th, port)
 
@@ -666,7 +663,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should not follow and should surface the 3xx when maxRedirects is 0":
-    const port = 8982
+    var port = 0
     let payload = "HTTP/1.1 302 Found\r\nLocation: /final\r\n" &
                   "Content-Length: 0\r\nConnection: close\r\n\r\n"
     var th: Thread[ServerCtx]
@@ -682,7 +679,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "post should encode the body and set content-type when json is given":
-    const port = 8983
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -693,7 +690,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "post should url-encode the body and set content-type when form is given":
-    const port = 8984
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -705,7 +702,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "post should build a multipart/form-data body when multipart is given":
-    const port = 8994
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -727,7 +724,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "a closure-iterator body should stream and reassemble, skipping empty yields":
-    const port = 8997
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadEcho(th, port)
 
@@ -741,7 +738,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "an object body should be serialized as JSON with an application/json type":
-    const port = 8998
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -753,7 +750,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "a seq body should be serialized as JSON with an application/json type":
-    const port = 8999
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -764,7 +761,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "a typed body should win over form on the wire":
-    const port = 9001
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -776,7 +773,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "bearerAuth should set the Authorization header":
-    const port = 8985
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -788,7 +785,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "basicAuth should base64-encode credentials":
-    const port = 8986
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -800,7 +797,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should retry a 503 and then succeed":
-    const port = 8987
+    var port = 0
     var th: Thread[ServerCtx]
     startRetry(th, port, failures = 1)
 
@@ -811,7 +808,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should return the failing response without retrying when retry limit is 0":
-    const port = 8988
+    var port = 0
     let payload = "HTTP/1.1 503 Service Unavailable\r\n" &
                   "Content-Length: 0\r\nConnection: close\r\n\r\n"
     var th: Thread[ServerCtx]
@@ -859,7 +856,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "middleware should modify the request and observe the response":
-    const port = 8989
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -883,7 +880,7 @@ suite "sync entry end to end":
     check res.body == "from middleware"
 
   test "the client should store a Set-Cookie and replay it on the next request":
-    const port = 8990
+    var port = 0
     var th: Thread[ServerCtx]
     startCookies(th, port)
 
@@ -894,7 +891,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "the client should route an http request through a proxy with an absolute-URI":
-    const port = 8991
+    var port = 0
     var th: Thread[ServerCtx]
     startProxy(th, port)
 
@@ -924,7 +921,7 @@ suite "sync entry end to end":
     check accepts == 1  # all three reused the one connection
 
   test "options should send an OPTIONS request":
-    const port = 8994
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
 
@@ -945,7 +942,7 @@ suite "sync entry end to end":
     check child.config.headers.get("x-base") == "1"
 
   test "params should append an encoded query string to the target when given a map-like @{}":
-    const port = 8951
+    var port = 0
     var th: Thread[ServerCtx]
     startEchoLine(th, port)
 
@@ -957,7 +954,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "params should accept an OrderedTable and preserve order":
-    const port = 8950
+    var port = 0
     var th: Thread[ServerCtx]
     startEchoLine(th, port)
 
@@ -969,7 +966,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "maxResponseBytes should reject an oversized buffered body":
-    const port = 8952
+    var port = 0
     let payload = "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n" &
                   "Connection: close\r\n\r\n" & repeat('x', 50)
     var th: Thread[ServerCtx]
@@ -986,7 +983,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "maxResponseBytes should allow a body within the limit":
-    const port = 8953
+    var port = 0
     let payload = "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n" &
                   "Connection: close\r\n\r\n" & repeat('x', 50)
     var th: Thread[ServerCtx]
@@ -1000,7 +997,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "maxResponseBytes should cap a streamed body incrementally":
-    const port = 8954
+    var port = 0
     let payload = "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n" &
                   "Connection: close\r\n\r\n" & repeat('y', 50)
     var th: Thread[ServerCtx]
@@ -1018,7 +1015,7 @@ suite "sync entry end to end":
     joinThread(th)
 
   test "retry statuses should be configurable so an ineligible status is not retried":
-    const port = 8955
+    var port = 0
     let payload = "HTTP/1.1 503 Service Unavailable\r\n" &
                   "Content-Length: 0\r\nConnection: close\r\n\r\n"
     var th: Thread[ServerCtx]
@@ -1043,7 +1040,7 @@ suite "sync entry end to end":
     check "cancelled" in msg
 
   test "the client should leave the request unaffected when the cancel token is un-cancelled":
-    const port = 8956
+    var port = 0
     var th: Thread[ServerCtx]
     startServer(th, port)
 
@@ -1247,7 +1244,7 @@ suite "streamed request body is not retried":
     # startRetry answers one 503 then 200. A buffered idempotent request would be
     # retried and see 200; a streamed body can't be rewound, so it must not retry
     # and the 503 is returned as-is.
-    const port = 8996
+    var port = 0
     var th: Thread[ServerCtx]
     startRetry(th, port, failures = 1)
 

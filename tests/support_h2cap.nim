@@ -27,12 +27,12 @@
 ## has given up on is not answered on a stream it has already closed.
 import std/[net, monotimes, times]
 from std/nativesockets import selectRead, SocketHandle
+import ./support_port
 from navi/proto/h2/frame import encodeSettings, encodeHeaders, encodeData,
                                  settingsEnableConnectProtocol
 
 type
   CapPeerArg* = object
-    port*: int
     script*: string    ## one letter ('q'/'f'/'t') per client stream, in arrival order
     quietMs*: int      ## the silent gap in the middle of a 'q' stream
     body*: string      ## the body an 'f' stream answers with ('t': the tunnel bytes)
@@ -49,10 +49,7 @@ const
   peerLifeMs = 30_000      ## hard stop, so a wedged test cannot hang the suite thread
 
 proc runCapPeer*(arg: CapPeerArg) {.thread.} =
-  let listener = newSocket(buffered = false)
-  listener.setSockOpt(OptReuseAddr, true)
-  listener.bindAddr(Port(arg.port), "127.0.0.1")
-  listener.listen()
+  let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)                        # inherits the unbuffered mode
   client.send(encodeSettings({settingsEnableConnectProtocol: 1'u32}))  # mandatory first frame
@@ -140,5 +137,6 @@ proc runCapPeer*(arg: CapPeerArg) {.thread.} =
   client.close()
   listener.close()
 
-proc startCapPeer*(t: var Thread[CapPeerArg], arg: CapPeerArg) =
+proc startCapPeer*(t: var Thread[CapPeerArg], port: var int, arg: CapPeerArg) =
   createThread(t, runCapPeer, arg)
+  port = awaitPort()

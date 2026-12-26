@@ -9,7 +9,7 @@ import ./support
 
 suite "chronos entry end to end":
   test "the chronos client should return a parsed response for a GET to localhost":
-    const port = 9212
+    var port = 0
     var th: Thread[ServerCtx]
     startServer(th, port)
 
@@ -21,7 +21,7 @@ suite "chronos entry end to end":
     joinThread(th)
 
   test "stream should expose headers before the body and deliver it via each":
-    const port = 9213
+    var port = 0
     var th: Thread[ServerCtx]
     startServer(th, port)  # responds with {"ok":true}
 
@@ -79,7 +79,7 @@ suite "chronos entry end to end":
     check accepts == 2
 
   test "a buffered request raises on a premature close mid-body":
-    const port = 9265
+    var port = 0
     var th: Thread[ServerCtx]
     startTruncated(th, port, bodyBytes = 10)
     var cfg = initNaviConfig()
@@ -90,7 +90,7 @@ suite "chronos entry end to end":
     joinThread(th)
 
   test "a streaming request raises (not hangs) on a premature close mid-body":
-    const port = 9266
+    var port = 0
     var th: Thread[ServerCtx]
     startTruncated(th, port, bodyBytes = 10)
     proc run(api: Navi): Future[(int, bool)] {.async.} =
@@ -145,7 +145,7 @@ suite "chronos entry end to end":
     joinThread(th)
 
   test "closure middleware should capture config and modify the request":
-    const port = 9210
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)  # echoes each request header back as x-echo-<name>
 
@@ -162,7 +162,7 @@ suite "chronos entry end to end":
     joinThread(th)
 
   test "a closure-iterator body should stream and reassemble over chronos":
-    const port = 9250
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadEcho(th, port)
     let parts = @["hello ", "", "streaming ", "world"]
@@ -176,7 +176,7 @@ suite "chronos entry end to end":
     joinThread(th)
 
   test "a catch-all object body should be JSON over chronos":
-    const port = 9251
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
     let res = waitFor newNavi().post("http://127.0.0.1:" & $port & "/",
@@ -186,7 +186,7 @@ suite "chronos entry end to end":
     joinThread(th)
 
   test "an async body producer should stream a chunked upload (awaiting between chunks)":
-    const port = 9252
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadEcho(th, port)
     proc run(): Future[Response] {.async.} =
@@ -207,7 +207,7 @@ suite "chronos entry end to end":
     joinThread(th)
 
   test "an async producer's tiny chunks should coalesce into few wire chunks (#299)":
-    const port = 9255
+    var port = 0
     var th: Thread[ServerCtx]
     var chunks = 0
     startUploadEcho(th, port, addr chunks)
@@ -226,8 +226,8 @@ suite "chronos entry end to end":
     check chunks == 1     # 10 KB of tiny chunks -> one buffered write
 
   test "an async producer should pipe a streaming download into an upload":
-    const srcPort = 9253
-    const dstPort = 9254
+    var srcPort = 0
+    var dstPort = 0
     var srcTh, dstTh: Thread[ServerCtx]
     let payload = "the quick brown fox jumps over the lazy dog"
     startRaw(srcTh, srcPort, "HTTP/1.1 200 OK\r\nContent-Length: " & $payload.len &
@@ -248,7 +248,7 @@ suite "chronos entry end to end":
     # The rewrite makes the hop a plain GET, so the async producer must be dropped
     # with the body: the hop goes out with no Transfer-Encoding, no Content-Length
     # and no bytes, not as a chunked GET with an already-empty producer.
-    const port = 9267
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadRedirect(th, port, 303)
     proc run(): Future[Response] {.async.} =
@@ -271,7 +271,7 @@ suite "chronos entry end to end":
     joinThread(th)
 
   test "a 307 must not replay a streamed upload: the 3xx is surfaced (#295)":
-    const port = 9268
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadRedirect(th, port, 307)
     proc run(): Future[Response] {.async.} =

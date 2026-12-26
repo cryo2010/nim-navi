@@ -1,6 +1,6 @@
 ## Shared spec for the h2 mux's drain budget (#461), instantiated by
 ## test_h2_fairness.nim (asyncdispatch) and test_h2_fairness_chronos.nim. Each imports
-## its own backend, defines `h2BackendName`, `h2FairBasePort`, `connectFairMux` and
+## its own backend, defines `h2BackendName`, `connectFairMux` and
 ## `napMs`, then `include`s this. Not named `t*`/`test_*`, so the runner does not
 ## compile it alone.
 ##
@@ -68,9 +68,10 @@ proc blockUntil(flag: var Atomic[bool]): bool =
 suite "http/2 mux drain budget (" & h2BackendName & ", #461)":
   test "draining a queued download yields the loop, so an upload on the mux progresses":
     var th: Thread[FloodArg]
-    startFlood(th, h2FairBasePort, fairDownloadBytes)
+    var port = 0
+    startFlood(th, port, fairDownloadBytes)
     proc run(): Future[(int, int, int, bool, int, int)] {.async.} =
-      let mux = await connectFairMux(h2FairBasePort)
+      let mux = await connectFairMux(port)
       let sid = await mux.sendAndReadHeaders(fairHeaders("GET", "/download"), "")
       let p = FairProgress(movedAt: -1)
       let producer = BodyProducer(proc(): string =

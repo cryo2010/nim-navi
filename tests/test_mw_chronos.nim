@@ -8,8 +8,6 @@ import navi/chronos
 import navi/chronos/mw
 import ./support                     # CacheSrv / startCache
 
-const
-  mwBackendName = "chronos"
-  mwCachePort = 9140
+const mwBackendName = "chronos"
 
 include ./mw_batteries_spec

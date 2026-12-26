@@ -90,16 +90,14 @@ suite "digest computation":
 import std/[net, os]
 import navi
 
-var chReady: bool
-
-proc serveDigest(port: int) {.thread.} =
+proc serveDigest(portOut: ptr int) {.thread.} =
     ## Answer the first request with a 401 Digest challenge, then check the
     ## Authorization header on the retry and return 200 when it is present.
     var server = newSocket()
     server.setSockOpt(OptReuseAddr, true)
-    server.bindAddr(Port(port), "127.0.0.1")
+    server.bindAddr(Port(0), "127.0.0.1")
     server.listen()
-    chReady = true
+    portOut[] = server.getLocalAddr()[1].int
 
     proc readReq(c: Socket): string =
       while "\r\n\r\n" notin result: result.add c.recv(1)
@@ -128,16 +126,14 @@ proc serveDigest(port: int) {.thread.} =
       c.close()
     server.close()
 
-var multiReady: bool
-
-proc serveDigestMulti(port: int) {.thread.} =
+proc serveDigestMulti(portOut: ptr int) {.thread.} =
   ## Offer both an MD5 and a SHA-256 challenge; the client must answer the
   ## stronger one, so the retry is accepted only when it declares SHA-256.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
-  multiReady = true
+  portOut[] = server.getLocalAddr()[1].int
 
   proc readReq(c: Socket): string =
     while "\r\n\r\n" notin result: result.add c.recv(1)
@@ -169,10 +165,10 @@ proc serveDigestMulti(port: int) {.thread.} =
 
 suite "digest auth end to end":
   test "the client should answer a 401 Digest challenge and retry with credentials":
-    const port = 9220
-    var th: Thread[int]
-    createThread(th, serveDigest, port)
-    while not chReady: sleep(5)
+    var port = 0
+    var th: Thread[ptr int]
+    createThread(th, serveDigest, addr port)
+    while port == 0: sleep(5)
 
     var cfg = initNaviConfig()
     cfg.auth = digestAuth("user", "pass")
@@ -183,10 +179,10 @@ suite "digest auth end to end":
     joinThread(th)
 
   test "the client should answer the SHA-256 challenge when the server also offers MD5":
-    const port = 9221
-    var th: Thread[int]
-    createThread(th, serveDigestMulti, port)
-    while not multiReady: sleep(5)
+    var port = 0
+    var th: Thread[ptr int]
+    createThread(th, serveDigestMulti, addr port)
+    while port == 0: sleep(5)
 
     var cfg = initNaviConfig()
     cfg.auth = digestAuth("user", "pass")

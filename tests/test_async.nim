@@ -11,7 +11,7 @@ from navi/proto/h1 import h1CoalesceSize  # the streamed-upload write-buffer cap
 
 suite "asyncdispatch entry end to end":
   test "the async client should return a parsed response for a GET to localhost":
-    const port = 9202
+    var port = 0
     var th: Thread[ServerCtx]
     startServer(th, port)
 
@@ -23,7 +23,7 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "the async client should retry with async backoff and then succeed":
-    const port = 9203
+    var port = 0
     var th: Thread[ServerCtx]
     startRetry(th, port, failures = 1)
 
@@ -53,7 +53,7 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "closure middleware should capture config and modify the request":
-    const port = 9200
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)  # echoes each request header back as x-echo-<name>
 
@@ -146,7 +146,7 @@ suite "asyncdispatch entry end to end":
     check accepts == 1                                  # sent once, never replayed
 
   test "a buffered request raises on a premature close mid-body":
-    const port = 9263
+    var port = 0
     var th: Thread[ServerCtx]
     startTruncated(th, port, bodyBytes = 10)           # declares CL 100, sends 10, closes
     var cfg = initNaviConfig()
@@ -157,7 +157,7 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "a streaming request raises (not hangs) on a premature close mid-body":
-    const port = 9264
+    var port = 0
     var th: Thread[ServerCtx]
     startTruncated(th, port, bodyBytes = 10)
     let api = newNavi()
@@ -225,7 +225,7 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "stream should expose headers before the body and deliver it via each":
-    const port = 9204
+    var port = 0
     var th: Thread[ServerCtx]
     startServer(th, port)  # responds with {"ok":true}
 
@@ -288,7 +288,7 @@ suite "asyncdispatch entry end to end":
     check accepts == 1
 
   test "sse should parse events over the async backend":
-    const port = 9208
+    var port = 0
     let payload = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" &
                   "Connection: close\r\n\r\nevent: e\ndata: a\n\ndata: b\nid: 3\n\n"
     var th: Thread[ServerCtx]
@@ -325,7 +325,7 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "a closure-iterator body should stream and reassemble over async":
-    const port = 9209
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadEcho(th, port)
     let parts = @["hello ", "", "streaming ", "world"]
@@ -339,7 +339,7 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "a catch-all object body should be JSON over async":
-    const port = 9210
+    var port = 0
     var th: Thread[ServerCtx]
     startBodyEcho(th, port)
     let res = waitFor newNavi().post("http://127.0.0.1:" & $port & "/",
@@ -349,7 +349,7 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "an async body producer should stream a chunked upload (awaiting between chunks)":
-    const port = 9220
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadEcho(th, port)
     proc run(): Future[Response] {.async.} =
@@ -368,7 +368,7 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "an async producer's tiny chunks should coalesce into few wire chunks (#299)":
-    const port = 9223
+    var port = 0
     var th: Thread[ServerCtx]
     var chunks = 0
     startUploadEcho(th, port, addr chunks)
@@ -387,7 +387,7 @@ suite "asyncdispatch entry end to end":
     check chunks == 1     # 10 KB of tiny chunks -> one buffered write
 
   test "the coalescing buffer should never be framed above h1CoalesceSize (#299)":
-    const port = 9224
+    var port = 0
     var th: Thread[ServerCtx]
     var chunks = 0
     var biggest = 0
@@ -413,8 +413,8 @@ suite "asyncdispatch entry end to end":
   test "an async producer should pipe a streaming download into an upload":
     # The flagship pipe: stream() a body from one server and feed it, chunk by chunk,
     # into a put() on another, so a download becomes an upload in constant memory.
-    const srcPort = 9221
-    const dstPort = 9222
+    var srcPort = 0
+    var dstPort = 0
     var srcTh, dstTh: Thread[ServerCtx]
     let payload = "the quick brown fox jumps over the lazy dog"
     startRaw(srcTh, srcPort, "HTTP/1.1 200 OK\r\nContent-Length: " & $payload.len &
@@ -435,7 +435,7 @@ suite "asyncdispatch entry end to end":
     # The rewrite makes the hop a plain GET, so the async producer must be dropped
     # with the body: the hop goes out with no Transfer-Encoding, no Content-Length
     # and no bytes, not as a chunked GET with an already-empty producer.
-    const port = 9225
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadRedirect(th, port, 303)
     proc run(): Future[Response] {.async.} =
@@ -458,7 +458,7 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "a 307 must not replay a streamed upload: the 3xx is surfaced (#295)":
-    const port = 9226
+    var port = 0
     var th: Thread[ServerCtx]
     startUploadRedirect(th, port, 307)
     proc run(): Future[Response] {.async.} =

@@ -25,8 +25,6 @@ import navi/backend/fairness       # naviFairSliceUs
 import navi/backend/api            # TlsConfig / ProxyTarget
 import ./support_h2rst
 
-const basePort = 9520
-
 proc hdrs(meth, path: string): seq[(string, string)] =
   @[(":method", meth), (":scheme", "http"), (":authority", "127.0.0.1"),
     (":path", path)]
@@ -57,10 +55,11 @@ proc waitUntil(cond: proc(): bool {.gcsafe, raises: [].}) {.async.} =
 when naviFairSliceUs <= 100_000:
   suite "h2 mux: cancelling an unwritten request (chronos)":
     test "a request cancelled before its HEADERS were written sends no RST_STREAM":
-      var th: Thread[RstArg]
-      startRstPeer(th, basePort)
+      var th: Thread[void]
+      var port = 0
+      startRstPeer(th, port)
       proc run(): Future[(int, bool, bool, bool, int)] {.async.} =
-        let mux = await connectMux(basePort)
+        let mux = await connectMux(port)
         let warm = await mux.request(hdrs("GET", "/warm"), "")
         spendSlice()
         # `a` parks on the fairness yield before its write; `b` queues behind it
@@ -100,10 +99,11 @@ when naviFairSliceUs <= 100_000:
       # sender's chain wait owned the previous link, cancelling it would release
       # the sender behind it while the first is still parked before its write, and
       # the later stream's HEADERS would overtake the earlier one's.
-      var th: Thread[RstArg]
-      startRstPeer(th, basePort + 2)
+      var th: Thread[void]
+      var port = 0
+      startRstPeer(th, port)
       proc run(): Future[(int, int, int)] {.async.} =
-        let mux = await connectMux(basePort + 2)
+        let mux = await connectMux(port)
         discard await mux.request(hdrs("GET", "/warm"), "")
         spendSlice()
         let a = mux.request(hdrs("GET", "/a"), "")   # parked on the fairness yield
@@ -129,10 +129,11 @@ when naviFairSliceUs <= 100_000:
       check after == 200
 
     test "an upload chunk cancelled before its write gives the connection window back":
-      var th: Thread[RstArg]
-      startRstPeer(th, basePort + 3)
+      var th: Thread[void]
+      var port = 0
+      startRstPeer(th, port)
       proc run(): Future[(bool, bool, int)] {.async.} =
-        let mux = await connectMux(basePort + 3)
+        let mux = await connectMux(port)
         discard await mux.request(hdrs("GET", "/warm"), "")
         # The first chunk is a future the test owns, so `a` is parked in the
         # producer (its HEADERS written, however long that write took) when the
@@ -177,10 +178,11 @@ when naviFairSliceUs <= 100_000:
       check idleRstSeen.load == 0
 
     test "a request cancelled after its HEADERS were written is still RST":
-      var th: Thread[RstArg]
-      startRstPeer(th, basePort + 1)
+      var th: Thread[void]
+      var port = 0
+      startRstPeer(th, port)
       proc run(): Future[(bool, int)] {.async.} =
-        let mux = await connectMux(basePort + 1)
+        let mux = await connectMux(port)
         # A body that never comes: HEADERS (no END_STREAM) go out, then the
         # request parks in the producer with the stream open on both ends.
         let never = newFuture[string]("test.never")

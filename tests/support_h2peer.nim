@@ -10,17 +10,15 @@
 ## rejects the 0.0.0.0 wildcard) and unbuffered (a buffered recv batches reads and
 ## stalls the PING/ACK exchange).
 import std/net
+import ./support_port
 from navi/proto/h2/frame import encodeSettings, encodePing
 
-type PeerArg* = tuple[port: int, answerPings: bool]
+type PeerArg* = tuple[answerPings: bool]
 
 const clientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"   # 24 bytes, precedes the frames
 
 proc runPeer*(arg: PeerArg) {.thread.} =
-  let listener = newSocket(buffered = false)
-  listener.setSockOpt(OptReuseAddr, true)
-  listener.bindAddr(Port(arg.port), "127.0.0.1")
-  listener.listen()
+  let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)                        # inherits the listener's unbuffered mode
   client.send(encodeSettings([]))                # empty SETTINGS: a real h2 peer, then dark
@@ -45,5 +43,6 @@ proc runPeer*(arg: PeerArg) {.thread.} =
   client.close()
   listener.close()
 
-proc startPeer*(t: var Thread[PeerArg], port: int, answerPings: bool) =
-  createThread(t, runPeer, (port, answerPings))
+proc startPeer*(t: var Thread[PeerArg], port: var int, answerPings: bool) =
+  createThread(t, runPeer, (answerPings: answerPings))
+  port = awaitPort()

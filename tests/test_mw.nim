@@ -82,13 +82,13 @@ suite "rate-limit core (token bucket)":
 suite "cache middleware (sync, end to end)":
   test "a fresh response is served from cache without a second request":
     var count = 0
-    var c = CacheSrv(port: 9110, count: addr count, requests: 1, maxAge: 300)
+    var c = CacheSrv(count: addr count, requests: 1, maxAge: 300)
     var th: Thread[CacheSrv]
     startCache(th, c)
     var cfg = initNaviConfig()
     cfg.middleware = @[cache()]
     let api = newNavi(cfg)
-    let url = "http://127.0.0.1:9110/x"
+    let url = "http://127.0.0.1:" & $c.port & "/x"
     check api.get(url).body == "payload"
     check api.get(url).body == "payload"     # served from cache; no 2nd connection
     joinThread(th)
@@ -96,13 +96,13 @@ suite "cache middleware (sync, end to end)":
 
   test "a stale response is revalidated and refreshed on 304":
     var count = 0
-    var c = CacheSrv(port: 9111, count: addr count, requests: 2, maxAge: 0, etag: "\"v1\"")
+    var c = CacheSrv(count: addr count, requests: 2, maxAge: 0, etag: "\"v1\"")
     var th: Thread[CacheSrv]
     startCache(th, c)
     var cfg = initNaviConfig()
     cfg.middleware = @[cache()]
     let api = newNavi(cfg)
-    let url = "http://127.0.0.1:9111/x"
+    let url = "http://127.0.0.1:" & $c.port & "/x"
     check api.get(url).body == "payload"     # stored (stale: max-age=0 + ETag)
     let r2 = api.get(url)                     # revalidates -> 304 -> serve stored
     check r2.status == 200
@@ -112,13 +112,13 @@ suite "cache middleware (sync, end to end)":
 
   test "a no-store response is not cached":
     var count = 0
-    var c = CacheSrv(port: 9112, count: addr count, requests: 2, noStore: true)
+    var c = CacheSrv(count: addr count, requests: 2, noStore: true)
     var th: Thread[CacheSrv]
     startCache(th, c)
     var cfg = initNaviConfig()
     cfg.middleware = @[cache()]
     let api = newNavi(cfg)
-    let url = "http://127.0.0.1:9112/x"
+    let url = "http://127.0.0.1:" & $c.port & "/x"
     discard api.get(url)
     discard api.get(url)                      # not cached: both hit the server
     joinThread(th)

@@ -12,10 +12,9 @@
 ## closes. Every sibling stream on the client's mux dies
 ## with it, which is what the test guards against.
 import std/[net, atomics, sets]
+import ./support_port
 from navi/proto/h2/frame import encodeSettings, encodeSettingsAck, encodeHeaders,
   encodeGoAway
-
-type RstArg* = tuple[port: int]
 
 var rstSeen*: Atomic[int]        ## RST_STREAMs for streams whose HEADERS arrived
 var idleRstSeen*: Atomic[int]    ## RST_STREAMs for streams the peer never saw
@@ -38,11 +37,8 @@ proc readU31(s: string, i: int): uint32 =
   (uint32(s[i].uint8 and 0x7f) shl 24) or (uint32(s[i+1].uint8) shl 16) or
     (uint32(s[i+2].uint8) shl 8) or uint32(s[i+3].uint8)
 
-proc runRstPeer*(arg: RstArg) {.thread.} =
-  let listener = newSocket(buffered = false)
-  listener.setSockOpt(OptReuseAddr, true)
-  listener.bindAddr(Port(arg.port), "127.0.0.1")
-  listener.listen()
+proc runRstPeer*() {.thread.} =
+  let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)
   client.send(encodeSettings([]))
@@ -93,7 +89,8 @@ proc runRstPeer*(arg: RstArg) {.thread.} =
   client.close()
   listener.close()
 
-proc startRstPeer*(t: var Thread[RstArg], port: int) =
+proc startRstPeer*(t: var Thread[void], port: var int) =
   rstSeen.store(0); idleRstSeen.store(0); headersSeen.store(0); orderErrors.store(0)
   dataSeen.store(0)
-  createThread(t, runRstPeer, (port: port))
+  createThread(t, runRstPeer)
+  port = awaitPort()

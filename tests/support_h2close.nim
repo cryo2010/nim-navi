@@ -7,19 +7,17 @@
 ## it stays off navi's event loop. Used by `h2_close_drain_spec` (#461 round 2).
 import std/[net, monotimes, times]
 from std/nativesockets import selectRead
+import ./support_port
 from navi/proto/h2/frame import encodeSettings, encodeSettingsAck, encodeHeaders,
   encodeData, encodeGoAway
 
-type ClosePeerArg* = tuple[port: int, bodyBytes: int, closeDelayMs: int,
+type ClosePeerArg* = tuple[bodyBytes: int, closeDelayMs: int,
                            goaway: bool, endStream: bool]
 
 const clientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
 proc runClosePeer*(arg: ClosePeerArg) {.thread.} =
-  let listener = newSocket(buffered = false)
-  listener.setSockOpt(OptReuseAddr, true)
-  listener.bindAddr(Port(arg.port), "127.0.0.1")
-  listener.listen()
+  let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)
   client.send(encodeSettings([]))

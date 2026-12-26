@@ -12,7 +12,6 @@ import ./support_h2cap
 
 const
   h2BackendName = "chronos"
-  h2CapBasePort = 9470
 
 template napMs(ms: int): untyped = sleepAsync(chronos.milliseconds(ms))
 

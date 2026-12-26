@@ -12,7 +12,7 @@
 
 suite "response sink (" & sinkBackendName & ", request)":
   test "a void sink receives the full body and leaves res.body empty":
-    let port = sinkBasePort + 0
+    var port = 0
     var th: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     proc run(): Future[(int, string, string, string)] {.async.} =
@@ -29,7 +29,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "delivery rule: a redirect hop body is not delivered, only the final":
-    let port = sinkBasePort + 1
+    var port = 0
     var th: Thread[ServerCtx]
     startRedirect(th, port)
     proc run(): Future[(int, string)] {.async.} =
@@ -44,7 +44,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "delivery rule: a retried 503 body is not delivered, only the 200":
-    let port = sinkBasePort + 2
+    var port = 0
     var th: Thread[ServerCtx]
     startRetry(th, port, failures = 1)
     proc run(): Future[(int, string)] {.async.} =
@@ -59,7 +59,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "delivery rule: a digest 401 challenge body is not delivered, the protected body is":
-    let port = sinkBasePort + 3
+    var port = 0
     var th: Thread[ServerCtx]
     startDigestThenBody(th, port, "secret-data")
     proc run(): Future[(int, string)] {.async.} =
@@ -76,8 +76,8 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "early stop: a false return truncates and the client stays usable":
-    let port = sinkBasePort + 4
-    let port2 = sinkBasePort + 5
+    var port = 0
+    var port2 = 0
     var th, th2: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     startServer(th2, port2)
@@ -101,7 +101,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th2)
 
   test "throwHttpErrors: a non-2xx never calls the sink and HttpError carries the body":
-    let port = sinkBasePort + 6
+    var port = 0
     var th: Thread[ServerCtx]
     startStatusBody(th, port, 404, "not found here")
     proc run(): Future[(bool, bool, string)] {.async.} =
@@ -123,7 +123,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "maxResponseBytes breach raises through the sinked path":
-    let port = sinkBasePort + 7
+    var port = 0
     var th: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     proc run(): Future[bool] {.async.} =
@@ -140,8 +140,8 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "a sink raising a real exception propagates and the client stays usable":
-    let port = sinkBasePort + 8
-    let port2 = sinkBasePort + 9
+    var port = 0
+    var port2 = 0
     var th, th2: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     startServer(th2, port2)
@@ -163,7 +163,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th2)
 
   test "a transport truncation mid-delivery raises rather than re-delivering":
-    let port = sinkBasePort + 10
+    var port = 0
     var th: Thread[ServerCtx]
     startTruncated(th, port, bodyBytes = 10)
     proc run(): Future[bool] {.async.} =
@@ -178,7 +178,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "a gzip body arrives DECODED through the sink":
-    let port = sinkBasePort + 11
+    var port = 0
     var th: Thread[ServerCtx]
     startGzipBody(th, port)
     proc run(): Future[(int, string)] {.async.} =
@@ -193,7 +193,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "an early stop on a gzip body does not raise the truncated-compressed error":
-    let port = sinkBasePort + 12
+    var port = 0
     var th: Thread[ServerCtx]
     startGzipBody(th, port)
     proc run(): Future[bool] {.async.} =
@@ -205,7 +205,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "HEAD never calls the sink":
-    let port = sinkBasePort + 13
+    var port = 0
     var th: Thread[ServerCtx]
     startHeadNoBody(th, port)
     proc run(): Future[(int, bool, bool)] {.async.} =
@@ -221,7 +221,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "204 never calls the sink":
-    let port = sinkBasePort + 14
+    var port = 0
     var th: Thread[ServerCtx]
     start204(th, port)
     proc run(): Future[(int, bool, bool)] {.async.} =
@@ -237,7 +237,7 @@ suite "response sink (" & sinkBackendName & ", request)":
     joinThread(th)
 
   test "middleware observes the final response with an empty body":
-    let port = sinkBasePort + 15
+    var port = 0
     var th: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     proc run(): Future[(int, string, int)] {.async.} =
