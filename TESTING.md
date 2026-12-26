@@ -259,6 +259,9 @@ end-to-end suites drive).
 |------|----------|
 | `test_send_stall.nim` | The sync client against a peer that stops reading: an upload and a WebSocket send end within `timeouts.read` / `.total`, and `total` does not limit how long a WebSocket lives. Plain sockets and threads only, so it runs on every platform |
 | `test_chronos_cancel_write.nim` | Cancelling on chronos: `timeouts.total` and a `CancelToken` end an idempotent request on a pooled connection instead of having it replayed, and a cancelled write still goes out whole, from memory that has not been freed |
+| `test_give_up_async.nim`, `test_give_up_chronos.nim` | Requests that are given up, by a timeout or a token (`give_up_spec.nim`): an upload, a streaming upload, a stream, an SSE or a WebSocket open hangs up and sends nothing more, a body read and an event stream end, `ws.close` does not wait for a stuck send, and requests that share a connect do not fail with the one that was cancelled. Also a silent WebSocket peer that is still being sent to, a reset connection, and (Linux) a peer that is slow to take an upload |
+| `test_h2_give_up.nim`, `test_h2_give_up_chronos.nim` | An h2 stream whose request is given up is reset at once and gives back its slot; one that has not been written yet never is (`h2_give_up_spec.nim`) |
+| `test_unsent.nim` | The progress check behind `timeouts.read` (`backend/unsent`): a level backlog is not a stall if data was accepted, small sends do not extend a read, a backlog the peer works through does; and the length of one TLS write fits a C int |
 | `test_ws_async.nim` | Async WebSocket client (navi/asyncdispatch) against an in-process echo server built from the same sans-io core |
 | `test_ws_chronos.nim` | chronos WebSocket client (navi/chronos) against the same in-process echo server |
 

@@ -650,12 +650,13 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 ```
 
 - **connect** and **read** are enforced on the native clients (sync, asyncdispatch, chronos).
-- **read** also ends a request, or a WebSocket send, whose data the peer has stopped taking. A peer's system announces room in steps (up to about 1 MB), so keep `read` longer than the slowest peer you accept needs to work through one step.
+- **read** also ends a request, or a WebSocket send, whose data the peer has stopped taking. The wait for an answer starts once the peer's system has taken all of the upload, on Linux and macOS; elsewhere navi cannot see that, and it starts with the last write. What the peer's own system has taken but its application has not read yet is visible to nobody, and it announces room in steps (up to about 1 MB), so keep `read` longer than the slowest peer you accept needs to work through one step and to answer.
+- **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime.
 - **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by `timeouts.h2KeepAlive` instead.
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
 - On `navi/js` only **total** and **attempt** apply (via `AbortSignal.timeout` — `fetch` hides the connect/read phases).
 
-All raise `TimeoutError`. A timed-out phase on the async clients abandons the in-flight operation (asyncdispatch drains it in the background; chronos cancels it).
+All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
 
 ### Query parameters
 
@@ -671,7 +672,7 @@ let res = api.get("/search", params = @{"q": "http client", "page": "2"})
 
 ### Cancellation
 
-Pass a `CancelToken` to abort a request. On the async clients (asyncdispatch/chronos/js) `cancel()` aborts the in-flight request; on the sync client it is cooperative (checked between attempts, so it cannot interrupt a socket read already blocked in a syscall -- use `timeouts.read` for that). A cancelled request raises `RequestCancelledError`.
+Pass a `CancelToken` to abort a request. On the async clients (asyncdispatch/chronos/js) `cancel()` aborts the in-flight request; on the sync client it is cooperative (checked between attempts, so it cannot interrupt a socket read already blocked in a syscall -- use `timeouts.read` for that). A cancelled request raises `RequestCancelledError`, and like one that timed out it sends nothing more. The token goes on covering a `stream()` or `sse()` after it has opened: reading the body then raises `RequestCancelledError` too. One token may be given to several requests; it cancels them all.
 
 ```nim
 let token = newCancelToken()
@@ -1172,7 +1173,8 @@ case msg.kind
 of wmText, wmBinary: echo msg.data     # the payload
 of wmClose:          echo "closed: ", msg.closeCode
 
-ws.close()                             # sends a close frame (default code 1000)
+ws.close()                             # sends a close frame (default code 1000); waits at most
+                                       # about a second for a peer that does not take it
 ```
 
 On `navi/asyncdispatch`, `navi/chronos`, and `navi/js` the same calls are `await`ed:

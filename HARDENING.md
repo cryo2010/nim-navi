@@ -336,7 +336,10 @@ config.timeouts.total   = 60_000   # whole request, incl. retries/redirects
 ```
 
 All default `0` (off). Set all three against servers that might stall. `total`
-is enforced on all four backends; `connect`/`read` on the native ones.
+is enforced on all four backends; `connect`/`read` on the native ones. A request that
+times out or is cancelled closes its connection (or resets its h2 stream) and sends
+nothing more, but a server may act on what it had received by then: retry a `POST` only
+if it is safe to repeat.
 
 ### Retries
 

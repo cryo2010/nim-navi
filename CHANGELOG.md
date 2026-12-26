@@ -73,6 +73,35 @@ onward (pre-1.0, minor versions may include breaking changes).
   second send started while a large one was waiting failed over TLS.
 - **asyncdispatch, chronos: an h2 upload is not cut off by `timeouts.read`** because the
   server has nothing to say while it is still reading the body.
+- **asyncdispatch: a request that timed out or was cancelled is really over.** Its upload
+  went on in the background: it kept the socket and the body in memory for as long as the
+  server was silent, and could still complete, so a POST reported as timed out might have
+  been carried out later. The connection is now closed, or the h2 stream reset, at that
+  moment. This holds for streaming uploads, `stream()`, `sse()` and `websocket()` too, and
+  a sink or body producer is not called again.
+- **One request no longer takes others down with it while they share a connect.** On
+  chronos, cancelling or timing out one of several requests that waited for the same h2
+  connection failed all of them. The connect now goes on while anyone waits for it, and
+  is given up with the last one.
+- **A peer that takes data slowly but steadily is not mistaken for a stalled one** by
+  `timeouts.read` on asyncdispatch and chronos, and on all three native clients the wait
+  for the response starts when the peer has taken the upload, not when it was handed to
+  the system (Linux and macOS).
+- **asyncdispatch: `timeouts.read` notices a dead WebSocket peer although the
+  application keeps sending**, pings for example.
+- **chronos: a send on a connection that the peer has reset fails** instead of
+  reporting success.
+- **asyncdispatch, chronos: `ws.close()` does not wait for a send that the peer does not
+  take.** After a second without progress the connection is closed.
+- **A cancel token covers the body of a `stream()` and the life of an `sse()`**, which it
+  ended only while they were being opened; a cancelled event stream never returned.
+- **`drain` on a stream whose `timeouts.total` has passed times out** instead of reading
+  on without a limit, and a `stream()` that fails to open closes its connection.
+- **chronos: a cancelled h2 request gives its stream back at once.** It counted against
+  the server's limit until the server sent something, and for good if it was cancelled
+  while waiting for the response headers.
+- **A TLS write of more than 2 GiB works**; its length did not fit the C int that OpenSSL
+  takes.
 - **http targets through an authenticating HTTP proxy work.** The credentials in the
   proxy URL were sent only with a `CONNECT`, so every http request got a 407 (#483).
 - **Reused proxy connections keep the absolute request form.** On asyncdispatch and
