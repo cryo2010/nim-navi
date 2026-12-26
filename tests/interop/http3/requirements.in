@@ -1,0 +1,2 @@
+# The scriptable QUIC origins (noalpn_server.py, verify_server.py, ../ws_h3/server.py).
+aioquic==1.3.0

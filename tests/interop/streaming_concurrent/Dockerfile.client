@@ -1,14 +1,15 @@
 # Compile the concurrent-streaming interop client and run it against the FastAPI
 # HTTP/2 server. Build context is the repo root so the navi sources under src/ are
 # available to the compiler.
-FROM nimlang/nim:2.2.10 AS build
+FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e AS build
 WORKDIR /build
-RUN nimble install -y checksums          # navi's SHA-1 dependency
+COPY tests/packaging/nimble_deps.sh ./
+RUN sh nimble_deps.sh checksums   # navi's SHA-1 dependency
 COPY src ./src
 COPY tests/interop/streaming_concurrent/client.nim ./
 RUN nim c --path:src -d:ssl -d:release --hints:off -o:client client.nim
 
-FROM debian:stable-slim
+FROM debian:stable-slim@sha256:09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

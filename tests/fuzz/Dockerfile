@@ -7,7 +7,7 @@
 #   docker run --rm navi-fuzz h2conn replay   # portable ASan seed replay
 #
 # Usually driven by `nimble fuzz` (see navi.nimble).
-FROM nimlang/nim:2.2.10
+FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e
 
 # libclang-rt-dev carries the compiler-rt runtimes, including libFuzzer's
 # (-fsanitize=fuzzer). Debian's `clang` package does not pull it in the way
@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /navi
 COPY . .
-RUN nimble install -y checksums   # navi's MD5/SHA-256 dependency (Digest auth)
+RUN sh tests/packaging/nimble_deps.sh checksums   # navi's MD5/SHA-256 dependency (Digest auth)
 
 # Absolute path: `nimble fuzz` sets the working dir to the mounted corpus so crash
 # reproducers persist, and run.sh derives its root from its own location anyway.

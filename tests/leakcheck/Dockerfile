@@ -6,30 +6,26 @@
 #   docker run --rm navi-leakcheck valgrind asyncdispatch streamdownc
 #   docker run --rm navi-leakcheck sanitize sync http1s
 #   docker run --rm navi-leakcheck js streamdownc
-FROM nimlang/nim:2.2.10
+FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      valgrind openssl curl ca-certificates gnupg \
+      valgrind openssl curl ca-certificates \
       libbrotli1 libzstd1 \
       python3 python3-pip python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
-# The js backend calls `new WebSocket(...)`; the global WebSocket client only
-# exists in Node >= 22 (Debian's packaged nodejs is 20, where the js websocket
-# cells fail with "WebSocket is not defined"). Install Node 22 from NodeSource.
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /var/lib/apt/lists/*
+# The js backend calls `new WebSocket(...)`, which only exists in Node >= 22. The base
+# image carries Node 24; fail here if a later one does not.
+RUN node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)'
 
 # FastAPI + Hypercorn serve every scenario (plaintext h1 and TLS h1/h2-ALPN).
-RUN pip3 install --no-cache-dir --break-system-packages \
-      "fastapi>=0.110" "hypercorn>=0.16" "wsproto>=1.2"
+COPY tests/leakcheck/requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages -r /tmp/requirements.txt
 
 WORKDIR /navi
 COPY . .
-RUN sh tests/packaging/nimble_seed.sh   # so nimble needs no index from another site
-RUN nimble install -y checksums   # navi's MD5/SHA-256 dependency (Digest auth)
-RUN nimble install -y "chronos@>= 4.0.0"   # for the navi/chronos backend cells
+# checksums: navi's MD5/SHA-256 dependency (Digest auth). chronos: the chronos cells.
+RUN sh tests/packaging/nimble_deps.sh checksums chronos
 
 # Dispatch: `js <scenario>` -> run-js.sh; otherwise `<mode> <target> <scenario>`.
 ENTRYPOINT ["bash", "tests/leakcheck/entry.sh"]
