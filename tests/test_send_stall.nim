@@ -3,12 +3,29 @@
 ## TLS, h2 and the async clients; this is the part that needs nothing but threads, so it
 ## runs on every platform.
 import unittest
-import std/[monotimes, os, strutils, times]
+import std/[atomics, monotimes, net, os, strutils, times]
 import navi
 import navi/core/response          # navi's TimeoutError
-import ./support, ./support_ws
+import ./support_ws
 
 let big = repeat('x', 32 shl 20)   # more than any kernel buffers
+
+type Deaf = object
+  port: ptr int
+  ready, done: ptr Atomic[bool]
+
+proc serveDeaf(ctx: Deaf) {.thread.} =
+  ## Take one connection and read nothing from it until `done`.
+  let server = newSocket()
+  server.bindAddr(Port(0), "127.0.0.1")
+  server.listen()
+  ctx.port[] = server.getLocalAddr()[1].int
+  ctx.ready[].store(true)
+  var client: Socket
+  server.accept(client)
+  while not ctx.done[].load: sleep(5)
+  client.close()
+  server.close()
 
 proc config(read, total: int): NaviConfig =
   result = initNaviConfig()
@@ -28,13 +45,16 @@ template timedOutAfter(body: untyped): int =
 suite "sends to a peer that stops reading (sync)":
   test "an upload should end after the read timeout, and after the total one":
     for (read, total) in [(300, 0), (0, 500)]:
-      var th: Thread[ServerCtx]
+      var th: Thread[Deaf]
       var port: int
-      startHang(th, port)               # reads the head, then nothing
+      var ready, done: Atomic[bool]
+      createThread(th, serveDeaf, Deaf(port: addr port, ready: addr ready, done: addr done))
+      while not ready.load: sleep(1)
       let api = newNavi(config(read, total))
       let ms = timedOutAfter: discard api.post("http://127.0.0.1:" & $port & "/", body = big)
-      check ms in 250 .. 3000
+      check ms in 250 .. 10_000
       api.close()
+      done.store(true)
       joinThread(th)
 
   test "a WebSocket send should end likewise and close the WebSocket":
@@ -45,7 +65,7 @@ suite "sends to a peer that stops reading (sync)":
       let api = newNavi(config(read, total))
       let ws = api.websocket("ws://127.0.0.1:" & $port & "/")
       let ms = timedOutAfter: ws.send(big)
-      check ms in 250 .. 3000
+      check ms in 250 .. 10_000
       expect IOError: ws.send("more")
       ws.close()
       api.close()

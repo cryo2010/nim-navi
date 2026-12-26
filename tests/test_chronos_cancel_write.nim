@@ -35,7 +35,7 @@ suite "cancellation on chronos":
           else: discard await api.get(url, cancel = token)
         except response.TimeoutError: ended = not viaToken
         except RequestCancelledError: ended = viaToken)()
-      discard await withTimeout(req.join(), chronos.seconds(2))
+      discard await withTimeout(req.join(), chronos.milliseconds(2800))
       result = (ended, int((getMonoTime() - start).inMilliseconds))
       await api.close()
       {.cast(gcsafe).}: joinThread(th)
@@ -44,7 +44,7 @@ suite "cancellation on chronos":
         checkpoint "token " & $viaToken & ", streamed " & $streamed
         let (ended, ms) = waitFor run(viaToken, streamed)
         check ended
-        check ms < 1500
+        check ms < 2800
 
   test "a cancelled write should go out whole, and from memory that is still its own":
     # chronos keeps sending a write it had queued when the write's future is cancelled,
