@@ -142,8 +142,8 @@ proc encodeChunk*(data: string): string =
   result = newStringOfCap(data.len + 20)
   result.addChunk(data)
 
-proc finalChunk*(req: Request): string =
-  ## The terminating zero-length chunk plus any request trailer fields (RFC 9110
+proc finalChunk*(trailers: Headers): string =
+  ## The terminating zero-length chunk plus the request trailer fields (RFC 9110
   ## 7.1.2). With no trailers this is exactly `chunkTerminator` ("0\r\n\r\n").
   ##
   ## Fields that must not appear in a trailer section (framing and routing fields,
@@ -152,10 +152,12 @@ proc finalChunk*(req: Request): string =
   ## `Content-Length` or `Transfer-Encoding` smuggled in as a trailer would be written
   ## straight after the zero chunk, where a lenient intermediary may act on it (#296).
   result = "0\r\n"
-  for (k, v) in req.trailers.pairs:
+  for (k, v) in trailers.pairs:
     if isForbiddenTrailer(k): continue
     result.add(k & ": " & v & "\r\n")
   result.add("\r\n")
+
+proc finalChunk*(req: Request): string = finalChunk(req.trailers)
 
 type
   H1BodyMode = enum

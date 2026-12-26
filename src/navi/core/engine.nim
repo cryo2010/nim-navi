@@ -222,6 +222,30 @@ template h1ClassifySend(sendErr, hasProducer: typed) =
   raise newException(KeepAliveRaceError,
     "navi: http/1.1 send failed before any response: " & sendErr.msg)
 
+template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
+  ## Wait (bounded) for the peer to say something about an `Expect: 100-continue`.
+  ## Yields whether it closed the connection instead. The reads are `recvWithin`, the
+  ## one bounded read that leaves the connection usable when it expires -- a per-read
+  ## timeout is terminal, so it could not be used here. The loop re-reads on a partial
+  ## head, and stops as soon as ANY response began: `responseBegan and not
+  ## headersReady` is exactly "a 1xx (the 100) arrived", since `finishHeaders` discards
+  ## an interim and reopens the status line.
+  mixin await, recvWithin
+  block:
+    var closed = false
+    let gateEnd = getMonoTime() + initDuration(milliseconds = gateMs)
+    while not parser.responseBegan and not parser.finished:
+      let leftMs = int((gateEnd - getMonoTime()).inMilliseconds)
+      if leftMs <= 0: break
+      let got = await recvWithin(transport, leftMs)
+      if got.timedOut: break
+      if got.data.len == 0:
+        parser.eof()                       # peer closed instead of answering
+        closed = true
+        break
+      parser.feed(got.data)
+    closed
+
 template h1SendAndReadHeaders*(transport, req, streaming: typed;
                                asyncStream: typed = nil): H1Parser =
   ## Send an HTTP/1.1 request and read up to the end of the response headers,
@@ -258,24 +282,7 @@ template h1SendAndReadHeaders*(transport, req, streaming: typed;
     except CatchableError as sendErr:
       h1ClassifySend(sendErr, hasProducer)
     if expectGateMs > 0:
-      # Wait (bounded) for the peer to say something about the expectation. The reads
-      # are `recvWithin`, the one bounded read that leaves the connection usable when
-      # it expires -- a per-read timeout is terminal, so it could not be used here.
-      # The loop re-reads on a partial head, and stops as soon as ANY response began:
-      # `responseBegan and not headersReady` is exactly "a 1xx (the 100) arrived",
-      # since `finishHeaders` discards an interim and reopens the status line.
-      var peerClosed = false
-      let gateEnd = getMonoTime() + initDuration(milliseconds = expectGateMs)
-      while not parser.responseBegan and not parser.finished:
-        let leftMs = int((gateEnd - getMonoTime()).inMilliseconds)
-        if leftMs <= 0: break
-        let got = await recvWithin(transport, leftMs)
-        if got.timedOut: break
-        if got.data.len == 0:
-          parser.eof()                     # peer closed instead of answering
-          peerClosed = true
-          break
-        parser.feed(got.data)
+      let peerClosed = h1AwaitExpect(transport, parser, expectGateMs)
       if parser.headersReady:
         # A FINAL status arrived instead of the 100 (413 Payload Too Large, 401, 417
         # Expectation Failed, ...): the whole point of the gate is not to upload a body
@@ -678,16 +685,12 @@ template h2GatedStream(transport, h2, req, userSink, gate,
       if not eff.isNil: r.body = ""      # delivered incrementally above
       r
 
-template h2SendAndReadHeaders*(transport, h2, req: typed; cap: typed = -1): uint32 =
-  ## Open an h2 stream, send the request (including a streamed upload body), and
-  ## read frames until the final response headers arrive; returns the stream id.
-  ## The header/body split lets a pull-based caller return a handle here and drain
-  ## the body later. Raises if the stream fails before any headers (so the caller's
-  ## retry/redirect loop can react), mirroring `h2Stream`'s terminal errors. `cap` is
-  ## this requester's `maxResponseBytes` for the stream (see `h2SendRequest`).
+template h2AwaitHeaders*(transport, h2, sid: typed) =
+  ## Read frames until the final response headers of `sid` are in. Raises if the stream
+  ## fails before any headers (so the caller's retry/redirect loop can react), mirroring
+  ## `h2Stream`'s terminal errors.
   mixin await, sendAll, recvSome
   block:
-    let sid = h2SendRequest(transport, h2, req, cap)
     while not h2.headersReady(sid) and not h2.streamDone(sid):
       let chunk = await recvSome(transport)
       if chunk.len == 0: break
@@ -713,6 +716,16 @@ template h2SendAndReadHeaders*(transport, h2, req: typed; cap: typed = -1): uint
       # Unreachable on a death (the cascade always raises), but keeps the `while` block
       # well-typed on the (impossible) fall-through.
       raise newException(KeepAliveRaceError, "navi: http/2 connection closed")
+
+template h2SendAndReadHeaders*(transport, h2, req: typed; cap: typed = -1): uint32 =
+  ## Open an h2 stream, send the request (including a streamed upload body), and
+  ## read frames until the final response headers arrive; returns the stream id.
+  ## The header/body split lets a pull-based caller return a handle here and drain
+  ## the body later. `cap` is this requester's `maxResponseBytes` for the stream (see `h2SendRequest`).
+  mixin await, sendAll, recvSome
+  block:
+    let sid = h2SendRequest(transport, h2, req, cap)
+    h2AwaitHeaders(transport, h2, sid)
     sid
 
 template h2DrainBody*(transport, h2, sid, sink, decompress, cap: typed) =

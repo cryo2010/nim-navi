@@ -506,6 +506,14 @@ proc send(mux: H2Mux, data: string, sid = 0'u32) {.async.} =
 
 proc canReuse*(mux: H2Mux): bool = mux.alive and mux.h2.canReuse
 
+proc uploading*(mux: H2Mux, sid: uint32): bool =
+  ## Whether `sid`'s request body is still wanted. A stream that was dropped (its
+  ## response completed, it was reset, or the caller abandoned it) is gone from the
+  ## connection, where `streamDone` reads false and `sendDrained` true, so an upload
+  ## loop that asked only those would go on pulling its producer to the end for nothing.
+  mux.alive and (sid in mux.sinkStreams or sid in mux.waiters) and
+    not mux.h2.streamDone(sid)
+
 proc streamBody(mux: H2Mux, sid: uint32, bodyStream: BodyProducer,
                 trailers: seq[(string, string)] = @[]) {.async.} =
   ## Send DATA frames pulled from `bodyStream`, pulling the next chunk only once the
@@ -515,7 +523,7 @@ proc streamBody(mux: H2Mux, sid: uint32, bodyStream: BodyProducer,
   ## `trailers` is set). Each chunk goes through `send`, whose `sendAll` yields the
   ## event loop a turn once the thread's I/O has run a whole fairness slice (#462), so
   ## a fast producer on a wide peer window cannot hold the loop.
-  while mux.alive and not mux.h2.streamDone(sid):
+  while mux.uploading(sid):
     if mux.h2.sendDrained(sid):
       # single-threaded client; the producer need not be gcsafe (see engine).
       var chunk: string
@@ -536,7 +544,7 @@ proc streamBodyAsync(mux: H2Mux, sid: uint32, producer: be.AsyncBodyProducer,
   ## frame via `finishSend` (a trailing HEADERS block when `trailers` is set). As in
   ## `streamBody`, the transport's fairness slice bounds a run of sends that never
   ## park (#462).
-  while mux.alive and not mux.h2.streamDone(sid):
+  while mux.uploading(sid):
     if mux.h2.sendDrained(sid):
       # The producer is a bare closure (no chronos raises annotation); navi's contract
       # is it raises at most CatchableError. Discharge chronos's strict effects here.
@@ -551,6 +559,39 @@ proc streamBodyAsync(mux: H2Mux, sid: uint32, producer: be.AsyncBodyProducer,
     else:
       await mux.waitSendable(sid)
 
+type
+  MuxUploadSource* = proc(): Future[string] {.closure, gcsafe.}
+    ## The next body chunk of a duplex upload, "" at end of body.
+  MuxUploadTrailers* = proc(): seq[(string, string)] {.closure, gcsafe,
+                                                      raises: [CatchableError].}
+    ## The trailer fields, asked for once the source has ended.
+
+proc uploadBody*(mux: H2Mux, sid: uint32, source: MuxUploadSource,
+                 trailers: MuxUploadTrailers): Future[bool] {.async.} =
+  ## Send the body of a stream opened with `openRequest(headOnly = true)`, for a caller
+  ## that reads the response at the same time (`stream()` with a request body). Window-
+  ## gated like `streamBodyAsync`. Returns whether the whole body, END_STREAM included,
+  ## was sent; false when the stream ended or was dropped first, in which case the
+  ## source is not pulled again. Raises what `source`/`trailers` raise, with the stream
+  ## left for the caller to drop (`dropStream` resets it, so the peer sees an aborted
+  ## request rather than a complete one).
+  while mux.uploading(sid):
+    if not mux.h2.sendDrained(sid):
+      await mux.waitSendable(sid)
+      continue
+    var chunk: string
+    {.cast(raises: [CatchableError]).}:
+      chunk = await source()
+    if not mux.uploading(sid): return false    # it ended while the source was producing
+    if chunk.len > 0:
+      await mux.send(mux.h2.queueSend(sid, chunk))
+      continue
+    let last = mux.h2.finishSend(sid, trailers())   # nothing queued: it all fits
+    let complete = mux.h2.sendComplete(sid)
+    await mux.send(last)
+    return complete
+  return false
+
 proc endStream(mux: H2Mux, sid: uint32) =
   ## Free a sink stream's per-stream state once it is done (or errored), and release
   ## its concurrency slot so a request parked on MAX_CONCURRENT_STREAMS can proceed.
@@ -564,6 +605,7 @@ proc endStream(mux: H2Mux, sid: uint32) =
   mux.sinkStreams.excl sid
   mux.sentStreams.excl sid
   mux.wireStreams.excl sid
+  mux.clearSendReady(sid)      # a request body still being sent (`uploadBody`) stops
   mux.decoders.del(sid)
   if wasActive and mux.alive and not mux.h2.streamEnded(sid) and
      not mux.h2.streamReset(sid):
@@ -725,22 +767,18 @@ proc takeTrailers*(mux: H2Mux, sid: uint32): seq[(string, string)] =
     result = mux.capturedTrailers[sid]
     mux.capturedTrailers.del(sid)
 
-proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: string,
-                         bodyStream: BodyProducer = nil,
-                         trailers: seq[(string, string)] = @[],
-                         connectTunnel = false,
-                         asyncStream: be.AsyncBodyProducer = nil,
-                         cap = -1): Future[uint32] {.async.} =
-  ## Open a sink stream, send the request, and await only until the response HEADERS
-  ## arrive; return the stream id with the stream left open and its body queuing into
-  ## `recvq` for a later `drainDownload`. The header/body split lets a pull-based
-  ## caller inspect status/headers before deciding to drain. The stream is in
-  ## `sinkStreams` (gated receive window), so buffered body is bounded until the
-  ## drain acks it. Raises on reset/goaway before headers, like `request`.
+proc openRequest*(mux: H2Mux, headers: seq[(string, string)], body: string,
+                  bodyStream: BodyProducer = nil,
+                  trailers: seq[(string, string)] = @[], headOnly = false,
+                  asyncStream: be.AsyncBodyProducer = nil,
+                  cap = -1): Future[uint32] {.async.} =
+  ## Open a sink stream and send the request; return the stream id without waiting for
+  ## the response (`awaitRespHeaders` does that). The stream is in `sinkStreams` (gated
+  ## receive window), so buffered body is bounded until the drain acks it.
   ##
-  ## `connectTunnel` (RFC 8441 Extended CONNECT) sends the header block WITHOUT
-  ## END_STREAM and streams no body, so the send side stays open for full-duplex
-  ## tunnel DATA (see `tunnelSend`). Used for WebSocket-over-h2.
+  ## `headOnly` sends the header block WITHOUT END_STREAM and streams no body, so the
+  ## send side stays open: for a body sent while the response is read (`uploadBody`)
+  ## and for a tunnel's full-duplex DATA (`tunnelSend`, RFC 8441 Extended CONNECT).
   ##
   ## `cap` is the REQUESTING client's `maxResponseBytes`, applied to this stream alone
   ## (#466): the connection outlives the request that opened it and the cap is live
@@ -767,7 +805,7 @@ proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: strin
   mux.h2.setSinkMode(sid)                 # gate the receive window; drainDownload acks it
   mux.sinkStreams.incl sid
   try:
-    if connectTunnel:
+    if headOnly:
       await mux.send(mux.h2.encodeRequestHead(sid, headers), sid)   # no END_STREAM: send side open
     elif asyncStream != nil:
       await mux.send(mux.h2.encodeRequestHead(sid, headers), sid)
@@ -796,10 +834,19 @@ proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: strin
                                  attemptedWrite = true)
     mux.reapStream(sid)
     raise err
+  return sid
+
+proc awaitRespHeaders*(mux: H2Mux, sid: uint32) {.async.} =
+  ## Wait until the response HEADERS of a stream opened with `openRequest` are in,
+  ## leaving the stream open with its body queuing into `recvq` for a later
+  ## `readChunk`/`drainDownload`. Raises on reset/goaway before headers, like `request`,
+  ## having dropped the stream.
   # Wait for the response headers. As in drainDownload, there is no yield between the
   # state checks and registering `recvReady`, so the reader (which runs only while we
   # await) cannot slip a wake in between: no lost wakeup.
   while true:
+    if sid notin mux.sinkStreams:            # abandoned under us (an aborted open)
+      raise newException(IOError, "navi: http/2 stream closed")
     if not mux.alive and not mux.deliberateClose and mux.h2.streamEnded(sid) and
        not mux.h2.streamReset(sid):
       break     # the whole response arrived before the peer closed: `readChunk` drains it
@@ -826,8 +873,27 @@ proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: strin
       raise newException(UnprocessedError, "navi: http/2 request not processed")
     let ready = newFuture[void]("h2mux.recvhdr")
     mux.recvReady[sid] = ready
-    await ready
+    try:
+      await ready
+    except CatchableError:                   # cancelled (a timeout or a token): free the
+      if sid in mux.sinkStreams:             # stream and its slot, or they leak
+        mux.reapStream(sid)
+      raise
     mux.recvReady.del(sid)
+
+proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: string,
+                         bodyStream: BodyProducer = nil,
+                         trailers: seq[(string, string)] = @[],
+                         connectTunnel = false,
+                         asyncStream: be.AsyncBodyProducer = nil,
+                         cap = -1): Future[uint32] {.async.} =
+  ## `openRequest`, then `awaitRespHeaders`: send the whole request and return the
+  ## stream id once the response HEADERS arrive. The header/body split lets a pull-based
+  ## caller inspect status/headers before deciding to drain. `connectTunnel` leaves the
+  ## send side open (see `openRequest`'s `headOnly`). Used for WebSocket-over-h2.
+  let sid = await mux.openRequest(headers, body, bodyStream, trailers, connectTunnel,
+                                  asyncStream, cap)
+  await mux.awaitRespHeaders(sid)
   return sid
 
 proc openConnect*(mux: H2Mux, headers: seq[(string, string)]): Future[uint32] {.async.} =

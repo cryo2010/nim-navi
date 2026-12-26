@@ -187,6 +187,7 @@ Every client shares the same API, and the below table details where they differ.
 | Streaming upload | ✓ | ✓ | ✓ | buffered |
 | `Expect: 100-continue` (`expectContinueMs`) | ✓ | ✓ | ✓ | ✗ |
 | Streaming download (pull) | ✓ | ✓ | ✓ | ✓ |
+| Full-duplex upload (`stream()` with a body) | ✓ (one thread) | ✓ | ✓ | buffered |
 | Sink download (push, `sink =`) | ✓ | ✓ | ✓ | ✓ |
 | Cookie jar | ✓ | ✓ | ✓ | ✓ |
 | Proxy (HTTP + SOCKS5) | ✓ | ✓ | ✓ | ✗ |
@@ -1009,9 +1010,10 @@ Like the synchronous `BodyProducer`, an async producer is **not replayable**: a
 request carrying one is sent once and never auto-retried, redirected (307/308), or
 digest-replayed, since its producer cannot rewind. The sync client rejects an async
 producer at compile time (it has no event loop to await it). Two paths buffer instead
-of streaming, awaiting each chunk into a full body before sending: HTTP/3 (its C-side
-body pull is synchronous) and `navi/js` (`fetch` cannot stream a request body), so
-the constant-memory property holds on h1 and h2.
+of streaming, awaiting each chunk into a full body before sending: `request()` over
+HTTP/3 (its C-side body pull is synchronous; `stream()` below has no such limit) and
+`navi/js` (`fetch` cannot stream a request body), so the constant-memory property holds
+on h1 and h2.
 
 Any other value is serialized as JSON (`application/json`) via the catch-all arm, so
 an object, ref, or seq can be posted directly:
@@ -1021,6 +1023,53 @@ type Note = object
   title, body: string
 discard api.post("https://example.com/notes", body = Note(title: "hi", body: "there"))
 ```
+
+#### Full duplex: a response while the request is still being sent
+
+`request()` answers once the exchange is over. `stream()` takes a body too, and returns
+as soon as the response *headers* arrive, which may be long before the upload ends. The
+rest of the body goes out while you read the response, over h1, h2 and h3 alike:
+
+```nim
+proc forward(inbound: Inbound) {.async.} =
+  let res = await api.stream.post("https://origin.example/rpc",
+    headers = inbound.headers,
+    body = proc(): Future[string] {.async.} = return await inbound.nextChunk(),
+    trailersAtEnd = proc(): Headers = inbound.trailers)   # known only at the end
+  await inbound.reply(res.status, res.headers)
+  res.each(chunk):
+    await inbound.write(chunk)
+  if not res.bodySent: log "the origin answered without taking the whole body"
+```
+
+`body` is dispatched by type as in `request`, and `trailers` are the ones you know up
+front. `trailersAtEnd` is called once, after the producer has reported end of body.
+
+- **Backpressure runs both ways.** The producer is asked for a chunk only once the one
+  before it has gone out (over h3, once fewer than 1 MiB are in flight), and the response
+  is read as fast as you consume it.
+- **A body cut short never looks complete.** When the producer raises, its error comes
+  out of `stream()` or of the read in progress, and the server sees an aborted request: a
+  closed connection without the last chunk on h1, a stream reset on h2 and h3.
+- **A response that ends first ends the exchange.** You get all of it, the rest of the
+  upload is cancelled, and `bodySent` stays `false`. A complete response alone does not
+  tell you that the server took the whole body.
+- **`close`, the `CancelToken` and `timeouts.total` stop the upload** as well as the
+  download. On chronos the producer's pending chunk is cancelled; asyncdispatch cannot
+  cancel, so there it is dropped when it arrives. Do `close` a handle you give up on: a
+  producer written in the proc that holds the handle shares its environment and keeps it
+  alive.
+- **Nothing is replayed behind your back.** Once a producer has been asked for its first
+  chunk the request is not sent again: not on a stale connection, not for a digest
+  challenge, and a 307/308 is handed to you as it is. A buffered body can be replayed.
+- `timeouts.read` bounds the wait for the server, so on h1 it does not run while the
+  producer is the slow one. On h2 it is a bound on the whole connection: leave it off, or
+  above the longest pause of your producer.
+
+The **sync** client has no background task. The thread that reads the response also sends
+the body, a step at a time, so the upload moves only while you are inside `readChunk`,
+`drain` or `each`, and a producer that blocks holds up the response too. On **`navi/js`**
+the body is buffered and sent before the response starts, and trailers are rejected.
 
 #### Expect: 100-continue
 

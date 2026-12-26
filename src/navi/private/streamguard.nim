@@ -11,7 +11,11 @@
 ## `drain`/`close` `disarm` it once they have taken over the teardown themselves.
 
 type
-  StreamGuardObj = object
+  StreamGuardObj {.acyclic.} = object
+    ## `acyclic` because of how the ORC cycle collector frees garbage: it clears every
+    ## traced ref first and only then runs destructors, so `dispose` would be called with
+    ## its environment gone. A handle dropped by an async proc usually dies that way.
+    ## It holds because `dispose` never captures anything that leads back to the handle.
     armed: bool
     dispose: proc() {.gcsafe, raises: [].}
   StreamGuard* = ref StreamGuardObj

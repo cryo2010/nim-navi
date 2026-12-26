@@ -142,6 +142,36 @@ echo ">>> building and running the h3 streaming test (chronos backend)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/stream_chronos_test "$DIR/stream_chronos_test.nim"
 /tmp/stream_chronos_test
 
+# A request body sent while the response is read (`stream()` with a body): the unit
+# suite's own duplex spec, pointed at an aioquic origin with the same routes.
+python3 "$DIR/duplex_server.py" "$WORK/cert.pem" "$WORK/key.pem" 4435 \
+  >/tmp/duplex.log 2>&1 &
+DUPLEX_PID=$!
+trap 'kill "$DUPLEX_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 100); do
+  if grep -q listening /tmp/duplex.log; then break; fi
+  sleep 0.1
+done
+if ! grep -q listening /tmp/duplex.log; then
+  echo "the duplex h3 origin failed to start"; cat /tmp/duplex.log; exit 1
+fi
+for client in test_duplex test_duplex_async test_duplex_chronos; do
+  echo ">>> building and running the h3 duplex upload test ($client)"
+  nim c --hints:off --path:"$ROOT/src" -d:naviHttp3 -o:"/tmp/$client" "$ROOT/tests/$client.nim"
+  NAVI_DUPLEX_H3=https://127.0.0.1:4435 "/tmp/$client"
+done
+echo ">>> ... and under ASan + UBSan (sync client, then the asyncdispatch one)"
+for client in test_duplex test_duplex_async; do
+  nim c --hints:off --path:"$ROOT/src" -d:naviHttp3 -d:useMalloc \
+    --passC:"-fsanitize=address,undefined -fno-omit-frame-pointer" \
+    --passL:"-fsanitize=address,undefined" -o:"/tmp/${client}_asan" "$ROOT/tests/$client.nim"
+  ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:print_stacktrace=1 \
+  UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:suppressions="$ROOT/tests/leakcheck/navi.ubsan.supp" \
+  NAVI_DUPLEX_H3=https://127.0.0.1:4435 "/tmp/${client}_asan"
+done
+kill "$DUPLEX_PID" 2>/dev/null || true
+trap - EXIT
+
 echo ">>> building and running the SSE-over-h3 test (#466, sync client)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/sse_test "$DIR/sse_test.nim"
 /tmp/sse_test
