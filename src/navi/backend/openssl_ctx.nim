@@ -1363,7 +1363,7 @@ when defined(ssl):
   proc SSL_set_bio(ssl: SslPtr, rbio, wbio: BIO)
     {.cdecl, dynlib: DLLSSLName, importc.}
   proc SSL_get_shutdown(ssl: SslPtr): cint {.cdecl, dynlib: DLLSSLName, importc.}
-  proc SSL_set_quiet_shutdown(ssl: SslPtr, mode: cint)
+  proc SSL_set_quiet_shutdown*(ssl: SslPtr, mode: cint)
     {.cdecl, dynlib: DLLSSLName, importc.}
 
   proc newClientSslOver*(ctx: SslContext, hop: SslPtr, host: string, verify: bool,

@@ -116,6 +116,7 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
 
   for dead in reapExpired(client.pool):    # close idle connections past idleConnTimeout
     try: dead.transport.close() except CatchableError: discard
+  var totalMs = client.config.totalMs
   var (found, pc) = popIdle(client.pool, key)
   if found:
     # A pooled connection adopts the CURRENT config's read timeout and per-attempt
@@ -125,7 +126,8 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
     # the caller opened would inherit the caller's read timeout where the stream wants
     # its own idle bound, and the caller's next streamed request on a connection the
     # SSE stream pooled would inherit the stream's (45 s by default, total off).
-    rearm(pc.transport, client.config.readMs, client.config.totalMs)
+    rearm(pc.transport, client.config.readMs, totalMs)
+    let deadline = initRetryDeadline(totalMs)
     try:
       if pc.h2 != nil:
         # The cap is THIS client's, not the one the pooled connection was opened with:
@@ -151,10 +153,11 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
       # openStream has no outer retry loop, so this in-place fall-through is the only
       # replay (previously it replayed unconditionally, unlike the buffered path).
       if not (isReplayable(req0) and replayableAfterError(req0, e)): raise
+      totalMs = deadline.freshConnMs(e)
 
   let transport = connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls,
                           proxy, alpn, client.config.connectMs, client.config.readMs,
-                          client.config.totalMs)
+                          totalMs)
   var npc = PooledConn[Conn](transport: transport)
   if transport.protocol == "h2":
     npc.h2 = initH2Conn(client.sharedConnCap)

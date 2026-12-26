@@ -304,7 +304,7 @@ let api = newNavi(config)
 | `throwHttpErrors` | `bool` | `true` | Raise `HttpError` on a non-2xx response. |
 | `unixSocket` | `string` | `""` | Dial this Unix socket path instead of TCP (POSIX; native clients); the URL host is used only for the Host header and TLS SNI. Bypasses proxies. |
 | `timeouts.connect` | `int` | `0` | TCP connect + TLS handshake deadline (ms); `0` disables. |
-| `timeouts.read` | `int` | `0` | Per-read idle deadline (ms); `0` disables. On a shared HTTP/2 connection it bounds the connection: an expiry retires it and replays its in-flight requests on a fresh one. |
+| `timeouts.read` | `int` | `0` | Per-read idle deadline (ms), which also ends a send once the peer has taken nothing for that long; `0` disables. On a shared HTTP/2 connection it bounds the connection: an expiry retires it and replays its in-flight requests on a fresh one. |
 | `timeouts.total` | `int` | `0` | Whole-request deadline including retries/redirects (ms); `0` disables. |
 | `timeouts.attempt` | `int` | `0` | Per-attempt deadline, `min(attempt, remaining total)` (ms); retryable on expiry. `0` disables. |
 | `tls.caBundle` | `string` | `""` | Extra trusted CA certificates as an in-memory PEM string, **added** to the trust store (alongside `caFile` / the system roots). The additive option. |
@@ -645,11 +645,12 @@ For finer control, set `config.timeouts` (a `Timeouts`) to bound individual phas
 ```nim
 let api = newNavi()
 api.config.timeouts.connect = 2_000   # TCP connect + TLS handshake
-api.config.timeouts.read    = 5_000   # stall waiting for a response chunk
+api.config.timeouts.read    = 5_000   # stall waiting for a response chunk, or for the peer to take data
 api.config.timeouts.total   = 30_000  # whole request, including retries/redirects
 ```
 
 - **connect** and **read** are enforced on the native clients (sync, asyncdispatch, chronos).
+- **read** also ends a request, or a WebSocket send, whose data the peer has stopped taking. A peer's system announces room in steps (up to about 1 MB), so keep `read` longer than the slowest peer you accept needs to work through one step.
 - **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by `timeouts.h2KeepAlive` instead.
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
 - On `navi/js` only **total** and **attempt** apply (via `AbortSignal.timeout` — `fetch` hides the connect/read phases).

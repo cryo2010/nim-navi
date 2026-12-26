@@ -37,19 +37,44 @@ type
     pingOutstanding: bool      ## a keepalive ping is awaiting any inbound byte
     pendingRecv: Future[string]  ## the one in-flight read, kept across keepalive
                                  ## timeouts so a timed-out read is not orphaned
+    sendMs: int               ## `timeouts.total` at the open: the bound on one send
 
 # kaRecv is defined per backend after the shared body (the fireSend pattern):
 # withTimeout on asyncdispatch; race + a cancellable timer on chronos.
 proc kaRecv(ws: WebSocket): Future[string] {.async.}
 
-proc sendRaw(ws: WebSocket, data: string): Future[void] =
-  ## Write raw bytes to the underlying transport (an encoded WS frame).
+proc writeFrame(ws: WebSocket, data: string): Future[bool] {.async.} =
+  ## The write of `sendRaw`. The result only gives `guard` a value to carry.
   case ws.tr.kind
-  of wkH1: ws.tr.conn.sendAll(data)
-  of wkH2: ws.tr.mux.tunnelSend(ws.tr.sid, data)
+  of wkH1: await ws.tr.conn.sendAll(data)
+  of wkH2: await ws.tr.mux.tunnelSend(ws.tr.sid, data)
   of wkH3:
-    when defined(naviHttp3): ws.tr.qc.tunnelSend(ws.tr.h3sid, data)
+    when defined(naviHttp3): await ws.tr.qc.tunnelSend(ws.tr.h3sid, data)
     else: raise newException(ValueError, "navi: h3 WebSocket without -d:naviHttp3")
+  return true
+
+proc abort(ws: WebSocket) {.async.} =
+  ## Drop the transport with no goodbye: part of a frame may be out, so nothing that
+  ## follows it could be understood, and a half-close would queue behind it.
+  ws.open = false
+  if ws.closed: return
+  ws.closed = true
+  try:
+    case ws.tr.kind
+    of wkH1: await ws.tr.conn.close()
+    of wkH2: await ws.tr.mux.close()
+    of wkH3:
+      when defined(naviHttp3): await ws.tr.qc.closeConn()
+  except CatchableError: discard
+
+proc sendRaw(ws: WebSocket, data: string): Future[void] {.async.} =
+  ## Write raw bytes to the underlying transport (an encoded WS frame), within
+  ## `sendMs` and without the peer stalling for the read limit. A send that times out
+  ## ends the WebSocket.
+  try: discard await guard(ws.sendMs, ws.writeFrame(data), nil)
+  except TimeoutError as e:
+    await ws.abort()
+    raise e
 
 proc recvRaw(ws: WebSocket): Future[string] =
   ## Read the next inbound chunk ("" on EOF / peer half-close).
@@ -103,6 +128,7 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
       raise newException(IOError, "navi: websocket upgrade rejected: " &
         buf[0 ..< headEnd].splitLines[0])
     result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
+                       sendMs: client.config.totalMs,
                        maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     if buf.len > headEnd:
       result.dec.feed(buf[headEnd .. ^1])
@@ -140,6 +166,7 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
       raise newException(IOError,
         "navi: WebSocket over h2 rejected with :status " & $status)
     result = WebSocket(tr: WsTransport(kind: wkH2, mux: mux, sid: sid), open: true,
+                       sendMs: client.config.totalMs,
                        maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   except CatchableError:
     await mux.close()
@@ -167,6 +194,7 @@ when defined(naviHttp3):
         raise newException(IOError,
           "navi: WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, qc: qc, h3sid: sid), open: true,
+                         sendMs: client.config.totalMs,
                          maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     except CatchableError:
       await qc.closeConn()
@@ -205,6 +233,10 @@ proc websocket*(client: Navi, url: string,
   ## `maxMessageBytes` (0 = unlimited) caps a reassembled message: past it `receive`
   ## closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted servers,
   ## since a peer can otherwise grow one message without bound via continuation frames.
+  ##
+  ## `config.timeouts.total` bounds the open, then each send; `timeouts.read` bounds a
+  ## wait for data, and a send the peer takes nothing of. A send that times out raises
+  ## `TimeoutError` and ends the WebSocket.
   ##
   ## `keepAlive` (ms, 0 = off) sends a ping after that long with no data *while a
   ## `receive` is in progress*, and raises `TimeoutError` (closing the connection) if

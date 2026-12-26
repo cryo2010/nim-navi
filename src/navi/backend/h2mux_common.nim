@@ -142,6 +142,8 @@ type
     drainSpent: int             ## body bytes `readChunk` has handed out (across every
                                 ## stream on this mux) since a body puller last parked
                                 ## or yielded; see the turn budget above (#461)
+    stalled: string             ## a write's TimeoutError message, once the peer stopped
+                                ## taking data: the connection is dead from then on
     readerError: string         ## the reader's terminal exception message, captured
                                 ## before its `except CatchableError` swallows the
                                 ## reason it exited. Empty for a clean peer EOF; set
@@ -425,6 +427,8 @@ proc connDeathError(mux: H2Mux, sid: uint32, msg: string,
   ##     `attemptedWrite` is set (the caller's send RAISED mid-write): bytes may have gone
   ##     out partially, which is ambiguous, so it falls through to the race below rather
   ##     than claiming a proof of non-processing it does not have.
+  ##   * the peer STOPPED TAKING DATA (`stalled`) -- a `TimeoutError`, as on h1: which
+  ##     stream's bytes were stuck does not matter, one connection carries them all.
   ##   * a response BEGAN (`responseBegan` -- final or a 1xx interim) -- a plain `IOError`:
   ##     the peer demonstrably started responding, so a replay could double-apply.
   ##   * else -- the ambiguous keep-alive race: request written (or partially written), no
@@ -440,6 +444,8 @@ proc connDeathError(mux: H2Mux, sid: uint32, msg: string,
     return mux.resetError(sid)
   if not attemptedWrite and sid notin mux.sentStreams:
     return newException(UnprocessedError, "navi: http/2 request not processed")
+  if mux.stalled.len > 0:
+    return newException(response.TimeoutError, mux.stalled)
   if mux.h2.responseBegan(sid):
     return newException(IOError, mux.withReaderReason(msg))
   newException(KeepAliveRaceError, mux.withReaderReason(msg))
@@ -500,6 +506,9 @@ proc send(mux: H2Mux, data: string, sid = 0'u32) {.async.} =
     if sid != 0'u32: mux.wireStreams.incl sid
     handed = true                  # sendAll issues the write before it can suspend
     await be.sendAll(mux.transport, data, fair = false)
+  except response.TimeoutError as e:
+    mux.stalled = e.msg            # `sendAll` shut the connection down, so the reader
+    raise                          # fails every waiter (see `connDeathError`)
   finally:
     if not handed: mux.h2.refundUnsent(data)   # cancelled before the write
     releaseLink(prev, mine)        # never ahead of `prev`, even when cancelled

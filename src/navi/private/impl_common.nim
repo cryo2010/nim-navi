@@ -660,6 +660,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
       return
     except CatchableError as e:
       await close(pc.transport)  # stale
+      raiseCancellation(e)
       # A half-delivered gated body must never be replayed onto a fresh connection.
       if gate != nil and gate.fed: raise
       # Replay on a fresh connection only when safe (matching Go net/http; RFC 9110

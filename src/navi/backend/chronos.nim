@@ -11,7 +11,7 @@ import std/[strutils, base64]
 import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
-import ./tls_store, ./tunnel, ./timing, ./fairness
+import ./tls_store, ./tunnel, ./timing, ./fairness, ./chronos_write, ./unsent
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 
@@ -72,6 +72,10 @@ type
       ownsCtx: bool            ## true only for an unshared ctx `close` must destroy
     protocol*: string    ## negotiated ALPN protocol ("h2" / "http/1.1" / "")
     readMs: int          ## per-read stall timeout in ms; 0 blocks indefinitely
+    writeLock: AsyncLock ## plaintext only: a write that is watched for a stall goes in
+                         ## pieces, and another one must not land between them (TLS has
+                         ## its own lock)
+    waits: ref SendWaits ## how `recvSome` knows that an upload is still going out
     parked: ref ParkedRead
                          ## the read a `recvWithin` started and abandoned when its
                          ## bound expired. chronos CAN cancel a read, but a cancelled
@@ -238,6 +242,8 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   discard totalMs
   var conn: Conn
   conn.readMs = readMs
+  conn.writeLock = newAsyncLock()
+  conn.waits = new(SendWaits)
   conn.parked = new(ParkedRead)   # empty; filled only by an expired `recvWithin`
 
   proc establish() {.async.} =
@@ -452,7 +458,8 @@ template awaitFairVoid(fut: typed) =
   if parks: sliceRestart()
 
 proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
-  ## Write all of `data`. chronos's `fastWrite` writes straight into a writable
+  ## Write all of `data`, giving up when the peer takes nothing of it for `readMs`
+  ## (see `boundedWrite`). chronos's `fastWrite` writes straight into a writable
   ## socket, so an upload whose send buffer keeps draining never returns to the loop
   ## on its own; with `fair` (the default) the call yields once the write is done if
   ## the thread's slice is spent (#462). The write is issued first, synchronously, so
@@ -465,6 +472,8 @@ proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
   block write:
     when defined(ssl):
       if not c.tls.isNil:
+        c.tls.stallMs = c.readMs
+        c.tls.waits = c.waits
         awaitFairVoid(c.tls.write(data))
         break write
     # A conn with neither a live TLS session nor a plaintext writer is closed/half-
@@ -475,7 +484,12 @@ proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
     # than crashing the whole loop (surfaced by the h2 headerbomb chaos mode).
     if c.writer.isNil:
       raise newException(IOError, "navi: send on a closed connection")
-    awaitFairVoid(c.writer.write(data))
+    awaitFairVoid(c.writeLock.acquire())     # free in the common case: no suspension
+    try:
+      let bytes = new(string)
+      bytes[] = data
+      awaitFairVoid(c.transport.boundedWrite(bytes, c.readMs, c.waits))
+    finally: c.writeLock.release()
   if fair: yieldSlice()
 
 proc plaintextRead(c: Conn): Future[string] {.async.} =
@@ -521,7 +535,8 @@ proc startRead(c: Conn): Future[string] =
 proc recvSome*(c: Conn): Future[string] {.async.} =
   ## One chunk; "" means the peer closed. Bounded by `readMs` (the per-read stall
   ## timeout) when set; on expiry the read is cancelled and TimeoutError is raised
-  ## (terminal: the caller tears the connection down). A read parked by an earlier
+  ## (terminal: the caller tears the connection down). While an upload is still going
+  ## out, its own bound applies instead (see `SendWaits`). A read parked by an earlier
   ## `recvWithin` is resumed here, so its bytes reach this caller instead of being lost.
   ##
   ## A read that completes without parking (the peer keeps the socket readable, and
@@ -532,9 +547,16 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
   yieldSlice()
   let readFut = c.startRead()
   let parks = not readFut.finished()
-  if c.readMs > 0:
-    if not await withTimeout(readFut, c.readMs.milliseconds):
-      raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
+  if c.readMs > 0 and not readFut.finished():
+    var seen = c.waits.over
+    try:
+      # `join`, because `withTimeout` would cancel the read itself.
+      while not await withTimeout(readFut.join(), c.readMs.milliseconds):
+        if not c.waits.sending(seen):
+          raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
+    except CatchableError as e:            # expired, or this task was cancelled
+      await noCancel readFut.cancelAndWait()
+      raise e
   result = await readFut
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
 
@@ -589,7 +611,8 @@ proc close*(c: Conn): Future[void] {.async.} =
       if c.ownsCtx and not c.ctx.isNil: destroyCtx(c.ctx)
       return
   if not c.writer.isNil: await c.writer.closeWait()
-  await gracefulShutdown(c.transport)
+  if c.waits.isNil or c.waits.queued == 0:   # see `ChronosTls.close`
+    await gracefulShutdown(c.transport)
   if not c.reader.isNil: await c.reader.closeWait()
   if not c.transport.isNil: await c.transport.closeWait()
 

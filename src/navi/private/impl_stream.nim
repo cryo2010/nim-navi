@@ -162,6 +162,7 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
         decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
     except CatchableError as e:
       await close(pc.transport)     # pooled connection was stale
+      raiseCancellation(e)
       # Open a fresh connection only when replay is safe (the same predicate as the
       # buffered path; matching Go net/http / RFC 9110 9.2.2): an idempotent method, a
       # proven-unprocessed error, or an Idempotency-Key-vouched keep-alive race. A

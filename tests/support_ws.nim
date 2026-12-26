@@ -107,6 +107,21 @@ proc serveWsSilent(ctx: WsSrv) {.thread.} =
         while c.recv(4096).len > 0: discard  # rather than returning EOF; don't die
       except CatchableError: discard         # in-thread (trips AddressSanitizer's join)
 
+const wsLateMs* = 700
+
+proc serveWsLate(ctx: WsSrv) {.thread.} =
+  ## Handshake, send one text frame after `wsLateMs`, then read nothing until the
+  ## client is gone (a `send` of `wsLateMs` later notices).
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      sleep(wsLateMs)
+      try:
+        c.send(encodeFrame(opText, "late", masked = false), flags = {})
+        for _ in 1 .. 100:
+          sleep(50)
+          c.send(encodeFrame(opPing, "", masked = false), flags = {})
+      except CatchableError: discard
+
 proc serveWsStall(ctx: WsSrv) {.thread.} =
   ## Accept and read the upgrade request but never send the 101, so the client's
   ## open blocks until its timeout fires; then hold briefly and tear down.
@@ -308,6 +323,7 @@ proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var 
 proc startWsEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsEcho, port)
 proc startWsSilent*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsSilent, port)
 proc startWsStall*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStall, port)
+proc startWsLate*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLate, port)
 proc startWsPingCounter*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsPingCounter, port)
 proc startWsStreamEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStreamEcho, port)
 proc startWsHeaderFlood*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsHeaderFlood, port)

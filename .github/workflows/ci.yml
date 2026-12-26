@@ -556,6 +556,10 @@ jobs:
       # caller through the chronos TLS pump, with no replayed request (#430).
       - name: Run the TLS stall test
         run: bash tests/interop/tls_stall.sh
+      # A peer that stops reading, or reads slowly: uploads and WebSocket sends, plain,
+      # over TLS and inside a proxy's TLS, on every backend.
+      - name: Run the send stall test
+        run: bash tests/interop/send_stall.sh
 
       # chronos against a private CA, and the TLS reason surviving a connect
       # timeout (#420).

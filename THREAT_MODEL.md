@@ -231,7 +231,8 @@ indefinitely, or spin.
   `retry.maxDelay` (10 s default), so a server cannot park the client for hours
   (`src/navi/core/retry.nim`).
 - **Stalls.** Per-phase `connect` / `read` / `total` timeouts bound
-  establishment, a stalled response chunk, and the whole request. These are
+  establishment, a stall in either direction (no response bytes, or a peer that stops
+  taking what is sent), and the whole request. These are
   **opt-in**; `total` is enforced on all four backends, `connect`/`read` on the
   native ones.
 - **HTTP/2 flow control and push.** navi advertises a bounded flow-control window

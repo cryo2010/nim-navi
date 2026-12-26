@@ -49,6 +49,7 @@ type
     maxMessageBytes: int      ## cap on a reassembled message; 0 = unlimited
     keepAlive: int            ## ms between keepalive pings while receiving; 0 = off
     pingOutstanding: bool      ## a keepalive ping is awaiting any inbound byte
+    sendMs: int               ## `timeouts.total` at the open: the bound on one send
   WebSocket* = ref WebSocketObj
 
 proc pumpH2(w: WsH2) =
@@ -130,11 +131,33 @@ proc h3Close(ws: WebSocket) =
   when wsH3Available: wsClose(ws.tr.pump)
   else: discard
 
+proc abort(ws: WebSocket) =
+  ## Drop the transport with no goodbye: part of a frame may be out, so nothing that
+  ## follows it could be understood.
+  ws.open = false
+  if ws.closed: return
+  ws.closed = true
+  try:
+    case ws.tr.kind
+    of wkH1: ws.tr.conn.close()
+    of wkH2: ws.tr.h2c.sock.close()
+    of wkH3: h3Close(ws)
+  except CatchableError: discard
+
 proc sendRaw(ws: WebSocket, data: string) =
-  ## Write raw bytes to the transport (an encoded WS frame).
+  ## Write raw bytes to the transport (an encoded WS frame), within `sendMs` and
+  ## without the peer stalling for the read limit. A send that times out ends the
+  ## WebSocket.
+  template bounded(conn, body: untyped) =
+    conn.armDeadline(ws.sendMs)
+    try: body
+    except TimeoutError:
+      ws.abort()
+      raise
+    conn.armDeadline(0)
   case ws.tr.kind
-  of wkH1: ws.tr.conn.sendAll(data)
-  of wkH2: h2Send(ws.tr.h2c, data)
+  of wkH1: bounded(ws.tr.conn, ws.tr.conn.sendAll(data))
+  of wkH2: bounded(ws.tr.h2c.sock, h2Send(ws.tr.h2c, data))
   of wkH3: h3Send(ws, data)
 
 proc recvRaw(ws: WebSocket): string =
@@ -185,7 +208,7 @@ proc `=destroy`(o: var WebSocketObj) =
 proc websocketH1(client: Navi, u: Url, headers: Headers,
                  maxMessageBytes, keepAlive: int): WebSocket =
   ## WebSocket over an HTTP/1.1 Upgrade (RFC 6455): the universal transport.
-  let conn = connect(u.host, u.port, u.isTls, client.config.tls,
+  var conn = connect(u.host, u.port, u.isTls, client.config.tls,
                      tunnelProxy(client.config, u), @[],
                      client.config.connectMs, client.config.readMs, client.config.totalMs)
   # Close the connection unless the handshake completes -- a send/recv error mid
@@ -215,7 +238,9 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
   if not validate101(buf[0 ..< headEnd], key):
     raise newException(IOError, "navi: websocket upgrade rejected: " &
       buf[0 ..< headEnd].splitLines[0])
+  rearm(conn, client.config.readMs)     # `total` was for the open (see `sendRaw`)
   result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
+                     sendMs: client.config.totalMs,
                      maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   if buf.len > headEnd:                 # server frames already buffered
     result.dec.feed(buf[headEnd .. ^1])
@@ -229,7 +254,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   ## Sec-WebSocket-Key/Accept over h2; any 2xx `:status` accepts the tunnel. The
   ## connection is dedicated to this WebSocket (not pooled), so the single blocking
   ## socket drives one full-duplex stream without contending with other requests.
-  let conn = connect(u.host, u.port, u.isTls, client.config.tls,
+  var conn = connect(u.host, u.port, u.isTls, client.config.tls,
                      tunnelProxy(client.config, u), @["h2", "http/1.1"],
                      client.config.connectMs, client.config.readMs, client.config.totalMs)
   var handshakeOk = false
@@ -290,9 +315,11 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   if status < 200 or status >= 300:      # RFC 8441 5: any 2xx accepts the tunnel
     raise newException(IOError,
       "navi: WebSocket over h2 rejected with :status " & $status)
+  rearm(conn, client.config.readMs)      # `total` was for the open (see `sendRaw`)
   let w = WsH2(sock: conn, h2: h2, sid: sid)
   w.inbuf.add h2.takeBody(sid)           # any DATA already buffered behind the 2xx
   result = WebSocket(tr: WsTransport(kind: wkH2, h2c: w), open: true,
+                     sendMs: client.config.totalMs,
                      maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   handshakeOk = true
 
@@ -337,6 +364,10 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## `maxMessageBytes` (0 = unlimited) caps a reassembled message: past it `receive`
   ## closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted servers,
   ## since a peer can otherwise grow one message without bound via continuation frames.
+  ##
+  ## `config.timeouts.total` bounds the open, then each send; `timeouts.read` bounds a
+  ## `receive` with nothing arriving and a send the peer takes nothing of. A send that
+  ## times out raises `TimeoutError` and ends the WebSocket.
   ##
   ## `keepAlive` (ms, 0 = off) sends a ping after that long with no data *while a
   ## `receive` is in progress*, and raises `TimeoutError` (closing the connection) if

@@ -155,6 +155,16 @@ proc attemptBudgetMs*(d: RetryDeadline): int =
   ## `deadlineMs` that would overflow the monotonic-clock arithmetic at connect.
   if not d.active: 0 else: d.remainingMs
 
+proc freshConnMs*(d: RetryDeadline, e: ref CatchableError): int =
+  ## The budget for replaying on a fresh connection what just failed with `e` on a
+  ## pooled one: the rest of the attempt's own, not a second one. 0 when unbounded.
+  ## Raises a timeout when nothing is left.
+  if not d.active: return 0
+  result = d.remainingMs
+  if result <= 0:
+    if e of TimeoutError: raise e
+    raise newException(TimeoutError, "navi: request timed out")
+
 proc effectiveAttemptMs*(remainingTotalMs, attemptMs: int): int =
   ## The wall-clock budget for one attempt: the smaller of the per-attempt cap
   ## (`config.timeouts.attempt`, 0 = none) and the remaining whole-request budget

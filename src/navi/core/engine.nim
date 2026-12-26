@@ -196,6 +196,15 @@ template sendRequest(conn, req: typed; asyncStream: typed = nil) =
   h1SendHead(conn, req, asyncStream, expectContinue = false, packSmallBody = true)
   h1SendBody(conn, req, asyncStream, packSmallBody = true)
 
+template raiseCancellation*(e: typed) =
+  ## Re-raise `e` if it is a structured cancellation: an expired `timeouts.total` or
+  ## `attempt`, a CancelToken, or the caller cancelling the future. chronos delivers it
+  ## once, as an ordinary exception, so a handler that goes on to replay or retry has
+  ## swallowed it and the request runs on without any limit. `CancelledError` is looked
+  ## up where this is used, so it does nothing on the other backends.
+  when declared(CancelledError):
+    if e of CancelledError: raise
+
 template h1ClassifySend(sendErr, hasProducer: typed) =
   ## WRITE-TIME classification of an h1 send that failed BEFORE any response, shared
   ## by the plain send and by both phases of the expect-gated send.
@@ -213,11 +222,9 @@ template h1ClassifySend(sendErr, hasProducer: typed) =
   ## (`bodyStream`/`asyncStream`) is non-replayable (`isReplayable` is false), so the
   ## retry layer would decline a replay regardless, and its send can raise from the
   ## user's producer -- which must keep its own exception type, not become a race. A
-  ## cancellation (chronos guard / CancelToken) must also propagate untouched. `when
-  ## declared(CancelledError)` resolves at the instantiation site, so it is inert on
-  ## the sync/asyncdispatch backends (no cancellation).
-  when declared(CancelledError):
-    if sendErr of CancelledError: raise
+  ## cancellation must also propagate untouched, and so must a stall.
+  raiseCancellation(sendErr)
+  if sendErr of TimeoutError: raise   # the peer stalled; that is no keep-alive race
   if hasProducer: raise             # producer error / non-replayable streamed body
   raise newException(KeepAliveRaceError,
     "navi: http/1.1 send failed before any response: " & sendErr.msg)
@@ -858,6 +865,7 @@ template poolTransport*(client, req, sink: typed; asyncStream: typed = nil;
       # navi's live-config contract: `client.config.timeouts.*` are read per request,
       # so a connection taken from the idle pool must adopt the CURRENT read timeout
       # and per-attempt total deadline, not the ones it was opened with (issue #360).
+      let deadline = initRetryDeadline(totalMsFor(client.config, rq))
       rearm(pc.transport, client.config.readMs, totalMsFor(client.config, rq))
       try:
         resp = serveOnce(client, pc, rq, sink, key, asyncStream, userSink, gate)
@@ -876,6 +884,7 @@ template poolTransport*(client, req, sink: typed; asyncStream: typed = nil;
         # body (`bodyStream`) is never retried (its producer cannot rewind).
         if not (isReplayable(req) and replayableAfterError(req, e)):
           raise
+        rq.deadlineMs = deadline.freshConnMs(e)
 
     if not served:
       let transport = await connect(rq.url.host, rq.url.port, rq.url.isTls,
@@ -1078,6 +1087,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         guardedAttempt(client, req, resp, attemptMs, cancel, asyncStream, userSink, gate)
         gotResp = true
       except CatchableError as e:
+        raiseCancellation(e)
         # A half-delivered gated body must never be re-issued (it would double-feed
         # the sink), so once the sink has been fed, propagate rather than retry.
         if gate != nil and gate.fed: raise

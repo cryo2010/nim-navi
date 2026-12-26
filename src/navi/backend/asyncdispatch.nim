@@ -9,8 +9,8 @@
 ## (WANT_READ / WANT_WRITE). That is the same lean loop as the sync backend, made
 ## async: the per-connection cost drops to roughly the sync backend's.
 
-import std/[asyncdispatch, nativesockets, strutils, monotimes, times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./tunnel, ./timing, ./fairness
+import std/[asyncdispatch, deques, nativesockets, strutils, monotimes, times, base64]
+import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./tunnel, ./timing, ./fairness, ./unsent
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 when defined(ssl):
@@ -199,8 +199,20 @@ type
     ## a single slot is the whole bookkeeping.
     fut: Future[string]
 
+  SendGate = object
+    ## Whose turn it is to write (see `Conn.gate`).
+    busy: bool
+    queue: Deque[Future[void]]
+    waits: ref SendWaits   ## read by `recvSome`
+
   Conn* = object
     fd: AsyncFD
+    gate: ref SendGate
+                        ## one write at a time, in call order. A WebSocket can start a
+                        ## send, or answer a ping, while another send is parked:
+                        ## OpenSSL refuses a different buffer then ("bad write
+                        ## retry"), and pieces of two plain sends would mix. A `ref`
+                        ## for the same reason as `state`.
     protocol*: string   ## ALPN-negotiated protocol ("h2" or "", meaning http/1.1)
     readMs: int         ## per-read stall timeout in ms; 0 blocks indefinitely
     parked: ref ParkedRead
@@ -254,6 +266,53 @@ proc waitWrite(fd: AsyncFD): owned(Future[void]) =
     true)
   fut
 
+proc shutdownFd(c: Conn) =
+  ## The raw SHUT_RDWR, with no state check: `close` flags `csClosed` before it
+  ## shuts the socket down to wake a parked read, so it cannot go through the
+  ## guarded `shutdownConn` below.
+  if c.fd == invalidFd: return
+  when defined(windows):
+    discard winlean.shutdown(c.fd.SocketHandle, 2)          # SD_BOTH
+  else:
+    discard posix.shutdown(c.fd.SocketHandle, posix.SHUT_RDWR)
+
+proc shutdownConn*(c: Conn) =
+  ## Shut the socket down in both directions so a pending read or write unblocks
+  ## with EOF/error. Used to wake the h2 mux's background reader on client close so
+  ## it exits its loop (and does the real close itself) instead of being left
+  ## suspended on a closed fd, which would crash at process teardown. Does not free
+  ## anything; `close`/`closeSync` still run afterward. Flags `csShutdown` first so a
+  ## parked sslRead woken by the shutdown treats the decrypt error on our truncated
+  ## final record as clean EOF (teardown noise) rather than raising a failed future
+  ## whose stack trace would be orphaned at exit; the SSL itself is still valid here.
+  ##
+  ## A no-op once the connection is closed: `freeConn` does not clear the value
+  ## copies' `fd`, so shutting down after it ran would hit whatever descriptor the
+  ## process was handed next. The h2 mux drives this from several teardown paths,
+  ## which can land after `close` has already freed the conn.
+  if not c.state.isNil and c.state[] == csClosed: return
+  if not c.state.isNil and c.state[] == csOpen: c.state[] = csShutdown
+  c.shutdownFd()
+
+proc boundedSend(c: Conn, fut: Future[void]) {.async.} =
+  ## Wait for a parked write, which must not outlast `readMs` without the peer taking
+  ## anything. On expiry the socket is shut down, since part of a record or frame may
+  ## be out: that also ends `fut`, which asyncdispatch cannot cancel.
+  if c.readMs > 0 and not fut.finished:
+    let waits = c.gate.waits
+    inc waits.waiting
+    defer:
+      dec waits.waiting
+      inc waits.over
+    var watch = startWatch(c.fd.SocketHandle)
+    while not await withinMs(fut, c.readMs):
+      if not watch.progressed(c.fd.SocketHandle):
+        fut.addCallback(proc() {.gcsafe.} =
+          if fut.failed: discard fut.error)     # see `retireRead`
+        c.shutdownConn()
+        raise newException(response.TimeoutError, writeTimeoutMsg(c.readMs))
+  await fut
+
 # --- TLS over the owned fd (ssl only) ----------------------------------
 
 when defined(ssl):
@@ -292,7 +351,7 @@ when defined(ssl):
       else:
         case SSL_get_error(c.ssl, n.cint)
         of SSL_ERROR_WANT_READ: await waitRead(c.fd)
-        of SSL_ERROR_WANT_WRITE: await waitWrite(c.fd)
+        of SSL_ERROR_WANT_WRITE: await c.boundedSend(waitWrite(c.fd))
         else: raise newException(IOError, "navi: SSL_write failed")
 
   proc markUncleanEof(c: Conn) {.inline.} =
@@ -526,8 +585,7 @@ proc happyConnect*(ips: seq[string], port: int):
     raise
   raise newException(IOError, "navi: could not connect: " & lastErr)
 
-proc closeSync*(c: Conn)      # forward decls: connect's timeout cleanup wakes + reclaims
-proc shutdownConn*(c: Conn)   # an abandoned establish via these (both defined below).
+proc closeSync*(c: Conn)      # forward decl: connect's timeout cleanup reclaims with it
 
 proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               proxy: ProxyTarget, alpn: seq[string] = @[],
@@ -543,6 +601,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   var conn: Conn
   conn.fd = invalidFd
   conn.readMs = readMs
+  conn.gate = (ref SendGate)(waits: new(SendWaits))
   conn.state = new(ConnectionState)   # csOpen; shared teardown state (see Conn.state)
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`
   when defined(ssl):
@@ -780,41 +839,74 @@ template awaitFairVoid(fut: typed) =
   await ioFut
   if parks: sliceRestart()
 
+proc takeTurn(gate: ref SendGate) {.async.} =
+  if gate.isNil: discard          # a Conn that was never connected: `writeOut` refuses
+  elif not gate.busy: gate.busy = true
+  else:
+    let turn = newFuture[void]("navi.sendTurn")
+    gate.queue.addLast turn
+    await turn                    # `busy` stays set: the turn is handed over
+
+proc endTurn(gate: ref SendGate) =
+  if gate.isNil: return
+  if gate.queue.len > 0: gate.queue.popFirst().complete()
+  else: gate.busy = false
+
+proc writeOut(c: Conn, data: string) {.async.} =
+  ## The write itself, for `sendAll`, which has the turn.
+  when defined(ssl):
+    if not c.ssl.isNil:
+      awaitFairVoid(sslWrite(c, data))
+      return
+  # A conn with no TLS session and no valid fd is closed/half-established (e.g. a
+  # connection whose ALPN never resolved under event-loop starvation, mis-routed
+  # onto the h1 path). Raise a typed transport error instead of writing to a dead
+  # fd, so the h1 write-time classifier tears it down and retries on a fresh conn.
+  # `freeConn` closes the fd without clearing the value copies' `fd` field, so a
+  # send that raced a close still holds a live-looking descriptor number that the
+  # process may already have handed to something else: the shared state flag, not
+  # the number, is the authority (the plaintext twin of the `sslWrite` guard).
+  if c.fd == invalidFd or (not c.state.isNil and c.state[] == csClosed):
+    raise newException(IOError, "navi: send on a closed connection")
+  if data.len > 0:
+    # The pointer overload, not `send(fd, string)`: on Windows a WSASend that
+    # completes at once finishes the pointer future in place, but the string
+    # wrapper completes its own future from a `callSoon` callback, so it looks
+    # parked and restarted the slice on every write. asyncdispatch drains its
+    # callback queue in a loop without servicing timers, so an upload whose send
+    # buffer kept draining ran back to back inside that loop and never yielded
+    # (a 1 ms ticker saw one tick in 300 ms). `data` lives in this proc's
+    # environment until the await returns, so the pointer stays valid. On POSIX
+    # both overloads park on the selector.
+    if c.readMs <= 0:
+      awaitFairVoid(send(c.fd, unsafeAddr data[0], data.len))
+    else:
+      # An abandoned piece still points into `data`: the callback `boundedSend` leaves
+      # on it does not keep that alive, so one from here has to.
+      var off = 0
+      while off < data.len:
+        let n = min(stallChunk, data.len - off)
+        let piece = send(c.fd, unsafeAddr data[off], n)
+        if not piece.finished:
+          piece.addCallback(proc() {.gcsafe.} = discard data.len)
+        awaitFairVoid(c.boundedSend(piece))
+        off += n
+
 proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
-  ## Write all of `data`. `sslWrite` writes straight to the fd and only parks on
-  ## WANT_WRITE, so an upload whose send buffer keeps draining never returns to the
-  ## loop on its own; with `fair` (the default) the call yields once the write is
-  ## done if the thread's slice is spent (#462). The write is issued first,
+  ## Write all of `data`, each wait bounded by `readMs` when set (see `boundedSend`).
+  ## Writes on one Conn go out one after the other, in call order (`Conn.gate`).
+  ## `sslWrite` writes straight to the fd and only parks on WANT_WRITE, so an upload
+  ## whose send buffer keeps draining never returns to the loop on its own; with `fair`
+  ## (the default) the call yields once the write is done if the thread's slice is
+  ## spent (#462). The write is issued first,
   ## synchronously, so concurrent un-awaited `sendAll` calls on one Conn start
   ## writing in call order: a WebSocket's automatic pong or Close reply cannot
   ## overtake a frame the user sent before it. The h2 mux passes `fair = false` and
   ## runs the yield itself before it records a stream as on the wire.
-  block write:
-    when defined(ssl):
-      if not c.ssl.isNil:
-        awaitFairVoid(sslWrite(c, data))
-        break write
-    # A conn with no TLS session and no valid fd is closed/half-established (e.g. a
-    # connection whose ALPN never resolved under event-loop starvation, mis-routed
-    # onto the h1 path). Raise a typed transport error instead of writing to a dead
-    # fd, so the h1 write-time classifier tears it down and retries on a fresh conn.
-    # `freeConn` closes the fd without clearing the value copies' `fd` field, so a
-    # send that raced a close still holds a live-looking descriptor number that the
-    # process may already have handed to something else: the shared state flag, not
-    # the number, is the authority (the plaintext twin of the `sslWrite` guard).
-    if c.fd == invalidFd or (not c.state.isNil and c.state[] == csClosed):
-      raise newException(IOError, "navi: send on a closed connection")
-    if data.len > 0:
-      # The pointer overload, not `send(fd, string)`: on Windows a WSASend that
-      # completes at once finishes the pointer future in place, but the string
-      # wrapper completes its own future from a `callSoon` callback, so it looks
-      # parked and restarted the slice on every write. asyncdispatch drains its
-      # callback queue in a loop without servicing timers, so an upload whose send
-      # buffer kept draining ran back to back inside that loop and never yielded
-      # (a 1 ms ticker saw one tick in 300 ms). `data` lives in this proc's
-      # environment until the await returns, so the pointer stays valid. On POSIX
-      # both overloads park on the selector.
-      awaitFairVoid(send(c.fd, unsafeAddr data[0], data.len))
+  let gate = c.gate
+  awaitFairVoid(gate.takeTurn())
+  try: awaitFairVoid(c.writeOut(data))
+  finally: gate.endTurn()
   if fair: yieldSlice()
 
 proc rearm*(c: var Conn, readMs = 0, totalMs = 0) =
@@ -858,7 +950,8 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
   ## One chunk of up to `naviReadBufSize` bytes; "" means the peer closed. Bounded by
   ## `readMs` (the per-read stall timeout) when set; on expiry the pending read is
   ## abandoned and TimeoutError is raised (terminal: the caller tears the connection
-  ## down). A read parked by an earlier `recvWithin` is resumed here, so its bytes are
+  ## down). While an upload is still going out, its own bound applies instead (see
+  ## `SendWaits`). A read parked by an earlier `recvWithin` is resumed here, so its bytes are
   ## delivered to this caller instead of being lost.
   ##
   ## `sslRead` calls SSL_read on the fd and only parks on WANT_READ, so while the
@@ -867,8 +960,12 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
   yieldSlice()
   let readFut = c.startRead()
   let parks = not readFut.finished
-  if c.readMs > 0 and not await withinMs(readFut, c.readMs):
-    raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
+  if c.readMs > 0:
+    let waits = if c.gate.isNil: nil else: c.gate.waits
+    var seen = if waits.isNil: 0 else: waits.over
+    while not await withinMs(readFut, c.readMs):
+      if not waits.sending(seen):
+        raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
   result = await readFut
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
 
@@ -903,34 +1000,6 @@ proc discardParked(c: Conn) =
   let fut = c.parked.fut
   c.parked.fut = nil
   retireRead(fut)
-
-proc shutdownFd(c: Conn) =
-  ## The raw SHUT_RDWR, with no state check: `close` flags `csClosed` before it
-  ## shuts the socket down to wake a parked read, so it cannot go through the
-  ## guarded `shutdownConn` below.
-  if c.fd == invalidFd: return
-  when defined(windows):
-    discard winlean.shutdown(c.fd.SocketHandle, 2)          # SD_BOTH
-  else:
-    discard posix.shutdown(c.fd.SocketHandle, posix.SHUT_RDWR)
-
-proc shutdownConn*(c: Conn) =
-  ## Shut the socket down in both directions so a pending read or write unblocks
-  ## with EOF/error. Used to wake the h2 mux's background reader on client close so
-  ## it exits its loop (and does the real close itself) instead of being left
-  ## suspended on a closed fd, which would crash at process teardown. Does not free
-  ## anything; `close`/`closeSync` still run afterward. Flags `csShutdown` first so a
-  ## parked sslRead woken by the shutdown treats the decrypt error on our truncated
-  ## final record as clean EOF (teardown noise) rather than raising a failed future
-  ## whose stack trace would be orphaned at exit; the SSL itself is still valid here.
-  ##
-  ## A no-op once the connection is closed: `freeConn` does not clear the value
-  ## copies' `fd`, so shutting down after it ran would hit whatever descriptor the
-  ## process was handed next. The h2 mux drives this from several teardown paths,
-  ## which can land after `close` has already freed the conn.
-  if not c.state.isNil and c.state[] == csClosed: return
-  if not c.state.isNil and c.state[] == csOpen: c.state[] = csShutdown
-  c.shutdownFd()
 
 proc freeConn(c: Conn) =
   ## The raw teardown: free the SSL and close the fd. Callers set/guard the

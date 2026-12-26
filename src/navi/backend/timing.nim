@@ -40,3 +40,8 @@ proc connectTimeoutMsg*(ms: int): string =
 proc readTimeoutMsg*(ms: int): string =
   ## The canonical per-read (stall) timeout message, shared by every backend.
   "navi: read timed out after " & $ms & " ms"
+
+proc writeTimeoutMsg*(ms: int): string =
+  ## The canonical message for a peer that stopped taking data (`readMs` bounds that
+  ## as well).
+  "navi: write timed out after " & $ms & " ms"

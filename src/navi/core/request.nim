@@ -66,7 +66,8 @@ type
     ## only `total` and `attempt` are enforceable (via `AbortSignal.timeout`), as
     ## `fetch` hides the connect/read phases.
     connect*: int   ## TCP connect + TLS handshake (establishment)
-    read*: int      ## stall waiting for a response chunk (per-read idle)
+    read*: int      ## stall waiting for a response chunk (per-read idle), or for the
+                    ## peer to take any more of what is being sent
     total*: int     ## whole request, including retries/redirects
     attempt*: int   ## wall-clock bound on a SINGLE attempt (connect + this try's
                     ## reads, including its redirect hops), separate from `total`.

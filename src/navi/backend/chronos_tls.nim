@@ -15,7 +15,7 @@
 when defined(ssl):
   import pkg/chronos, pkg/chronos/transports/stream
   import std/openssl
-  import ./openssl_ctx
+  import ./openssl_ctx, ./chronos_write, ./unsent
 
   export openssl_ctx
 
@@ -45,6 +45,9 @@ when defined(ssl):
       uncleanEof: bool      ## the transport ended before OpenSSL reported a
                             ## close_notify, so the end of the byte stream is not
                             ## authenticated (see `closedCleanly`)
+      stallMs*: int         ## how long the peer may take nothing of a write before it
+                            ## fails with a TimeoutError; 0 waits forever
+      waits*: ref SendWaits ## the parked writes, shared with the Conn once there is one
 
   const tlsBufSize = 65536   # drain multiple TLS records per read (see naviReadBufSize)
   const closeNotifyMs = 1000
@@ -70,7 +73,7 @@ when defined(ssl):
     let (ssl, rbio, wbio) = newClientSslMem(ctx, host, verify, slot)
     ChronosTls(transport: transport, sslp: ssl, host: host, verify: verify,
                rbio: rbio, wbio: wbio,
-               slot: slot, writeLock: newAsyncLock(),
+               slot: slot, writeLock: newAsyncLock(), waits: new(SendWaits),
                inBuf: newStringUninit(tlsBufSize))   # overwritten by every readOnce
 
   proc stackTls*(t: ChronosTls, ctx: SslContext, host: string, verify: bool,
@@ -95,11 +98,12 @@ when defined(ssl):
     while true:
       let pending = bioCtrlPending(t.wbio)
       if pending <= 0: break
-      var buf = newStringUninit(pending)   # bioRead fills it, then setLen(n): no zero-fill
-      let n = bioRead(t.wbio, cast[cstring](addr buf[0]), pending.cint)
+      let buf = new(string)
+      buf[] = newStringUninit(pending)     # bioRead fills it, then setLen(n): no zero-fill
+      let n = bioRead(t.wbio, cast[cstring](addr buf[][0]), pending.cint)
       if n <= 0: break
-      buf.setLen(n)
-      discard await t.transport.write(buf)
+      buf[].setLen(n)
+      await t.transport.boundedWrite(buf, t.stallMs, t.waits)
 
   proc flushOut(t: ChronosTls) {.async.} =
     ## Drain the write-BIO under `writeLock`, waiting for the lock if a writer holds
@@ -322,9 +326,13 @@ when defined(ssl):
       ErrClearError()          # see `readSome`: keep the thread's error queue clean
       discard SSL_shutdown(t.sslp)
       if not t.hop.isNil: discard SSL_shutdown(t.hop)   # the proxy gets one as well
-      try:
-        discard await noCancel withTimeout(t.flushOut(), closeNotifyMs.milliseconds)
-      except CatchableError: discard
+      # Nothing can follow a write that is still queued, and `shutdownWait` with one
+      # trips an assertion in chronos on kqueue, which reports the end of the write
+      # side to the reader as well.
+      if t.waits.queued == 0:
+        try:
+          discard await noCancel withTimeout(t.flushOut(), closeNotifyMs.milliseconds)
+        except CatchableError: discard
     # FIN before closesocket, so the close_notify (and any last record) written just
     # before this is delivered rather than dropped with the socket (see
     # `gracefulShutdown` in chronos.nim for the Windows failure this prevents).
@@ -333,7 +341,7 @@ when defined(ssl):
     # here would either be swallowed (hiding the cancel) or re-raised before the SSL
     # is freed (leaking it and its BIOs). Shielding the awaits instead means the
     # teardown always finishes and no cancellation is lost.
-    if not t.transport.isNil:
+    if not t.transport.isNil and t.waits.queued == 0:
       try:
         discard await noCancel withTimeout(t.transport.shutdownWait(),
                                            1000.milliseconds)

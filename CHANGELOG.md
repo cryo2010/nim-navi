@@ -31,11 +31,32 @@ onward (pre-1.0, minor versions may include breaking changes).
   accepted certificates signed with MD5 or SHA-1, or with 1024-bit keys. navi now checks
   all of that itself, inside the handshake, on every LibreSSL and on any library without
   these functions, for proxies as well as targets.
+- **chronos: a cancelled upload no longer puts foreign memory on the wire.** chronos goes
+  on sending a write it had queued when that write is cancelled, but frees its bytes, so
+  the peer could be sent whatever the heap held there next, in the clear even on a TLS
+  connection. navi keeps the bytes until they are out.
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **Sends are bounded by the timeouts.** On the sync client nothing limited a write to a
+  peer that had stopped reading, not even `timeouts.total`, so an upload or a WebSocket
+  send could block for good. Now `timeouts.total` covers it, and on the sync,
+  asyncdispatch and chronos clients `timeouts.read` ends a send once the peer has taken
+  nothing for that long; one that reads slowly is not cut off. A WebSocket send is
+  bounded by `timeouts.total` too, and ends the WebSocket when it times out.
+- **chronos: `timeouts.total` and a `CancelToken` work on a pooled connection.** The
+  cancellation of a GET or another idempotent request was taken for a stale connection:
+  the request was sent again on a new one, with no limit left, and could hang for good.
+- **sync: a request replayed after its pooled connection failed gets what is left of
+  `timeouts.total`**, not the whole of it again.
+- **sync: a WebSocket no longer stops receiving once `timeouts.total` has passed since it
+  was opened.**
+- **asyncdispatch: concurrent WebSocket sends go out one after the other.** A ping or a
+  second send started while a large one was waiting failed over TLS.
+- **asyncdispatch, chronos: an h2 upload is not cut off by `timeouts.read`** because the
+  server has nothing to say while it is still reading the body.
 - **http targets through an authenticating HTTP proxy work.** The credentials in the
   proxy URL were sent only with a `CONNECT`, so every http request got a 407 (#483).
 - **Reused proxy connections keep the absolute request form.** On asyncdispatch and
