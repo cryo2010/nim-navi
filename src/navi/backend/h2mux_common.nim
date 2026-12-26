@@ -413,7 +413,11 @@ proc advance(mux: H2Mux, st: H2Stream) =
     let short = h2.streamLengthMismatch(st.id)   # body != declared Content-Length
     mux.noteSent(st)
     st.resp = h2.takeResponse(st.id)
-    mux.settle(st, if short: newException(IOError, bodyLengthErr) else: nil)
+    # (An `if` expression would be a nil `ref IOError` converted to its parent type, which
+    # is undefined behaviour in the C that Nim makes of it.)
+    var error: ref CatchableError
+    if short: error = newException(IOError, bodyLengthErr)
+    mux.settle(st, error)
   elif news: st.wake()
 
 proc received(mux: H2Mux, chunk: string) =
