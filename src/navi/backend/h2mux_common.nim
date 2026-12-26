@@ -68,6 +68,7 @@ type
                                             ## per stream: a tunnel can have two in flight
                                             ## (a user send + the WS keepalive ping), and
                                             ## a single slot would strand one (issue #263)
+    pulls: HashSet[uint32]             ## of those, the ones parked in `awaitPull`
     sinkStreams: HashSet[uint32]       ## streams owned by a drainDownload coroutine
                                        ## (their body goes to a sink, not `waiters`)
     trailerCapture: HashSet[uint32]    ## sink streams whose trailers are wanted: the
@@ -299,6 +300,14 @@ proc dispatch(mux: H2Mux) =
       mux.releaseSlot()
       fut.fail(newException(UnprocessedError, "navi: http/2 request not processed"))
 
+proc uploading*(mux: H2Mux, sid: uint32): bool =
+  ## Whether `sid`'s request body is still wanted. A stream that was dropped (its
+  ## response completed, it was reset, or the caller abandoned it) is gone from the
+  ## connection, where `streamDone` reads false and `sendDrained` true, so an upload
+  ## loop that asked only those would go on pulling its producer to the end for nothing.
+  mux.alive and (sid in mux.sinkStreams or sid in mux.waiters) and
+    not mux.h2.streamDone(sid)
+
 proc wakeSenders(mux: H2Mux) =
   ## Wake streaming uploads / tunnel sends whose queued chunk has drained onto the
   ## wire (the reader released a window-blocked tail on WINDOW_UPDATE), or whose
@@ -307,7 +316,9 @@ proc wakeSenders(mux: H2Mux) =
   ## all are woken; each re-checks its own condition on resume.
   var wake: seq[uint32]
   for sid, futs in mux.sendReady:
-    if not mux.alive or mux.h2.goneAway or mux.h2.sendDrained(sid) or
+    if sid in mux.pulls:              # waits for its producer, not for the window
+      if not mux.uploading(sid): wake.add sid
+    elif not mux.alive or mux.h2.goneAway or mux.h2.sendDrained(sid) or
         mux.h2.streamEnded(sid):
       wake.add sid
   for sid in wake:
@@ -319,9 +330,8 @@ proc wakeSenders(mux: H2Mux) =
 proc clearSendReady(mux: H2Mux, sid: uint32) =
   ## Complete and drop every sender parked on `sid` (they re-check state and exit),
   ## for the stream-teardown paths. Never strand a parked send future.
-  if not mux.sendReady.hasKey(sid): return
-  let futs = mux.sendReady[sid]
-  mux.sendReady.del(sid)
+  var futs: seq[Future[void]]
+  if not mux.sendReady.pop(sid, futs): return
   for r in futs:
     if not r.finished: r.complete()
 
@@ -507,14 +517,6 @@ proc send(mux: H2Mux, data: string, sid = 0'u32) {.async.} =
 
 proc canReuse*(mux: H2Mux): bool = mux.alive and mux.h2.canReuse
 
-proc uploading*(mux: H2Mux, sid: uint32): bool =
-  ## Whether `sid`'s request body is still wanted. A stream that was dropped (its
-  ## response completed, it was reset, or the caller abandoned it) is gone from the
-  ## connection, where `streamDone` reads false and `sendDrained` true, so an upload
-  ## loop that asked only those would go on pulling its producer to the end for nothing.
-  mux.alive and (sid in mux.sinkStreams or sid in mux.waiters) and
-    not mux.h2.streamDone(sid)
-
 proc streamBody(mux: H2Mux, sid: uint32, bodyStream: BodyProducer,
                 trailers: seq[(string, string)] = @[]) {.async.} =
   ## Send DATA frames pulled from `bodyStream`, pulling the next chunk only once the
@@ -536,6 +538,22 @@ proc streamBody(mux: H2Mux, sid: uint32, bodyStream: BodyProducer,
     else:
       await mux.waitSendable(sid)
 
+proc awaitPull(mux: H2Mux, sid: uint32, pull: Future[string]) {.async.} =
+  ## Wait for a producer's chunk, but no longer than the stream wants one: a server that
+  ## answered, reset the stream or went away must not have to wait for the next chunk
+  ## before the caller learns of it. An unfinished pull is cancelled (chronos).
+  if pull.finished: return
+  onPulled(pull, mux.clearSendReady(sid))
+  try:
+    while not pull.finished and mux.uploading(sid):
+      let ready = newFuture[void]("h2mux.pull")
+      mux.sendReady.mgetOrPut(sid, @[]).add ready
+      mux.pulls.incl sid
+      await ready
+  finally:
+    mux.pulls.excl sid
+    if not pull.finished: dropPull(pull)
+
 proc streamBodyAsync(mux: H2Mux, sid: uint32, producer: be.AsyncBodyProducer,
                      trailers: seq[(string, string)] = @[]) {.async.} =
   ## Like `streamBody`, but the body source is an awaited producer: each chunk is
@@ -552,7 +570,10 @@ proc streamBodyAsync(mux: H2Mux, sid: uint32, producer: be.AsyncBodyProducer,
       var chunk: string
       {.cast(gcsafe).}:
         {.cast(raises: [CatchableError]).}:
-          chunk = await producer()
+          let pull = producer()
+          await mux.awaitPull(sid, pull)
+          if not pull.finished: break          # nobody to send it to any more
+          chunk = await pull
       if chunk.len == 0:
         await mux.send(mux.h2.finishSend(sid, trailers))
         break
