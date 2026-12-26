@@ -29,7 +29,9 @@ proc serve(portOut: ptr int) {.thread.} =
   server.accept(client)
   var req = ""
   while "\r\n\r\n" notin req:
-    req.add client.recv(1)
+    let b = client.recv(1)
+    if b.len == 0: break                 # the client hung up
+    req.add b
   let body = """{"ok":true}"""
   client.send("HTTP/1.1 200 OK\r\n" &
               "Content-Type: application/json\r\n" &

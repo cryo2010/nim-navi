@@ -19,7 +19,10 @@ let bindHost = getEnv("NAVI_WS_HOST", "127.0.0.1")
 proc serveConn(c: Socket) =
   ## Complete the handshake, then echo frames until the peer closes.
   var head = ""
-  while "\r\n\r\n" notin head: head.add c.recv(1)
+  while "\r\n\r\n" notin head:
+    let b = c.recv(1)
+    if b.len == 0: return                # peer went away
+    head.add b
   var key = ""
   for line in head.splitLines:
     let i = line.find(':')

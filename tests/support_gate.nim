@@ -25,7 +25,10 @@ proc serveGate(ctx: GateCtx) {.thread.} =
   try:
     listener.accept(client)
     var head = ""
-    while "\r\n\r\n" notin head: head.add client.recv(1, timeout = patienceMs)
+    while "\r\n\r\n" notin head:
+      let b = client.recv(1, timeout = patienceMs)
+      if b.len == 0: raise newException(IOError, "the client hung up")
+      head.add b
     ctx.held[].store(true)
     for _ in 1 .. patienceMs div 5:
       if ctx.released[].load: break

@@ -136,6 +136,16 @@ onward (pre-1.0, minor versions may include breaking changes).
   `timeouts.read` on asyncdispatch and chronos, and on all three native clients the wait
   for the response starts when the peer has taken the upload, not when it was handed to
   the system (Linux and macOS).
+- **asyncdispatch on Windows: a read no longer stops because of a write beside it.** When
+  a TLS upload or WebSocket send had to wait for the peer, a read waiting on the same
+  connection, as on every h2 connection and WebSocket, was never told of data again: the
+  download stood still, and with a silent application it hung for good.
+- **asyncdispatch on Windows: closing a TLS connection no longer breaks another socket.**
+  The end of a wait on the closed one could unregister whichever socket of the program had
+  been given its number, which then failed with "Operation performed on a socket which has
+  not been registered with the dispatcher yet".
+- **asyncdispatch on Windows: a send that waits for a peer that has finished talking no
+  longer keeps the event loop spinning.**
 - **asyncdispatch: `timeouts.read` notices a dead WebSocket peer although the
   application keeps sending**, pings for example.
 - **chronos: a send on a connection that the peer has reset fails** instead of

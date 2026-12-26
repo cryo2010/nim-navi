@@ -100,7 +100,10 @@ proc serveDigest(portOut: ptr int) {.thread.} =
     portOut[] = server.getLocalAddr()[1].int
 
     proc readReq(c: Socket): string =
-      while "\r\n\r\n" notin result: result.add c.recv(1)
+      while "\r\n\r\n" notin result:
+        let b = c.recv(1)
+        if b.len == 0: break               # the client hung up
+        result.add b
 
     block firstRequest:
       var c: Socket
@@ -136,7 +139,10 @@ proc serveDigestMulti(portOut: ptr int) {.thread.} =
   portOut[] = server.getLocalAddr()[1].int
 
   proc readReq(c: Socket): string =
-    while "\r\n\r\n" notin result: result.add c.recv(1)
+    while "\r\n\r\n" notin result:
+      let b = c.recv(1)
+      if b.len == 0: break               # the client hung up
+      result.add b
 
   block firstRequest:
     var c: Socket
