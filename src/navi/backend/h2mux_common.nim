@@ -429,13 +429,15 @@ proc received(mux: H2Mux, chunk: string) =
     let st = mux.streams.getOrDefault(id)
     if st != nil: mux.advance(st)
   if mux.h2.goneAway:
-    # Streams above the last id will not be processed. The others may still finish.
+    # Streams above the last id will not be processed, or no further if an answer had
+    # begun. The others may still finish.
     mux.refuseWaiting()
     var refused: seq[H2Stream]
     for st in mux.streams.values:
-      if mux.h2.streamUnprocessed(st.id): refused.add st
+      if mux.h2.streamDisowned(st.id): refused.add st
     for st in refused:
-      let error = mux.unprocessed(st)
+      let error = if mux.h2.streamUnprocessed(st.id): mux.unprocessed(st)
+                  else: newException(IOError, "navi: http/2 server gave up the request")
       discard mux.h2.takeResponse(st.id)
       mux.settle(st, error)
   mux.kick()                               # answers, room in a window, a free slot

@@ -243,7 +243,9 @@ template raiseH2Terminal*(t: H2Terminal) =
   ## response DID begin, both stay a plain IOError). Every guard is load-bearing: `not
   ## responseBegan` keeps a begun-then-truncated response a truncation; `not done` keeps
   ## an abrupt GOAWAY(err) a plain reset.
-  if t.connErr.len > 0: raise newException(IOError, "navi: http/2 " & t.connErr)
+  # (A response that had ended by then is not touched by what became of the connection.)
+  if t.connErr.len > 0 and (t.wasReset or not t.ended):
+    raise newException(IOError, "navi: http/2 " & t.connErr)
   if t.tooLarge:
     raise newException(ResponseTooLargeError,
       "navi: response exceeded maxResponseBytes")

@@ -1084,10 +1084,23 @@ suite "h2 graceful GOAWAY does not truncate in-flight streams (#240)":
     let c = newServerConn()
     discard c.openStream()                        # id 1
     let b = c.openStream()                        # id 3 > lastId 1
-    c.respond(b)
     discard c.feed(encodeFrame(ftGoAway, 0, 0, goAwayNoErrLast1))
     check c.streamDone(b)
     check c.streamUnprocessed(b)
+
+  test "a stream whose answer had begun is not called unprocessed, whatever the server says":
+    # It would be sent again, a POST too.
+    for status in ["103", "200"]:
+      for ending in [encodeFrame(ftGoAway, 0, 0, goAwayNoErrLast1), encodeRstStream(3, errRefusedStream)]:
+        let c = newServerConn()
+        discard c.openStream()                    # id 1
+        let b = c.openStream()                    # id 3 > lastId 1
+        discard c.feed(encodeHeaders(b, HpackEncoder().encode(@[(":status", status)]),
+                                     endStream = false, endHeaders = true))
+        discard c.feed(ending)
+        check c.streamDone(b)
+        check not c.streamUnprocessed(b)
+        check c.responseBegan(b)
 
   test "a stream that was answered keeps its response whatever a GOAWAY says":
     let c = newServerConn()
