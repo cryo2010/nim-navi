@@ -38,6 +38,7 @@ LIFETIME = "src/navi/backend/lifetime.nim"
 TIMING = "src/navi/backend/timing.nim"
 ALTSVC = "src/navi/core/altsvc.nim"
 SYNC_CLIENT = "src/navi.nim"
+ASYNC_WS = "src/navi/private/impl_ws.nim"
 SYNC_STREAM = "src/navi/private/stream_download.nim"
 ASYNC_CLIENT = "src/navi/private/impl_common.nim"
 
@@ -80,6 +81,7 @@ CLOSED = ["closed client: requests open no h3 connection and cache no context",
 CLOSED_BY_CALLBACK = "the verify callback closes the client: its connection is not used"
 CLOSE_ENDS = ["closing the client ends the h3 connect of a %s, at once" % what
               for what in ("request", "stream", "WebSocket")]
+WS_GIVEN_UP = "a WebSocket given up while it waits for SETTINGS: its connection is closed"
 CLOSE_STOPS = "closing the client while its h3 connect waits: no other address is tried"
 CLOSE_RACE = ("closing the client as its h3 connect succeeds: "
               "the connection is not handed out")
@@ -111,12 +113,13 @@ UNTRUSTED = [refused("nointer", 20), refused("untrusted", 19), refused("selfsign
              refused("SSL_CERT_FILE=otherroot.pem caFile=(unset)", 20),
              refused("SSL_CERT_FILE=(unset) caFile=(unset)", 20)] + REPLACES
 ALL = TIME + NAME + IP + NONCA + UNTRUSTED
-BY_NAVI = ALL + OWN + [CHOOSES, PIN_KEPT, MTLS_PIN, ALT_PIN]   # refused by navi itself
+# Refused by navi itself.
+BY_NAVI = ALL + OWN + [CHOOSES, PIN_KEPT, MTLS_PIN, ALT_PIN, CLOSED_BY_CALLBACK]
 
 
-def where(checks, only_sync=(), backends=BACKENDS):
-    """`checks` on each of `backends`, and `only_sync`, which only sync has, there."""
-    return {b: checks + (list(only_sync) if b == "sync" else []) for b in backends}
+def where(checks, only_sync=(), only_async=(), backends=BACKENDS):
+    """`checks` on each of `backends`, and those that only sync or only the others have."""
+    return {b: checks + list(only_sync if b == "sync" else only_async) for b in backends}
 
 RESULT = "    long vr = SSL_get_verify_result(c->ssl);   // chain + hostname (SSL_set1_host)\n"
 NO_VERIFY = "  SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);\n"
@@ -166,10 +169,10 @@ MUTANTS = [
     ("only the first address is tried", QUIC,
      "  d.next < d.ips.len and (d.next == 0 or not d.expired)", "  d.next == 0 and d.ips.len > 0",
      where(SILENT_FIRST + REFUSING_FIRST + LATE + [SKIPPED, SLOW_WINS, CHOOSES, FDS],
-           [MANY])),
+           [MANY], [CLOSE_ENDS[2], CLOSE_RACE, WS_GIVEN_UP])),
     ("the next address waits for the one before it to fail", QUIC,
      STARTED, STARTED.replace(" and d.staggerMs > 0", ""),
-     where(SILENT_FIRST + LATE[:1] + [FDS], [MANY])),
+     where(SILENT_FIRST + LATE[:1] + [FDS], [MANY], [CLOSE_RACE])),
     ("the last failure is reported, whatever came before", QUIC,
      "  d.failure.keepFailure(e)\n", "  d.failure = e\n",
      KEPT + LATE[:1] + [PIN_KEPT]),
@@ -234,15 +237,17 @@ MUTANTS = [
     ("a WebSocket gets a second budget after the handshake", QUIC, WS_CONNECTED,
      WS_CONNECTED + "    dial.deadline = deadlineAfter(dial.budgetMs)\n",
      {"sync": [WS_BUDGET]}),
+    # chronos cancels the open itself.
+    ("a WebSocket that is given up keeps its connection", ASYNC_WS,
+     "onAbort(abort, client.trackOrphan(closeOrphanQuic(qc)))", "onAbort(CancelToken(nil), (discard))",
+     {"asyncdispatch": [WS_GIVEN_UP]}),
     ("a stream the server reset is waited for", CPP,
      "    cb.stream_reset = on_stream_reset;\n", "", {"sync": [WS_RESET]}),
     ("a closed connection is waited for", QUIC,
      "      if navi_h3_draining(h) != 0:\n", "      if false:\n", {"sync": [WS_HANGUP]}),
     ("a closed client goes on connecting", LIFETIME,
      "not store.isNil and cast[ClientLifetime](store).closed", "false",
-     {b: CLOSED + [CLOSED_BY_CALLBACK] +
-         ([] if b == "sync" else CLOSE_ENDS + [CLOSE_STOPS, CLOSE_RACE])
-      for b in BACKENDS}),
+     where(CLOSED + [CLOSED_BY_CALLBACK], [], CLOSE_ENDS + [CLOSE_STOPS, CLOSE_RACE])),
     ("a closed client looks the host up", QUIC,
      "  requireOpen(tls.contextStore)\n  try:\n", "  try:\n", CLOSED[1:]),
     ("a client closed by the verify callback uses the connection", QUIC,
@@ -265,10 +270,10 @@ MUTANTS = [
      "  finally:\n    for h in live: navi_h3_close(h)\n", "  finally: discard\n",
      {"sync": [FDS]}),
     ("the attempts that lost are left open", ASYNC, LOSERS, "    discard\n",
-     {"asyncdispatch": [FDS]}),
+     {"asyncdispatch": [FDS, CLOSE_RACE] + CLOSE_ENDS}),
     ("the attempts that lost are left open", CHRONOS, LOSERS, "    discard\n",
      {"chronos": ["cancelled while trying the second address: everything is released",
-                  FDS]}),
+                  FDS, CLOSE_RACE] + CLOSE_ENDS}),
 ]
 
 if len(sys.argv) > 2:

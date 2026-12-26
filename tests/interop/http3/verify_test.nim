@@ -524,7 +524,9 @@ proc runAddresses(ca: string) =
       waitFor run()
   check "no attempt left a descriptor behind":
     # Race once more: an attempt left open by a check above may have timed out by now.
-    doAssert exchange(@[silent, valid], port, "localhost", tls) == (200, "case=addr-valid")
+    var r: Reply
+    let ms = timed: r = exchange(@[silent, valid], port, "localhost", tls)
+    doAssert r == (200, "case=addr-valid") and ms < promptMs, $r & " in " & $ms & " ms"
     when defined(useAsync) or defined(useChronos):
       proc settle() {.async.} =          # let the last connection's teardown finish
         when defined(useAsync): await sleepAsync(200)
@@ -575,8 +577,11 @@ proc runFallback(ca, badUrl, goodUrl, v6Url, v4Url, silentUrl, muteUrl: string) 
       let hole = silentSocket(dead, findCase(name).port)
       defer: close(hole)
       var r: tuple[first, second: string, status: int]
-      let events = seenByOrigin(name): r = upgradeAttempt(url)
+      var ms = 0
+      let events = seenByOrigin(name): ms = timed: r = upgradeAttempt(url)
       doAssert r == ("HTTP/2", "HTTP/3", 200), "silent on " & dead & ": " & $r
+      # Before the first attempt times out, after half of `budgetMs`.
+      doAssert ms < budgetMs div 2 - 500, "silent on " & dead & ": took " & $ms & " ms"
       assertServed(events, "POST", authorityOf(url))
 
   proc clientFor(change: proc(cfg: var NaviConfig)): Navi =
@@ -729,10 +734,11 @@ proc runClose(ca, goodUrl, silentUrl: string) =
       except CatchableError as e: outcome = $e.name & ": " & e.msg
       outcome
   template assertNoConnection(body: untyped) =
-    let seen = logLines().len
+    let seen = logLines().len - 1        # an earlier connection may still log its end
     body
     os.sleep(300)
-    doAssert logLines().len == seen, "an origin saw " & $logLines()[seen - 1 .. ^1]
+    for line in logLines()[seen .. ^2]:
+      doAssert not line.endsWith(" open"), "an origin saw " & line
   proc cached(): int = h3CtxCacheStats().entries
 
   check "closed client: requests open no h3 connection and cache no context":
@@ -802,10 +808,10 @@ proc runClose(ca, goodUrl, silentUrl: string) =
     for what in ["request", "stream", "WebSocket"]:
       check "closing the client ends the h3 connect of a " & what & ", at once":
         let before = cached()
+        let fds = openFds()              # before the client's h2 connection
         let api = clientFor(if what == "WebSocket": {H3} else: {H1, H2, H3})
         if what != "WebSocket":
           doAssert now(api.get(silentUrl)).httpVersion == "HTTP/2"
-        let fds = openFds()
         discard sendersTo(hole)
         template closeDuring(connect: untyped) =
           let fut = connect
@@ -835,6 +841,21 @@ proc runClose(ca, goodUrl, silentUrl: string) =
       doAssert outcome.startsWith(closedError), outcome
       pause(400)                       # the second was due after 250 ms
       doAssert sendersTo(second) == 0, "the second address was tried"
+    check "a WebSocket given up while it waits for SETTINGS: its connection is closed":
+      # The server would hang up by itself, but only 8 s later.
+      var cfg = initNaviConfig()
+      cfg.tls.caFile = ca
+      cfg.http = {H3}
+      cfg.timeouts.total = 1500
+      let api = newNavi(cfg)
+      let fds = openFds()
+      let events = seenByOrigin("mute"):
+        let outcome = failure(now api.websocket(
+          "wss://localhost:" & $findCase("mute").port & "/"))
+        doAssert outcome.startsWith("TimeoutError: "), outcome
+        waitUntil openFds() <= fds
+      doAssert "handshake" in events, $events
+      now api.close()
     check "closing the client as its h3 connect succeeds: the connection is not handed out":
       let before = cached()
       # At every point from the verify callback until the opener is done.

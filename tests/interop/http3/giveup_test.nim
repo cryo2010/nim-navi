@@ -1,4 +1,4 @@
-## A request over HTTP/3 that is given up resets its stream and leaves the connection to
+## A request or `stream()` over HTTP/3 that is given up resets its stream and leaves the connection to
 ## the others; one that waited for the same connect does not fail with it; and an event
 ## stream whose read is parked on a stream that goes away reconnects. For both async
 ## clients: -d:naviGiveUpChronos selects chronos. run.sh starts silent_origin.py behind
@@ -62,6 +62,27 @@ proc main() {.async.} =
     doAssert after.status == 200 and after.httpVersion == "HTTP/3"
     await api.close()
   echo "a request that was given up reset its stream"
+
+  for viaToken in [false, true]:           # `stream()`, while it waits for the headers
+    let api = await client(if viaToken: 0 else: 600)
+    doAssert (await api.get(origin & "/")).httpVersion == "HTTP/3"
+    let opened = seen("open /silent")
+    let before = seen("gone /silent")
+    let token = newCancelToken()
+    let opening = api.stream.get(origin & "/silent", cancel = token)
+    doAssert await comes("open /silent", opened + 1)
+    if viaToken: token.cancel()
+    doAssert await settled(opening, 3000)
+    try:
+      discard await opening
+      doAssert false, "it was answered"
+    except RequestCancelledError: doAssert viaToken
+    except naviresp.TimeoutError: doAssert not viaToken
+    doAssert await comes("gone /silent", before + 1), "the h3 stream was not reset"
+    let after = await api.get(origin & "/")
+    doAssert after.status == 200 and after.httpVersion == "HTTP/3"
+    await api.close()
+  echo "a stream() that was given up reset its stream"
 
   for whoCancels in 0 .. 1:
     let api = await client()

@@ -233,11 +233,11 @@ done
 # verification off and on, 6 other refusals, 4 with a client certificate, 4 trust-store
 # steps, 29 steps with several addresses or a failing socket, 6 fallback steps and 3 with
 # a closed client. Sync also: the cap on addresses, 5 timeouts, 3 WebSockets. The others:
-# giving up early, and 5 connects under way when the client closes.
+# giving up early twice, and 5 connects under way when the client closes.
 EXPECTED=0
 for PROBE in $PROBES; do
   EXPECTED=$((EXPECTED + 11 * 2 + 6 + 4 + 4 + 29 + 6 + 3))
-  if [ "$PROBE" = sync ]; then more=$((1 + 5 + 3)); else more=$((1 + 5)); fi
+  if [ "$PROBE" = sync ]; then more=$((1 + 5 + 3)); else more=$((2 + 5)); fi
   EXPECTED=$((EXPECTED + more))
 done
 RAN=$(sed -n 's/^checks=//p' "$WORK/results" | awk '{ n += $1 } END { print n + 0 }')
