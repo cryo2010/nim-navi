@@ -124,6 +124,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **chronos: a cancelled h2 request gives its stream back at once.** It counted against
   the server's limit until the server sent something, and for good if it was cancelled
   while waiting for the response headers.
+- **asyncdispatch, chronos: a stream that the server resets no longer ends the other
+  requests on its HTTP/3 connection**, and neither does reaching the server's stream limit.
+- **asyncdispatch, chronos: `drain` over HTTP/3 ends at `timeouts.total` or a cancelled
+  token while its sink is busy**, as over h1 and h2.
 - **asyncdispatch, chronos: an idle event stream over HTTP/3 reconnects.** The read that
   `idleTimeoutMs` gave up on was never woken, so `next` hung.
 - **asyncdispatch, chronos: a body of more than 2 GiB can be sent over TLS.** Its length
@@ -248,7 +252,7 @@ onward (pre-1.0, minor versions may include breaking changes).
   does a connect that is still under way, over TCP, TLS or QUIC, at once and without
   sending any request. An SSE stream ends instead of reconnecting. Connections already
   handed out, such as an open WebSocket or a request in progress on http/1.1, carry on.
-- **asyncdispatch, chronos: `close` ends h2 requests in progress with
+- **asyncdispatch, chronos: `close` ends h2 and HTTP/3 requests in progress with
   `ClientClosedError`**, still an `IOError`.
 - **`CancelToken`'s `armHook` and `disarmHook` are no longer exported.** They were an
   internal matter of the clients and never documented. `newCancelToken`, `cancel` and

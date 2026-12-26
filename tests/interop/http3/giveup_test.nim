@@ -1,7 +1,7 @@
-## A request or `stream()` over HTTP/3 that is given up resets its stream and leaves the connection to
-## the others; one that waited for the same connect does not fail with it; and an event
-## stream whose read is parked on a stream that goes away reconnects. For both async
-## clients: -d:naviGiveUpChronos selects chronos. run.sh starts silent_origin.py behind
+## A request or `stream()` over HTTP/3 that is given up resets its stream and leaves the
+## connection to the others; one that waited for the same connect does not fail with it;
+## and an event stream whose read is parked on a stream that goes away reconnects. For both
+## async clients: -d:naviGiveUpChronos selects chronos. run.sh starts silent_origin.py behind
 ## Caddy's /silent and /quiet-sse.
 import std/[options, os, strutils]
 when defined(naviGiveUpChronos):

@@ -170,6 +170,31 @@ for client in Async Chronos; do
 done
 kill "$SILENT_PID" 2>/dev/null || true
 
+echo ">>> building and running the h3 handles test (all three clients, orc and arc)"
+export NAVI_H3_HANDLES_PORT=4438 NAVI_H3_HANDLES_LOG=/tmp/handles.log
+python3 "$DIR/handles_origin.py" "$NAVI_H3_HANDLES_PORT" "$WORK/cert.pem" "$WORK/key.pem" \
+  >"$NAVI_H3_HANDLES_LOG" 2>&1 &
+HANDLES_PID=$!
+trap 'kill "$HANDLES_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 100); do
+  if grep -q listening "$NAVI_H3_HANDLES_LOG"; then break; fi
+  sleep 0.1
+done
+for client in useSync useAsync useChronos; do
+  for mm in orc arc; do
+    nim c --hints:off --mm:$mm --path:"$ROOT/src" -d:ssl -d:naviHttp3 "-d:$client" \
+      -o:"/tmp/handles_test_${client}_$mm" "$DIR/handles_test.nim"
+    "/tmp/handles_test_${client}_$mm"
+  done
+  # What a late close touches must still be there. No leak detection: std/asyncdispatch
+  # loses some memory for each exception (see verify.sh).
+  nim c --hints:off --mm:orc -d:useMalloc --path:"$ROOT/src" -d:ssl -d:naviHttp3 \
+    "-d:$client" --passC:-fsanitize=address --passL:-fsanitize=address \
+    -o:"/tmp/handles_test_${client}_asan" "$DIR/handles_test.nim"
+  ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 "/tmp/handles_test_${client}_asan"
+done
+kill "$HANDLES_PID" 2>/dev/null || true
+
 echo ">>> building and running the proxy-keeps-h3-off test (#483, all three clients)"
 MODE=split python3 "$ROOT/tests/interop/http_connect_proxy.py" 4436 >/tmp/h3proxy.log 2>&1 &
 H3PROXY_PID=$!
