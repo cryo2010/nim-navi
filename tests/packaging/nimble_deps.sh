@@ -12,7 +12,8 @@
 # Why not `nimble install chronos@4.6.0`: a tag can be moved, nimble runs a package's
 # .nimble file as code before anything could compare it with a pin, and nimble exits 0
 # when it installed nothing (nim-lang/nimble#1802). Here git fetches the commit, whose
-# hash covers every file, and each package must be in DIR/pkgs2 afterwards.
+# hash covers every file, and each package must be in DIR/pkgs2 afterwards with those
+# files, also one that was there before.
 #
 # To change a version: python3 tests/packaging/pins.py bump PACKAGE
 set -eu
@@ -58,7 +59,7 @@ fetch() {
   git -C "$3" init -q
   for attempt in 1 2 3 4 5; do
     if GIT_TERMINAL_PROMPT=0 git -C "$3" fetch -q --depth 1 "$1" "$2"; then
-      git -C "$3" -c advice.detachedHead=false checkout -q "$2"
+      git -C "$3" -c core.autocrlf=false -c advice.detachedHead=false checkout -q "$2"
       return 0
     fi
     echo "nimble_deps: attempt $attempt: could not fetch $2 from $1" >&2
@@ -89,25 +90,64 @@ seed() {
   } > "$dir/packages_official.json"
 }
 
-# check NAME VERSION|any COMMIT: exactly that package is in pkgs2. The compiler takes the
-# highest version it finds, so another version beside the pinned one is a failure too.
+# check NAME VERSION|any COMMIT: exactly that package is installed, going by its folder's
+# name and its metadata. The compiler takes the highest version it finds, a `#branch` before
+# any number, and also looks in nimble's old pkgs folder, so another version beside the
+# pinned one is a failure too.
 check() {
   count=0
-  for found in "$dir/pkgs2/$1"-[0-9]*; do
-    if [ -d "$found" ]; then count=$((count + 1)); fi
+  for found in "$dir/pkgs2/$1"-[0-9]* "$dir/pkgs2/$1"-'#'* "$dir/pkgs2/$1" \
+               "$dir/pkgs/$1"-[0-9]* "$dir/pkgs/$1"-'#'* "$dir/pkgs/$1"; do
+    if [ -d "$found" ]; then count=$((count + 1)); package="$found"; fi
   done
-  [ "$count" -eq 1 ] || { problem="$count versions of $1 in $dir/pkgs2, want 1"; return 1; }
-  for found in "$dir/pkgs2/$1"-[0-9]*; do
-    case "${found##*/}" in
-      "$1-$2-"*) ;;
-      *) [ "$2" = any ] || { problem="${found##*/} is installed, want $2"; return 1; } ;;
-    esac
-    grep -q "\"vcsRevision\": \"$3\"" "$found/nimblemeta.json" || {
-      problem="$found was not built from commit $3"; return 1; }
-  done
+  [ "$count" -eq 1 ] || {
+    problem="$count versions of $1 in $dir/pkgs2 and $dir/pkgs, want 1"; return 1; }
+  case "$package" in
+    "$dir/pkgs2/$1-$2-"*) ;;
+    *) [ "$2" = any ] || { problem="${package##*/} is installed, want $2"; return 1; } ;;
+  esac
+  grep -q "\"vcsRevision\": \"$3\"" "$package/nimblemeta.json" || {
+    problem="$package was not built from commit $3"; return 1; }
 }
 
-installed=""   # what this run has verified, as "name version commit" lines
+# changes NAME CHECKOUT: print how the package `check` found differs from that checkout.
+# nimblemeta.json only says what the files were when they were installed. Not covered: a
+# program nimble compiled from them (checkmate).
+changes() (
+  sources="$2"
+  if grep -Eqi '^[[:space:]]*srcDir[[:space:]]*=[[:space:]]*"src"' "$2/$1.nimble"; then
+    sources="$2/src"
+  fi
+  cd "$package"
+  find . ! -type d ! -path ./nimblemeta.json | while read -r file; do
+    case "$file" in "./$1.out" | "./$1.exe") continue ;; esac
+    cmp -s "$file" "$sources/$file" || cmp -s "$file" "$2/$file" ||
+      echo "$package/${file#./} is not the file of the pinned commit"
+  done
+  # What nimble leaves out are whole folders (tests, examples) ...
+  cd "$sources"
+  find . -name .git -prune -o \( -name '*.nim' -o -name '*.c' -o -name '*.h' \) -print |
+    while read -r file; do
+      if [ -d "$package/${file%/*}" ] && [ ! -f "$package/$file" ]; then
+        echo "$package/${file#./} is missing"
+      fi
+    done
+  # ... so for a folder that is gone, ask the list made when it was installed.
+  while read -r line; do
+    case "$line" in
+      *'\'*) ;;      # a Windows path, not looked at: CI's Windows installs are always fresh
+      '"/'*)
+      file="${line#??}"
+      file="${file%,}"
+      file="${file%?}"
+      [ -f "$package/$file" ] || echo "$package/$file is missing" ;;
+    esac
+  done < "$package/nimblemeta.json"
+)
+
+# What this run has verified: "name version commit", one to a line, after an empty one.
+installed="
+"
 
 # install NAME [COMMIT]
 install() {
@@ -119,11 +159,17 @@ install() {
     is_commit "$6" || die "'$6' is not a full commit hash"
     set -- "$1" any "$6" "$4" "$5"
   fi
+  case "$installed" in *"
+$1 $2 $3
+"*) return 0 ;; esac
   if [ "$5" != - ]; then
     for need in $(echo "$5" | tr , ' '); do install "$need"; done
   fi
+  fetch "$4" "$3" "$work/$1"
+  if [ -f "$work/$1/.gitmodules" ]; then   # the commit names theirs
+    git -C "$work/$1" -c core.autocrlf=false submodule --quiet update --init --recursive --depth 1
+  fi
   if ! check "$1" "$2" "$3"; then
-    fetch "$4" "$3" "$work/$1"
     echo "nimble_deps: installing $1 $2 ($3)"
     # From inside the checkout and with no argument: that installs these sources.
     # Offline, or nimble fetches a newer release of a package that is already there.
@@ -135,6 +181,11 @@ install() {
       die "$1 was not installed: $problem"
     }
   fi
+  changes "$1" "$work/$1" > "$work/changes" || die "could not compare $package"
+  [ ! -s "$work/changes" ] || {
+    head -5 "$work/changes" >&2
+    die "$1 has been changed since it was installed: remove $package and run this again"
+  }
   installed="$installed$1 $2 $3
 "
 }
@@ -179,6 +230,7 @@ esac
 
 for package in "$@"; do
   case "$package" in
+    *=) die "'$package' names no commit" ;;      # an empty variable, not the pinned one
     *=*) install "${package%%=*}" "${package#*=}" ;;
     *) install "$package" ;;
   esac
@@ -186,5 +238,5 @@ done
 
 # Again at the end: a later install may have added another version of an earlier package.
 printf '%s' "$installed" | while read -r name version commit; do
-  check "$name" "$version" "$commit" || die "$problem"
+  [ -z "$name" ] || check "$name" "$version" "$commit" || die "$problem"
 done
