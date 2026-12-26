@@ -8,6 +8,11 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- **A resolved address can no longer be another thread's (macOS, and Linux on musl).** The
+  IPv4 addresses to connect to went through a static buffer that every thread of the
+  process shares there. If another thread formatted an address at that moment, which any
+  `accept` does, the sync and asyncdispatch clients failed with "nodename nor servname
+  provided" or connected to the wrong address.
 - **A rejected certificate is no longer reported as "connection refused".** When a
   host has several addresses (`localhost` is `127.0.0.1` and `::1`) and one of them
   answered with a certificate navi refused, the sync, asyncdispatch and chronos
