@@ -184,6 +184,8 @@ proc navi_h3_recv*(c: pointer, pkt: pointer, len: csize_t): cint {.importc, cdec
   ## 0 ok, 1 the peer closed the connection gracefully, -1 a transport error.
 proc navi_h3_draining*(c: pointer): cint {.importc, cdecl.}
   ## 1 once the peer has gracefully closed the connection (CONNECTION_CLOSE / draining).
+proc navi_h3_accepts(c: pointer): cint {.importc, cdecl.}
+  ## 0 once the peer has closed the connection or sent a GOAWAY
 proc navi_h3_timeout_ms*(c: pointer): uint64 {.importc, cdecl.}
 proc navi_h3_handle_timeout*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_handshake_done*(c: pointer): cint {.importc, cdecl.}
@@ -656,13 +658,14 @@ proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
                connectMs, totalMs, authority)
 
 proc alive*(c: QuicConn): bool =
-  ## Whether the connection is still usable: the handle is open and the peer has not
-  ## started draining (a server CONNECTION_CLOSE / GOAWAY). Cheap and non-blocking,
-  ## so a pool can check it before handing the connection to the next request. It
-  ## cannot see a connection the peer dropped silently -- the sync backend runs no
-  ## background pump, so nothing observes that until the next request drives the
-  ## connection; callers re-open on the resulting `QuicError`.
-  c.handle != nil and navi_h3_draining(c.handle) == 0
+  ## Whether the connection is still usable: the handle is open, and among what has
+  ## arrived since the last request there was no error, CONNECTION_CLOSE or GOAWAY. The
+  ## sync backend runs no background pump, so this takes that in, and answers it; it never
+  ## waits, so a pool can call it before handing the connection to the next request. It
+  ## cannot see a connection the peer dropped silently: callers re-open on the `QuicError`
+  ## that the next request then gets.
+  c.handle != nil and navi_h3_service(c.handle) == 0 and
+    navi_h3_accepts(c.handle) != 0 and navi_h3_flush(c.handle) == 0
 
 type H3Leftover* = object
   ## Frees the driver of a dead connection whose last reader was dropped, not finished.

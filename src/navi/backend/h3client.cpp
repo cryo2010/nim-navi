@@ -271,6 +271,7 @@ struct H3Conn {
   bool has_abort = false;   // some stream's producer failed; reset it in send_step
   bool draining = false;    // peer closed the connection gracefully (CONNECTION_CLOSE /
                             // draining): a clean end, not a transport error
+  bool goaway = false;      // the peer sent a GOAWAY: no new request may start on it
   int close_tls_alert = -1; // TLS alert to report in the CONNECTION_CLOSE written at
                             // teardown, as crypto_error(alert) instead of NO_ERROR:
                             // set when navi itself fails the connection over TLS
@@ -607,6 +608,12 @@ int on_recv_settings(nghttp3_conn *, const nghttp3_settings *settings, void *cud
   auto *c = static_cast<H3Conn *>(cud);
   c->peer_connect_protocol = settings->enable_connect_protocol != 0;
   c->peer_settings = true;
+  return 0;
+}
+
+// The peer sent a GOAWAY (RFC 9114 5.2). Requests below its id are still answered.
+int on_shutdown(nghttp3_conn *, int64_t, void *cud) {
+  static_cast<H3Conn *>(cud)->goaway = true;
   return 0;
 }
 
@@ -1531,6 +1538,9 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
 // 1 once the peer has gracefully closed the connection (see navi_h3_recv).
 int navi_h3_draining(H3Conn *c) { return c->draining ? 1 : 0; }
 
+// 1 if a new request may start, as far as is known: not closed, and no GOAWAY.
+int navi_h3_accepts(H3Conn *c) { return c->draining || c->goaway ? 0 : 1; }
+
 std::uint64_t navi_h3_timeout_ms(H3Conn *c) {
   ngtcp2_tstamp e = ngtcp2_conn_get_expiry(c->conn);
   if (e == UINT64_MAX) return 1000;
@@ -1727,6 +1737,7 @@ int navi_h3_bind(H3Conn *c) {
   cb.end_stream = on_end_stream;
   cb.deferred_consume = on_deferred_consume;
   cb.acked_stream_data = on_body_acked;   // free acked streamed-upload chunks
+  cb.shutdown = on_shutdown;
 #if defined(NGHTTP3_VERSION_NUM) && NGHTTP3_VERSION_NUM >= 0x010e00
   cb.recv_settings2 = on_recv_settings;   // peer SETTINGS: gates Extended CONNECT
 #else
