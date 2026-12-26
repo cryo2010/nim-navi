@@ -216,25 +216,28 @@ for PROBE in $PROBES; do
   SSL_CERT_FILE="$WORK/root.pem" probe otherroot store valid 20
   probe root addresses
   # std/asyncdispatch never frees an exception that an async proc catches after an await
-  # (Nim 2.2.10), and falling back to h2 is just that: no leak detection for this step.
+  # (Nim 2.2.10), as falling back to h2 and `close` do: no leak detection for these.
   leaks=
   if [ "$PROBE" = async ]; then leaks=:detect_leaks=0; fi
   ASAN_OPTIONS="${ASAN_OPTIONS:-}$leaks" probe root fallback \
     https://localhost:4460/ https://localhost:4461/ \
     https://localhost:4463/ https://localhost:4464/ https://localhost:4478/ \
     https://localhost:4479/
+  ASAN_OPTIONS="${ASAN_OPTIONS:-}$leaks" probe root close \
+    https://localhost:4461/ https://localhost:4478/
   if [ "$PROBE" = sync ]; then probe root websocket; fi
 done
 
 [ "$FAILED" -eq 0 ] || die "FAILED, see the FAIL lines above"
 # A probe that quietly ran less than it should must not pass. Each backend: 11 cases with
 # verification off and on, 6 other refusals, 4 with a client certificate, 4 trust-store
-# steps, 29 steps with several addresses or a failing socket and 6 fallback steps. Sync
-# also: the cap on addresses, 5 timeouts, 3 WebSockets. The others: giving up early.
+# steps, 29 steps with several addresses or a failing socket, 6 fallback steps and 3 with
+# a closed client. Sync also: the cap on addresses, 5 timeouts, 3 WebSockets. The others:
+# giving up early, and 5 connects under way when the client closes.
 EXPECTED=0
 for PROBE in $PROBES; do
-  EXPECTED=$((EXPECTED + 11 * 2 + 6 + 4 + 4 + 29 + 6))
-  if [ "$PROBE" = sync ]; then more=$((1 + 5 + 3)); else more=1; fi
+  EXPECTED=$((EXPECTED + 11 * 2 + 6 + 4 + 4 + 29 + 6 + 3))
+  if [ "$PROBE" = sync ]; then more=$((1 + 5 + 3)); else more=$((1 + 5)); fi
   EXPECTED=$((EXPECTED + more))
 done
 RAN=$(sed -n 's/^checks=//p' "$WORK/results" | awk '{ n += $1 } END { print n + 0 }')

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Proves that verify.sh can fail: breaks the h3 leg's certificate verification, the alert
 # it sends, its use of a host's other addresses, its time limits and its handling of
-# socket errors, one way at a time, and requires verify.sh to fail in exactly the cases that depend on what was broken, on every backend
-# that has it. Runs in the toolchain image:
+# socket errors and of a closed client, one way at a time, and requires verify.sh to fail
+# in exactly the cases that depend on what was broken, on every backend that has it. Runs
+# in the toolchain image:
 #   docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify_sabotage.sh
 # With an argument, only the mutants whose description contains it.
 #
@@ -33,6 +34,7 @@ API = "src/navi/backend/api.nim"
 QUIC = "src/navi/backend/quic.nim"
 ASYNC = "src/navi/backend/quic_async.nim"
 CHRONOS = "src/navi/backend/quic_chronos.nim"
+LIFETIME = "src/navi/backend/lifetime.nim"
 TIMING = "src/navi/backend/timing.nim"
 ALTSVC = "src/navi/core/altsvc.nim"
 SYNC_CLIENT = "src/navi.nim"
@@ -73,6 +75,14 @@ CANNOT_SEND = ["sending fails with %s: an error, at once" % e for e in ("EPERM",
 LATE_ICMP = "\"unreachable\" once the server has answered: served"
 SEND_LOST = ["sending fails with %s on an open connection: served" % e
              for e in ("ECONNREFUSED", "EPERM", "EMSGSIZE")]
+CLOSED = ["closed client: requests open no h3 connection and cache no context",
+          "closed client: a WebSocket opens no h3 connection and caches no context"]
+CLOSED_BY_CALLBACK = "the verify callback closes the client: its connection is not used"
+CLOSE_ENDS = ["closing the client ends the h3 connect of a %s, at once" % what
+              for what in ("request", "stream", "WebSocket")]
+CLOSE_STOPS = "closing the client while its h3 connect waits: no other address is tried"
+CLOSE_RACE = ("closing the client as its h3 connect succeeds: "
+              "the connection is not handed out")
 CHOOSES = "the verify callback sees each address's certificate and chooses"
 PIN_KEPT = "wrong SPKI pin, then a silent address: the pin failure is reported"
 OWN = ["wrong SPKI pin: refused, nothing sent",
@@ -228,6 +238,27 @@ MUTANTS = [
      "    cb.stream_reset = on_stream_reset;\n", "", {"sync": [WS_RESET]}),
     ("a closed connection is waited for", QUIC,
      "      if navi_h3_draining(h) != 0:\n", "      if false:\n", {"sync": [WS_HANGUP]}),
+    ("a closed client goes on connecting", LIFETIME,
+     "not store.isNil and cast[ClientLifetime](store).closed", "false",
+     {b: CLOSED + [CLOSED_BY_CALLBACK] +
+         ([] if b == "sync" else CLOSE_ENDS + [CLOSE_STOPS, CLOSE_RACE])
+      for b in BACKENDS}),
+    ("a closed client looks the host up", QUIC,
+     "  requireOpen(tls.contextStore)\n  try:\n", "  try:\n", CLOSED[1:]),
+    ("a client closed by the verify callback uses the connection", QUIC,
+     "  requireOpen(tls.contextStore)       #", "  #", {"sync": [CLOSED_BY_CALLBACK]}),
+    ("a race goes on after the client is closed", QUIC,
+     "  requireOpen(d.store)\n  let ip", "  let ip",
+     where(CLOSE_ENDS + [CLOSE_STOPS], backends=("asyncdispatch", "chronos"))),
+    # The WebSocket's localhost has two addresses: the race wakes up for the second.
+    ("closing the client does not end its h3 connects", ASYNC,
+     "onClose(tls.contextStore, race.closer)", "AbortHook(nil)", {"asyncdispatch": CLOSE_ENDS[:2]}),
+    ("a connection is handed out after the client is closed", ASYNC,
+     "  if tls.contextStore.isClosed:  ", "  if false:  ", {"asyncdispatch": [CLOSE_RACE]}),
+    ("closing the client does not end its h3 connects", CHRONOS,
+     "onClose(tls.contextStore, race.closer)", "AbortHook(nil)", {"chronos": CLOSE_ENDS[:2]}),
+    ("a connection is handed out after the client is closed", CHRONOS,
+     "  if tls.contextStore.isClosed:  ", "  if false:  ", {"chronos": [CLOSE_RACE]}),
     ("requests name the alternative, not the origin", QUIC,
      "    if authority.len > 0: authority\n", "    if false: authority\n", VIA_ALT_SVC),
     ("the attempts that lost are left open", QUIC,

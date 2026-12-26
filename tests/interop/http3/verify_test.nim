@@ -23,6 +23,8 @@
 ##            <h2 to silent h3> <h2 to h3 that never answers a request>
 ##                              the client, dispatching over Alt-Svc
 ##   websocket                  the budget of the sync client's WebSocket open
+##   close <h2 to good h3> <h2 to silent h3>
+##                              closing the client, before and during a connect
 ## Prints `checks=<n>` at the end, which verify.sh adds up. -d:ssl -d:naviHttp3.
 import std/[monotimes, nativesockets, net, os, posix, sets, strutils, tables]
 from std/times import inMilliseconds
@@ -41,6 +43,9 @@ else:
   import navi/backend/quic
   import navi/core/altsvc
   const backend = "sync"
+from navi/backend/lifetime import closeLifetime
+from navi/backend/quic import h3CtxCacheStats, h3ReleaseTlsContexts
+from navi/backend/tls_store import newTlsCtxStore, closeTlsCtxStore
 
 const
   secret = "Bearer navi-h3-verify-secret"   # must never reach an unverified origin
@@ -694,6 +699,175 @@ proc runWebSocket(ca: string) =
         doAssert why in outcome, outcome
         doAssert ms < promptMs, "took " & $ms & " ms"
 
+proc runClose(ca, goodUrl, silentUrl: string) =
+  ## A closed client opens no QUIC connection, and gives up the ones it was opening.
+  const
+    closedError = "ClientClosedError: "
+    soonMs = 1500                    # nothing here sets a timeout, so h3's 30 s would apply
+  proc clientFor(http: set[HttpVersion]): Navi =
+    var cfg = initNaviConfig()
+    cfg.tls.caFile = ca
+    cfg.http = http
+    cfg.retry.limit = 8              # whose delays add up to far more than `soonMs`
+    newNavi(cfg)
+  proc storeOf(tls: TlsConfig): TlsConfig =
+    ## `tls` as it is inside a client.
+    result = tls
+    result.contextStore = newTlsCtxStore(tls)
+  proc shut(tls: TlsConfig) =
+    closeLifetime(tls.contextStore)
+    closeTlsCtxStore(tls.contextStore)
+    h3ReleaseTlsContexts(tls.contextStore)
+  template now(x: untyped): untyped =
+    when defined(useAsync) or defined(useChronos): waitFor x else: x
+  template failure(body: untyped): string =
+    block:
+      var outcome = "it succeeded"
+      try:
+        when typeof(body) is void: body
+        else: discard body
+      except CatchableError as e: outcome = $e.name & ": " & e.msg
+      outcome
+  template assertNoConnection(body: untyped) =
+    let seen = logLines().len
+    body
+    os.sleep(300)
+    doAssert logLines().len == seen, "an origin saw " & $logLines()[seen - 1 .. ^1]
+  proc cached(): int = h3CtxCacheStats().entries
+
+  check "closed client: requests open no h3 connection and cache no context":
+    let before = cached()
+    let api = clientFor({H1, H2, H3})
+    doAssert now(api.get(goodUrl)).httpVersion == "HTTP/2"        # which names the h3 origin
+    now api.close()
+    assertNoConnection:
+      let buffered = failure(now api.post(goodUrl, body = "x"))
+      doAssert buffered.startsWith(closedError), buffered
+      let streamed = failure(now api.stream.get(goodUrl))
+      doAssert streamed.startsWith(closedError), streamed
+    doAssert cached() == before
+  check "closed client: a WebSocket opens no h3 connection and caches no context":
+    let before = cached()
+    let api = clientFor({H3})
+    now api.close()
+    assertNoConnection:
+      # The second does not resolve, and must not be looked up.
+      for host in ["localhost:" & $findCase("mute").port, "navi.invalid"]:
+        let outcome = failure(now api.websocket("wss://" & host & "/"))
+        doAssert outcome.startsWith(closedError), outcome
+    doAssert cached() == before
+  check "the verify callback closes the client: its connection is not used":
+    let before = cached()
+    var tls = storeOf TlsConfig(caFile: ca)
+    let store = tls.contextStore
+    tls.verifyCallback = proc(der: string): bool {.gcsafe.} =
+      closeLifetime(store)
+      true
+    var outcome = ""
+    let events = seenByOrigin("valid"):
+      outcome = failure(exchange(findCase("valid"), tls))
+    doAssert outcome.startsWith(closedError), outcome
+    doAssert events.len == 2 and events[1].startsWith("closed "), $events
+    shut(tls)
+    doAssert cached() == before
+
+  when defined(useAsync) or defined(useChronos):
+    proc pause(ms: int) =
+      when defined(useAsync): waitFor sleepAsync(ms)
+      else: waitFor sleepAsync(ms.milliseconds)
+    template soon(fut: untyped): bool =
+      let started = getMonoTime()
+      while not fut.finished and (getMonoTime() - started).inMilliseconds < soonMs: pause(10)
+      fut.finished
+    template waitUntil(cond: untyped) =
+      var met = false
+      for _ in 1 .. 200:
+        met = cond                     # once: `sendersTo` uses up what it reports
+        if met: break
+        pause(10)
+      doAssert met, astToStr(cond)
+    proc soonAfter(steps: int, act: proc() {.gcsafe, raises: [].}) {.gcsafe, raises: [].} =
+      ## Run `act` after `steps` rounds through the event loop's callback queue.
+      proc round() {.gcsafe, raises: [].} =
+        if steps == 0: act() else: soonAfter(steps - 1, act)
+      {.cast(raises: []).}:
+        when defined(useAsync): callSoon(proc() {.gcsafe.} = round())
+        else: callSoon(proc(udata: pointer) {.gcsafe, raises: [].} = round())
+    proc open(ips: seq[string], port: int, tls: TlsConfig): auto =
+      when defined(useAsync): openConnAcrossAsync(ips, port, "localhost", tls)
+      else: openConnAcrossChronos(ips, port, "localhost", tls)
+
+    let hole = silentSocket("127.0.0.1", silentPort)
+    defer: close(hole)
+    for what in ["request", "stream", "WebSocket"]:
+      check "closing the client ends the h3 connect of a " & what & ", at once":
+        let before = cached()
+        let api = clientFor(if what == "WebSocket": {H3} else: {H1, H2, H3})
+        if what != "WebSocket":
+          doAssert now(api.get(silentUrl)).httpVersion == "HTTP/2"
+        let fds = openFds()
+        discard sendersTo(hole)
+        template closeDuring(connect: untyped) =
+          let fut = connect
+          waitUntil sendersTo(hole) == 1
+          let closing = api.close()
+          doAssert soon(closing), "close waits for the connect"
+          now closing
+          doAssert soon(fut), "the connect goes on"
+          let outcome = failure(now fut)
+          doAssert outcome.startsWith(closedError), outcome
+        case what
+        of "request": closeDuring api.get(silentUrl)
+        of "stream": closeDuring api.stream.get(silentUrl)
+        else: closeDuring api.websocket("wss://localhost:" & $silentPort & "/")
+        waitUntil openFds() <= fds
+        doAssert cached() == before
+    check "closing the client while its h3 connect waits: no other address is tried":
+      let second = silentSocket("127.0.0.2", silentPort)
+      defer: close(second)
+      discard sendersTo(hole)
+      let tls = storeOf TlsConfig(caFile: ca)
+      let fut = open(@["127.0.0.1", "127.0.0.2"], silentPort, tls)
+      waitUntil sendersTo(hole) == 1
+      shut(tls)
+      doAssert soon(fut), "still trying"
+      let outcome = failure(now fut)
+      doAssert outcome.startsWith(closedError), outcome
+      pause(400)                       # the second was due after 250 ms
+      doAssert sendersTo(second) == 0, "the second address was tried"
+    check "closing the client as its h3 connect succeeds: the connection is not handed out":
+      let before = cached()
+      # At every point from the verify callback until the opener is done.
+      let port = findCase("addr-valid").port
+      let quiet = silentSocket("127.0.0.5", port)
+      defer: close(quiet)
+      var closedInTime = 0
+      for steps in 0 .. 12:
+        let fds = openFds()
+        var tls = storeOf TlsConfig(caFile: ca)
+        let store = tls.contextStore
+        var isDone: proc(): bool {.gcsafe, raises: [].}
+        var inTime = false
+        tls.verifyCallback = proc(der: string): bool {.gcsafe.} =
+          {.cast(gcsafe).}:
+            soonAfter(steps, proc() {.gcsafe, raises: [].} =
+              {.cast(gcsafe).}:
+                inTime = not isDone()
+                closeLifetime(store))
+          true
+        let fut = open(@["127.0.0.5", "127.0.0.3"], port, tls)
+        isDone = proc(): bool {.gcsafe, raises: [].} = fut.finished
+        waitUntil fut.finished
+        pause(20)
+        let outcome = failure(now((now fut).closeConn()))
+        if inTime:
+          inc closedInTime
+          doAssert outcome.startsWith(closedError), $steps & " steps: " & outcome
+        waitUntil openFds() <= fds
+        shut(tls)
+      doAssert closedInTime in 2 .. 12, $closedInTime
+      doAssert cached() == before
+
 let ca = getEnv("NAVI_H3V_CA")
 case paramStr(1)
 of "matrix": runMatrix(ca)
@@ -702,6 +876,7 @@ of "addresses": runAddresses(ca)
 of "fallback": runFallback(ca, paramStr(2), paramStr(3), paramStr(4), paramStr(5),
                           paramStr(6), paramStr(7))
 of "websocket": runWebSocket(ca)
+of "close": runClose(ca, paramStr(2), paramStr(3))
 else: quit "unknown mode: " & paramStr(1)
 
 if failures.len > 0:
