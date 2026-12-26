@@ -8,6 +8,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- **The HTTP cache middleware respects repeated headers.** A `Vary` on a request header
+  with several values looked at the first only, and could serve the answer to another
+  request; a 304 with a repeated header kept only its last value (vortex #432).
 - **A refused WebSocket over HTTP/2 reports its status on the sync client** also when the
   refusal ends the stream at once, as it usually does. It was "tunnel closed before it
   opened" (vortex #432).

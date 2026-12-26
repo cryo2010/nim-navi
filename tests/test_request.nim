@@ -115,6 +115,13 @@ suite "headers of a request over the client's defaults":
     check h.getAll("x-b") == @["default"]
     check h.getAll("x-c") == @["2"]
 
+  test "a second Host or Content-Length should replace the first, never join it":
+    let h = buildRequest(NaviConfigBase(), POST, "http://x.test/",
+                         initHeaders({"Host": "a", "content-length": "5", "host": "b",
+                                      "Content-Length": "3"}), toBody("abc")).headers
+    check h.getAll("host") == @["b"]
+    check h.getAll("content-length") == @["3"]
+
 suite "toBody through buildRequest":
   proc build(body: ResolvedBody, headers = initHeaders(),
              form: seq[(string, string)] = @[]): Request =

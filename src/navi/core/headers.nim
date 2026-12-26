@@ -132,14 +132,17 @@ iterator pairs*(h: Headers): (string, string) =
 proc merge*(base: Headers, overrides: Headers): Headers =
   ## Copy `base`, then apply `overrides` with replace semantics: a name in
   ## `overrides` replaces every field of that name in `base`. One that occurs
-  ## several times in `overrides` keeps all its values.
+  ## several times in `overrides` keeps all its values, except `Host` and
+  ## `Content-Length`: a second one of those makes the message ambiguous (RFC 9112
+  ## 3.2, 6.3), so the last counts.
   result = base
   for i, (k, v) in overrides.fields:
     var repeated = false
-    for j in 0 ..< i:
-      if cmpIgnoreCase(overrides.fields[j][0], k) == 0:
-        repeated = true
-        break
+    if cmpIgnoreCase(k, "host") != 0 and cmpIgnoreCase(k, "content-length") != 0:
+      for j in 0 ..< i:
+        if cmpIgnoreCase(overrides.fields[j][0], k) == 0:
+          repeated = true
+          break
     if repeated: result.add(k, v)
     else: result[k] = v
 
