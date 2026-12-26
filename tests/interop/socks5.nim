@@ -15,7 +15,7 @@ let
   auth = getEnv("NAVI_SOCKS_AUTH")         # socks5://user:pass@127.0.0.1:port
   authBad = getEnv("NAVI_SOCKS_AUTH_BAD")  # socks5://user:wrong@127.0.0.1:port
 
-proc statusVia(proxy: string): int =
+proc statusVia(proxy: string, target = target): int =
   var cfg = initNaviConfig()
   cfg.proxy = proxy
   cfg.throwHttpErrors = false
@@ -38,6 +38,12 @@ proc rejectsVia(proxy: string): bool =
 suite "SOCKS5 proxy (sync backend)":
   test "a request should tunnel through a no-auth SOCKS5 proxy":
     check statusVia(noAuth) == 200
+
+  test "an IPv6 address and a name should each go to the proxy as what they are":
+    # The proxy refuses an address that is sent as a name, so the test above covers IPv4.
+    let target6 = getEnv("NAVI_SOCKS_TARGET6")
+    if target6.len > 0: check statusVia(noAuth, target6) == 200
+    check statusVia(noAuth, getEnv("NAVI_SOCKS_NAME")) == 200
 
   test "a request should authenticate to a user/pass SOCKS5 proxy":
     check statusVia(auth) == 200

@@ -127,6 +127,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   them up in the process image (`loadLib()`).
 
 ### Changed
+- **`NO_PROXY` understands ports, IPv6 addresses and CIDR blocks**, as curl and Go do:
+  `host:port`, `::1`, `[::1]:8080`, `10.0.0.0/8`, `fd00::/8`. They used to match nothing,
+  so those targets went through the proxy. Entries may also be separated by blanks, and
+  an entry such as `0.0.1` no longer excludes the address `127.0.0.1`. One that makes no
+  sense excludes nothing.
+- **An IP address goes to a SOCKS5 proxy as an address** (types 1 and 4) instead of a
+  domain name, which some proxies refuse.
 - **A proxy setting navi cannot use raises `ValueError` when the client is built.** An
   unknown scheme used to mean a cleartext HTTP proxy, and a URL without a host, which
   included `proxy:8080`, silently meant no proxy at all. `host:port` is now an HTTP

@@ -1316,7 +1316,7 @@ The proxy URL scheme selects the kind:
 |---|---|---|
 | `http://`, or just `host:port` | 80 | A `CONNECT` tunnel for https and WebSocket targets, an absolute-URI request for http |
 | `https://` | 443 | The same, inside TLS to the proxy |
-| `socks5://`, `socks5h://`, `socks://` | 1080 | A SOCKS5 tunnel for every target; the proxy resolves the name |
+| `socks5://`, `socks5h://`, `socks://` | 1080 | A SOCKS5 tunnel for every target; the proxy resolves the name (an IP address is sent as an address) |
 
 An unknown scheme or a URL without a usable host raises `ValueError` when the client
 is built. A `user:pass@` userinfo authenticates to the proxy: `Proxy-Authorization`
@@ -1338,6 +1338,20 @@ too. `pinnedKeys`, `verifyCallback`, the client certificate and `insecureSkipVer
 concern the target only: the proxy's certificate is always verified, so for a proxy
 with a private certificate set `caFile` or `caBundle`. The target's own TLS runs
 end to end inside the tunnel.
+
+`NO_PROXY` (or `no_proxy`) lists targets to reach directly, separated by commas or
+blanks, and applies to `config.proxy` as well:
+
+| Entry | Excludes |
+|-------|----------|
+| `example.com`, `.example.com` | The name and its subdomains |
+| `10.0.0.1`, `::1`, `[::1]` | The address, however the URL writes it |
+| `10.0.0.0/8`, `fd00::/8` | Every address in the block |
+| `example.com:8443`, `10.0.0.1:81`, `[::1]:81` | The same on that port only |
+| `*` | Everything |
+
+Names are not looked up, so an address entry never matches a URL with a name in it. An
+entry navi cannot parse excludes nothing: its target keeps going through the proxy.
 
 HTTP/3 is not used for a target that has a proxy, since QUIC would go around it.
 Proxies work on the three native clients. `navi/js` refuses `config.proxy`, because

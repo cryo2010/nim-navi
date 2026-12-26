@@ -14,7 +14,7 @@
 
 import std/[os, strutils, base64, hashes]
 from std/uri import decodeUrl
-import ./url, ./request, ./headers
+import ./url, ./request, ./headers, ./iplit
 import ../backend/api
 
 proc bad(source, why: string) {.noreturn.} =
@@ -106,21 +106,75 @@ proc parseTarget(raw, source: string): ProxyTarget =
   result.id = (if socks: "socks5" else: scheme) & "://" & host.toLowerAscii & ":" &
               $result.port & "#" & toHex(hash((user, pass)))
 
-proc prepareNoProxy(): seq[string] =
-  ## The NO_PROXY entries, normalized once (trimmed, leading dots stripped,
-  ## lowercased, blanks dropped). A `*` entry is preserved as-is.
-  let noProxy = getEnv("no_proxy", getEnv("NO_PROXY"))
-  for raw in noProxy.split(','):
-    let entry = raw.strip.strip(chars = {'.'}).toLowerAscii
-    if entry.len > 0: result.add entry
+proc parseNoProxyPort(s: string): int =
+  ## 1..65535, or 0 for anything else.
+  if s.len notin 1 .. 5: return 0
+  for c in s:
+    if c notin Digits: return 0
+  result = parseInt(s)
+  if result > 65535: result = 0
 
-proc excludedBy(entries: seq[string], host: string): bool =
-  ## True when `host` matches a prepared NO_PROXY entry.
+proc parseNoProxyEntry(raw: string): NoProxyEntry =
+  ## One NO_PROXY entry, in the forms curl and Go agree on: `*`; a name, which stands
+  ## for its subdomains too, with or without a leading dot; an address, IPv6 with or
+  ## without brackets; `address/bits`; and a name or address with `:port` (an IPv6
+  ## address then needs its brackets). `nkNone` for anything else.
+  let s = raw.toLowerAscii
+  if s == "*": return NoProxyEntry(kind: nkAll)
+  var ip: IpLiteral
+  let slash = s.find('/')
+  if slash >= 0:
+    let bits = s[slash + 1 .. ^1]
+    if bits.len notin 1 .. 3 or not bits.allCharsInSet(Digits) or
+       not parseIpLiteral(s[0 ..< slash], ip): return
+    let n = parseInt(bits)
+    if n > (if ip.v6: 128 else: 32): return
+    return NoProxyEntry(kind: nkNet, ip: ip.bytes, bits: if ip.v6: n else: n + 96)
+  if parseIpLiteral(s, ip): return NoProxyEntry(kind: nkNet, ip: ip.bytes, bits: 128)
+  var host = s
+  var port = 0
+  let colon = s.rfind(':')
+  if colon >= 0:
+    host = s[0 ..< colon]
+    port = parseNoProxyPort(s[colon + 1 .. ^1])
+    if port == 0: return
+    if parseIpLiteral(host, ip):
+      if ip.v6 and host[0] != '[': return     # `fe80::1%en0:80`, `1::2:99999`
+      return NoProxyEntry(kind: nkNet, ip: ip.bytes, bits: 128, port: port)
+  host = host.strip(chars = {'.'})
+  if host.len == 0 or host.contains({'[', ']', ':', '*'}): return
+  NoProxyEntry(kind: nkName, name: host, port: port)
+
+proc prepareNoProxy(): seq[NoProxyEntry] =
+  ## The NO_PROXY entries, separated by commas or blanks, parsed once. One that cannot
+  ## be understood is left out, so its target goes through the proxy: other programs
+  ## read the variable too, and may know forms that navi does not.
+  let noProxy = getEnv("no_proxy", getEnv("NO_PROXY"))
+  for raw in noProxy.split({',', ' ', '\t'}):
+    let entry = parseNoProxyEntry(raw)
+    if entry.kind != nkNone: result.add entry
+
+proc inNet(ip: IpLiteral, entry: NoProxyEntry): bool =
+  if not ip.v6 and entry.bits < 96: return false    # `::/0` is not about IPv4
+  for i in 0 ..< entry.bits div 8:
+    if ip.bytes[i] != entry.ip[i]: return false
+  let rest = entry.bits mod 8
+  rest == 0 or (ip.bytes[entry.bits div 8] xor entry.ip[entry.bits div 8]) shr (8 - rest) == 0
+
+proc excludedBy(entries: seq[NoProxyEntry], url: Url): bool =
+  ## True when the target of `url` matches a prepared NO_PROXY entry. A name is not
+  ## looked up, so it never matches an address, nor an address a name.
   if entries.len == 0: return false
-  let h = host.toLowerAscii
+  var ip: IpLiteral
+  let isIp = parseIpLiteral(url.host, ip)
+  let host = url.host.toLowerAscii.strip(leading = false, chars = {'.'})
   for entry in entries:
-    if entry == "*": return true
-    if h == entry or h.endsWith("." & entry): return true
+    let matches = case entry.kind
+      of nkNone: false
+      of nkAll: true
+      of nkName: not isIp and (host == entry.name or host.endsWith("." & entry.name))
+      of nkNet: isIp and ip.inNet(entry)
+    if matches and (entry.port == 0 or entry.port == url.port): return true
 
 proc envTarget(names: varargs[string]): ProxyTarget =
   ## The proxy named by the first of `names` that is set. Set but empty means "no
@@ -161,7 +215,7 @@ proc resolveFor(r: ResolvedProxy, url: Url): ProxyTarget =
   ## Resolve against an already-built cache: a cheap per-target NO_PROXY match.
   if r.unix.kind == pkUnix:
     return r.unix
-  if excludedBy(r.noProxy, url.host):
+  if excludedBy(r.noProxy, url):
     return direct()
   if url.isTls: r.httpsTarget else: r.httpTarget
 

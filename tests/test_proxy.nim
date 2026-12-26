@@ -95,6 +95,70 @@ suite "proxy resolution (cached at construction)":
     let cfg = resolved(proxy = "http://127.0.0.1:8080")
     check not cfg.resolveProxy(parseUrl("https://anything.test/")).isSet
 
+  proc direct(noProxy, url: string): bool =
+    putEnv("NO_PROXY", noProxy)
+    not resolved(proxy = "http://127.0.0.1:8080").resolveProxy(parseUrl(url)).isSet
+
+  test "a NO_PROXY entry with a port excludes that port only":
+    check direct("api.test:8443", "https://api.test:8443/")
+    check direct("api.test:8443", "https://v1.API.test:8443/")
+    check not direct("api.test:8443", "https://api.test/")
+    check direct("api.test:443", "https://api.test/")          # the scheme's own port
+    check direct("api.test:80", "http://api.test/")
+    check not direct("api.test:80", "https://api.test/")
+    check direct("10.0.0.1:81", "http://10.0.0.1:81/")
+    check not direct("10.0.0.1:81", "http://10.0.0.1/")
+    check direct("[::1]:81", "http://[::1]:81/")
+    check not direct("[::1]:81", "http://[::1]/")
+
+  test "a NO_PROXY address matches however it is written":
+    for entry in ["::1", "[::1]", "0:0:0:0:0:0:0:1", "[0::1]", "::0001"]:
+      check direct(entry, "http://[::1]:8080/")
+      check not direct(entry, "http://[::2]/")
+    check direct("2001:DB8::A", "http://[2001:db8:0::a]/")
+    check direct("127.0.0.1", "http://127.0.0.1/")
+    check direct("127.0.0.1", "http://[::ffff:127.0.0.1]/")
+
+  test "a NO_PROXY CIDR block matches addresses in it, not names":
+    check direct("10.0.0.0/8", "http://10.255.0.1/")
+    check not direct("10.0.0.0/8", "http://11.0.0.1/")
+    check direct("10.9.9.9/8", "http://10.0.0.1/")             # host bits are ignored
+    check direct("192.168.128.0/17", "http://192.168.200.1/")
+    check not direct("192.168.128.0/17", "http://192.168.127.1/")
+    check direct("0.0.0.0/0", "http://8.8.8.8/")
+    check not direct("0.0.0.0/0", "http://[2001:db8::1]/")
+    check direct("fd00::/8", "http://[fdff::1]/")
+    check direct("[fe80::]/10", "http://[febf::1]/")
+    check not direct("fe80::/10", "http://[fec0::1]/")
+    check direct("2001:db8::/33", "http://[2001:db8:7fff::1]/")
+    check not direct("2001:db8::/33", "http://[2001:db8:8000::1]/")
+    check not direct("::/0", "http://10.0.0.1/")
+    check not direct("10.0.0.0/8", "http://10.example.test/")
+
+  test "an address is not excluded by an entry that is only the end of it":
+    check not direct("0.0.1", "http://127.0.0.1/")
+    check not direct(".0.0.1", "http://127.0.0.1/")
+    check not direct("1", "http://127.0.0.1/")
+
+  test "NO_PROXY entries may be separated by blanks, and a trailing dot is ignored":
+    check direct("a.test b.test,\tc.test ,, d.test.", "http://b.test/")
+    check direct("a.test b.test,\tc.test ,, d.test.", "http://c.test/")
+    check direct("a.test b.test,\tc.test ,, d.test.", "http://d.test/")
+    check direct("d.test", "http://d.test./")
+
+  test "a NO_PROXY entry that makes no sense excludes nothing, and nor does it raise":
+    const junk = [":", ":80", "/", "/8", "10.0.0.0/", "10.0.0.0/33", "10.0.0.0/-1",
+                  "10.0.0.0/8/8", "10.0.0.0/999999999999", "10.0.0.0/8:80", "::/129",
+                  "::1/x", "a.test/8", "a.test:", "a.test:0", "a.test:65536",
+                  "a.test:99999999999999999999", "a.test:80x", "a.test:-1", "[", "]", "[]",
+                  "[::1", "::1]", "[::1]80", "[::1]:", "[127.0.0.1]", "[a.test]", "::1:80:",
+                  "1::2:99999", "*:80", "*.", "**", "...", "\xff\xfe", "http://a.test"]
+    for entry in junk:
+      for url in ["http://a.test/", "http://10.0.0.1/", "http://127.0.0.1/", "http://[::1]/"]:
+        checkpoint entry & " " & url
+        check not direct(entry, url)
+      check direct(entry & ",b.test", "http://b.test/")        # the others still count
+
   test "a unixSocket target bypasses proxies entirely":
     putEnv("HTTPS_PROXY", "http://env.proxy:3128")
     let cfg = resolved(unixSocket = "/tmp/navi.sock")

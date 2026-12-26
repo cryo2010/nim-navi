@@ -147,6 +147,15 @@ type
                            ## one through another (scheme, host, port, credentials);
                            ## part of the pool key. Holds a hash, never the password.
 
+  NoProxyKind* = enum nkNone, nkAll, nkName, nkNet
+  NoProxyEntry* = object
+    ## One target that NO_PROXY keeps away from the proxy (see core/proxy.nim).
+    kind*: NoProxyKind
+    name*: string            ## `nkName`: the name, which covers its subdomains
+    ip*: array[16, uint8]    ## `nkNet`: the address, IPv4 in its IPv4-mapped form,
+    bits*: int               ## and how many of its leading bits have to match
+    port*: int               ## 0 for any
+
   ResolvedProxy* = ref object
     ## The proxy configuration resolved ONCE at client construction (see
     ## core/proxy.nim `buildResolvedProxy`), so per-request resolution is a cheap
@@ -160,7 +169,7 @@ type
     unix*: ProxyTarget
     httpTarget*: ProxyTarget
     httpsTarget*: ProxyTarget
-    noProxy*: seq[string]
+    noProxy*: seq[NoProxyEntry]
 
 proc wantsVerify*(tls: TlsConfig): bool = not tls.insecureSkipVerify
   ## Whether to verify the cert chain and hostname. On unless
