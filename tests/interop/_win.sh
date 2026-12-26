@@ -55,6 +55,24 @@ navi_rmtree() {
   return 0
 }
 
+navi_have_chronos() {
+  ## Whether the chronos package is installed, for scripts that skip their chronos
+  ## leg without it. Under CI (GitHub sets CI=true) a missing chronos ends the
+  ## script instead: a skipped backend would otherwise look like a passing one.
+  ## `nimble path` exits 0 for a package it did not find (nim-lang/nimble#1802), so
+  ## look for a directory in its output rather than at its status.
+  local dir
+  while IFS= read -r dir; do
+    dir="${dir%$'\r'}"
+    if [ -n "$dir" ] && [ -d "$dir" ]; then return 0; fi
+  done <<< "$(nimble path chronos 2>/dev/null || true)"
+  if [ -n "${CI:-}" ]; then
+    echo "FAIL: chronos is not installed, and under CI its leg must not be skipped" >&2
+    exit 1
+  fi
+  return 1
+}
+
 # Shared TLS helpers (navi_certgen / navi_wait_tls). Sourced here so every script
 # that already sources _win.sh picks them up without a second source line. Placed
 # last, after navi_subj is defined (the helpers call it at runtime).

@@ -123,13 +123,13 @@ jobs:
         shell: bash
         run: bash examples/websocket/wss_demo.sh ${{ matrix.backend }}
 
-  # The only jobs that reach navi's certificate-verification path. verifyPeer is a
-  # no-op when verify is off, and the unit suite is plain-TCP, so without these the
-  # X509_check_host / SSL_get_peer_certificate / X509_free declarations in
-  # openssl_ctx.nim would never execute on Windows.
+  # This job and tls-conformance are what reach navi's certificate-verification
+  # path through a real handshake: verifyPeer is a no-op when verify is off. Without
+  # them the X509_check_host / SSL_get_peer_certificate / X509_free declarations in
+  # openssl_ctx.nim would hardly execute on Windows.
   interop-tls:
     runs-on: windows-latest
-    name: "windows: TLS interop (private CA, mTLS, version + cipher pinning)"
+    name: "windows: TLS interop (private CA, mTLS, pinning)"
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-navi-windows
@@ -150,6 +150,35 @@ jobs:
       - name: Cipher-suite selection
         shell: bash
         run: bash tests/interop/cipher_suite.sh
+      # The SPKI pin, the in-memory CA bundle and the verify callback go through
+      # their own Windows-only FFI declarations in openssl_ctx.nim.
+      - name: SPKI pinning, caBundle and verify callback
+        shell: bash
+        run: bash tests/interop/tls_pin.sh
+
+  # The Windows leg of ci.yml's `TLS conformance` (#481). std/net's default store
+  # here is a cacert.pem beside the executable or on PATH, so the default-store case
+  # puts a bundle with the test CA beside a copy of the test binary and never touches
+  # C:\navi-runtime\cacert.pem; NAVI_TLS_REQUIRE_DEFAULT_STORE makes skipping it a
+  # failure.
+  tls-conformance:
+    runs-on: windows-latest
+    name: "windows: TLS conformance"
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-navi-windows
+        with:
+          chronos: "true"
+      - name: Run the certificate-verification suite
+        shell: bash
+        run: bash tests/interop/tls_conformance.sh
+        env:
+          NAVI_TLS_REQUIRE_DEFAULT_STORE: "1"
 
   # http1 only: the http2 half of this script needs nghttpd, which has no Windows
   # build. h2 stays covered by ci.yml.

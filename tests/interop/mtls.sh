@@ -130,7 +130,7 @@ export NAVI_MTLS_PASS="$pass"
 # now runs OpenSSL, so it presents client certificates like sync/asyncdispatch.
 nim c -r --hints:off -d:ssl -o:"$work/mtls_sync"  "$root/tests/interop/mtls.nim"
 nim c -r --hints:off -d:ssl -d:useAsync -o:"$work/mtls_async" "$root/tests/interop/mtls.nim"
-if nimble path chronos >/dev/null 2>&1; then
+if navi_have_chronos; then
   nim c -r --hints:off -d:ssl -d:useChronos -o:"$work/mtls_chronos" \
     "$root/tests/interop/mtls.nim"
 else
@@ -145,7 +145,7 @@ nim c -r --hints:off -d:ssl -o:"$work/clearsec_sync" \
   "$root/tests/interop/tls_clear_secrets.nim"
 nim c -r --hints:off -d:ssl -d:useAsync -o:"$work/clearsec_async" \
   "$root/tests/interop/tls_clear_secrets.nim"
-if nimble path chronos >/dev/null 2>&1; then
+if navi_have_chronos; then
   nim c -r --hints:off -d:ssl -d:useChronos -o:"$work/clearsec_chronos" \
     "$root/tests/interop/tls_clear_secrets.nim"
 else

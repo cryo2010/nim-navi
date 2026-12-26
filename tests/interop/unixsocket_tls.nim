@@ -1,6 +1,6 @@
 ## TLS over a Unix domain socket on the chronos backend (the `pkUnix` establish
-## path). Driven by tests/interop/unixsocket.sh, which runs an `openssl s_server
-## -unix` whose certificate is valid for uds.test only, and exports
+## path). Driven by tests/interop/unixsocket.sh, which runs a TLS server on
+## a Unix socket whose certificate is valid for uds.test only, and exports
 ## NAVI_UDS_TLS_PATH / NAVI_UDS_TLS_CA.
 ##
 ## The negative cases are the regression guard for #420: a handshake/verification

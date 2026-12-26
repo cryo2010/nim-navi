@@ -5,9 +5,8 @@ Answers 200 on every request with a body equal to the request's Host header, so
 the client can assert both a round trip and that the Host header carries the URL
 host (not the socket path). Prints "ready" once listening.
 
-With a cert and key it serves TLS over the same AF_UNIX socket instead. The interop
-uses a self-signed cert the client does not trust, so every handshake fails: that is
-the teardown path issue #427 is about.
+With a cert and key it serves TLS over the same AF_UNIX socket instead, dropping a
+connection whose handshake fails.
 
 Usage: uds_server.py <socket-path> [cert key]
 """
@@ -37,7 +36,7 @@ def handle(conn):
 
 
 def handle_tls(conn, ctx):
-    """Offer the (untrusted) cert and drop the connection however it ends."""
+    """Offer the cert and drop the connection however it ends."""
     try:
         with ctx.wrap_socket(conn, server_side=True) as tls:
             handle(tls)

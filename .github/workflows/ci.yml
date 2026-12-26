@@ -22,10 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # Only needed for the navi/chronos entry and its test.
       - name: Install chronos
@@ -74,10 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # openssl@3 is keg-only, so nothing puts it on dyld's search path: the
       # rpaths navi records are the only way std/openssl's by-name load finds it
@@ -99,6 +93,14 @@ jobs:
       - name: Run tests
         if: matrix.suite
         run: checkmate --bail
+
+      # Certificate verification on the OpenSSL 3 the rpaths found. macOS has no way
+      # to try a private CA in the default trust store without editing a system file,
+      # so that one case is an explicit SKIP here (Linux and Windows run it).
+      - name: Run the certificate-verification suite
+        if: matrix.suite
+        timeout-minutes: 15
+        run: NAVI_OPENSSL="$(brew --prefix openssl@3)/bin/openssl" bash tests/interop/tls_conformance.sh
 
       # Installs the checkout as a package and builds consumers of every entry
       # outside the tree (so no repo config applies), with -d:naviHttp3 too on
@@ -143,10 +145,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # Only needed for the navi/chronos entry.
       - name: Install chronos
@@ -189,10 +188,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # The js entry is guarded to the JavaScript backend, so it must be built
       # with `nim js`; this is the only CI job that compiles it.
@@ -287,10 +283,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # navi `requires` checksums; every other navi-compiling job installs it up
       # front rather than leaving it to a transitive resolve, so a registry
@@ -313,10 +306,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # Only needed for the navi/chronos entry and its test.
       - name: Install chronos
@@ -356,10 +346,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # The WebSocket-over-h2 Extended CONNECT interop uses a Node h2 TLS server.
       - uses: actions/setup-node@v4
@@ -398,8 +385,8 @@ jobs:
         run: bash tests/interop/tls_fallback.sh
 
       # TLS version pinning: openssl s_server pinned to TLS 1.2 and to TLS 1.3;
-      # navi's minVersion/maxVersion must reject the excluded version. Needs an
-      # openssl that speaks TLS 1.3 (the runner's OpenSSL 3 does).
+      # navi's minVersion/maxVersion must reject the excluded version, on all three
+      # native clients. Needs an openssl that speaks TLS 1.3 (the runner's does).
       - name: Run the TLS version-pinning test
         run: bash tests/interop/tls_version.sh
 
@@ -417,7 +404,8 @@ jobs:
         run: bash tests/interop/connect_abandon.sh
 
       # Cipher-suite selection: servers pinned to a single TLS 1.2 cipher and a
-      # single TLS 1.3 ciphersuite; navi's ciphers/cipherSuites must be honored.
+      # single TLS 1.3 ciphersuite; navi's ciphers/cipherSuites must be honored, on
+      # all three native clients.
       - name: Run the cipher-suite selection test
         run: bash tests/interop/cipher_suite.sh
 
@@ -483,6 +471,94 @@ jobs:
       - name: Run the SSE-over-h2 sharing interop test
         run: bash tests/interop/sse_h2/run.sh
 
+  # --- TLS certificate verification -----------------------------------------------
+  # The self-hosted replacement for badssl.com (#481): a throwaway PKI and one local
+  # server per certificate defect, on all three native backends, no network. Each
+  # case requires the exact X509 error, and a server that saw the handshake refused
+  # and no application data. NAVI_TLS_REQUIRE_DEFAULT_STORE makes a skipped
+  # default-trust-store case a failure: that case binds a bundle with the test CA
+  # over the system one inside a private mount namespace (`sudo unshare -m`), so
+  # nothing outside it ever trusts that CA.
+  #
+  # This job's name is meant to be a required context: rename it only together with
+  # skip-ci.yml and the "Main ruleset".
+  tls-conformance:
+    runs-on: ubuntu-latest
+    name: TLS conformance
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-nim
+
+      # Exact versions, dependencies first so that chronos finds them satisfied: the
+      # same list as tests/interop/http3/Dockerfile. Bump them together.
+      - name: Install checksums and chronos
+        run: >-
+          nimble install -y checksums@0.2.2 unittest2@0.3.1 results@0.5.1 stew@0.7.0
+          bearssl@0.2.15 httputils@0.6.0 chronos@4.6.0
+
+      # Run directly (not `nimble tlsConformance`): nimble does not propagate a
+      # task's exit code (nim-lang/nimble#1802).
+      - name: Run the certificate-verification suite
+        run: bash tests/interop/tls_conformance.sh
+        env:
+          NAVI_TLS_REQUIRE_DEFAULT_STORE: "1"
+
+  # The TLS paths that are not a plain dial to the origin. Not steps of `interop`,
+  # which is a required check and already long.
+  tls-transports:
+    runs-on: ubuntu-latest
+    name: TLS transport interop (proxies, Unix socket, stalls)
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-nim
+
+      # Exact versions, dependencies first so that chronos finds them satisfied: the
+      # same list as tests/interop/http3/Dockerfile. Bump them together.
+      - name: Install checksums and chronos
+        run: >-
+          nimble install -y checksums@0.2.2 unittest2@0.3.1 results@0.5.1 stew@0.7.0
+          bearssl@0.2.15 httputils@0.6.0 chronos@4.6.0
+
+      # CONNECT proxies that split the 200, pad it past one read, or answer 407:
+      # navi must reach a verified TLS origin through the first two and report the
+      # proxy's status line for the third.
+      - name: Run the HTTP CONNECT proxy test
+        run: bash tests/interop/http_connect.sh
+
+      # SOCKS5 with no auth, user/pass auth and wrong credentials (plain http
+      # behind the proxy: this covers the SOCKS handshake, `TLS conformance` the TLS
+      # behind it).
+      - name: Run the SOCKS5 proxy test
+        run: bash tests/interop/socks5.sh
+
+      # AF_UNIX: plain http on every backend, verified TLS on chronos (a name
+      # mismatch must be refused with the TLS reason, #420), and on asyncdispatch a
+      # failed handshake that leaks no fd, SSL or context (#427, Linux only).
+      - name: Run the Unix domain socket test
+        run: bash tests/interop/unixsocket.sh
+
+      # A server that handshakes and then never answers: a timeout must reach the
+      # caller through the chronos TLS pump, with no replayed request (#430).
+      - name: Run the TLS stall test
+        run: bash tests/interop/tls_stall.sh
+
+      # chronos against a private CA, and the TLS reason surviving a connect
+      # timeout (#420).
+      - name: Run the chronos private-CA test
+        run: bash tests/interop/chronos_cafile.sh
+
   streaming:
     runs-on: ubuntu-latest
     strategy:
@@ -494,10 +570,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       - name: Install checksums
         run: nimble install -y checksums
@@ -518,10 +591,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       - name: Install checksums
         run: nimble install -y checksums
@@ -543,10 +613,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # checksums provides the MD5 used by digest auth (exercised by this suite).
       - name: Install checksums
@@ -601,10 +668,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # navi's only required Nim dependency (MD5 for Digest auth).
       - name: Install checksums
@@ -645,10 +709,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
 
       # clang provides the ASan/LeakSanitizer runtime; the codec libs are dlopened.
       - name: Install clang + brotli/zstd
@@ -852,10 +913,7 @@ jobs:
     name: replay ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
       - run: bash tests/fuzz/run.sh ${{ matrix.target }} replay
 
   # Coverage-guided libFuzzer, time-boxed to 120s per target.
@@ -868,10 +926,7 @@ jobs:
     name: fuzz ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.10"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-nim
       - name: Install clang (libFuzzer runtime)
         run: sudo apt-get update && sudo apt-get install -y clang
       - name: Fuzz ${{ matrix.target }} for 120s
@@ -895,8 +950,11 @@ jobs:
   http3:
     runs-on: ubuntu-latest
     name: HTTP/3 interop (Caddy h3 origin)
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build the HTTP/3 toolchain image
         run: docker build -f tests/interop/http3/Dockerfile -t navi-h3 .
 

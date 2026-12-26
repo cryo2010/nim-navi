@@ -8,6 +8,18 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- **A rejected certificate is no longer reported as "connection refused".** When a
+  host has several addresses (`localhost` is `127.0.0.1` and `::1`) and one of them
+  answered with a certificate navi refused, the sync, asyncdispatch and chronos
+  clients went on to the remaining addresses and raised the last one's connect error,
+  so a possible interception looked like an outage. The certificate rejection is now
+  the error raised when every address fails. Falling back to a later good address,
+  timeouts and cancellation are unchanged (#481).
+- **sync: `expectContinueMs` longer than `timeouts.total` no longer sends the body
+  at the deadline.** When the wait for `100 Continue` was cut short by the total
+  deadline and the poll woke a few milliseconds early (seen on Windows), the client
+  took it for the gate expiring and sent the body instead of raising
+  `TimeoutError` (#481).
 - **macOS programs now load OpenSSL 3 instead of silently running on Apple's
   LibreSSL, with nothing in the program's own config.** `std/openssl` loads
   libssl/libcrypto by name, and on macOS no OpenSSL 3 is on dyld's search path
@@ -53,6 +65,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   them up in the process image (`loadLib()`).
 
 ### Changed
+- **TLS errors say why the certificate was rejected.** On the sync, asyncdispatch and
+  chronos clients a failed verification now includes `certificate verification failed:
+  <OpenSSL's reason> (<X509 code>)`, for example `certificate has expired (10)`, as the
+  HTTP/3 client already did; before, every cause was the same bare `TLS handshake
+  failed`. The chronos message also names the host now. Exception types are
+  unchanged (#481).
 - **Intel macOS now has limited support.** Apple dropped Intel x86_64 in macOS
   Golden Gate, and Homebrew's Intel formulae build from source, which ran past
   the CI job budget, so CI tests macOS on Apple Silicon only. The `/usr/local`
@@ -65,10 +83,30 @@ onward (pre-1.0, minor versions may include breaking changes).
 ### Removed
 - **The badssl.com checks** (`tests/interop/badssl.nim`, `nimble badssl`, and the
   `badssl TLS conformance` jobs in `ci.yml` and `windows.yml`). A required PR
-  check that depends on a third-party site fails whenever that site is down;
-  a self-hosted certificate-verification suite will replace it (#481).
+  check that depends on a third-party site fails whenever that site is down. The
+  self-hosted `TLS conformance` suite replaces them (#481).
 
 ### Added
+- **`TLS conformance`, a self-hosted certificate-verification suite**
+  (`tests/interop/tls_conformance.sh`, `nimble tlsConformance`), as CI jobs on Linux
+  and Windows and a step of the macOS one. It covers what badssl.com did and more
+  (not-yet-valid certificates, broken intermediates, wrong IP address, CONNECT, `wss`,
+  redirects) on the sync, asyncdispatch and chronos clients instead of sync alone, and
+  requires the exact X509 error plus a server that received no application data. A
+  nightly job (`nimble tlsSabotage`) removes parts of navi's verification and requires
+  the suite to notice (#481).
+- **Certificate-verification cases for HTTP/3** (`tests/interop/http3/verify.sh`), in
+  the `HTTP/3 interop` job (#481).
+- **More of the existing TLS scripts run in CI.** A `TLS transport interop` job runs the
+  CONNECT, SOCKS5, Unix socket, TLS stall and chronos `caFile` scripts, none of which ran
+  on Linux before; `tls_pin.sh` now also runs on Windows; version and cipher pinning
+  gained asyncdispatch legs. Under CI a script now fails, instead of skipping, when
+  chronos is missing (#481).
+- **CI installs Nim from the Nim project's builds on GitHub, pinned by SHA-256**
+  (`.github/actions/setup-nim`), instead of an unverified download from nim-lang.org,
+  whose outages failed every job (#481).
+- **The nightly live-server check also runs on Windows**, and fails when no site
+  answered or when a public certificate is rejected (#481).
 - **`macos` CI job**: on `macos-latest` the default suite, then the packaging
   check with `--h3 --expect-openssl3 --hardened`. The check builds consumers outside the tree and requires
   each to bind OpenSSL 3 with no `DYLD_*` set, each h3 consumer to map one

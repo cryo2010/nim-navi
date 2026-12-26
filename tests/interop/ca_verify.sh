@@ -103,7 +103,7 @@ nim c -r --hints:off -d:ssl --path:"$root/src" -o:"$work/host_verify_sync" \
   "$root/tests/interop/host_verify.nim"
 nim c -r --hints:off -d:ssl -d:useAsync --path:"$root/src" -o:"$work/host_verify_async" \
   "$root/tests/interop/host_verify.nim"
-if nimble path chronos >/dev/null 2>&1; then
+if navi_have_chronos; then
   nim c -r --hints:off -d:ssl -d:useChronos --path:"$root/src" -o:"$work/host_verify_chronos" \
     "$root/tests/interop/host_verify.nim"
 else

@@ -57,7 +57,7 @@ nim c -r --hints:off -d:ssl --path:"$root/src" -o:"$work/trunc_sync" \
   "$root/tests/interop/tls_truncate.nim"
 nim c -r --hints:off -d:ssl -d:useAsync --path:"$root/src" -o:"$work/trunc_async" \
   "$root/tests/interop/tls_truncate.nim"
-if nimble path chronos >/dev/null 2>&1; then
+if navi_have_chronos; then
   nim c -r --hints:off -d:ssl -d:useChronos --path:"$root/src" -o:"$work/trunc_chronos" \
     "$root/tests/interop/tls_truncate.nim"
 else

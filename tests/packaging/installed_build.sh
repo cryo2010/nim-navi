@@ -126,6 +126,7 @@ installed_navi() {
   [ "${#found[@]}" -eq 1 ]
 }
 
+sh "$root/tests/packaging/nimble_seed.sh" "$nb"
 if [ -n "$nimbin" ]; then
   ( cd "$stage" && nimble install -y --useSystemNim --nim:"$nimbin" --nimbleDir:"$nb" ) || true
 fi
@@ -135,6 +136,7 @@ else
   [ -z "$nimbin" ] || echo "   --useSystemNim did not take; retrying without it"
   rm -rf "$nb"
   mkdir -p "$nb"
+  sh "$root/tests/packaging/nimble_seed.sh" "$nb"
   ( cd "$stage" && nimble install -y --nimbleDir:"$nb" )
 fi
 

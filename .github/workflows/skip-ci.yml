@@ -4,20 +4,75 @@
 # context as a trivial success, which is GitHub's documented pattern for
 # skipped-but-required checks.
 #
-# Job names here must match the required contexts (all ci.yml jobs) exactly.
-# When a PR touches both docs and code, both workflows report the same context
-# and GitHub keeps the most recently completed run, so the real (slower) result
-# wins.
+# Job names here must match the required contexts (all ci.yml jobs) exactly. Add a
+# new stub here BEFORE its context becomes required in the ruleset, and remove one
+# only after: a required context nobody reports blocks every PR.
+#
+# The path filter alone is not enough: it also matches a PR that touches docs AND
+# code, and then these stubs would report every required context green before the
+# real jobs had started. So `scope` first asks GitHub for the PR's whole file list
+# and the stubs run only when every file is one ci.yml ignores. Otherwise the stub
+# job is skipped before its matrix expands and reports none of the required names,
+# which leaves them to ci.yml. If `scope` fails, nothing is reported (fail closed).
 name: CI (docs-only skip)
 
 on:
   pull_request:
+    # Results attach to the commit, not to the base it was judged against. Without
+    # this, a docs-only PR against a branch that holds code would collect the stubs
+    # and keep them when retargeted to main. (Retargeting triggers nothing: push or
+    # reopen the PR to get the stubs there.)
+    branches: [main]
     paths:
       - '**.md'
       - '.claude/**'
 
+permissions: {}
+
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    name: docs-only scope
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.files.outputs.docs_only }}
+    steps:
+      # A rename counts under both names. The count guards against the API's
+      # 3000-file cap: a truncated list must not pass for the whole PR. Keep the
+      # pattern equal to ci.yml's paths-ignore.
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          read -r total head base < <(gh api "repos/$REPO/pulls/$PR" \
+            --jq '"\(.changed_files) \(.head.sha) \(.base.ref)"')
+          # A rerun of an old run must not judge a newer file list, or another base.
+          if [ "$head" != "$HEAD" ] || [ "$base" != main ]; then
+            echo "the PR moved on (head $head, base $base); not reporting for $HEAD"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[]
+            | [.filename, .previous_filename // empty]
+            | all(endswith(".md") or startswith(".claude/"))' > ignored.txt
+          listed="$(wc -l < ignored.txt)"
+          if [ "$total" -gt 0 ] && [ "$listed" -eq "$total" ] && ! grep -qv '^true$' ignored.txt; then
+            docs_only=true
+          else
+            docs_only=false
+          fi
+          echo "changed files: $total, listed: $listed, docs only: $docs_only"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
   skip:
+    needs: scope
+    if: needs.scope.outputs.docs_only == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -38,6 +93,8 @@ jobs:
           - "fuzz hpack"
           - "fuzz huffman"
           - "fuzz h1"
+          - "TLS conformance"
+          - "HTTP/3 interop (Caddy h3 origin)"
     name: ${{ matrix.check }}
     steps:
       - run: echo "docs-only change, '${{ matrix.check }}' not required"

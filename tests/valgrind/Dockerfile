@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /navi
 COPY . .
+RUN sh tests/packaging/nimble_seed.sh   # so nimble needs no index from another site
 RUN nimble install -y checksums   # navi's MD5/SHA-256 dependency (Digest auth)
 
 ENTRYPOINT ["bash", "tests/valgrind/run.sh"]

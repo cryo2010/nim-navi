@@ -253,7 +253,8 @@ proc waitWrite(fd: AsyncFD): owned(Future[void]) =
 # --- TLS over the owned fd (ssl only) ----------------------------------
 
 when defined(ssl):
-  proc driveHandshake(ssl: SslPtr, fd: AsyncFD, host: string) {.async.} =
+  proc driveHandshake(ssl: SslPtr, fd: AsyncFD, host: string,
+                      verify: bool) {.async.} =
     ## Non-blocking SSL_connect, awaiting readiness only when OpenSSL asks.
     while true:
       ErrClearError()   # see `sslRead`: SSL_get_error is only reliable on an empty queue
@@ -262,7 +263,7 @@ when defined(ssl):
       case SSL_get_error(ssl, r)
       of SSL_ERROR_WANT_READ: await waitRead(fd)
       of SSL_ERROR_WANT_WRITE: await waitWrite(fd)
-      else: raise newException(ValueError, "navi: TLS handshake failed for " & host)
+      else: raise tlsHandshakeError(ValueError, ssl, host, verify)
 
   proc sslWrite(c: Conn, data: string) {.async.} =
     var off = 0
@@ -585,7 +586,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             conn.slot = resumeSlot(cfg, host & ":" & $port)
             conn.ssl = newClientSsl(conn.ctx, conn.fd.SocketHandle, host,
                                     cfg.wantsVerify, conn.slot)
-            await driveHandshake(conn.ssl, conn.fd, host)
+            await driveHandshake(conn.ssl, conn.fd, host, cfg.wantsVerify)
             verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)
             postHandshakeVerify(conn.ssl, host, cfg, conn.slot)
             conn.protocol = negotiatedProtocol(conn.ssl)
@@ -615,7 +616,14 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # SPKI pin) against the origin, once per remaining address, after the caller
       # raised TimeoutError and moved on (issue #443).
       if abandonedNow(): raise abandonedErr()
-      let (fd, idx) = await happyConnect(pool, dialPort)
+      var fd: AsyncFD
+      var idx: int
+      try:
+        (fd, idx) = await happyConnect(pool, dialPort)
+      except CatchableError as e:
+        # Nothing connected. An address that did answer and then failed says more
+        # than the ones that never did.
+        raise (if lastErr.isNil: e else: lastErr)
       # The race itself is unbounded from here, so the deadline may well have fired
       # while it ran -- with `conn.fd` still invalidFd, so `shutdownConn` had no socket
       # to shut down and this freshly won one would otherwise proceed through the full
@@ -644,7 +652,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             conn.slot = resumeSlot(cfg, host & ":" & $port)
             conn.ssl = newClientSsl(conn.ctx, fd.SocketHandle, host,
                                     cfg.wantsVerify, conn.slot)
-            await driveHandshake(conn.ssl, fd, host)
+            await driveHandshake(conn.ssl, fd, host, cfg.wantsVerify)
             # The slot makes a rejection evict this peer's cached session (#440).
             verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)
             postHandshakeVerify(conn.ssl, host, cfg, conn.slot)  # SPKI pin + callback
@@ -657,7 +665,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
         # handshake would leak an unshared one), then try the remaining addresses.
         tearDownAttempt(fd)
         pool.delete(idx)
-        lastErr = e
+        lastErr.keepFailure(e)
     raise lastErr
 
   # On a connect timeout the establish future is abandoned (asyncdispatch has no

@@ -69,7 +69,7 @@ run_leg() {
 run_leg async
 # The chronos leg is the control (structured cancellation), and only runs where the
 # package is installed; a real regression there must still fail CI when it is.
-if nimble path chronos >/dev/null 2>&1; then
+if navi_have_chronos; then
   run_leg chronos -d:useChronos
 else
   echo "note: chronos not installed; skipping the chronos abandoned-connect leg"

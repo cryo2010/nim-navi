@@ -80,8 +80,13 @@ confirms `SSL_get_verify_result == X509_V_OK` and repeats the identity match
 (`X509_check_host`, or `X509_check_ip_asc` for IP literals). Partial wildcards are
 rejected and a certificate that carries dNSName SANs is matched on those alone, the
 subject CN being consulted only for a SAN-less certificate (RFC 9525). See `src/navi/backend/openssl_ctx.nim`
-and `defaultTls()` in `src/navi/backend/api.nim`. A private CA is trusted via
-`tls.caFile`; mutual authentication uses a client certificate
+and `defaultTls()` in `src/navi/backend/api.nim`. A refused certificate is
+reported with its X509 reason and code, and that error is kept when a later address of
+the same host fails to connect, so an interception attempt does not read as an outage (a
+connect timeout still takes precedence). A private CA is trusted via `tls.caFile`;
+treat it as fixed at `newNavi`, since withdrawing trust takes a new client. The
+`SSL_CERT_FILE`/`SSL_CERT_DIR` variables replace the default roots on the h3 leg only.
+Mutual authentication uses a client certificate
 (`certFile`/`pkcs12File`/`certPem`). HTTP/3 applies the same `TlsConfig` to the
 QUIC handshake in the shared C driver (`src/navi/backend/h3client.cpp`, driven by
 `quic.nim`/`quic_async.nim`/`quic_chronos.nim`): trust store, `caBundle`, client
@@ -90,11 +95,18 @@ hostname are checked before the h3 session is bound, and the pins/verify callbac
 from Nim on the exported leaf before the connection carries a request or is pooled
 (#419). Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
-**Verified by:** `ca_verify.sh` with `host_verify.nim` (private-CA chain accepted
-with `caFile` and rejected without it, hostname and wildcard rules, on every
-native client), `mtls.sh` (client-certificate handshake). The expired-certificate
-and default-trust-store cases badssl.com covered are not verified until the
-self-hosted replacement lands (#481).
+**Verified by:** `tls_conformance.sh` on Linux, Windows and macOS (expired, not yet
+valid, wrong DNS name, wrong IPv4 or IPv6 address, self-signed, untrusted root, missing
+or expired intermediate, non-CA issuer, client-only EKU, altered signature and MD5
+signature, each refused by every native client on a direct connection with the expected
+X509 error and before any application data is sent; for a wrong DNS name and an expired
+certificate also through a CONNECT and a SOCKS5 proxy, over `wss`, after a redirect,
+without timeouts, and over a Unix socket except on Windows), including acceptance through the default trust store on Linux and Windows
+but not macOS; `tls_sabotage.sh`, nightly, which removes parts of the verification and
+requires that suite to fail; `tests/interop/http3/verify.sh` for the QUIC path;
+`ca_verify.sh` with `host_verify.nim` and `host_wildcard.nim` (SAN, CN and wildcard
+rules); `tls_pin.sh` (SPKI pins and the verify callback); `mtls.sh`
+(client-certificate handshake). TESTING.md lists what these cannot catch.
 
 **Residual risk:** SPKI/public-key pinning (`tls.pinnedKeys`) and a custom verify
 callback (`tls.verifyCallback`) are available but off by default; revocation is

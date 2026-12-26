@@ -18,7 +18,7 @@ import ../core/socks
 const shutdownGraceMs = 1000
   ## upper bound on the FIN handshake `gracefulShutdown` waits for before `close`
   ## falls through to `closesocket` anyway
-from ./happyeyeballs import heAttemptDelayMs
+from ./happyeyeballs import heAttemptDelayMs, keepFailure
 when defined(ssl):
   import ./openssl_ctx, ./chronos_tls
 
@@ -304,7 +304,16 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
         # Happy-Eyeballs TCP race, then proxy/TLS on the winner; on a handshake
         # failure drop that address and re-race the rest (handshake-aware fallback).
         while pool.len > 0:
-          let (transport, idx) = await happyConnect(pool)
+          var transport: StreamTransport
+          var idx: int
+          try:
+            (transport, idx) = await happyConnect(pool)
+          except CancelledError as e:
+            raise e                 # a cancel is never an address that failed
+          except CatchableError as e:
+            # Nothing connected. An address that did answer and then failed says more
+            # than the ones that never did.
+            raise (if lastErr.isNil: e else: lastErr)
           conn.transport = transport
           try:
             # SOCKS5 tunnels every target; an HTTP proxy tunnels only https (CONNECT).
@@ -350,7 +359,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             else:
               (try: await transport.closeWait() except CatchableError: discard)
             conn.reader = nil; conn.writer = nil
-            pool.delete(idx); lastErr = e
+            pool.delete(idx); lastErr.keepFailure(e)
         raise lastErr
       finally:
         if tls and owned and not keepCtx and not ctx.isNil:

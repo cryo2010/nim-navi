@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unix domain socket transport: start an AF_UNIX HTTP server (echoes the Host
 # header) and check navi dials it on the sync, asyncdispatch and chronos backends.
-# Then a second AF_UNIX server serving TLS (openssl s_server) for the chronos
+# Then a second AF_UNIX server serving TLS (a private-CA cert) for the chronos
 # Unix-socket TLS path and its failed-verification teardown (issue #420). Then, on
 # Linux, a third AF_UNIX server serving TLS with an untrusted self-signed
 # cert: every handshake fails, and the asyncdispatch client must reclaim the fd, the
@@ -54,13 +54,12 @@ printf "subjectAltName=DNS:uds.test" > "$work/san.ext"
 openssl x509 -req -in "$work/server.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" \
   -CAcreateserial -days 1 -extfile "$work/san.ext" -out "$work/server.pem" >/dev/null 2>&1
 
-# -www answers a 200 HTML page on each connection and then closes it. The bind
-# path is RELATIVE (via a subshell cd): openssl's -unix rejects an absolute path
-# much shorter than sun_path allows ("Result too large for supplied buffer" from
-# bio_addr.c), and a $(mktemp -d) path is already over that limit. Only the bind
-# is constrained; the client still dials the absolute path.
-(cd "$work" && exec openssl s_server -unix "$(basename "$tlssock")" \
-  -cert server.pem -key server.key -www -quiet) >"$work/s_server.log" 2>&1 &
+# Not `openssl s_server -unix`: on macOS it exits at startup, because it prints the
+# address it accepts on through getnameinfo, which has no AF_UNIX support there
+# ("ai_family not supported" from bio_addr.c).
+python3 "$root/tests/interop/uds_server.py" "$tlssock" \
+  "$(navi_path "$work/server.pem")" "$(navi_path "$work/server.key")" \
+  >"$work/srv_tls_ok.log" 2>&1 &
 pids+=($!)
 
 ready=""
@@ -68,7 +67,7 @@ for _ in $(seq 1 50); do
   [ -S "$tlssock" ] && { ready=1; break; }
   sleep 0.1
 done
-[ -n "$ready" ] || { echo "TLS UDS server did not start"; cat "$work/s_server.log"; exit 1; }
+[ -n "$ready" ] || { echo "TLS UDS server did not start"; cat "$work/srv_tls_ok.log"; exit 1; }
 
 export NAVI_UDS_TLS_PATH="$tlssock"
 export NAVI_UDS_TLS_CA="$(navi_path "$work/ca.pem")"

@@ -34,7 +34,11 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 
 # navi's peerSpkiPin computes via i2d_PUBKEY.
 pin="$(openssl x509 -in server.pem -pubkey -noout \
   | openssl pkey -pubin -outform der 2>/dev/null \
-  | openssl dgst -sha256 -binary | openssl base64)"
+  | openssl dgst -sha256 -binary | openssl base64 | tr -d '\r\n')"
+# About one pin in 64 starts with a slash, and MSYS can rewrite an environment
+# value that looks like a path when it starts a native binary. Exempt the pins;
+# no effect outside Windows.
+export MSYS2_ENV_CONV_EXCL="NAVI_TLS_PIN;NAVI_REJ_PIN${MSYS2_ENV_CONV_EXCL:+;$MSYS2_ENV_CONV_EXCL}"
 
 openssl s_server -accept 127.0.0.1:"$port" -cert server.pem -key server.key \
   -www -quiet >"$work/s_server.log" 2>&1 &
@@ -72,7 +76,7 @@ nim c -r --hints:off -d:ssl --path:"$root/src" -o:"$work/reject_sync" \
   "$root/tests/interop/tls_reject_resume.nim"
 nim c -r --hints:off -d:ssl -d:naviAsync --path:"$root/src" -o:"$work/reject_async" \
   "$root/tests/interop/tls_reject_resume.nim"
-if nimble path chronos >/dev/null 2>&1; then
+if navi_have_chronos; then
   nim c -r --hints:off -d:ssl -d:naviChronos --path:"$root/src" -o:"$work/reject_chronos" \
     "$root/tests/interop/tls_reject_resume.nim"
 else

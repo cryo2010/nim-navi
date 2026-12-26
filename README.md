@@ -267,7 +267,9 @@ api.config.prefixUrl = "https://api.example.com"
 
 > [!IMPORTANT]
 > The `api.config` fields `tls`, `http` and `proxy` are bound once a connection is
-> opened. Changing them afterwards will have no effect.
+> opened. Changing them afterwards will have no effect. For `tls` that covers the whole
+> client, new connections included: see
+> [Changing trust needs a new client](#changing-trust-needs-a-new-client).
 
 You can alternatively construct a config instance using `initNaviConfig()`, which sets safe defaults. 
 
@@ -386,6 +388,8 @@ Verification is on for every `TlsConfig`, including a bare one: the opt-out is `
 
 **`caFile` replaces the system trust store, it does not add to it** -- the same semantics as curl's `--cacert`. With a `caFile` set, only certificates that chain to an anchor in that file verify, on every backend including HTTP/3, so public https endpoints stop verifying until their roots are in the file too. That is usually what you want when navi only talks to an internal service; when you need a private CA *and* the public roots, put the private CA in `tls.caBundle` instead and leave `caFile` empty (`caBundle` is additive, see below). This is not a navi policy: std/net's `newContext` scans the system store only when `caFile` is empty, and the QUIC leg likewise calls `SSL_CTX_load_verify_locations(caFile)` or `SSL_CTX_set_default_verify_paths()`, never both.
 
+**`SSL_CERT_FILE` and `SSL_CERT_DIR` are ignored on h1 and h2**, where the system trust store is the one std/net finds at its fixed paths. They are honored on the h3 leg, whose default store is OpenSSL's own. With either variable set, a client that uses both can therefore trust different roots per protocol; set `caFile` to make every leg use the same ones.
+
 The whole `TlsConfig` applies to the HTTP/3 leg too (`-d:naviHttp3`): trust store (with the same replace-vs-add split between `caFile` and `caBundle`), client credential, pins, verify callback and cipher selection all reach the QUIC handshake. The one bound QUIC cannot honor is a `maxVersion` below TLS 1.3, since QUIC always uses TLS 1.3 (RFC 9001); with such a bound set navi simply skips the advertised h3 endpoint and stays on h2/h1.
 
 When the h3 leg is refused by TLS, the reason travels with the error: the QUIC driver
@@ -393,10 +397,25 @@ records why (including the X509 verify error text) and `navi/backend/quic` raise
 `QuicTlsError` -- a `QuicError` subtype, so the automatic fallback to h2/h1 is
 unchanged -- whose message names the cause. The driver never writes to stderr, so a
 daemon's log stays its own. Only the `-d:naviHttp3` h3 leg has this type; the TCP
-backends keep reporting TLS rejections as `ValueError`, as before. The type is
+backends report a failed handshake as `ValueError` (`IOError` on chronos), and when the
+server's certificate was refused the message contains the same X509 reason and its
+code, e.g. `certificate verification failed: certificate has expired (10)`. When a host
+has several addresses and all of them fail, that rejection is the error you get, even if
+the last address merely refused the connection (a connect timeout still reports as a
+timeout). The type is
 defined in `navi/backend/quic`, which the `navi`, `navi/asyncdispatch` and
 `navi/chronos` entry modules do not re-export, so code that wants to catch it by
 name imports that module as well.
+
+#### Changing trust needs a new client
+
+Treat `tls` as fixed at `newNavi`. A client builds its TLS contexts (trust store,
+credential, versions, ciphers) once and reuses them for every connection, so assigning a
+different `api.config.tls.caFile` or `caBundle` later does not change which roots it
+trusts on h1 and h2: **certificates from the old CA keep verifying**. (New h3
+connections do read the current config, so a live change can leave the protocols
+trusting different roots.) To rotate or withdraw trust, close the client and create a new
+one with the new config.
 
 #### Trusting a CA in memory
 

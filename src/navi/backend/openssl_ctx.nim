@@ -16,6 +16,7 @@ import ./api
 
 when defined(ssl):
   import std/[net, openssl, nativesockets, tables, strutils, base64, dynlib]
+  import ./happyeyeballs   # markCertRejection
   import ./ossl_rpath   # where std/openssl's by-name load finds OpenSSL 3 (macOS)
   import checksums/sha2
   # Re-export the context type + destructor so backends can own the socket and
@@ -956,6 +957,50 @@ when defined(ssl):
 
   # --- per-connection handshake ------------------------------------------
 
+  proc X509_verify_cert_error_string(n: clong): cstring
+    {.cdecl, dynlib: DLLUtilName, importc.}
+
+  proc verifyResult(ssl: SslPtr): clong {.raises: [].} =
+    ## `SSL_get_verify_result` at its C type. std/openssl declares the `long` it
+    ## returns as `int`, which on 64-bit Windows is twice as wide: the upper half of
+    ## the register is then unspecified, so keep only the half the C ABI defines.
+    cast[clong](SSL_get_verify_result(ssl))
+
+  proc isCertVerifyFailure*(err: culong, version: uint): bool {.raises: [].} =
+    ## Whether `err`, an OpenSSL error-queue entry, is libssl's "certificate verify
+    ## failed". `version` is the library's OPENSSL_VERSION_NUMBER: OpenSSL 3.0 moved
+    ## the library number and widened the reason, while LibreSSL (which reports
+    ## 0x20000000) kept the older packing. Exported so that both can be unit-tested.
+    const
+      ERR_LIB_SSL = 20
+      SSL_R_CERTIFICATE_VERIFY_FAILED = 134
+    let e = uint(err)
+    if version >= 0x30000000'u:
+      # Bit 31 marks a system errno, which has no library or reason.
+      (e and 0x80000000'u) == 0 and ((e shr 23) and 0xFF) == ERR_LIB_SSL and
+        (e and 0x7FFFFF) == SSL_R_CERTIFICATE_VERIFY_FAILED
+    else:
+      ((e shr 24) and 0xFF) == ERR_LIB_SSL and
+        (e and 0xFFF) == SSL_R_CERTIFICATE_VERIFY_FAILED
+
+  proc refusedCertificate(): bool {.raises: [].} =
+    ## Whether the SSL call that just failed did so because it refused the peer's
+    ## certificate. Drains the thread's error queue, which every caller emptied before
+    ## that call, so nothing older can be in it. The whole queue is searched because
+    ## sending the alert can queue an error after the one that matters.
+    let version = osslVersionNumber()
+    while true:
+      let err = ERR_get_error()
+      if err == 0: break
+      if isCertVerifyFailure(err, version): result = true
+
+  proc certFailureReason(code: clong): string {.raises: [].} =
+    ## The suffix every certificate failure carries, e.g. ": certificate verification
+    ## failed: certificate has expired (10)". The text is OpenSSL's fixed string for
+    ## the X509_V_ERR code, never anything the peer sent, so it is safe to log.
+    ": certificate verification failed: " &
+      $X509_verify_cert_error_string(code) & " (" & $code & ")"
+
   proc checkCertName(ssl: SslPtr, host: string) =
     ## Match the peer certificate's SAN (or, for a SAN-less certificate, its
     ## subject CN) against `host` with X509_check_host. Redundant once
@@ -1086,13 +1131,35 @@ when defined(ssl):
     if not verify: return
     requireVerifiableHost(host, verify)
     try:
-      if SSL_get_verify_result(ssl) != X509_V_OK:
-        fail("certificate verification failed for " & host)
+      let code = verifyResult(ssl)
+      if code != X509_V_OK:
+        fail("certificate verification failed for " & host & certFailureReason(code))
       if isIpAddress(host): checkCertIp(ssl, host)   # match the iPAddress SAN
       else: checkCertName(ssl, host)
-    except CatchableError:
+    except CatchableError as e:
       rejectSession(slot)
+      e.markCertRejection()
       raise
+
+  proc tlsHandshakeError*[E: CatchableError](kind: typedesc[E], ssl: SslPtr,
+                                             host: string, verify: bool): ref E
+      {.raises: [].} =
+    ## The error for a handshake `ssl` just failed, in the exception type the calling
+    ## backend raises. When verification is on and the handshake failed because the
+    ## certificate was refused, the message says why (`certFailureReason`) and the error
+    ## is marked as a rejection; any other failure (a reset, a protocol error, an alert
+    ## from the peer) keeps the bare message.
+    ##
+    ## The verify result alone does not say that: `SSL_set_session` copies in the one
+    ## stored with a cached session, so a reset during a resumption can carry the verdict
+    ## of an earlier connection. Hence `refusedCertificate`, which reads this handshake's
+    ## error queue: call this right after the failed SSL call, and before `SSL_free`.
+    result = newException(E, "navi: TLS handshake failed for " & host)
+    if verify and refusedCertificate():
+      let code = verifyResult(ssl)
+      if code != X509_V_OK:
+        result.msg.add certFailureReason(code)
+        result.markCertRejection()
 
   proc certDer(cert: PX509): string =
     ## DER encoding of `cert`, via the pointer-form i2d_X509 (std/openssl's string
@@ -1146,8 +1213,9 @@ when defined(ssl):
         X509_free(cert)
         if not cfg.verifyCallback(der):
           fail("the verify callback rejected the certificate for " & host)
-    except CatchableError:
+    except CatchableError as e:
       rejectSession(slot)
+      e.markCertRejection()
       raise
 
   type TlsWait* = proc(fd: SocketHandle, forWrite: bool): bool {.closure, gcsafe,
@@ -1181,7 +1249,7 @@ when defined(ssl):
       ErrClearError()   # SSL_get_error / the error text below are only reliable on an
                         # empty per-thread queue (see the backends' read loops)
       if SSL_connect(result) != 1:
-        fail("TLS handshake failed for " & host)
+        raise tlsHandshakeError(ValueError, result, host, verify)
     else:
       fd.setBlocking(false)
       defer: fd.setBlocking(true)   # every other path here expects a blocking socket
@@ -1197,6 +1265,6 @@ when defined(ssl):
           if not wait(fd, err == SSL_ERROR_WANT_WRITE):
             fail("TLS handshake timed out for " & host)
         else:
-          fail("TLS handshake failed for " & host)
+          raise tlsHandshakeError(ValueError, result, host, verify)
     verifyPeer(result, host, verify, slot)   # a rejection also evicts the session
     ok = true

@@ -1,0 +1,80 @@
+name: Set up Nim
+description: >-
+  Install the pinned Nim release from the Nim project's own prebuilt archives on
+  GitHub, verified by SHA-256. It downloads nothing from nim-lang.org, whose outages
+  used to fail every job here (#481), and takes no token.
+
+# To bump Nim: find the nim-lang/nightlies release whose tag ends in the commit of the
+# new vX.Y.Z tag of nim-lang/Nim, then update the tag, the version and the digests
+# here and in tests/packaging/distro_smoke.sh.
+runs:
+  using: composite
+  steps:
+    - name: Install Nim
+      shell: bash
+      env:
+        NIM_VERSION: "2.2.10"
+        # The build of nim-lang/Nim's v2.2.10 commit.
+        NIM_BUILD: 2026-04-24-version-2-2-bfeb3146d1638b39f69007a4ae5a23e23ae4e5ef
+        PLATFORM: ${{ runner.os }}-${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        case "$PLATFORM" in
+          Linux-X64)
+            file="nim-$NIM_VERSION-linux_x64.tar.xz"
+            sha256=0a3a38752e97e9d44aa479b3a7b37336dfe0176daf22ee5b5218ad0991ecd211 ;;
+          macOS-ARM64)
+            file="nim-$NIM_VERSION-macosx_arm64.tar.xz"
+            sha256=9a3b012d0680d11d6163dd2f145470b090c1045f5e634f42daf119bea1cb2b5e ;;
+          Windows-X64)
+            file="nim-$NIM_VERSION-windows_x64.zip"
+            sha256=fe0686a9b298e5b13d0a983df37e002a8c6320f8b16cc45a51d15cf4046a109f ;;
+          *) echo "::error::no pinned Nim build for $PLATFORM"; exit 1 ;;
+        esac
+        # Bash paths for this step, outside the checkout.
+        temp="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = Windows ]; then temp="$(cygpath -u "$RUNNER_TEMP")"; fi
+        dest="$temp/nim-runtime"
+        mkdir -p "$dest"
+        cd "$dest"
+
+        url="https://github.com/nim-lang/nightlies/releases/download/$NIM_BUILD/$file"
+        got=""
+        for attempt in 1 2 3 4 5; do
+          rm -f "$file"
+          if curl -fsSL --connect-timeout 20 --max-time 180 -o "$file" "$url"; then
+            got="$(openssl dgst -sha256 -r "$file" | cut -d' ' -f1)"
+            if [ "$got" = "$sha256" ]; then break; fi
+          fi
+          echo "attempt $attempt: no archive with the pinned SHA-256 (got '${got:-nothing}')"
+          got=""
+          sleep $((attempt * 5))
+        done
+        if [ "$got" != "$sha256" ]; then
+          echo "::error::could not download $url with SHA-256 $sha256"
+          exit 1
+        fi
+
+        case "$file" in
+          # Windows' own bsdtar reads zip files. Git Bash has no unzip, and the tar it
+          # finds first is GNU's, which does not.
+          *.zip) "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$file" ;;
+          *) tar -xJf "$file" ;;
+        esac
+        rm -f "$file"
+
+        bin="$dest/nim-$NIM_VERSION/bin"
+        mkdir -p "$HOME/.nimble/bin"
+        if [ "$RUNNER_OS" = Windows ]; then
+          cygpath -w "$HOME/.nimble/bin" >> "$GITHUB_PATH"
+          cygpath -w "$bin" >> "$GITHUB_PATH"
+        else
+          printf '%s\n' "$HOME/.nimble/bin" "$bin" >> "$GITHUB_PATH"
+        fi
+
+        # Packages then come from their own repositories, with no index from another site.
+        cd "$GITHUB_WORKSPACE"
+        sh tests/packaging/nimble_seed.sh
+
+        "$bin/nim" -v
+        "$bin/nimble" -v
