@@ -131,7 +131,7 @@ nimble add navi
   `openssl-libs` on Fedora up to 44, `openssl3-libs` on Fedora 45+, whose default
   is OpenSSL 4; `libssl3` on Alpine). Nim's `std/openssl` does not load OpenSSL 4
   (`libssl.so.4`), and without a 3.x runtime a program exits at start with
-  `could not load: libssl.so(...)`. HTTP/3 needs OpenSSL >= 3.5, which Debian 13,
+  `could not load: libcrypto.so(...)` (or `libssl.so`). HTTP/3 needs OpenSSL >= 3.5, which Debian 13,
   Ubuntu 25.10, Fedora 43 and Alpine 3.22 ship; on older releases build OpenSSL,
   ngtcp2 and nghttp3 into a prefix and put their `lib/pkgconfig` on
   `PKG_CONFIG_PATH` at build time. navi records those library directories in the

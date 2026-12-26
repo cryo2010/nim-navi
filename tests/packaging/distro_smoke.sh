@@ -132,8 +132,8 @@ if [ "$remove_libssl" -eq 1 ]; then
   code=$?
   set -e
   printf '%s\n' "$out" | sed -e 's/^/   | /'
-  if [ "$code" -eq 0 ] || ! printf '%s\n' "$out" | grep -q 'could not load: libssl'; then
-    echo "FAIL: expected std/openssl's 'could not load: libssl' error and a non-zero exit (got $code)" >&2
+  if [ "$code" -eq 0 ] || ! printf '%s\n' "$out" | grep -qE 'could not load: lib(ssl|crypto)\.so'; then
+    echo "FAIL: expected a 'could not load: libssl' or 'libcrypto' error and a non-zero exit (got $code)" >&2
     exit 1
   fi
   echo "   ok: clear load error, exit $code"
