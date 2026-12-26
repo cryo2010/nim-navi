@@ -1,12 +1,13 @@
 ## Shared spec for `stream()` with a request body: full duplex, on every native client
 ## over http/1.1 and h2, or over h3 when the environment names an origin for it. Each
 ## includer imports its client and defines `duplexBackend`, `syncClient`, and the shims
-## `scenario`, `nap` and `chunks` below, then `include`s this. Not named `t*`, so the
+## `scenario`, `nap`, `chunks` and `blobs` below, then `include`s this. Not named `t*`, so the
 ## runner does not compile it alone.
 ##
 ## `scenario:` runs its block as an async proc (or inline on the sync client).
 ## `chunks(n, body)` is a body producer that runs `body` before each of its `n` chunks,
-## with `i` the index of the chunk, and yields "chunk <i>;".
+## with `i` the index of the chunk, and yields "chunk <i>;". `blobs(n, chunk)` is one that
+## yields `chunk` `n` times.
 import std/[strutils, times, sets]
 from std/os import getCurrentProcessId, getEnv
 when defined(posix): from std/posix import fcntl, F_GETFD
@@ -332,6 +333,53 @@ proc duplexSpec(leg: Leg) =
         check other.cutShort(id)
         await other.close()
         await api.close()
+
+    test "giving up while the server takes no more of the body is quick and clean":
+      scenario:
+        let chunk = repeat('x', 256 * 1024)
+        for how in ["close", "read timeout", "deadline", "cancel"]:
+          if how == "cancel" and syncClient: continue      # (cooperative there)
+          if how == "read timeout" and leg.version == "HTTP/3": continue   # (none there)
+          let api = newApi(leg, readMs = (if how == "read timeout": 700 else: 0),
+                           totalMs = (if how == "deadline": 900 else: 0))
+          let id = fresh()
+          let token = newCancelToken()
+          let sr = await api.stream(POST, "/stall/" & id, cancel = token,
+                                    body = blobs(400, chunk))
+          var got = (await sr.readChunk()).len
+          var late = 0.0
+          if how == "close":
+            when not syncClient: await nap(200)            # the socket fills up
+            let t0 = epochTime()
+            await sr.close()
+            late = epochTime() - t0
+          else:
+            let t0 = epochTime()
+            var cancelled = t0
+            when not syncClient:
+              if how == "cancel":
+                proc trip() {.async.} =
+                  await nap(200)
+                  cancelled = epochTime()
+                  token.cancel()
+                let tripping = trip()
+                let why = failureOf: got += readAll(sr).len
+                check "RequestCancelledError" in why
+                await tripping
+                late = epochTime() - cancelled
+            if how != "cancel":
+              let why = failureOf: got += readAll(sr).len
+              check why.len > 0
+              late = epochTime() - t0 - 0.9
+          checkpoint how & " took " & $late
+          check late < 0.8
+          check got == "hi".len
+          check not sr.bodySent
+          let other = newApi(leg)
+          discard await other.get("/release/" & id)
+          check other.cutShort(id)
+          await other.close()
+          await api.close()
 
     test "a produced body is never sent twice":
       scenario:

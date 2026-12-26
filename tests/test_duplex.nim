@@ -26,6 +26,12 @@ template chunks(n: int, body: untyped): BodyProducer =
     p
 template chunks(n: int): untyped =
   chunks(n): discard
+proc blobs(n: int, chunk: string): BodyProducer =
+  var left = n
+  result = proc(): string {.closure, raises: [CatchableError].} =
+    if left > 0:
+      dec left
+      result = chunk
 template drained(sr: StreamResponse): string =
   block:
     var all = ""

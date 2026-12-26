@@ -56,7 +56,7 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
                                       # the teardown below cuts it short on the wire
   disarm(sr.guard)                    # we do the awaitable teardown ourselves
   case sr.kind
-  of skH1: await close(sr.transport)
+  of skH1: await closeExchange(sr.transport, sr.up)
   of skH2: await sr.mux.abandon(sr.sid)
   of skH3:
     when defined(naviHttp3): sr.qc.freeStream(sr.h3sid)  # STOP_SENDING; conn stays up
@@ -165,7 +165,7 @@ proc openH1(client: Navi, conn: Conn, req: Request, up: StreamUpload, op: Stream
   except CatchableError as e:
     stop(up)
     op.kill = nil
-    await close(conn)
+    await closeExchange(conn, up)
     raiseUpload(up, e)
 
 proc openH2(client: Navi, mux: H2Mux, req: Request, up: StreamUpload, op: StreamOpen,
@@ -589,14 +589,14 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
         if not (whole and sr.parser.keepAliveAfter() and
                 pushIdle(sr.client.pool, sr.key,
                                          PooledConn[Conn](transport: sr.transport))):
-          await close(sr.transport)
+          await closeExchange(sr.transport, sr.up)
         sr.checkUpload()
         sr.resp.trailers = sr.parser.trailers
     except CatchableError as e:
       if sr.phase == spOpen: sr.phase = spDrained
       stop(sr.up)
       disarm(sr.guard)
-      await close(sr.transport)
+      await closeExchange(sr.transport, sr.up)
       raiseUpload(sr.up, e)
   of skH3:
     when defined(naviHttp3):
@@ -713,13 +713,13 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
       let whole = await sr.settle()
       if not (whole and keep and pushIdle(sr.client.pool, sr.key,
                                          PooledConn[Conn](transport: sr.transport))):
-        await close(sr.transport)
+        await closeExchange(sr.transport, sr.up)
       sr.checkUpload()
       sr.resp.trailers = sr.parser.trailers
     except CatchableError as e:
       if sr.phase == spOpen: sr.phase = spDrained
       stop(sr.up)
-      await close(sr.transport)
+      await closeExchange(sr.transport, sr.up)
       raiseUpload(sr.up, e)
   of skH3:
     when defined(naviHttp3):

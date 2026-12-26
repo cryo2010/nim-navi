@@ -57,6 +57,14 @@ proc stop(up: StreamUpload) {.gcsafe, raises: [].} =
   up.stopped = true
   if up.pulling != nil: cancelPull(up.pulling)
 
+proc closeExchange(conn: Conn, up: StreamUpload): Future[void] {.async.} =
+  ## Close an http/1.1 connection at the end of an exchange. One whose request body is
+  ## not fully out is aborted first: a write may be parked on a server that takes no more,
+  ## and a graceful close would wait for it, or (chronos on kqueue) have the FIN wake the
+  ## read that was just given up, which is an assertion failure in the event loop.
+  if up != nil and not up.sent: shutdownConn(conn)
+  await close(conn)
+
 proc failure(up: StreamUpload): ref CatchableError =
   ## The error that ended the upload, or nil. It outranks what the response side saw
   ## (a closed connection, a reset stream), which is only its consequence.

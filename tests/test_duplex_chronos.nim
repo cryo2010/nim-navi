@@ -27,6 +27,13 @@ template chunks(n: int, body: untyped): untyped =
       return "chunk " & $i & ";"
 template chunks(n: int): untyped =
   chunks(n): discard
+proc blobs(n: int, chunk: string): AsyncBodyProducer =
+  var left = n
+  proc next(): Future[string] {.async.} =
+    if left == 0: return ""
+    dec left
+    return chunk
+  next
 template drained(sr: StreamResponse): string =
   block:
     var all = ""
