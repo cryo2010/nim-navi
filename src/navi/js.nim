@@ -384,6 +384,7 @@ type
     res: JsObject              ## the fetch Response (body still unread)
     controller: JsObject       ## AbortController for the body stream
     cancel: CancelToken
+    hook: int                  ## its wakeup for this response, see `armHook`
     cap: int
     phase: StreamPhase         ## spOpen -> spDrained (body fully read) or spClosed
                                ## (body aborted without draining); see StreamPhase
@@ -403,7 +404,7 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
   ## body has been drained. Async for parity with the native backends' `close`.
   if sr.phase != spOpen: return
   sr.phase = spClosed
-  if not sr.cancel.isNil: sr.cancel.disarmHook()
+  sr.cancel.disarmHook(sr.hook)
   abortBody(sr.controller)
 
 proc status*(sr: StreamResponse): int = sr.resp.status
@@ -431,13 +432,13 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
   throwIfCancelled(cancel)
   let resolved = await bufferBody(body, asyncStream)
+  throwIfCancelled(cancel)             # a producer may have taken its time
   var rq = buildRequest(client.config, verb, target, headers, resolved, params = params)
   if not client.jar.isNil: applyCookies(client.jar, rq)
   let (res, controller) = await fetchOpen(rq, client.config.totalMs)
-  if not cancel.isNil:
-    cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
+  let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
   let handle = StreamResponse(resp: headerSnapshot(res), client: client, res: res,
-    controller: controller, cancel: cancel, cap: client.config.maxResponseBytes)
+    controller: controller, cancel: cancel, hook: hook, cap: client.config.maxResponseBytes)
   if not client.jar.isNil: storeCookies(client.jar, rq.url, handle.resp)
   return handle
 
@@ -480,13 +481,13 @@ proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
   var bytes = await readOne(sr.reader)
   if bytes.len == 0:                      # end of body
     sr.phase = spDrained
-    if not sr.cancel.isNil: sr.cancel.disarmHook()
+    sr.cancel.disarmHook(sr.hook)
     return bytes
   sr.seen += bytes.len
   if sr.cap > 0 and sr.seen > sr.cap:
     sr.phase = spDrained
     abortBody(sr.controller)
-    if not sr.cancel.isNil: sr.cancel.disarmHook()
+    sr.cancel.disarmHook(sr.hook)
     raise newException(ResponseTooLargeError,
       "navi: response exceeded maxResponseBytes")
   return bytes
@@ -506,7 +507,7 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
     sr.phase = spDrained
     raise
   finally:
-    if not sr.cancel.isNil: sr.cancel.disarmHook()
+    sr.cancel.disarmHook(sr.hook)
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each chunk with `chunk` bound to

@@ -104,7 +104,7 @@ proc guard[T](totalMs: int; fut: Future[T];
   if ms <= 0 and cancel == nil:
     return await fut
   var cancelFut = newFuture[void]("navi.cancel")
-  armCancelHook(cancel, cancelFut)
+  let hook = armCancelHook(cancel, cancelFut)
   try:
     # CORE (asyncdispatch): race the future against cancel and -- when there is one
     # -- a timer, dropping the loser's hold on the winner either way; on expiry
@@ -117,7 +117,7 @@ proc guard[T](totalMs: int; fut: Future[T];
   finally:
     # Completing `cancelFut` here runs (and so clears) the callback `withinMs` left
     # on it when the request won, which is what releases the race's closure env.
-    if cancel != nil: cancel.disarmHook()
+    cancel.disarmHook(hook)
     if not cancelFut.finished: cancelFut.complete()
 
 include navi/private/impl_common

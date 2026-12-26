@@ -65,7 +65,7 @@ proc guard[T](totalMs: int; fut: Future[T];
   if ms <= 0 and cancel == nil:
     return await fut
   var cancelFut = newFuture[void]("navi.cancel")
-  armCancelHook(cancel, cancelFut)
+  let hook = armCancelHook(cancel, cancelFut)
   var timer: Future[void] = nil
   if ms > 0: timer = sleepAsync(ms.milliseconds)
   try:
@@ -79,7 +79,7 @@ proc guard[T](totalMs: int; fut: Future[T];
     await fut.cancelAndWait()
     raiseGuardExpiry(ms, cancel)
   finally:
-    if cancel != nil: cancel.disarmHook()
+    cancel.disarmHook(hook)
     if not cancelFut.finished: cancelFut.complete()
     if timer != nil and not timer.finished: timer.cancelSoon()
 

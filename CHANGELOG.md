@@ -8,6 +8,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- **One `CancelToken` cancels every request it was given to.** With several in flight at
+  once on an async client only the last to start was aborted. On `navi/js` a token
+  tripped while `stream()` collects its body now keeps the request from being sent.
 - **`request()` returns the answer to an upload the server refused half way** (http/1.1).
   A server that sends, say, a 507 and closes while the body is going out made the request
   fail with a write error; the answer is now read first, as `stream()` does, and an async

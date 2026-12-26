@@ -466,6 +466,29 @@ proc duplexSpec(leg: Leg) =
         await api.close()
 
     when not syncClient:
+      test "one token cancels every exchange it was given to":
+        scenario:
+          let api = newApi(leg)
+          let token = newCancelToken()
+          var ended = 0
+          proc one() {.async.} =
+            let idle = chunks(2):                    # nobody but the token ends this
+              if i == 1: await nap(8_000)
+            let why = failureOf:
+              let sr = await api.stream(POST, "/echo/" & fresh(), cancel = token,
+                                        body = idle)
+              discard readAll(sr)
+            if "RequestCancelledError" in why: inc ended
+          let all = [one(), one(), one()]
+          await nap(200)
+          token.cancel()
+          for _ in 0 ..< 150:
+            if ended == 3: break
+            await nap(20)
+          check ended == 3
+          await api.close()
+          for f in all: await f
+
       test "the producer is not asked for more than the server takes":
         scenario:
           let api = newApi(leg)

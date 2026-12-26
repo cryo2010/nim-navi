@@ -12,16 +12,16 @@
 import navi/core/cancel
 import navi/core/response  # navi's TimeoutError
 
-template armCancelHook*(cancel: CancelToken; cancelFut: untyped) =
-  ## Register the wakeup that completes `cancelFut` when the token trips. The
+template armCancelHook*(cancel: CancelToken; cancelFut: untyped): int =
+  ## Register the wakeup that completes `cancelFut` when the token trips; the id is for
+  ## `disarmHook`. The
   ## `{.cast(raises: []).}` matches the CancelToken hook signature (`raises: []`);
   ## `complete()` only raises if already finished, which the `finished` guard rules
   ## out. (asyncdispatch's `complete` carries a raises effect the cast silences;
   ## chronos's does not, so the cast is a harmless no-op there.)
-  if cancel != nil:
-    cancel.armHook(proc() {.gcsafe, raises: [].} =
-      {.cast(raises: []).}:
-        if not cancelFut.finished: cancelFut.complete())
+  cancel.armHook(proc() {.gcsafe, raises: [].} =
+    {.cast(raises: []).}:
+      if not cancelFut.finished: cancelFut.complete())
 
 proc raiseGuardExpiry*(totalMs: int; cancel: CancelToken) =
   ## The core has settled without the guarded future finishing: raise the
