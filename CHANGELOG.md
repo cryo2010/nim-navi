@@ -35,11 +35,27 @@ onward (pre-1.0, minor versions may include breaking changes).
   on sending a write it had queued when that write is cancelled, but frees its bytes, so
   the peer could be sent whatever the heap held there next, in the clear even on a TLS
   connection. navi keeps the bytes until they are out.
+- **chronos: closing a client during a TLS connect no longer uses freed memory.** `close`
+  freed the shared `SSL_CTX` that a connect still waiting for the TCP connection or the
+  proxy was about to build its session from. See "Changed" for what such a connect does
+  now.
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **sync: a read that times out frees its 64 KiB buffer.** Nim does not free a string
+  that a proc has assigned to `result` when it then raises, so every timed-out read lost
+  one. Truncated compressed bodies, invalid Huffman strings in an h2 header and refused
+  WebSocket headers leaked in the same way on all three native clients.
+- **asyncdispatch: a connect that was under way when the client was closed no longer
+  leaks a TLS context** (about 850 KB), and no longer goes on to shake hands.
+- **A request that outlives `close` closes its connection** instead of returning it to a
+  pool that nobody empties again.
+- **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
+  accepted when both are trusted.** navi refused the connection for the old root's SHA-1
+  signature or short key, though the new root needs neither. The trusted roots are now
+  tried first, as in OpenSSL; if only the old root is trusted the chain is still refused.
 - **Sends are bounded by the timeouts.** On the sync client nothing limited a write to a
   peer that had stopped reading, not even `timeouts.total`, so an upload or a WebSocket
   send could block for good. Now `timeouts.total` covers it, and on the sync,
@@ -148,6 +164,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   them up in the process image (`loadLib()`).
 
 ### Changed
+- **A closed native client opens no new connection.** A later request used to connect as
+  if nothing had happened, on contexts that nobody freed. Now it raises
+  `ClientClosedError` (an `IOError`, never retried), and on asyncdispatch and chronos so
+  does a TCP or TLS connect that is still under way, at once and without sending anything
+  more. An SSE stream ends instead of reconnecting. Connections already handed out, such
+  as an open WebSocket or a request in progress on http/1.1, carry on. HTTP/3 connects are
+  not covered.
 - **`NO_PROXY` understands ports, IPv6 addresses and CIDR blocks**, as curl and Go do:
   `host:port`, `::1`, `[::1]:8080`, `10.0.0.0/8`, `fd00::/8`. They used to match nothing,
   so those targets went through the proxy. Entries may also be separated by blanks, and

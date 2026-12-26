@@ -1152,7 +1152,9 @@ likewise). A sync stream that instead *ended* on its own was already pooled by t
 last read, and `close()` is then a no-op. `close()` on the stream never touches
 anything of the client's;
 `close()` on the **client** is what disposes the pool and the shared connections, as
-for any other request. On `navi/js` events go through `fetch`, so any method/headers
+for any other request, and it is final: whatever still needs a new TCP or TLS connection
+raises `ClientClosedError`, also a connect that was under way, and an event stream ends
+instead of reconnecting. On `navi/js` events go through `fetch`, so any method/headers
 work and chunks are decoded as UTF-8 text.
 
 ### WebSocket
