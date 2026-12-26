@@ -286,6 +286,8 @@ let api = newNavi(config)
 | `auth` | `Auth` | `akNone` | Authorization for every request; build via `basicAuth` / `bearerAuth` / `digestAuth`. |
 | `decompress` | `bool` | `true` | Decode `gzip`/`deflate`/`br`/`zstd` response bodies. |
 | `expectContinueMs` | `int` | `0` | Wait this many ms for an interim `100 Continue` before sending an HTTP/1.1 request body (`Expect: 100-continue`); `0` disables the gate. |
+| `h2ConnWindow` | `int` | `0` | HTTP/2 receive window per connection in bytes; `0` = default (1 GiB). See [HTTP/2 windows](#http2-windows). |
+| `h2StreamWindow` | `int` | `0` | HTTP/2 receive window per stream in bytes; `0` = default (8 MiB). See [HTTP/2 windows](#http2-windows). |
 | `headers` | `Headers` | empty | Headers sent on every request. |
 | `http` | `set[HttpVersion]` | `{H1, H2}`, or `{H1, H2, H3}` in a `-d:naviHttp3` build | HTTP versions to negotiate. A `-d:naviHttp3` build negotiates h3 by default, so a default client auto-upgrades to HTTP/3 once an origin advertises `Alt-Svc: h3`; set `http` without `H3` (e.g. `{H1, H2}`) to opt that client out. Without the build flag `H3` is unavailable. |
 | `idleConnTimeout` | `int` | `0` | Evict and close an idle pooled connection after this many ms; `0` = no timeout. |
@@ -621,7 +623,7 @@ api.config.retry.statuses = @[429, 503]           # response statuses that trigg
 api.config.retry.maxDelay = 30_000                # cap the wait between attempts (ms)
 ```
 
-`limit` does not cover one case. A pooled connection may turn out to be closed only when a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it. This holds for `request()` and `stream()` on every protocol. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
+`limit` does not cover one case. A pooled connection that the server closed while it was idle is not used, but one may still be closed at the moment a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it. This holds for `request()` and `stream()` on every protocol. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
 
 ```nim
 let api = newNavi()
@@ -833,6 +835,8 @@ Responses are decoded transparently: clients send `Accept-Encoding: gzip, deflat
 
 Connection reuse is automatic. Each client keeps an idle-connection pool keyed by origin; responses that are self-delimited (content-length or chunked) and not marked `Connection: close` return their connection to the pool. A pooled connection that the server has since closed is transparently retried on a fresh connection.
 
+An idle HTTP/1.1 connection has to be quiet: navi looks at it when the response has been read and again right before the next request, and closes it instead if the server has closed it or if anything at all is waiting to be read. HTTP/1.1 has no request ids, so bytes that nobody asked for would otherwise pass for the answer to the next request on that connection. The look cannot be airtight, as such bytes (or the close) may also arrive just after it. Where one connection carries the requests of different users and the origin is not trusted to answer each exactly once, send `Connection: close`, or use HTTP/2, where every frame names its stream.
+
 Pool sizing is configurable: `maxIdleConnsPerHost` caps idle connections per origin (default 8), `maxIdleConns` caps them globally, and `idleConnTimeout` evicts and closes a connection that has sat idle too long (never handing out a stale one). All default to no limit beyond the per-host cap.
 
 ```nim
@@ -840,6 +844,19 @@ config.maxIdleConnsPerHost = 4
 config.maxIdleConns = 100
 config.idleConnTimeout = 90_000   # ms
 ```
+
+#### HTTP/2 windows
+
+On HTTP/2 a server may send up to a window ahead of what has been read. `h2StreamWindow` is that amount per response, so it is also what a `stream()` whose reader has stalled can hold in memory. The default of 8 MiB suits a few fast downloads over a long distance. A proxy with hundreds of slow clients wants less: 200 stalled responses can take up some 1.6 GB with the default and 50 MB with 256 KiB. The price is speed, as one stream gets no more than a window per round trip (256 KiB at 50 ms is 5 MB/s).
+
+`h2ConnWindow` bounds what may be on its way for all streams of a connection together. navi gives this credit back as the bytes arrive, read or not, so that one stalled stream does not hold up the others; it does not bound the memory that they use.
+
+```nim
+config.h2StreamWindow = 256 * 1024         # 16384 to 2^31-1
+config.h2ConnWindow = 16 * 1024 * 1024     # 65535 to 2^31-1
+```
+
+A value out of bounds raises `ValueError` with the next request. A change applies to connections opened from then on. The windows also hold for a WebSocket over HTTP/2. HTTP/3 keeps its own fixed ones, and on `navi/js` they are the runtime's.
 
 ### Streaming
 

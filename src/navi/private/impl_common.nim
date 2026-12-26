@@ -91,6 +91,7 @@ proc initNaviConfig*(): NaviConfig =
     retry: defaultRetryPolicy(), maxResponseBytes: 0, expectContinueMs: 0,
     auth: Auth(), proxy: "", unixSocket: "",
     maxIdleConns: 0, maxIdleConnsPerHost: 0, idleConnTimeout: 0,
+    h2StreamWindow: 0, h2ConnWindow: 0,
     timeouts: Timeouts(h2KeepAlive: defaultH2KeepAliveMs), resolvedProxy: nil,
     middleware: @[])
 
@@ -115,7 +116,8 @@ proc newNavi*(config = initNaviConfig()): Navi =
                                                  # newNavi(other.config)) is isolated
   cfg.resolvedProxy = buildResolvedProxy(cfg)    # resolve env/proxy/NO_PROXY once (#361)
   result = Navi(config: cfg,
-       pool: newPool[PooledConn[Conn]](cfg.idlePerHost, cfg.idleGlobal, cfg.idleTimeoutMs),
+       pool: newPool[PooledConn[Conn]](cfg.idlePerHost, cfg.idleGlobal, cfg.idleTimeoutMs,
+                                       quietIdle[Conn]),
        jar: newCookieJar(),
        muxes: newTable[string, H2Mux](),
        pendingMux: newTable[string, Future[H2Mux]](),
@@ -137,7 +139,8 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
                                                      # different proxy must not inherit
                                                      # the parent's cache
   result = Navi(config: merged,
-       pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs),
+       pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs,
+                                       quietIdle[Conn]),
        jar: (if client.jar == nil: nil else: newCookieJar()),
        muxes: newTable[string, H2Mux](),
        pendingMux: newTable[string, Future[H2Mux]](),
@@ -505,6 +508,15 @@ proc trackOrphan(client: Navi, fut: Future[void]) =
   live.add fut
   client.orphanCloses[] = live
 
+proc closeIdle(pc: PooledConn[Conn]): Future[void] {.async.} =
+  try: await close(pc.transport)
+  except CatchableError: discard
+
+proc closeEvicted(client: Navi) =
+  ## Close the connections that `popIdle` just passed over, off the request path: the
+  ## one it returned is checked and should be used at once.
+  for dead in reapExpired(client.pool): client.trackOrphan(closeIdle(dead))
+
 proc resolveReusableMux(client: Navi, origin: string): Future[H2Mux] {.async.} =
   ## Resolve a shared h2 connection to reuse for `origin`: a live cached mux, or -- when
   ## a concurrent connect is in flight -- the mux that coalescing connect yields. Returns
@@ -557,7 +569,9 @@ proc openFreshConn(client: Navi, rq: Request, origin: string,
     if conn.protocol == "h2":
       let mux = await newH2Mux(conn, client.sharedConnCap,
                                client.config.wantsDecompress,
-                               client.config.h2KeepAliveMs)
+                               client.config.h2KeepAliveMs,
+                               client.config.h2StreamWindow,
+                               client.config.h2ConnWindow)
       # Installing into `muxes` must not silently orphan a DIFFERENT live mux another
       # racer cached in the meantime: its reader + keepalive would run forever, its fd
       # unreachable for close. Close the displaced one fire-and-forget (off the request
@@ -639,6 +653,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
   for dead in reapExpired(client.pool):    # close idle connections past idleConnTimeout
     await close(dead.transport)
   var (found, pc) = popIdle(client.pool, origin)
+  client.closeEvicted()
   if found:
     # A pooled connection adopts the CURRENT config read timeout, not the one it was
     # opened with, honoring navi's live-config contract (issue #360). The whole-request

@@ -19,6 +19,8 @@ when defined(ssl):
   import ./happyeyeballs   # markCertRejection
   import ./ossl_rpath   # where std/openssl's by-name load finds OpenSSL 3 (macOS)
   import checksums/sha2
+  when defined(posix):
+    from std/posix import errno, EAGAIN, EWOULDBLOCK
   # Re-export the context type + destructor so backends can own the socket and
   # handshake while still building the (verified) context through newContext.
   export net.SslContext, net.destroyContext
@@ -136,6 +138,41 @@ when defined(ssl):
     if lib.isNil: return nil
     try: lib.symAddr(name)
     except Exception: nil
+
+  type HasPendingProc = proc(ssl: SslPtr): cint {.cdecl, gcsafe, raises: [].}
+  var
+    sslHasPending {.threadvar.}: HasPendingProc
+    hasPendingReady {.threadvar.}: bool
+
+  proc tlsHolding*(ssl: SslPtr): bool {.raises: [].} =
+    ## Whether `ssl` holds input it has not delivered: decrypted bytes, or a record that
+    ## has arrived in part. A library without SSL_has_pending (OpenSSL before 1.1) tells
+    ## of the former only.
+    if not hasPendingReady:
+      hasPendingReady = true
+      sslHasPending = cast[HasPendingProc](tlsLib(DLLSSLName).tlsSym("SSL_has_pending"))
+    if sslHasPending != nil: sslHasPending(ssl) == 1
+    else: SSL_pending(ssl) > 0
+
+  proc tlsQuiet*(ssl: SslPtr): bool {.raises: [].} =
+    ## Whether `ssl` is open and has nothing for the application, once it has processed
+    ## what is waiting: a session ticket is taken in, while application data, a
+    ## close_notify, the end of the stream or an error make it false. Its socket must be
+    ## non-blocking (or its BIO a memory one). What it reads is lost, so the caller must
+    ## not use the connection after a false.
+    var b: char
+    ErrClearError()
+    let n = SSL_read(ssl, addr b, 1)
+    if n > 0: return false
+    when defined(posix): (let e = errno)      # before another call can change it
+    let blocked = case SSL_get_error(ssl, n)
+      of SSL_ERROR_WANT_READ: true
+      of SSL_ERROR_SYSCALL:
+        when defined(posix): n < 0 and (e == EAGAIN or e == EWOULDBLOCK)
+        else: false
+      else: false
+    ErrClearError()
+    blocked and not ssl.tlsHolding()
 
   proc resolveIdentityApi() {.raises: [].} =
     ## Look the four identity-binding symbols up once per thread; they stay nil

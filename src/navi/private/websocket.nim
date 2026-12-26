@@ -241,6 +241,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   ## Sec-WebSocket-Key/Accept over h2; any 2xx `:status` accepts the tunnel. The
   ## connection is dedicated to this WebSocket (not pooled), so the single blocking
   ## socket drives one full-duplex stream without contending with other requests.
+  client.config.checkH2Windows()
   let conn = connect(u.host, u.port, u.isTls, client.config.tls,
                      resolveProxy(client.config, u), @["h2", "http/1.1"],
                      client.config.connectMs, client.config.readMs, client.config.totalMs)
@@ -259,7 +260,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   # tunnel once it had carried that many frame bytes in all. This connection is
   # dedicated to the tunnel, and `maxMessageBytes` is the WebSocket's size bound, as
   # on the h1 and h3 legs.
-  let h2 = initH2Conn(0)
+  let h2 = initH2Conn(0, client.config.h2StreamWindow, client.config.h2ConnWindow)
   conn.sendAll(h2.preamble())
   # RFC 8441 forbids sending an Extended CONNECT before the peer's SETTINGS
   # (which carries ENABLE_CONNECT_PROTOCOL) has been seen. Read until that initial

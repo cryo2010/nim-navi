@@ -126,6 +126,7 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
   ## WebSocket over HTTP/2 Extended CONNECT (RFC 8441). Dials a dedicated h2
   ## connection (ALPN "h2"), opens a CONNECT stream with `:protocol=websocket`,
   ## and tunnels frames as DATA. Sec-WebSocket-Key/Accept are not used over h2.
+  client.config.checkH2Windows()
   let conn = await connect(u.host, u.port, u.isTls, client.config.tls,
                            resolveProxy(client.config, u), @["h2", "http/1.1"],
                            client.config.connectMs, client.config.readMs)
@@ -139,7 +140,8 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
   # CONNECT 2xx carrying `content-encoding` must not turn the tunnel into an
   # (uncapped) decoder. `maxMessageBytes` is the WebSocket's size bound, as on the
   # h1 and h3 legs.
-  let mux = await newH2TunnelMux(conn, client.config.h2KeepAliveMs)
+  let mux = await newH2TunnelMux(conn, client.config.h2KeepAliveMs,
+                                 client.config.h2StreamWindow, client.config.h2ConnWindow)
   try:
     # One field policy for every Extended CONNECT (h2 and h3): wsExtraFields drops
     # the h1-only handshake fields and the hop-by-hop ones, and adds

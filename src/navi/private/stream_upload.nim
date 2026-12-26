@@ -156,7 +156,7 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: UploadBody,
   result = Duplex(conn: conn, up: up,
     chunked: up.bodyStream != nil or req.trailers.len > 0 or up.trailersAtEnd != nil)
   let gated = req.expectContinueMs > 0 and req.sendsExpectContinue()
-  parser = initH1Parser(true, req.verb == HEAD)
+  parser = initH1Parser(true, req.verb == HEAD, req.headers.asksToClose)
   let head = serializeHead(req, result.chunked, gated)   # (a refusal is not a failed send)
   try: conn.sendAll(head)
   except CatchableError as e:

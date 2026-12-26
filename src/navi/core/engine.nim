@@ -310,7 +310,7 @@ template h1SendAndReadHeaders*(transport, req, streaming: typed;
     let noBody = req.verb == HEAD          # a HEAD response never carries a body
     # positional args: `streaming` is a template param, so a named `streaming =`
     # would be hygienically renamed and not match initH1Parser's parameter.
-    var parser = initH1Parser(streaming, noBody)
+    var parser = initH1Parser(streaming, noBody, req.headers.asksToClose)
     var producing = false
     try:
       if expectGateMs > 0: h1SendHead(transport, req, asyncStream, true)
@@ -860,7 +860,8 @@ template serveOnce(client, pc, rq, sink, key: typed;
         # outlives the request that opened it and is shared with an `sse()` view,
         # whose cap is 0 (#466). It is only the connection default -- every request
         # registers its own cap on its own stream below.
-        pc.h2 = initH2Conn(client.sharedConnCap)
+        pc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
+                           client.config.h2ConnWindow)
         await sendAll(pc.transport, pc.h2.preamble())
       if gated:
         r = h2GatedStream(pc.transport, pc.h2, rq, userSink, gate,
@@ -904,10 +905,10 @@ template poolTransport*(client, req, sink: typed; asyncStream: typed = nil;
     var resp: Response
     var served = false
 
-    for dead in reapExpired(client.pool):   # close idle connections past idleConnTimeout;
-      await close(dead.transport)           # popIdle only defers expired entries, it does
-                                            # not close them, so sweep here too (issue #313)
     var (found, pc) = popIdle(client.pool, key)
+    for dead in reapExpired(client.pool):   # popIdle only sets aside what is too old or
+      try: await close(dead.transport)      # no longer quiet; closing is up to us (#313)
+      except CatchableError: discard
     if found:
       # navi's live-config contract: `client.config.timeouts.*` are read per request,
       # so a connection taken from the idle pool must adopt the CURRENT read timeout

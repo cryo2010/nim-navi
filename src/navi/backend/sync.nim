@@ -8,7 +8,8 @@
 ## `await`-shaped body compiles to straight-line blocking code.
 
 import std/[os, strutils, nativesockets, monotimes, times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./tunnel, ./timing
+import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./tunnel, ./timing,
+  ./readiness
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 when defined(ssl):
@@ -82,70 +83,7 @@ else:
     discard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, addr tv, SockLen(sizeof tv))
     discard setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, addr tv, SockLen(sizeof tv))
 
-# --- readiness waits ----------------------------------------------------
-# poll(2) on POSIX, WSAPoll on Windows; never select(2). select FD_SETs the raw
-# descriptor into a fixed 1024-bit fd_set with no range check, so a socket that
-# landed above FD_SETSIZE -- routine in a process already holding ~1024
-# descriptors under a raised RLIMIT_NOFILE -- aborts the process on fortified
-# builds, smashes the stack otherwise, or fails with EINVAL. And because every
-# call site only tested `> 0`, that -1 was indistinguishable from an expiry and
-# turned a ready connection into a bogus read/connect timeout (issue #429).
-# poll takes the descriptor as a plain int, so it has no such ceiling, and a
-# genuine failure raises here instead of being swallowed as a timeout.
-
-when defined(windows):
-  # winlean carries no WSAPoll binding, so declare it against ws2_32 the way
-  # winlean declares the rest of Winsock (Vista and later export it).
-  type
-    PollFd {.pure, final.} = object
-      fd: SocketHandle
-      events: cshort
-      revents: cshort
-  const
-    pollRead = cshort(0x0100)   # POLLRDNORM; WSAPoll's POLLIN is RDNORM|RDBAND
-    pollWrite = cshort(0x0010)  # POLLWRNORM
-    pollFail = cshort(0x0001) or cshort(0x0002) or cshort(0x0004)  # ERR|HUP|NVAL
-  proc wsaPoll(fds: ptr PollFd, nfds: culong, timeout: cint): cint {.
-    stdcall, importc: "WSAPoll", dynlib: "ws2_32.dll".}
-else:
-  type PollFd = TPollfd
-  # The POLL* symbols are plain consts on Linux but importc'd vars on the BSDs
-  # and macOS, so these are templates rather than consts.
-  template pollRead: cshort = POLLIN
-  template pollWrite: cshort = POLLOUT
-  template pollFail: cshort = POLLERR or POLLHUP or POLLNVAL
-
-proc initPollFd(fd: SocketHandle, events: cshort): PollFd {.inline.} =
-  when defined(windows): PollFd(fd: fd, events: events, revents: 0)
-  else: PollFd(fd: cint(fd), events: events, revents: 0)
-
-proc pollWait(fds: ptr PollFd, n, ms: int): int =
-  ## One readiness wait over `n` descriptors: the count that became ready, or 0
-  ## when the wait expired. `ms` == 0 returns at once and `ms` < 0 blocks
-  ## indefinitely -- the timeout semantics the select-based waits had. A real
-  ## failure raises IOError rather than passing for an expiry; EINTR is retried
-  ## with whatever is left of the budget. Callers pass a stack `PollFd` (or the
-  ## Happy-Eyeballs buffer), so a wait allocates nothing.
-  let timeout = if ms < 0: -1 else: ms
-  when defined(windows):
-    result = wsaPoll(fds, culong(n), cint(timeout)).int
-    if result < 0:
-      raise newException(IOError,
-        "navi: WSAPoll failed: " & osErrorMsg(osLastError()))
-  else:
-    var left = timeout
-    var deadline: MonoTime
-    if left > 0: deadline = getMonoTime() + initDuration(milliseconds = left)
-    while true:
-      result = posix.poll(fds, Tnfds(n), cint(left)).int
-      if result >= 0: return
-      if errno != EINTR:
-        raise newException(IOError,
-          "navi: poll failed: " & osErrorMsg(osLastError()))
-      if left == 0: return 0              # interrupted, nothing left to wait
-      if left > 0:
-        left = remainingMs(deadline)      # retry with the remaining time
-        if left <= 0: return 0
+# --- readiness waits (see backend/readiness) ----------------------------
 
 proc waitReadable(fd: SocketHandle, ms: int): bool =
   ## True once the socket has data within `ms` ms. A hangup or error counts as
@@ -891,6 +829,19 @@ proc tryRecv*(c: Conn): tuple[blocked: bool, data: string] =
   if not c.waitReadable(0): return (true, "")
   result.data = newStringUninit(naviReadBufSize)
   result.data.setLen(max(sysRecv(c.fd, addr result.data[0], result.data.len), 0))
+
+proc quiet*(c: Conn): bool {.raises: [].} =
+  ## Whether an idle connection is open with nothing waiting to be read, so that the
+  ## next response on it can only be the answer to the next request (see `Pool`).
+  when defined(ssl):
+    if not c.ssl.isNil:
+      if not readableNow(c.fd): return not c.ssl.tlsHolding()
+      try:
+        c.fd.setBlocking(false)
+        defer: c.fd.setBlocking(true)
+        return c.ssl.tlsQuiet()
+      except CatchableError: return false
+  not readableNow(c.fd)
 
 proc checkDeadline*(c: Conn) =
   ## Raise navi's TimeoutError once the overall deadline has lapsed. For a loop that may

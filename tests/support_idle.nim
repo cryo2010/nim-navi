@@ -1,0 +1,109 @@
+## An http/1.1 origin that misbehaves between requests, for the tests of what the client
+## does with an idle connection. In cleartext or over TLS, one blocking thread per
+## connection. Every answer is "<connection number> <path>", so a test sees both whether
+## the connection was reused and whether the answer belongs to its request. The path says
+## what follows the answer:
+##
+##   /ok       nothing
+##   /twice    a second response, in the same write
+##   /late     a second response, 50 ms later
+##   /byte     one byte, 50 ms later
+##   /bye      the end of the connection
+##   /cut      the end of the connection, over TLS without a close_notify
+##   /ticket   over TLS a new session ticket, 50 ms later
+##
+## A HEAD is answered with the head and, wrongly and 50 ms later, the body.
+import std/[atomics, nativesockets, net, os, strutils]
+when defined(ssl):
+  import std/openssl
+  proc SSL_new_session_ticket(ssl: SslPtr): cint
+    {.cdecl, dynlib: DLLSSLName, importc.}         # OpenSSL 3.0
+  proc SSL_do_handshake(ssl: SslPtr): cint {.cdecl, dynlib: DLLSSLName, importc.}
+when defined(posix): from std/posix import signal, SIGPIPE, SIG_IGN
+else: from std/winlean import accept
+
+type
+  Conn = tuple[fd: SocketHandle, tls: bool, number: int]
+  Listener = tuple[fd: SocketHandle, tls: bool]
+
+var
+  answering*: Atomic[int]          ## answers whose "what follows" is not all sent yet
+  inAnswer {.threadvar.}: bool
+
+proc answers(on: bool) =
+  if on != inAnswer: discard answering.fetchAdd(if on: 1 else: -1)
+  inAnswer = on
+
+proc response(body: string): string =
+  "HTTP/1.1 200 OK\r\ncontent-length: " & $body.len & "\r\n\r\n" & body
+
+proc serve(c: Socket, arg: Conn) =
+  # `{}`: with the default SafeDisconn, a send to a client that left is tried forever.
+  while true:
+    answers false
+    var head = ""
+    while not head.endsWith("\r\n\r\n"):
+      let b = c.recv(1)
+      if b.len == 0: return
+      head.add b
+    let path = head.split(' ')[1]
+    if "content-length: " in head.toLowerAscii:    # one digit is all the tests send
+      discard c.recv(parseInt($head.toLowerAscii.split("content-length: ")[1][0]))
+    answers true
+    let answer = response($arg.number & " " & path)
+    if head.startsWith("HEAD"):
+      let stop = answer.find("\r\n\r\n") + 4
+      c.send(answer[0 ..< stop], {})
+      sleep(50)
+      c.send(answer[stop .. ^1], {})
+      continue
+    c.send(if path == "/twice": answer & response("stray") else: answer, {})
+    if path in ["/late", "/byte", "/ticket"]: sleep(50)
+    case path
+    of "/late": c.send(response("stray"), {})
+    of "/byte": c.send("H", {})
+    of "/bye":
+      when defined(ssl):
+        if arg.tls: discard SSL_shutdown(c.sslHandle)
+      return
+    of "/cut": return
+    of "/ticket":
+      when defined(ssl):
+        if arg.tls:
+          doAssert SSL_new_session_ticket(c.sslHandle) == 1
+          doAssert SSL_do_handshake(c.sslHandle) == 1     # sends it
+    else: discard
+
+proc connection(arg: Conn) {.thread.} =
+  {.cast(gcsafe).}:
+    let c = newSocket(arg.fd, buffered = false)
+    try:
+      when defined(ssl):
+        if arg.tls:
+          let dir = currentSourcePath.parentDir / "fixtures" / "tls"
+          let ctx = newContext(verifyMode = CVerifyNone,
+                               certFile = dir / "localhost.cert.pem",
+                               keyFile = dir / "localhost.key.pem")
+          ctx.wrapConnectedSocket(c, handshakeAsServer)
+      serve(c, arg)
+    except CatchableError: discard
+    arg.fd.close()               # not `c.close`, which would say goodbye on /cut
+    answers false
+
+proc accepting(arg: Listener) {.thread.} =
+  var number = 0
+  while true:
+    let (fd, _) = accept(arg.fd)
+    if fd == osInvalidSocket: return
+    inc number
+    createThread(create(Thread[Conn])[], connection, (fd, arg.tls, number))
+
+proc startOrigin*(tls: bool): string =
+  ## Serve on a free port for the rest of the process. Returns the base URL.
+  when defined(posix): signal(SIGPIPE, SIG_IGN)
+  let l = newSocket(buffered = false)
+  l.setSockOpt(OptReuseAddr, true)
+  l.bindAddr(Port(0), "127.0.0.1")
+  l.listen()
+  createThread(create(Thread[Listener])[], accepting, (l.getFd(), tls))
+  (if tls: "https" else: "http") & "://127.0.0.1:" & $l.getLocalAddr()[1].int
