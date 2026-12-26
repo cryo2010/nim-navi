@@ -40,11 +40,7 @@ proc h2HeaderList*(req: Request): seq[HeaderPair] =
   result.add((":method", $req.verb))
   result.add((":scheme", if req.url.isTls: "https" else: "http"))
   result.add((":path", req.url.requestTarget))
-  var authority = req.url.hostLiteral   # IPv6 literals stay bracketed
-  let p = req.url.port
-  if not ((req.url.isTls and p == 443) or (not req.url.isTls and p == 80)):
-    authority.add(":" & $p)
-  result.add((":authority", authority))
+  result.add((":authority", req.url.authority))
   # A streamed body (`bodyStream`, or an async producer flagged by `hasStreamedBody`)
   # is framed as DATA the sender produces chunk by chunk, so a caller-supplied
   # content-length cannot be trusted and is dropped (#294). A buffered body keeps
@@ -62,11 +58,7 @@ proc h2ConnectHeaderList*(url: Url, protocol: string, extra: Headers): seq[Heade
   result.add((":protocol", protocol))
   result.add((":scheme", if url.isTls: "https" else: "http"))
   result.add((":path", url.requestTarget))
-  var authority = url.hostLiteral
-  let p = url.port
-  if not ((url.isTls and p == 443) or (not url.isTls and p == 80)):
-    authority.add(":" & $p)
-  result.add((":authority", authority))
+  result.add((":authority", url.authority))
   result.appendMappedHeaders(extra)
 
 proc h2TrailerList*(req: Request): seq[HeaderPair] =

@@ -492,12 +492,6 @@ proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
       a.fragmented = false
       finishMessage()
 
-proc hostHeader(u: Url): string =
-  result = u.hostLiteral   # IPv6 literals stay bracketed
-  let p = u.port
-  if not ((u.isTls and p == 443) or (not u.isTls and p == 80)):
-    result.add(":" & $p)
-
 const wsHandshakeFields = ["host", "connection", "upgrade", "sec-websocket-key",
                            "sec-websocket-version", "sec-websocket-accept",
                            "proxy-authorization"]
@@ -518,11 +512,11 @@ proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
   ## extra headers -- or a whole second request -- into the connection. Reject
   ## them here instead, and drop any caller field that collides with the
   ## handshake fields this builder emits.
-  if hasCtlChars(u.requestTarget) or hasCtlChars(hostHeader(u)):
+  if hasCtlChars(u.requestTarget) or hasCtlChars(u.authority):
     raise newException(ValueError,
       "navi: invalid WebSocket URL (target or host contains CR, LF, or NUL)")
   result = "GET " & u.requestTarget & " HTTP/1.1\r\n" &
-           "Host: " & hostHeader(u) & "\r\n" &
+           "Host: " & u.authority & "\r\n" &
            "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
            "Sec-WebSocket-Key: " & key & "\r\n" &
            "Sec-WebSocket-Version: " & wsVersion & "\r\n"

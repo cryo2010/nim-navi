@@ -149,6 +149,11 @@ suite "websocket upgrade request (h1)":
     check "Sec-WebSocket-Version: 13\r\n" in req
     check req.endsWith("\r\n\r\n")
 
+  test "upgradeRequest should bracket an IPv6 literal in Host":
+    let req = upgradeRequest(parseUrl("http://[2001:db8::1]:8080/chat"), nonce,
+                             initHeaders())
+    check "Host: [2001:db8::1]:8080\r\n" in req
+
   test "upgradeRequest should carry an unrelated caller header through":
     let req = upgradeRequest(u, nonce, initHeaders({"X-Trace": "abc"}))
     check "X-Trace: abc\r\n" in req
