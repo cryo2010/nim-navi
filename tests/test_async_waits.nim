@@ -1,6 +1,6 @@
-## How the asyncdispatch backend waits for a socket under TLS. Windows has no readiness
+## How the asyncdispatch backend waits for a socket. Windows has no readiness
 ## notifications: std's `addRead` and `addWrite` build them from one event per socket,
-## so a write lost the read its notifications, and the end of a wait whose connection
+## so a TLS write lost the read its notifications, and the end of a wait whose connection
 ## was closed took the registration of whatever socket had the number by then.
 import unittest
 import std/[atomics, importutils, nativesockets, net, os]
@@ -24,20 +24,22 @@ const
 type
   Step = enum
     stGo                     ## no step to take
-    stSay                    ## send one byte
+    stSay                    ## send `amount` bytes
     stRead                   ## read `amount` bytes
     stReadAndSay             ## read `amount` bytes, sending one after every `sayEvery`
     stFin                    ## say nothing more, but go on reading when told to
     stFinish                 ## hang up, and end
 
   StepCtx = object
+    tls: bool
     cert, key: string
     step: ptr Atomic[int]
     amount, got: ptr Atomic[int]
 
   StepPeer = ref object
-    ## A TLS peer that does one thing at a time, when told to.
+    ## A peer that does one thing at a time, when told to.
     port: int
+    tls: bool
     step, amount, got: Atomic[int]
     thread: Thread[StepCtx]
 
@@ -55,12 +57,12 @@ proc serveSteps(ctx: StepCtx) {.thread.} =
     var buf = newString(sayEvery)
     var byte = '.'
     try:
-      tls.wrapConnectedSocket(client, handshakeAsServer)
+      if ctx.tls: tls.wrapConnectedSocket(client, handshakeAsServer)
       while true:
         let step = Step(ctx.step[].exchange(stGo.ord))
         case step
         of stGo: os.sleep(1)
-        of stSay: discard client.send(addr byte, 1)
+        of stSay: discard client.send(addr buf[0], ctx.amount[].load)
         of stRead, stReadAndSay:
           var left = ctx.amount[].load
           var unsaid = 0
@@ -80,16 +82,16 @@ proc serveSteps(ctx: StepCtx) {.thread.} =
     client.getFd.close()
     tls.destroyContext()
 
-proc startSteps(): StepPeer =
-  result = StepPeer()
+proc startSteps(tls = true): StepPeer =
+  result = StepPeer(tls: tls)
   running.add result
   let pki = testPki()
-  createThread(result.thread, serveSteps, StepCtx(cert: pki.path("valid"),
+  createThread(result.thread, serveSteps, StepCtx(tls: tls, cert: pki.path("valid"),
     key: pki.dir / "leaf.key", step: addr result.step, amount: addr result.amount,
     got: addr result.got))
   result.port = awaitPort()
 
-proc tell(peer: StepPeer, step: Step, amount = 0) =
+proc tell(peer: StepPeer, step: Step, amount = 1) =
   for _ in 1 .. patienceMs:                # it may not have seen the last one yet
     if peer.step.load == stGo.ord: break
     os.sleep(1)
@@ -101,10 +103,10 @@ proc finish(peer: StepPeer) =
   joinThread(peer.thread)
   when defined(windows): discard closeHandle(peer.thread.handle)   # Nim leaves it open
 
-proc dial(peer: StepPeer, readMs = 0): Conn =
+proc dial(peer: StepPeer): Conn =
   var cfg = defaultTls()
   cfg.caFile = testPki().path("ca")
-  waitFor be.connect("127.0.0.1", peer.port, true, cfg, ProxyTarget(), readMs = readMs)
+  waitFor be.connect("127.0.0.1", peer.port, peer.tls, cfg, ProxyTarget())
 
 proc pause(ms: int) = waitFor sleepAsync(ms)
 proc within[T](fut: Future[T], ms = patienceMs): bool = waitFor be.withinMs(fut, ms)
@@ -145,12 +147,12 @@ proc exchange(conn: Conn, peer: StepPeer, amount: int): int =
     result += waitFor(read).len
   if not within(write): result = -1
 
-suite "waits on a TLS connection, asyncdispatch":
+suite "waits on a connection, asyncdispatch":
   test "a wait that ends after its connection was closed should leave the next socket alone":
-    for writing in [false, true]:
+    for (tls, writing) in [(true, false), (true, true), (false, false), (false, true)]:
       var reused = 0
       for _ in 1 .. 10:
-        let peer = startSteps()
+        let peer = startSteps(tls)
         let conn = peer.dial()
         let number = conn.fd
         var write: Future[void]
@@ -173,7 +175,8 @@ suite "waits on a TLS connection, asyncdispatch":
           check fd.registered
           closeSocket(fd)
         if writing: check within(write, 5000)
-      echo "  ", (if writing: "write" else: "read"), ": number reused ", reused, "/10"
+      echo "  ", (if tls: "TLS " else: "plain "), (if writing: "write" else: "read"),
+           ": number reused ", reused, "/10"
       check reused > 0
 
   test "a read should go on while a write is parked, and after it":
@@ -198,12 +201,13 @@ suite "waits on a TLS connection, asyncdispatch":
     check peer.got.load == big
 
   test "every wait of a long two way exchange should end":
-    let peer = startSteps()
-    let conn = peer.dial()
-    check conn.exchange(peer, big) == big div sayEvery
-    waitFor conn.close()
-    peer.finish()
-    check peer.got.load == big
+    for tls in [true, false]:
+      let peer = startSteps(tls)
+      let conn = peer.dial()
+      check conn.exchange(peer, big) == big div sayEvery
+      waitFor conn.close()
+      peer.finish()
+      check peer.got.load == big
 
   test "a parked write should learn that the peer is gone":
     let peer = startSteps()
@@ -254,10 +258,14 @@ suite "waits on a TLS connection, asyncdispatch":
     peer.finish()
 
   test "waits should leave nothing behind":
-    proc round() =
-      let peer = startSteps()
+    proc round(tls: bool) =
+      let peer = startSteps(tls)
       let conn = peer.dial()
       check conn.exchange(peer, big div 4) == big div 4 div sayEvery
+      for _ in 1 .. 10:                        # reads that park, whatever the timing
+        let read = conn.recvSome()
+        peer.tell(stSay, 4096)
+        check within(read)
       let read = conn.recvSome()               # one of each that `close` ends
       let write = conn.sendAll(newString(big div 4))
       read.observe()
@@ -267,12 +275,16 @@ suite "waits on a TLS connection, asyncdispatch":
       peer.finish()
       check read.finished
       check write.finished
-      pause(20)
+    proc memory(): int =
+      pause(1200)                              # until the timers of `within` are gone
       GC_fullCollect()
-    for _ in 1 .. 3: round()
-    let (memory, open) = (getOccupiedMem(), handles())
-    for _ in 1 .. 10: round()                  # over 1000 waits
-    let grown = getOccupiedMem() - memory
-    echo "  memory ", grown, ", handles ", handles() - open
-    check grown < 60_000
-    check handles() - open < 5
+      getOccupiedMem()
+    for tls in [true, false]:
+      for _ in 1 .. 3: round(tls)
+      let (before, open) = (memory(), handles())
+      for _ in 1 .. 10: round(tls)             # over 1000 waits
+      let grown = memory() - before
+      echo "  ", (if tls: "TLS" else: "plain"), ": memory ", grown, ", handles ",
+           handles() - open
+      check grown < 40_000
+      check handles() - open < 5

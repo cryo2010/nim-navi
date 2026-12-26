@@ -327,7 +327,9 @@ when defined(windows):
     woken.addCallback(proc() {.gcsafe.} =
       if not fut.finished: fut.complete(""))
     io.addCallback(proc() {.gcsafe.} =
-      if not woken.finished: unpark(fd, woken)
+      if not woken.finished:
+        unpark(fd, woken)
+        woken.clearCallbacks()                 # which reach it, and what was read
       if io.failed:
         let e = io.error
         if not fut.finished: fut.fail(e)
