@@ -36,6 +36,11 @@ proc idleSpec(name, base: string, proxy = "") =
     while answering.load > 0 and naps < 2000:
       await nap(5)
       inc naps
+    if proxy.len > 0:              # it holds things back for a while, longer on a busy machine
+      proxyIdle.store(0)
+      while proxied.load > 0 and proxyIdle.load < 5 and naps < 2000:
+        await nap(5)
+        inc naps
     await nap(50)
 
   suite "idle connections (" & idleBackend & ", " & name & ")":

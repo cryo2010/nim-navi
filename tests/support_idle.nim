@@ -29,6 +29,8 @@ type
 
 var
   answering*: Atomic[int]          ## answers whose "what follows" is not all sent yet
+  proxied*: Atomic[int]            ## connections through the proxy that are still open
+  proxyIdle*: Atomic[int]          ## looks in a row at which the proxy had nothing to do
   inAnswer {.threadvar.}: bool
 
 proc answers(on: bool) =
@@ -105,6 +107,7 @@ when defined(ssl):
     ## moment, so that several TLS records of its session travel in one of the proxy's.
     {.cast(gcsafe).}:
       let up = newSocket(buffered = false)
+      discard proxied.fetchAdd(1)
       try:
         let c = wrapServer(arg.fd)
         var head = ""
@@ -118,7 +121,12 @@ when defined(ssl):
         var buf = newString(16_000)              # what fits into one record
         while true:
           var fds = @[arg.fd, up.getFd]
-          if selectRead(fds, 10_000) <= 0: break
+          let ready = selectRead(fds, 10)
+          if ready < 0: break
+          if ready == 0:
+            discard proxyIdle.fetchAdd(1)
+            continue
+          proxyIdle.store(0)
           if arg.fd in fds or SSL_pending(c.sslHandle) > 0:
             let n = SSL_read(c.sslHandle, addr buf[0], buf.len)
             if n <= 0: break
@@ -128,8 +136,10 @@ when defined(ssl):
             let n = nativesockets.recv(up.getFd, addr buf[0], buf.len.cint, 0)
             if n <= 0: break
             c.send(buf[0 ..< n], {})
+            proxyIdle.store(0)
       except CatchableError: discard
       finally:
+        discard proxied.fetchAdd(-1)
         up.close()
         arg.fd.close()
 
