@@ -552,14 +552,16 @@ is downloaded from nim-lang.org.
 |---|---|---|---|
 | GitHub Actions | commit | `.github/workflows/`, `.github/actions/` | Dependabot |
 | Base images | digest | every `Dockerfile` and `docker-compose.yml` | Dependabot |
+| Rust crates (benchmark client) | version and checksum | `Cargo.lock`, built with `--locked` | Dependabot |
 | Python packages | version and hash | `requirements.txt`, locked from `requirements.in` | Dependabot |
 | Nim | build and SHA-256; digest for the `nimlang/nim` image | `setup-nim`, `distro_smoke.sh`, the Dockerfiles | `pins.py bump nim`, `nim-image` |
 | Nim packages | commit | `tests/packaging/nimble_deps.sh`, and nowhere else | `pins.py bump <package>` |
 | OpenSSL, nghttp3, ngtcp2 | commit | the three HTTP/3 Dockerfiles | `pins.py bump <library>` |
 | actionlint; MSYS2's OpenSSL | digest; version | `ci.yml`; `setup-navi-windows` | `pins.py bump actionlint`, `msys2-openssl` |
+| Node | version (`setup-node` gets it from GitHub's `node-versions`, without a hash of ours) | `ci.yml`, `windows.yml` | `pins.py bump node`, in the 22 line |
 
 **Who bumps, and when.** Once a month, Dependabot opens at most one pull request per group
-(actions, images, compose images, Python), for releases at least a week old, and the
+(actions, images, compose images, Python, Rust), for releases at least a week old, and the
 `pins` workflow lists everything else that has a newer release in one issue. To act on it:
 
 ```sh
@@ -573,7 +575,9 @@ input gets a security fix.
 
 - `nimble_deps.sh` is how every job and image installs a Nim package. It fetches the
   pinned commit, installs it with nimble offline, and fails unless exactly that commit is
-  there afterwards. `nimble install` alone exits 0 when it installed nothing and takes
+  there afterwards, with that commit's files: it compares them, also for a package that was
+  installed earlier. (A program nimble compiled, checkmate, is not compared.) `nimble
+  install` alone exits 0 when it installed nothing and takes
   whatever a tag, or a dependency's newest release, points at.
 - CI builds with Nim 2.2.10, the oldest version `navi.nimble` accepts, so moving that pin
   leaves the declared minimum untested unless the minimum moves too.
@@ -585,10 +589,38 @@ input gets a security fix.
 - Not pinned: distro packages from apt, Homebrew and MSYS2 (OpenSSL aside), and the stock
   images of the `distros` job, whose point is what users have today.
 
-`pins.py check` runs on every pull request (`pinned inputs and workflow lint`). It fails
-for an input that is not pinned and for two places that disagree; `pins_test.py` proves
-that it does. When a pull request changes what they are built from, the `images` workflow
-builds the images no other job does, with nim-lang.org unreachable.
+`pins.py check` runs on every pull request (`pinned inputs and workflow lint`) and needs
+PyYAML. `pins_test.py` proves that each of these can fail:
+
+- **Workflows and actions**, read as YAML, so spelling does not matter. Every `uses:` is a
+  commit with its `# vX.Y.Z`, or an action in `.github/actions`; every image in
+  `container:`, `services:` and `docker run` has a digest, is built here, or is one of the
+  `distros` stock images; every `*-version:` input is exact. Permissions, and the events
+  that may start a workflow, are what `pins.py` lists. Checkouts keep no credentials.
+- **Commands** in `run:` steps and in `RUN`. Each one, also inside `$(...)`, a pipe or an
+  `if`, has to be on the list in `tests/packaging/policy.py`, so a download nobody has
+  looked at fails however it is written. An image may not use `ADD`, a `RUN` flag, a
+  heredoc or a `# syntax=` line.
+- **Commands in `*.sh` files**: only those that name a program that can fetch (`curl`,
+  `git`, `pip`, `docker`, ...) have to be on the list, and a shell may not run text it is
+  piped or `eval`s. A command name put together from variables, or a download inside a
+  Python or Nim program, is not seen. Neither is what `navi.nimble`'s tasks run.
+- **Images**: every `FROM` and compose `image:` has a digest, and every Dockerfile is built
+  for pull requests by `ci.yml` or `images.yml`, whose path filter covers what it copies.
+- **Archives**: `setup-nim` and `distro_smoke.sh` are run with a fake download, which they
+  have to refuse before unpacking it.
+- **Repeated pins** agree, `requirements.txt` files are locked by hash, and Dependabot knows
+  every directory it should look at.
+
+Whether a pinned commit is the release it is labelled with takes the network:
+`pins.py verify` looks up every action, Nim package, HTTP/3 library and Nim archive. The
+`pins` workflow does that every week, and fails and opens a "Pinned tag moved" issue if one
+is not; a pull request does it for the pins it changes. Docker tags are not compared: they
+move with every rebuild, and the digest is the pin.
+
+The `images` workflow builds the images no other job does, with nim-lang.org unreachable:
+for a pull request that changes how they are built, and every Monday, because they also
+copy `src/`, and two of them compile OpenSSL.
 
 ---
 

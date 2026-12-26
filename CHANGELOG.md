@@ -145,8 +145,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   commit, base images by digest, Python packages by hash, and the stress and benchmark
   images' OpenSSL, nghttp3 and ngtcp2 by the HTTP/3 interop image's commits. None of
   them needs nim-lang.org, and an install that silently did nothing now fails.
-  `tests/packaging/pins.py` finds pins that are missing or disagree and moves them; how
-  they are kept current is in TESTING.md (#486).
+  `tests/packaging/pins.py` finds pins that are missing or disagree, commands that are not
+  on a list of what may fetch, and tags that upstream has moved; it also moves the pins.
+  How they are kept current is in TESTING.md (#486).
 
 ### Removed
 - **The badssl.com checks** (`tests/interop/badssl.nim`, `nimble badssl`, and the
