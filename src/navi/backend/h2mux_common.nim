@@ -717,13 +717,10 @@ proc readChunk*(mux: H2Mux, sid: uint32): Future[string] {.async.} =
           try:
             await mux.send(ack)
           except CatchableError as e:
-            # The transport failed under the ack. For a stream that already ended
-            # cleanly every byte is here: deliver the chunk (it is off the queue)
-            # rather than lose it, and let the next calls drain the rest. Any other
-            # stream still needs the connection, so its failure stands.
-            if isCancellation(e) or not mux.h2.streamEnded(sid) or
-               mux.h2.streamReset(sid):
-              raise
+            # The transport failed under the ack. Deliver the chunk (it is off the queue)
+            # rather than lose it, and let the next calls drain the rest: they report the
+            # dead connection if the stream still needed it.
+            if isCancellation(e): raise
         if decoded.len > 0: return decoded
         continue                                     # decoder buffered input; pull more
       if mux.h2.streamEnded(sid):                    # ended and the queue is drained

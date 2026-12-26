@@ -10,6 +10,7 @@
 import std/[monotimes, times, strutils]
 
 const bodyBytes = 2_000_000
+const topUp = 4 * 1024 * 1024   # read this much, and the mux writes a WINDOW_UPDATE
 
 proc spin(us: int) =
   let t = getMonoTime()
@@ -19,9 +20,9 @@ proc closeHeaders(): seq[(string, string)] =
   @[(":method", "GET"), (":scheme", "http"), (":authority", "127.0.0.1"), (":path", "/x")]
 
 proc runCase(port: int, goaway: bool, spinUs: int, awaitMs = 0,
-             endStream = true): (int, string) =
+             endStream = true, reset = false, size = bodyBytes): (int, string) =
   var th: Thread[ClosePeerArg]
-  createThread(th, runClosePeer, (port, bodyBytes, 150, goaway, endStream))
+  createThread(th, runClosePeer, (port, size, 150, goaway, endStream, reset))
   proc run(): Future[(int, string)] {.async.} =
     let mux = await connectMux(port)
     let sid = await mux.sendAndReadHeaders(closeHeaders(), "")
@@ -33,6 +34,8 @@ proc runCase(port: int, goaway: bool, spinUs: int, awaitMs = 0,
         let c = await mux.readChunk(sid)
         if c.len == 0: break
         got += c.len
+        if reset and got < topUp and got + c.len >= topUp:
+          spin(300_000)     # the reset comes now, and the mux has no turn to see it
         spin(spinUs)        # a CPU-bound consumer (parse/hash), no await
         if awaitMs > 0: await napMs(awaitMs)
     except CatchableError as e:
@@ -66,3 +69,11 @@ suite "h2 complete response vs server close (" & backendName & ")":
     check got == bodyBytes
     check err.startsWith("navi: http/2 connection closed")  # asyncdispatch appends
                                                             # the async traceback
+  when defined(posix):
+    test "a reset seen first by the client's own write: every queued byte all the same":
+      const size = 7_000_000
+      let (got, err) = runCase(basePort + 4, false, 0, endStream = false, reset = true,
+                               size = size)
+      checkpoint "got=" & $got & " err=" & err
+      check got == size
+      check err.len > 0
