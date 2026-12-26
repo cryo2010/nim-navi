@@ -1,7 +1,7 @@
-## What becomes of an h3 stream, WebSocket or connection that somebody lets go of: handles
-## that nobody closes, answers that come with the timeout, requests cancelled beside others
-## on the same connection, streams the server resets, and a client that is closed. The h3
-## twin of tests/give_up_spec.nim. Built by run.sh with -d:useSync, -d:useAsync or
+## What becomes of an h3 stream, upload, WebSocket or connection that somebody lets go of:
+## handles that nobody closes, answers that come with the timeout, requests cancelled beside
+## others on the same connection, streams the server resets, and a client that is closed.
+## The h3 twin of tests/give_up_spec.nim. Built by run.sh with -d:useSync, -d:useAsync or
 ## -d:useChronos, under orc and arc, against handles_origin.py on NAVI_H3_HANDLES_PORT.
 import std/[importutils, monotimes, options, os, strutils]
 from std/times import inMilliseconds
@@ -60,8 +60,37 @@ proc served(api: Navi, path: string) =
 proc openFds(): int =
   for _ in walkDir("/proc/self/fd"): inc result
 
+var asked = 0
+  ## How often a producer of `endless` was asked for a chunk.
+
+when isSync:
+  proc endless(token: CancelToken = nil): BodyProducer =
+    ## A request body without an end. It trips `token` with the third chunk.
+    var n = 0
+    result = proc(): string =
+      inc asked
+      inc n
+      if n == 3 and token != nil: token.cancel()
+      pause(5)
+      repeat('y', 1000)
+else:
+  proc endless(token: CancelToken = nil): AsyncBodyProducer =
+    var n = 0
+    result = proc(): Future[string] {.async.} =
+      inc asked
+      inc n
+      if n == 3 and token != nil: token.cancel()
+      when defined(useChronos): await sleepAsync(chronos.milliseconds(5))
+      else: await sleepAsync(5)
+      return repeat('y', 1000)
+
+proc assertNotAsked(what: string) =
+  let before = asked
+  pause(60)
+  doAssert asked == before, what & ": the producer is still asked for more"
+
 type
-  Kind = enum kStream = "part", kSse = "sse", kSocket = "ws"
+  Kind = enum kStream = "part", kUpload = "upload", kSse = "sse", kSocket = "ws"
   Loop = ref object
     me: Loop
     stream: StreamResponse
@@ -74,6 +103,11 @@ proc open(l: Loop, api: Navi, kind: Kind) =
   of kStream:
     l.stream = now api.stream.get(origin & path)
     doAssert l.stream.httpVersion == "HTTP/3"
+  of kUpload:
+    let before = asked
+    l.stream = now api.stream(POST, origin & path, body = endless())
+    doAssert l.stream.httpVersion == "HTTP/3"
+    doAssert waitUntil(asked > before), "no upload"
   of kSse:
     l.events = now api.sse(origin & path)
     doAssert l.events.httpVersion == "HTTP/3"
@@ -99,6 +133,7 @@ proc testDropped() =
           doAssert seen("gone /0/" & $kind) == before
           GC_fullCollect()
         doAssert waitUntil(seen("gone /0/" & $kind) == before + 1), $kind & " lives on"
+        assertNotAsked($kind)
       if kind != kSocket: api.served("/0/ok")      # on the same connection
       now api.close()
   echo "a dropped handle ended its stream"
@@ -112,6 +147,7 @@ proc testDroppedLate() =
       let l = Loop()
       l.open(api, kind)
       now api.close()
+      assertNotAsked($kind)
     if defined(gcOrc): GC_fullCollect()
     pause(200)
   doAssert waitUntil(openFds() <= fds), "descriptors: " & $fds & ", then " & $openFds()
@@ -135,12 +171,13 @@ when not isSync:
       let api = client()
       let l = Loop()
       l.open(api, kind)
-      if kind == kStream:
+      if kind in {kStream, kUpload}:
         doAssert (waitFor l.stream.readChunk()).len > 0
         let reading = l.stream.readChunk()
         pause(50)
         waitFor api.close()
         failure(reading).must(ClientClosedError, "reading a stream")
+        assertNotAsked("a closed client")
       else:
         doAssert (waitFor l.events.next()).isSome
         let reading = l.events.next()
@@ -154,11 +191,14 @@ when not isSync:
       let getting = api.get(origin & "/silent")
       let posting = api.post(origin & "/silent", body = "x")
       let opening = api.stream.get(origin & "/silent")
+      let uploading = api.stream(POST, origin & "/silent", body = endless())
       if not coldly: pause(200)
       waitFor api.close()
       failure(getting).must(ClientClosedError, "GET")
       failure(posting).must(ClientClosedError, "POST")
       failure(opening).must(ClientClosedError, "stream()")
+      failure(uploading).must(ClientClosedError, "stream() with a body")
+      assertNotAsked("a closed client")
     doAssert waitUntil(seen("left") == seen("joined")), "a connection stays"
     echo "closing the client ended its requests with ClientClosedError"
 
@@ -172,6 +212,9 @@ when not isSync:
     let other = api.post(origin & "/1500/ok", body = "x")
     pause(50)
     failure(api.post(origin & "/0/reset", body = "x")).must(QuicSubmittedError, "a reset")
+    failure(api.stream(POST, origin & "/50/reset", body = endless())).must(
+      QuicSubmittedError, "a reset during the upload")
+    assertNotAsked("a stream that was reset")
     doAssert not other.finished or failure(other) == nil, "ended with the stream reset"
     for _ in 1 .. 8:
       let token = newCancelToken()
@@ -180,10 +223,12 @@ when not isSync:
       for _ in 1 .. 20:
         given.add api.get(origin & "/silent", cancel = token)
         streams.add api.stream.get(origin & "/silent", cancel = token)
+        streams.add api.stream(POST, origin & "/silent", body = endless(), cancel = token)
       pause(30)
       token.cancel()
       for f in given: failure(f).must(RequestCancelledError, "a cancelled request")
       for f in streams: failure(f).must(RequestCancelledError, "a cancelled stream()")
+      assertNotAsked("a cancelled stream()")
       pause(30)
     doAssert failure(other) == nil, "a request nobody cancelled failed"
     doAssert other.read.httpVersion == "HTTP/3"
@@ -205,11 +250,14 @@ when not isSync:
     let connections = seen("joined")
     let posting = api.post(origin & "/300/ok", body = "x", cancel = token)
     let opening = api.stream(POST, origin & "/300/ok", cancel = token)
+    let uploading = api.stream(POST, origin & "/300/ok", body = endless(), cancel = token)
     pause(50)
     discard failure(api.post(origin & "/0/die", body = "x"))
     failure(posting).must(QuicSubmittedError, "POST")
     failure(opening).must(QuicSubmittedError, "stream()")
-    doAssert seen("POST /300/ok") == posts + 2
+    failure(uploading).must(QuicSubmittedError, "stream() with a body")
+    assertNotAsked("a dead connection")
+    doAssert seen("POST /300/ok") == posts + 3
     api.served("/0/ok")                               # opens the next connection
     doAssert seen("joined") == connections + 1
     waitFor api.close()
@@ -237,7 +285,8 @@ when not isSync:
           bothDue(opening)
           if failure(opening) == nil: waitFor opening.read.close()
         else:
-          let opening = api.stream.get(origin & path)
+          let opening = if kind == kStream: api.stream.get(origin & path)
+                        else: api.stream(POST, origin & path, body = endless())
           bothDue(opening)
           if failure(opening) == nil: waitFor opening.read.close()
         # Everything that got to the origin is over there, with the client still open.
@@ -288,6 +337,30 @@ proc testTrippedToken() =
   now api.close()
   echo "drain on a token tripped before hung up"
 
+proc testUploadGivenUp() =
+  ## `total` and a token end an upload that the server never answers, and one whose
+  ## response has begun.
+  for path in ["/silent", "/0/upload"]:
+    for viaToken in [false, true]:
+      let api = client(total = if viaToken: 0 else: 400)
+      let gone = seen("gone " & path)
+      let token = newCancelToken()
+      let t0 = getMonoTime()
+      var why = ""
+      try:
+        let s = now api.stream(POST, origin & path, cancel = token,
+                               body = endless(if viaToken: token else: nil))
+        while (now s.readChunk()).len > 0: discard
+      except RequestCancelledError: why = "token"
+      except naviresp.TimeoutError: why = "total"
+      let ms = (getMonoTime() - t0).inMilliseconds
+      doAssert why == (if viaToken: "token" else: "total"), path & ": " & why
+      doAssert ms < 1500 and (viaToken or ms >= 390), path & ": " & $ms & " ms"
+      assertNotAsked(path)
+      doAssert waitUntil(seen("gone " & path) == gone + 1), "the stream goes on"
+      now api.close()
+  echo "an upload was given up in time"
+
 let all = commandLineParams()
 template run(name: untyped) =
   if all.len == 0 or astToStr(name) in all: name()
@@ -295,6 +368,7 @@ template run(name: untyped) =
 run testDropped
 run testDroppedLate
 run testTrippedToken
+run testUploadGivenUp
 when not isSync:
   run testCloseClient
   run testBystanders

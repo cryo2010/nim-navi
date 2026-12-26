@@ -1,7 +1,8 @@
 """An HTTP/3 origin for handles_test.nim that does what the path says and logs it.
 
     /<ms>/ok      answers "ok"                /<ms>/part   sends the start of a body
-    /<ms>/sse     sends one event             /<ms>/ws     accepts a WebSocket
+    /<ms>/upload  the same                    /<ms>/ws     accepts a WebSocket
+    /<ms>/sse     sends one event
     /<ms>/reset   resets the stream           /<ms>/die    closes the connection
 
 each after that many ms; /silent never answers. The log has `open <path>` for each
