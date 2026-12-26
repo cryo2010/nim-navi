@@ -515,18 +515,20 @@ proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
   if hasCtlChars(u.requestTarget) or hasCtlChars(u.authority):
     raise newException(ValueError,
       "navi: invalid WebSocket URL (target or host contains CR, LF, or NUL)")
-  result = "GET " & u.requestTarget & " HTTP/1.1\r\n" &
-           "Host: " & u.authority & "\r\n" &
-           "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
-           "Sec-WebSocket-Key: " & key & "\r\n" &
-           "Sec-WebSocket-Version: " & wsVersion & "\r\n"
+  # Not `result`, which Nim never frees when the proc then raises.
+  var head = "GET " & u.requestTarget & " HTTP/1.1\r\n" &
+             "Host: " & u.authority & "\r\n" &
+             "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
+             "Sec-WebSocket-Key: " & key & "\r\n" &
+             "Sec-WebSocket-Version: " & wsVersion & "\r\n"
   for (k, v) in extra.pairs:
     if hasCtlChars(k) or hasCtlChars(v):
       raise newException(ValueError,
         "navi: invalid WebSocket header (name or value contains CR, LF, or NUL)")
     if k.toLowerAscii in wsHandshakeFields: continue
-    result.add(k & ": " & v & "\r\n")
-  result.add("\r\n")
+    head.add(k & ": " & v & "\r\n")
+  head.add("\r\n")
+  head
 
 proc hasToken(value, token: string): bool =
   ## True when the comma-separated list `value` carries `token` (case-insensitive,

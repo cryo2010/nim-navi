@@ -491,10 +491,12 @@ proc decodeOneLayer(encoding, src: string, limit: int): string =
   if src.len == 0: return ""
   let d = newStreamDecoder(encoding)
   if d == nil: return src              # not reachable: decodeBody vets the encodings
-  result = d.update(src.toOpenArrayByte(0, src.high),
-                    if limit > 0: limit else: -1)
+  # Not `result`, which Nim never frees when the proc then raises.
+  let decoded = d.update(src.toOpenArrayByte(0, src.high),
+                         if limit > 0: limit else: -1)
   if d.state == dsMidMember:
     raise newException(IOError, truncatedBodyErr)
+  decoded
 
 proc decodeBody*(resp: var Response, opts: NaviConfigBase) =
   ## Decompress the body in place per Content-Encoding, then drop the headers that

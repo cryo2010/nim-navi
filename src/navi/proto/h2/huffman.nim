@@ -103,7 +103,8 @@ proc huffmanDecode*(data: openArray[char]): string {.gcsafe.} =
   ## Takes an `openArray` so a caller can decode a literal straight out of the
   ## header block it arrived in, without slicing a string out of it first
   ## (issue #413); a `string` argument still converts implicitly.
-  result = newStringOfCap(data.len * 8 div 5 + 1)   # ~5 bits per symbol on average
+  # Not `result`, which Nim never frees when the proc then raises.
+  var decoded = newStringOfCap(data.len * 8 div 5 + 1)   # ~5 bits per symbol on average
   var idx = 0                # current node; 0 is the root
   var padBits = 0            # bits walked since the last completed symbol
   var padAllOnes = true      # were all of them 1 (the EOS code is all 1s)?
@@ -117,7 +118,7 @@ proc huffmanDecode*(data: openArray[char]): string {.gcsafe.} =
       if idx == -1:
         raise newException(ValueError, "hpack: invalid Huffman code")
       if decodeTable[idx].sym >= 0:
-        result.add char(decodeTable[idx].sym)
+        decoded.add char(decodeTable[idx].sym)
         idx = 0
         padBits = 0
         padAllOnes = true
@@ -126,6 +127,7 @@ proc huffmanDecode*(data: openArray[char]): string {.gcsafe.} =
   # encoded EOS symbol (whose all-1s path holds no leaf, so it overruns 7 bits).
   if idx != 0 and (padBits > 7 or not padAllOnes):
     raise newException(ValueError, "hpack: invalid Huffman padding")
+  decoded
 
 proc huffmanEncode*(s: string): string =
   var acc: uint64 = 0

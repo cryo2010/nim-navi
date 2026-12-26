@@ -304,29 +304,31 @@ proc sockWrite(s: TunnelSock, data: string) =
 
 proc sockReadExactly(s: TunnelSock, n: int): string =
   ## Read exactly `n` bytes or raise; SOCKS5 replies are fixed-size frames.
-  result = newString(n)
+  var buf = newString(n)      # not `result`: see `recvSome`
   var off = 0
   while off < n:
     s.arm()
-    let r = sysRecv(s.fd, addr result[off], n - off)
+    let r = sysRecv(s.fd, addr buf[off], n - off)
     if r <= 0:
       if r < 0 and lastIoTimedOut(): s.budgetExpired()
       raise newException(IOError, "navi: SOCKS5 proxy closed the connection")
     off += r
 
+  buf
 proc sockReadSome(s: TunnelSock, max: int): string =
   ## One read of up to `max` bytes; returns "" at EOF. The CONNECT driver loops
   ## on this until the reply head is terminated, so a short read is expected -- and
   ## why the budget has to be re-armed here rather than once around the loop.
-  result = newString(max)
+  var buf = newString(max)    # not `result`: see `recvSome`
   when defined(ssl):
     if not s.ssl.isNil:
-      result.setLen(s.tlsTransfer(addr result[0], max, write = false))
-      return
+      buf.setLen(s.tlsTransfer(addr buf[0], max, write = false))
+      return buf
   s.arm()
-  let n = sysRecv(s.fd, addr result[0], max)
+  let n = sysRecv(s.fd, addr buf[0], max)
   if n < 0 and lastIoTimedOut(): s.budgetExpired()
-  result.setLen(system.max(n, 0))
+  buf.setLen(system.max(n, 0))
+  buf
 
 proc proxyConnect(s: TunnelSock, host: string, port: int, user, pass: string) =
   proxyConnectDriver(s, host, port, user, pass)
@@ -871,23 +873,26 @@ proc recvSome*(c: Conn): string =
   ## the read stall limit -- capped by the time left to the overall deadline -- then
   ## reads what is available in a single read (no fill-the-buffer loop). Raises navi's
   ## TimeoutError on a per-read stall or an expired total deadline.
-  result = newStringUninit(naviReadBufSize)   # overwritten by the read then setLen(n): no zero-fill
+  # Not `result`: Nim never frees a string that a proc has put there before it raises,
+  # so every timeout would lose the buffer.
+  var buf = newStringUninit(naviReadBufSize)   # overwritten by the read then setLen(n): no zero-fill
   var n: int
   when defined(ssl):
     if not c.ssl.isNil:
-      n = sslReadSome(c, result)
-      if n <= 0: result.setLen(0) else: result.setLen(n)
-      return
+      n = sslReadSome(c, buf)
+      buf.setLen(max(n, 0))
+      return buf
   let budgetMs = c.readBudgetMs()   # raises if the total deadline already lapsed
   while true:
-    n = sysRecv(c.fd, addr result[0], result.len)
+    n = sysRecv(c.fd, addr buf[0], buf.len)
     if n >= 0: break
     if wouldBlock():
       if not waitReadable(c.fd, if budgetMs > 0: budgetMs else: -1): c.readTimedOut()
     elif not interrupted():
       n = 0                         # a reset reads as the end, like a close
       break
-  result.setLen(n)
+  buf.setLen(n)
+  buf
 
 proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
   ## A bounded read that leaves the connection usable when it expires: waits at most
