@@ -451,12 +451,6 @@ proc h3PostHandshakeVerify*(handle: pointer, host: string, cfg: TlsConfig)
 # with its own I/O.
 
 const
-  h3MaxAddresses* = 16
-    ## How many of a host's addresses are tried. Each attempt costs a socket, a TLS
-    ## session and a burst of 1200-byte datagrams, and an origin picks the addresses
-    ## through Alt-Svc and DNS, so without a limit it could make a client run out of
-    ## descriptors or send traffic to a thousand hosts of its choice. Families
-    ## alternate, so both are among the first ones.
   h3RejectGraceMs* = 2_000
     ## How long the last attempts get once an address has presented a certificate navi
     ## refused and there is no other address to start on. Silence is how a dead address
@@ -475,10 +469,10 @@ type H3Dial* = ref object
   store: RootRef                  ## the client's: nothing starts once it is closed
 
 proc initH3Dial*(ips: seq[string], connectMs, totalMs: int, tls: TlsConfig): H3Dial =
-  ## The handshakes to `ips`, or the first `h3MaxAddresses` of them, are bounded by
+  ## The handshakes to `ips`, or the first `heMaxAddresses` of them, are bounded by
   ## `connectMs`, else `totalMs`, else `h3HandshakeDefaultMs`, all of them together.
   let budgetMs = establishMs(connectMs, totalMs, h3HandshakeDefaultMs)
-  H3Dial(ips: ips[0 ..< min(ips.len, h3MaxAddresses)], budgetMs: budgetMs,
+  H3Dial(ips: ips[0 ..< min(ips.len, heMaxAddresses)], budgetMs: budgetMs,
          deadline: deadlineAfter(budgetMs), store: tls.contextStore)
 
 proc h3Addrs*(host: string, port: int, tls: TlsConfig): seq[string] =

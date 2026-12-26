@@ -21,7 +21,7 @@ import ../core/socks
 const shutdownGraceMs = 1000
   ## upper bound on the FIN handshake `gracefulShutdown` waits for before `close`
   ## falls through to `closesocket` anyway
-from ./happyeyeballs import heAttemptDelayMs, keepFailure
+from ./happyeyeballs import heAttemptDelayMs, heMaxAddresses, keepFailure
 when defined(ssl):
   import ./openssl_ctx, ./chronos_tls
 
@@ -153,7 +153,7 @@ proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.
 
 proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
   ## RFC 8305 §4 family interleaving over resolved transport addresses, leading
-  ## with the family the resolver put first.
+  ## with the family the resolver put first, up to `heMaxAddresses`.
   var v6, v4: seq[TransportAddress]
   for a in addrs:
     if a.family == AddressFamily.IPv6: v6.add a else: v4.add a
@@ -164,6 +164,7 @@ proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
     if i < x.len: result.add x[i]
     if i < y.len: result.add y[i]
     inc i
+  if result.len > heMaxAddresses: result.setLen(heMaxAddresses)
 
 proc discardLoser(f: Future[StreamTransport]) {.async.} =
   ## Cancel a losing Happy Eyeballs attempt; if it had already connected, close the

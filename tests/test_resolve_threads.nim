@@ -4,6 +4,7 @@
 import unittest
 import std/[atomics, nativesockets]
 import navi/backend/happyeyeballs
+import navi/backend/chronos {.all.} as chronosBackend
 
 var stop: Atomic[bool]
 proc formatOthers() {.thread.} =
@@ -23,3 +24,17 @@ suite "address resolution and threads":
     joinThread(t)
     checkpoint "wrong: " & $wrong.len & (if wrong.len > 0: ", first " & wrong[0] else: "")
     check wrong.len == 0
+
+suite "the addresses that are tried":
+  test "a host with very many should only be tried on the first ones, of both families":
+    var many: seq[string]
+    for i in 1 .. 200: many.add "10.0.0." & $i
+    for i in 1 .. 200: many.add "fd00::" & $i
+    var expected: seq[string]
+    for i in 1 .. heMaxAddresses div 2: expected.add ["10.0.0." & $i, "fd00::" & $i]
+    check interleaveFamilies(many) == expected
+    var addresses: seq[TransportAddress]
+    for ip in many: addresses.add initTAddress(ip, Port(1))
+    var tried: seq[TransportAddress]
+    for ip in expected: tried.add initTAddress(ip, Port(1))
+    check interleaveTAddr(addresses) == tried

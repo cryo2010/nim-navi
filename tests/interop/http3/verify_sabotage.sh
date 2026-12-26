@@ -194,7 +194,7 @@ MUTANTS = [
      "  h3RejectGraceMs* = 2_000\n", "  h3RejectGraceMs* = 0\n",
      [SLOW_WINS, SKIPPED, CHOOSES]),
     ("no limit on the addresses", QUIC,
-     "ips[0 ..< min(ips.len, h3MaxAddresses)]", "ips", {"sync": [MANY]}),
+     "ips[0 ..< min(ips.len, heMaxAddresses)]", "ips", {"sync": [MANY]}),
     ("a refused pin does not mark the alternative broken", QUIC,
      "  e of QuicError or e.isCertRejection\n", "  e of QuicError\n", [ALT_PIN]),
     ("every connection has a wake pipe", CPP, "    c->max_body = max_body;\n",

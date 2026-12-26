@@ -8,11 +8,17 @@
 import std/nativesockets
 
 const heAttemptDelayMs* = 250   ## RFC 8305 Connection Attempt Delay
+const heMaxAddresses* = 16
+  ## How many of a host's addresses are tried. Each attempt costs a socket (over h3 also
+  ## a TLS session and a burst of 1200-byte datagrams), and an origin picks the addresses,
+  ## through DNS and Alt-Svc. Without a limit it could make a client run out of
+  ## descriptors or send traffic to a thousand hosts of its choice. Families alternate,
+  ## so both are among the first ones.
 
 proc interleaveFamilies*(ips: seq[string]): seq[string] =
   ## Alternate address families (RFC 8305 §4) so a down family (e.g. every IPv6
   ## address) is not exhausted before the other is tried. Leads with the family
-  ## the resolver put first.
+  ## the resolver put first, and stops at `heMaxAddresses`.
   var v6, v4: seq[string]
   for ip in ips:
     if ':' in ip: v6.add ip else: v4.add ip
@@ -22,6 +28,7 @@ proc interleaveFamilies*(ips: seq[string]): seq[string] =
     if i < a.len: result.add a[i]
     if i < b.len: result.add b[i]
     inc i
+  if result.len > heMaxAddresses: result.setLen(heMaxAddresses)
 
 proc resolveAddrs*(host: string, port: int): seq[string] =
   ## Numeric addresses for `host` in the resolver's order (RFC 6724), interleaved
