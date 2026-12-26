@@ -1438,6 +1438,25 @@ int navi_h3_handle_timeout(H3Conn *c) {
   return 0;
 }
 
+}  // extern "C"
+
+namespace {
+// Read EVERY queued datagram, not just one: a streamed upload otherwise advances one
+// MAX_STREAM_DATA per cycle -> crawls. An ICMP error reported by recv does not end it, as
+// datagrams may be queued behind it. Returns 0, or navi_h3_recv's 1 or -1.
+int drain_datagrams(H3Conn *c, std::span<std::uint8_t> buf) {
+  for (;;) {
+    ssize_t r = recv(c->fd, buf.data(), buf.size(), 0);
+    if (r < 0 && errno == ECONNREFUSED) continue;   // (reported once, then cleared)
+    if (r <= 0) return 0;
+    if (int rc = navi_h3_recv(c, buf.data(), static_cast<std::size_t>(r)); rc != 0)
+      return rc;
+  }
+}
+}  // namespace
+
+extern "C" {
+
 // One blocking I/O cycle: flush all pending datagrams, then wait (bounded by the
 // QUIC timer) for one readable batch or the timer, and service it. The building
 // block for the sync blocking loops (handshake, buffered request, and the sync
@@ -1449,8 +1468,13 @@ int navi_h3_pump_within(H3Conn *c, int max_wait_ms) {
   ngtcp2_ssize n;
   while ((n = navi_h3_send(c, buf.data(), buf.size())) > 0)
     if (send(c->fd, buf.data(), static_cast<std::size_t>(n), 0) < 0) {
-      set_error(NAVI_H3_ERR_NETWORK, "datagram send failed: %s",
-                std::strerror(errno));
+      const int why = errno;
+      // The server may be gone (ECONNREFUSED), but what it sent before is still queued
+      // on the socket: its last data and, if it closed properly, its CONNECTION_CLOSE.
+      const int rc = drain_datagrams(c, buf);
+      if (rc > 0) return 0;
+      if (rc == 0)
+        set_error(NAVI_H3_ERR_NETWORK, "datagram send failed: %s", std::strerror(why));
       return -1;
     }
   if (n < 0) return -1;
@@ -1465,14 +1489,8 @@ int navi_h3_pump_within(H3Conn *c, int max_wait_ms) {
       std::array<std::uint8_t, 64> wb{};
       while (::read(c->wake_r.fd, wb.data(), wb.size()) > 0) {}
     }
-    if (pfds[0].revents & POLLIN)
-      for (;;) {   // drain EVERY queued datagram this cycle, not just one: a streamed
-        ssize_t r = recv(c->fd, buf.data(), buf.size(), 0);   // upload otherwise advances
-        if (r <= 0) break;                                    // one MAX_STREAM_DATA per
-        int rc = navi_h3_recv(c, buf.data(), static_cast<std::size_t>(r));  // cycle -> crawls
-        if (rc < 0) return -1;
-        if (rc > 0) break;   // peer closed gracefully; drive loops observe navi_h3_draining
-      }
+    // A graceful close ends the drain too; drive loops observe navi_h3_draining.
+    if ((pfds[0].revents & POLLIN) && drain_datagrams(c, buf) < 0) return -1;
   }
   if (navi_h3_timeout_ms(c) == 0 && navi_h3_handle_timeout(c) != 0) return -1;
   return 0;

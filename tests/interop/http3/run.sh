@@ -169,6 +169,13 @@ for client in test_duplex test_duplex_async; do
   UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:suppressions="$ROOT/tests/leakcheck/navi.ubsan.supp" \
   NAVI_DUPLEX_H3=https://127.0.0.1:4435 "/tmp/${client}_asan"
 done
+for client in sync async chronos; do
+  echo ">>> building and running the test of a server that closes behind its last words ($client)"
+  nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -d:client=$client \
+    -o:"/tmp/last_words_$client" "$DIR/last_words.nim"
+  NAVI_DUPLEX_H3=https://127.0.0.1:4435 "/tmp/last_words_$client"
+done
+NAVI_DUPLEX_H3=https://127.0.0.1:4435 /tmp/last_words_sync gone   # (stops the origin)
 kill "$DUPLEX_PID" 2>/dev/null || true
 trap - EXIT
 

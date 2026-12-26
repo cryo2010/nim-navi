@@ -13,6 +13,7 @@ Prints "listening" on stdout once both sockets are bound.
 """
 
 import asyncio
+import os
 import ssl
 import sys
 
@@ -117,6 +118,9 @@ class Origin(QuicConnectionProtocol):
 
     def begin(self, sid, path):
         r = self.requests[sid] = Request(path)
+        if r.route in ("words", "whole", "brief", "chat", "quiet", "gone"):
+            self.last_words(sid, r.route)
+            return
         if r.route in ("outcome", "release"):
             self.answer(sid, "200")
             self.reply(sid, control(r.route, r.name), end=True)
@@ -144,6 +148,41 @@ class Origin(QuicConnectionProtocol):
             self._quic.close()
         elif r.route not in ("hangup", "hold"):
             self.answer(sid, "200")
+
+    def last_words(self, sid, route):
+        """The routes of last_words.nim. All but /quiet say what they have to say and end
+        the connection: /brief and /chat in the same breath, the others as soon as the
+        body is out. /words leaves its response unfinished, /gone takes the server down."""
+        kind = b"text/event-stream" if route == "quiet" else b"text/plain"
+        self.answer(sid, "200", (b"content-type", kind))
+        self.requests[sid].answered = True       # nothing more when the request ends
+        if route == "quiet":
+            self.reply(sid, b"data: one\n\n")
+            return
+        delay = 0
+        if route == "brief":
+            self.reply(sid, b"ok", end=True)
+        elif route == "chat":           # WebSocket frames, a ping after each message
+            for m in (b"one", b"two", b"three"):
+                self.reply(sid, b"\x81" + bytes([len(m)]) + m + b"\x89\x01?")
+            self.reply(sid, b"\x88\x02\x03\xe9")          # close, 1001
+        else:
+            delay = 0.05             # (aioquic paces what it sends)
+            for m in (b"one ", b"two ", b"x" * 5000):
+                self.reply(sid, m)
+            if route != "words":
+                self.h3.send_headers(sid, [(b"x-sum", b"7")], end_stream=True)
+        self.transmit()
+        if delay:
+            asyncio.get_running_loop().call_later(delay, self.hang_up, route == "gone")
+        else:
+            self.hang_up()
+
+    def hang_up(self, leave=False):
+        self._quic.close()
+        self.transmit()
+        if leave:
+            os._exit(0)
 
     async def unstall(self, sid, u):
         await u.released.wait()

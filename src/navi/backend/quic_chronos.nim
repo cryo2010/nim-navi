@@ -15,7 +15,7 @@
 when not defined(naviHttp3):
   {.error: "navi/backend/quic_chronos is a -d:naviHttp3-only module.".}
 
-import std/[strutils, tables]
+import std/[sets, strutils, tables]
 import pkg/chronos
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ./quic
@@ -48,7 +48,11 @@ type
     scratch: string                   ## reusable body-read buffer (see quic_common)
     alive*: bool
     readerDone: Future[void]
+    unread: HashSet[int64]            ## streams whose response is still wanted
+    leftover: H3Leftover              ## `c` again, once only `unread` keeps it
   QuicConn = QuicConnChronos          ## the name the shared quic_common fragment uses
+
+include ./quic_end
 
 proc wake(qc: QuicConn) =
   ## Poke the reader so it flushes just-submitted or just-credited frames without
@@ -149,19 +153,11 @@ proc reader(qc: QuicConn) {.async.} =
   except CatchableError:
     discard
   qc.alive = false
-  for sid, fut in qc.waiters:
-    if not fut.finished:
-      fut.fail(newException(QuicError, "navi HTTP/3 connection closed"))
-  qc.waiters.clear()
-  for sid, fut in qc.recvReady:
-    if not fut.finished: fut.complete()
-  qc.recvReady.clear()
+  qc.finishWaiters()
   discard removeReader2(qc.fd)
   discard unregister2(qc.fd)
   GC_unref(qc)                      # release the ref the readable callback borrowed
-  navi_h3_close(qc.c)
-  qc.c = nil
-  if not qc.readerDone.finished: qc.readerDone.complete()
+  qc.ended()
 
 proc waitProgress(qc: QuicConn, sid: int64) {.async.} =
   ## Park until the reader's next cycle that actually moved bytes, then re-check the

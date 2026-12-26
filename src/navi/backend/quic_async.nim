@@ -11,7 +11,7 @@
 when not defined(naviHttp3):
   {.error: "navi/backend/quic_async is a -d:naviHttp3-only module.".}
 
-import std/[asyncdispatch, strutils, tables, times]
+import std/[asyncdispatch, sets, strutils, tables, times]
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ./quic
 import ./timing   # establishMs precedence + shared timeout wording
@@ -40,7 +40,11 @@ type
     scratch: string                   ## reusable body-read buffer (see quic_common)
     alive*: bool
     readerDone: Future[void]
+    unread: HashSet[int64]            ## streams whose response is still wanted
+    leftover: H3Leftover              ## `c` again, once only `unread` keeps it
   QuicConn = QuicConnAsync            ## the name the shared quic_common fragment uses
+
+include ./quic_end
 
 proc wake(qc: QuicConn) =
   ## Poke the reader so it sends a just-submitted request without waiting for its
@@ -107,17 +111,9 @@ proc reader(qc: QuicConn) {.async.} =
   except CatchableError:
     discard
   qc.alive = false
-  for sid, fut in qc.waiters:
-    if not fut.finished:
-      fut.fail(newException(QuicError, "navi HTTP/3 connection closed"))
-  qc.waiters.clear()
-  for sid, fut in qc.recvReady:                    # unblock parked streaming pulls;
-    if not fut.finished: fut.complete()             # they observe `not alive` and end
-  qc.recvReady.clear()
+  qc.finishWaiters()
   unregister(qc.fd)
-  navi_h3_close(qc.c)
-  qc.c = nil
-  if not qc.readerDone.finished: qc.readerDone.complete()
+  qc.ended()
 
 proc waitProgress(qc: QuicConn, sid: int64) {.async.} =
   ## Park until the reader makes a cycle (headers/body may have advanced). We must

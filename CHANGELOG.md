@@ -8,6 +8,14 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- HTTP/3: what a server sent before it closed the connection is delivered, however late
+  it is read. The asyncdispatch and chronos clients dropped the unread rest of a response,
+  its trailers, or a WebSocket's last messages and close frame; the sync WebSocket lost
+  what came with the close. A `request()` whose answer arrived together with the close
+  could crash the process on the asyncdispatch client (vortex #431).
+- WebSocket: a ping or pong that cannot be sent, as the server has closed the connection,
+  no longer raises from `receive` and hides the messages that had arrived before it. Over
+  HTTP/2, neither does a window update (vortex #431).
 - **One `CancelToken` cancels every request it was given to.** With several in flight at
   once on an async client only the last to start was aborted. On `navi/js` a token
   tripped while `stream()` collects its body now keeps the request from being sent.
