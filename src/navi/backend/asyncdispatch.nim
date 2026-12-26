@@ -252,6 +252,61 @@ var openedConnections* {.threadvar.}: int
 
 # --- fd readiness ------------------------------------------------------
 
+when defined(windows):
+  # Shutting a socket down ends every wait on it at once on POSIX. Windows does not
+  # promise that: an overlapped send stays pending, and a readiness event stays silent,
+  # until the peer does something, which may be never. So the waits are listed here for
+  # `shutdownFd` to end. An entry lives from the start of a wait to its end.
+  var parkedWaits {.threadvar.}: seq[tuple[fd: AsyncFD, woken: Future[void]]]
+
+  proc park(fd: AsyncFD, woken: Future[void]) = parkedWaits.add (fd, woken)
+
+  proc unpark(woken: Future[void]) =
+    for i in 0 ..< parkedWaits.len:
+      if parkedWaits[i].woken == woken:
+        parkedWaits.del(i)
+        return
+
+  proc wakeParked(fd: AsyncFD) =
+    var woken: seq[Future[void]]
+    for i in countdown(parkedWaits.high, 0):
+      if parkedWaits[i].fd == fd:
+        woken.add parkedWaits[i].woken
+        parkedWaits.del(i)
+    for fut in woken:
+      if not fut.finished: fut.complete()
+
+  proc wakeable(fd: AsyncFD, io: Future[void]): Future[void] =
+    ## `io`, or its end by `wakeParked`; `io` itself may still be pending then.
+    if io.finished: return io
+    let fut = newFuture[void]("navi.wakeable")
+    park(fd, fut)
+    io.addCallback(proc() {.gcsafe.} =
+      unpark(fut)
+      if io.failed:
+        let e = io.error                       # observed, whoever still waits
+        if not fut.finished: fut.fail(e)
+      elif not fut.finished: fut.complete())
+    fut
+
+  proc wakeable(fd: AsyncFD, io: Future[string]): Future[string] =
+    ## `io`, or an end of the stream once `wakeParked` ends it.
+    if io.finished: return io
+    let fut = newFuture[string]("navi.wakeable")
+    let woken = newFuture[void]("navi.woken")
+    park(fd, woken)
+    woken.addCallback(proc() {.gcsafe.} =
+      if not fut.finished: fut.complete(""))
+    io.addCallback(proc() {.gcsafe.} =
+      unpark(woken)
+      if io.failed:
+        let e = io.error
+        if not fut.finished: fut.fail(e)
+      elif not fut.finished: fut.complete(io.read))
+    fut
+else:
+  template wakeable[T](fd: AsyncFD, io: Future[T]): Future[T] = io
+
 proc waitRead(fd: AsyncFD): owned(Future[void]) =
   ## Complete once `fd` is readable. One-shot: the callback returns true so the
   ## dispatcher drops it after firing.
@@ -259,14 +314,14 @@ proc waitRead(fd: AsyncFD): owned(Future[void]) =
   addRead(fd, proc(f: AsyncFD): bool =
     if not fut.finished: fut.complete()
     true)
-  fut
+  wakeable(fd, fut)
 
 proc waitWrite(fd: AsyncFD): owned(Future[void]) =
   let fut = newFuture[void]("navi.waitWrite")
   addWrite(fd, proc(f: AsyncFD): bool =
     if not fut.finished: fut.complete()
     true)
-  fut
+  wakeable(fd, fut)
 
 proc shutdownFd(c: Conn) =
   ## The raw SHUT_RDWR, with no state check: `close` flags `csClosed` before it
@@ -275,6 +330,7 @@ proc shutdownFd(c: Conn) =
   if c.fd == invalidFd: return
   when defined(windows):
     discard winlean.shutdown(c.fd.SocketHandle, 2)          # SD_BOTH
+    wakeParked(c.fd)
   else:
     discard posix.shutdown(c.fd.SocketHandle, posix.SHUT_RDWR)
 
@@ -456,7 +512,7 @@ proc sockReadExactly(c: Conn, n: int): Future[string] {.async.} =
   ## Read exactly `n` bytes or raise; SOCKS5 replies are fixed-size frames.
   result = ""
   while result.len < n:
-    let chunk = await recv(c.fd, n - result.len)
+    let chunk = await wakeable(c.fd, recv(c.fd, n - result.len))
     if chunk.len == 0: raise newException(IOError, "navi: SOCKS5 proxy closed the connection")
     result.add chunk
 
@@ -466,7 +522,7 @@ proc sockReadSome(c: Conn, max: int): Future[string] =
   ## https:// proxy it is one TLS record, which can be longer than `max`.
   when defined(ssl):
     if not c.ssl.isNil: return sslRead(c)
-  recv(c.fd, max)
+  wakeable(c.fd, recv(c.fd, max))
 
 proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
   proxyConnectDriver(c, host, port, user, pass)
@@ -951,7 +1007,9 @@ template writeOut(c: Conn, data: string) =
         let piece = send(c.fd, unsafeAddr data[off], n, {})
         if not piece.finished:
           piece.addCallback(proc() {.gcsafe.} = discard data.len)
-        awaitFairVoid(c.boundedSend(piece))
+        awaitFairVoid(c.boundedSend(wakeable(c.fd, piece)))
+        if not piece.finished:                   # woken by a shutdown
+          raise newException(IOError, "navi: connection closed")
         off += n
         c.gate.waits.accepted += n
 
@@ -999,7 +1057,7 @@ proc startRead(c: Conn): Future[string] =
     return
   when defined(ssl):
     if not c.ssl.isNil: return sslRead(c)
-  recv(c.fd, naviReadBufSize)
+  wakeable(c.fd, recv(c.fd, naviReadBufSize))
 
 proc takenBytes*(c: Conn): int =
   ## What the peer has taken of everything sent so far.
