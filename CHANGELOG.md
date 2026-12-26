@@ -8,6 +8,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- **A refused WebSocket over HTTP/2 reports its status on the sync client** also when the
+  refusal ends the stream at once, as it usually does. It was "tunnel closed before it
+  opened" (vortex #432).
 - HTTP/3: what a server sent before it closed the connection is delivered, however late
   it is read. The asyncdispatch and chronos clients dropped the unread rest of a response,
   its trailers, or a WebSocket's last messages and close frame; the sync WebSocket lost

@@ -226,7 +226,8 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
     raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
       buf[0 ..< headEnd].splitLines[0])
   result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
-                     headers: answer.headers, maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                     headers: answer.headers,
+                     maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   if buf.len > headEnd:                 # server frames already buffered
     result.dec.feed(buf[headEnd .. ^1])
   handshakeOk = true
@@ -291,7 +292,11 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
     if chunk.len == 0:
       raise newException(IOError, "navi: websocket h2 handshake closed by peer")
     let toSend = h2.feed(chunk)
-    if toSend.len > 0: conn.sendAll(toSend)
+    if toSend.len > 0:
+      try: conn.sendAll(toSend)
+      except CatchableError:
+        if not h2.headersReady(sid): raise
+    if h2.headersReady(sid): break       # a refusal may end the stream along with it
     if h2.streamReset(sid):
       raise newException(IOError, "navi: websocket h2 tunnel reset before it opened")
     if h2.streamDone(sid):               # fatal conn error or GOAWAY before the 2xx
@@ -303,7 +308,8 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   let w = WsH2(sock: conn, h2: h2, sid: sid)
   w.inbuf.add h2.takeBody(sid)           # any DATA already buffered behind the 2xx
   result = WebSocket(tr: WsTransport(kind: wkH2, h2c: w), open: true,
-                     headers: initHeaders(answer.headers), maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                     headers: initHeaders(answer.headers),
+                     maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   handshakeOk = true
 
 when defined(naviHttp3):
@@ -327,7 +333,8 @@ when defined(naviHttp3):
         raise rejected(status, initHeaders(fields),
           "WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, pump: pump), open: true,
-                         headers: initHeaders(fields), maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                         headers: initHeaders(fields),
+                         maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
 
 proc websocket*(client: Navi, url: string, headers = initHeaders(),
                 maxMessageBytes = 0, keepAlive = 0): WebSocket =

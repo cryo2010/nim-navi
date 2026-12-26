@@ -101,8 +101,16 @@ class WsH3Protocol(QuicConnectionProtocol):
     def _h3_event(self, e):
         if isinstance(e, HeadersReceived):
             hd = dict(e.headers)
-            if hd.get(b":method") == b"CONNECT" and hd.get(b":protocol") == b"websocket":
-                self._http.send_headers(e.stream_id, [(b":status", b"200")])
+            if hd.get(b":path") == b"/refuse":
+                self._http.send_headers(
+                    e.stream_id, [(b":status", b"403"), (b"x-reason", b"no entry")],
+                    end_stream=True)
+            elif hd.get(b":method") == b"CONNECT" and hd.get(b":protocol") == b"websocket":
+                answer = [(b":status", b"200"), (b"x-origin", b"interop")]
+                if b"sec-websocket-protocol" in hd:
+                    offered = hd[b"sec-websocket-protocol"].split(b",")
+                    answer.append((b"sec-websocket-protocol", offered[-1].strip()))
+                self._http.send_headers(e.stream_id, answer)
                 self._bufs[e.stream_id] = b""
             else:
                 self._http.send_headers(e.stream_id, [(b":status", b"404")], end_stream=True)

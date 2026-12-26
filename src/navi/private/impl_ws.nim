@@ -113,7 +113,8 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
       raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
         buf[0 ..< headEnd].splitLines[0])
     result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
-                       headers: answer.headers, maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                       headers: answer.headers,
+                       maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     if buf.len > headEnd:
       result.dec.feed(buf[headEnd .. ^1])
   except CatchableError:
@@ -150,7 +151,8 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
       raise rejected(answer.status, initHeaders(answer.headers),
         "WebSocket over h2 rejected with :status " & $answer.status)
     result = WebSocket(tr: WsTransport(kind: wkH2, mux: mux, sid: sid), open: true,
-                       headers: initHeaders(answer.headers), maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                       headers: initHeaders(answer.headers),
+                       maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   except CatchableError:
     await mux.close()
     raise
@@ -171,7 +173,8 @@ when defined(naviHttp3):
         raise rejected(status, initHeaders(fields),
           "WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, qc: qc, h3sid: sid), open: true,
-                         headers: initHeaders(fields), maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                         headers: initHeaders(fields),
+                         maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     except CatchableError:
       await qc.closeConn()
       raise

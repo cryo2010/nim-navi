@@ -42,8 +42,14 @@ const server = http2.createSecureServer({
   ALPNProtocols: ['h2'],
 });
 server.on('stream', (stream, headers) => {
-  if (headers[':method'] === 'CONNECT' && headers[':protocol'] === 'websocket') {
-    stream.respond({ ':status': 200 });
+  if (headers[':method'] === 'CONNECT' && headers[':path'] === '/refuse') {
+    stream.respond({ ':status': 403, 'x-reason': 'no entry' });
+    stream.end();
+  } else if (headers[':method'] === 'CONNECT' && headers[':protocol'] === 'websocket') {
+    const answer = { ':status': 200, 'x-origin': 'interop' };
+    const offered = headers['sec-websocket-protocol'];
+    if (offered) answer['sec-websocket-protocol'] = offered.split(',').pop().trim();
+    stream.respond(answer);
     let buf = Buffer.alloc(0);
     stream.on('data', (chunk) => {
       buf = Buffer.concat([buf, chunk]);
