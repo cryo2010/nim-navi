@@ -89,6 +89,13 @@ type
                                                 ## calls to one origin still cost one
                                                 ## handshake. `nil` on a `sharedView`,
                                                 ## whose own `muxes` IS this table.
+    conns: ref seq[H2Mux]                       ## every h2 connection of this client that
+                                                ## is not gone yet. The tables above say
+                                                ## which one takes the next request; one
+                                                ## that takes no more (replaced, or after a
+                                                ## GOAWAY) may still have requests on it,
+                                                ## and `close` ends those too. Shared with
+                                                ## a `sharedView`.
     orphanCloses: OrphanCloses                  ## detached teardowns of displaced/evicted
                                                 ## shared connections (h2 muxes, h3 conns);
                                                 ## close() awaits them so their fds are
@@ -147,6 +154,7 @@ proc newNavi*(config = initNaviConfig()): Navi =
        pendingMux: newTable[string, SharedConnect](),
        sseMuxes: newTable[string, H2Mux](),
        ssePendingMux: newTable[string, SharedConnect](),
+       conns: new(seq[H2Mux]),
        orphanCloses: newOrphanCloses())
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
@@ -169,6 +177,7 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
        pendingMux: newTable[string, SharedConnect](),
        sseMuxes: newTable[string, H2Mux](),
        ssePendingMux: newTable[string, SharedConnect](),
+       conns: new(seq[H2Mux]),
        orphanCloses: newOrphanCloses())
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
@@ -207,7 +216,7 @@ proc sharedView(client: Navi, config: NaviConfig): Navi =
   ## owner's close/prune sweeps walk) reads as "this handle is the SSE table".
   result = Navi(config: config, pool: client.pool, jar: client.jar,
                 muxes: client.sseMuxes, pendingMux: client.ssePendingMux,
-                orphanCloses: client.orphanCloses, owner: client)
+                conns: client.conns, orphanCloses: client.orphanCloses, owner: client)
   when defined(naviHttp3):
     result.altSvc = client.altSvc
     result.h3conns = client.h3conns
@@ -216,9 +225,8 @@ proc sharedView(client: Navi, config: NaviConfig): Navi =
 iterator muxTables(client: Navi): TableRef[string, H2Mux] =
   ## Every h2 mux table reachable through this handle: its own, plus -- on a real
   ## client -- the separate table its SSE streams use (`sseMuxes`, see `sharedView`).
-  ## Every sweep that walks the live connections (`close`, `pruneDeadMuxes`) goes
-  ## through this, so an SSE connection is reaped and pruned exactly like a request
-  ## connection (#466). A view yields one table: its `muxes` IS the owner's
+  ## `pruneDeadMuxes` goes through this, so an SSE connection is pruned exactly like a
+  ## request connection (#466). A view yields one table: its `muxes` IS the owner's
   ## `sseMuxes`, and its `sseMuxes` is nil.
   yield client.muxes
   if client.sseMuxes != nil: yield client.sseMuxes
@@ -312,12 +320,10 @@ proc close*(client: Navi): Future[void] {.async.} =
       for sc in t.values: connects.add sc
       t.clear()
     for sc in connects: await sharedWait(sc.task)   # it caches its h2 connection below
-    var muxList: seq[H2Mux]
-    for t in client.muxTables:                 # ditto: an SSE mux is reaped here like
-      for mux in t.values: muxList.add mux     # any other, so `close` leaves no fd and
-      t.clear()                                # ends a running stream (#466)
-    for mux in muxList:
-      await mux.close(clientClosed = true)
+    for t in client.muxTables: t.clear()
+    while client.conns[].len > 0:              # SSE muxes too, and those that only finish
+      let mux = client.conns[].pop()           # what they have: `close` leaves no fd and
+      await mux.close(clientClosed = true)     # ends a running stream (#466)
     when defined(naviHttp3):
       var pendingConns: seq[Future[QuicConn]]
       for f in client.pendingH3.values: pendingConns.add f
@@ -352,7 +358,7 @@ proc close*(client: Navi): Future[void] {.async.} =
     await sleepAsync(msOf(0))   # msOf: 0 for asyncdispatch, 0.milliseconds for chronos
     var refilled = client.orphanCloses[].len > 0
     for t in client.pendingMuxTables: refilled = refilled or t.len > 0
-    for t in client.muxTables: refilled = refilled or t.len > 0
+    refilled = refilled or client.conns[].len > 0
     when defined(naviHttp3):
       refilled = refilled or client.pendingH3.len > 0 or client.h3conns.len > 0
     if not refilled or sweeps >= 64: break
@@ -422,11 +428,10 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   # `asyncStream` (when set) streams the request body up, awaited chunk by chunk.
   #
   # `userSink`/`gate` (when set) are the buffered `request()` gated-sink path. The real
-  # h2 mux streaming path is sendAndReadHeaders + drainDownload (H2Mux.request's own
-  # `sink` param is dead code), so route it here: read headers, snapshot, register a
-  # trailer capture, then either drain to the gated sink (gate wants this response) or
+  # h2 mux streaming path is sendAndReadHeaders + drainDownload, so route it here: read
+  # headers, snapshot, then either drain to the gated sink (gate wants this response) or
   # buffer via an accumulator sink for the policy layer. `mux.readChunk` returns DECODED
-  # bytes (per-sid CappedDecoder), so a buffered body is already plaintext -- mark it
+  # bytes (per-stream CappedDecoder), so a buffered body is already plaintext -- mark it
   # decoded so `decodeBody` upstream does not inflate it twice.
   #
   # `maxResponseBytes` goes with the REQUEST, not the connection: a request mux is
@@ -440,34 +445,32 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
                                           h2TrailerList(req), asyncStream,
                                           client.config.maxResponseBytes, req.abort))
     return
-  let sid = await mux.sendAndReadHeaders(h2HeaderList(req), req.body, req.bodyStream,
-                                         h2TrailerList(req), false, asyncStream,
-                                         client.config.maxResponseBytes, req.abort)
-  let hook = onAbort(req.abort, mux.dropStream(sid))
+  let stream = await mux.sendAndReadHeaders(h2HeaderList(req), req.body, req.bodyStream,
+                                            h2TrailerList(req), false, asyncStream,
+                                            client.config.maxResponseBytes, req.abort)
+  let hook = onAbort(req.abort, mux.dropStream(stream))
   defer: req.abort.disarmHook(hook)
-  var snap = toResponse(mux.respSnapshot(sid))
-  mux.captureTrailers(sid)                 # so a full drain keeps the trailing HEADERS
+  var snap = toResponse(stream.respSnapshot)
   let eff = (if gate.wantsDelivery(snap.httpVersion, snap.status, snap.headers):
                userSink else: BodySink(nil))
   if not eff.isNil:
     try:
-      await mux.drainDownload(sid, eff)     # its except RSTs + frees via endStream
-    except SinkStopSignal:
-      await mux.abandon(sid)                # stop the peer; the connection stays up
+      await mux.drainDownload(stream, eff)  # ends the stream on an error of the sink
+    except SinkStopSignal:                  # the connection stays up
       snap.bodyTruncated = true
       snap.body = ""
       return snap
     snap.body = ""
-    snap.trailers = initHeaders(mux.takeTrailers(sid))
+    snap.trailers = initHeaders(stream.trailers)
     return snap
   # Not the final response: buffer the body so the policy layer can decide. Accumulate
   # via a sink into a local, then attach it (already decoded) to the snapshot.
   var buf = ""
   let acc: BodySink = proc(data: string): Future[void] {.async.} =
     buf.add data
-  await mux.drainDownload(sid, acc)
+  await mux.drainDownload(stream, acc)
   snap.body = buf
-  snap.trailers = initHeaders(mux.takeTrailers(sid))
+  snap.trailers = initHeaders(stream.trailers)
   markStreamDecoded(snap)                   # readChunk already decoded content-encoding
   result = snap
 
@@ -513,21 +516,22 @@ proc pruneDeadMuxes(client: Navi) =
   ## that dies and is never contacted again would otherwise keep its dead `H2Mux` for
   ## the client's lifetime, so a client fanning out across many h2 origins leaks one
   ## entry per dead origin (the h3conns table is already pruned this way). The sweep
-  ## has no await, so it is atomic w.r.t. the event loop; an in-flight request holds
-  ## its own mux ref, so dropping the table entry never disturbs a request under way
-  ## (issue #312).
+  ## has no await, so it is atomic w.r.t. the event loop; a request under way on such a
+  ## connection may finish, and closes it (issue #312).
   for t in client.muxTables:            # the request table AND the SSE one (#466)
     var dead: seq[string]
     for origin, mux in t:
-      if not mux.canReuse: dead.add origin
+      if not mux.canReuse:
+        mux.retire()
+        dead.add origin
     for origin in dead: t.del(origin)
+  for i in countdown(client.conns[].high, 0):
+    if client.conns[][i].closed: client.conns[].del(i)
 
 proc closeOrphanMux(mux: H2Mux) {.async.} =
-  ## Fire-and-forget close of a mux that was displaced from `client.muxes` while still
-  ## live (its reader + keepalive still running). Swallows every error, so its future
+  ## Fire-and-forget close of the dedicated mux of a WebSocket. Swallows every error, so its future
   ## never fails: safe to detach off the request path (the request must not block on
-  ## tearing an orphan down, but the orphan must still be reachable for close, else its
-  ## fd/reader leak where `client.close`/`pruneDeadMuxes` can never see it), and it
+  ## tearing an orphan down, but `client.close` has to wait for it), and it
   ## satisfies chronos's `asyncSpawn` no-failure contract at the spawn site.
   try: await mux.close()
   except CatchableError: discard
@@ -568,8 +572,9 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
       let mux = await newH2Mux(conn, client.sharedConnCap,
                                client.config.wantsDecompress,
                                client.config.h2KeepAliveMs)
+      client.conns[].add mux
       # Installing into `muxes` must not silently orphan a DIFFERENT live mux: its
-      # reader + keepalive would run forever, its fd unreachable for close. Others may
+      # reader + keepalive would run until `close`. Others may
       # still have streams on it (a request that the peer refused twice comes here while
       # its siblings go on), so it closes once they are done.
       let prior = client.muxes.getOrDefault(origin, nil)

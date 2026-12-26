@@ -12,11 +12,15 @@ type
   BlockedEnd* = enum
     beServe         ## reads on after `resume`, and answers what is complete
     beReset         ## resets the connection after `resume`
+    beEarly         ## answers in full when it stops reading, then as `beReset`
   BlockedPeer* = object
     streams: int                     ## MAX_CONCURRENT_STREAMS
     how: BlockedEnd
+    tunnel: bool                     ## accepts Extended CONNECT, and keeps `runs`
 
 var
+  runs*, tunnelBytes*: Atomic[int]   ## which bytes came through a tunnel: a digit from 1
+                                     ## for each run of 'a', 'b' .. 'i', and how many bytes
   opened*, resetSeen*, violations*: Atomic[int]    ## what the current peer has received
   blocked*: Atomic[bool]             ## it has stopped reading
   hungUp*: Atomic[bool]              ## the client has closed the connection
@@ -45,6 +49,7 @@ proc serve(arg: BlockedPeer) {.thread.} =
   try:
     listener.accept(c)
     c.send(encodeSettings([(settingsInitialWindowSize, uint32(bigWindow)),
+                           (settingsEnableConnectProtocol, 1'u32),
                            (settingsMaxConcurrentStreams, uint32(arg.streams))]) &
            encodeWindowUpdate(0, uint32(firstWindow)), flags = {})
     proc need(n: int): string =
@@ -53,6 +58,7 @@ proc serve(arg: BlockedPeer) {.thread.} =
         if part.len == 0: raise newException(IOError, "eof")
         result.add part
     discard need(preface.len)
+    var last = '\0'
     var known: HashSet[uint32]
     while true:
       let head = need(9)
@@ -60,18 +66,29 @@ proc serve(arg: BlockedPeer) {.thread.} =
       let (kind, flags) = (head[3].uint8, head[4].uint8)
       let sid = (uint32(head[5].uint8 and 0x7f) shl 24) or (uint32(head[6].uint8) shl 16) or
                 (uint32(head[7].uint8) shl 8) or uint32(head[8].uint8)
-      discard need(length)
+      let payload = need(length)
       if kind == uint8(ftSettings) and (flags and 1) == 0:
         c.send(encodeSettingsAck(), flags = {})
       elif kind == uint8(ftHeaders):
         known.incl sid
         discard opened.fetchAdd(1)
+        if arg.tunnel:
+          c.send(encodeHeaders(sid, "\x88", endStream = false, endHeaders = true), flags = {})
       elif kind in {uint8(ftData), uint8(ftRstStream)} and sid notin known:
         discard violations.fetchAdd(1)
       elif kind == uint8(ftRstStream): discard resetSeen.fetchAdd(1)
+      if arg.tunnel and kind == uint8(ftData):
+        discard tunnelBytes.fetchAdd(length)
+        for ch in payload:
+          if ch != last:
+            last = ch
+            runs.store(runs.load * 10 + ord(ch) - ord('a') + 1)
       if kind in {uint8(ftHeaders), uint8(ftData)} and (flags and flagEndStream) != 0:
         c.send(encodeHeaders(sid, "\x88", endStream = true, endHeaders = true), flags = {})
       elif kind == uint8(ftData) and not blocked.load:
+        if arg.how == beEarly:
+          c.send(encodeHeaders(sid, "\x88", endStream = false, endHeaders = true) &
+                 encodeData(sid, "early", endStream = true), flags = {})
         blocked.store(true)
         var widened = false
         for _ in 1 .. 4000:
@@ -80,7 +97,7 @@ proc serve(arg: BlockedPeer) {.thread.} =
             c.send(encodeWindowUpdate(0, uint32(bigWindow)), flags = {})
           if resumed.load: break
           sleep(5)
-        if arg.how == beReset:
+        if arg.how != beServe:
           c.resetOnClose()
           break
   except CatchableError: discard
@@ -88,8 +105,10 @@ proc serve(arg: BlockedPeer) {.thread.} =
   hungUp.store(true)
   listener.close()
 
-proc startBlocked*(t: var Thread[BlockedPeer], how = beServe, streams = 100): int =
-  for n in [addr opened, addr resetSeen, addr violations]: n[].store(0)
+proc startBlocked*(t: var Thread[BlockedPeer], how = beServe, streams = 100,
+                   tunnel = false): int =
+  for n in [addr opened, addr resetSeen, addr violations, addr runs, addr tunnelBytes]:
+    n[].store(0)
   for b in [addr blocked, addr hungUp, addr widen, addr resumed]: b[].store(false)
-  createThread(t, serve, BlockedPeer(streams: streams, how: how))
+  createThread(t, serve, BlockedPeer(streams: streams, how: how, tunnel: tunnel))
   awaitPort()

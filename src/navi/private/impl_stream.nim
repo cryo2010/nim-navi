@@ -34,7 +34,7 @@ type
       parser: H1Parser
     of skH2:
       mux: H2Mux               ## the shared connection (stays live for reuse)
-      sid: uint32              ## our stream on it
+      stream: H2Stream         ## our stream on it
     of skH3:
       when defined(naviHttp3):
         qc: QuicConn      ## the shared h3 connection (stays live for reuse)
@@ -51,7 +51,7 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
   disarm(sr.guard)                    # we do the awaitable teardown ourselves
   case sr.kind
   of skH1: await close(sr.transport)
-  of skH2: await sr.mux.abandon(sr.sid)
+  of skH2: sr.mux.dropStream(sr.stream)
   of skH3:
     when defined(naviHttp3): sr.qc.freeStream(sr.h3sid)  # STOP_SENDING; conn stays up
     else: discard
@@ -75,11 +75,11 @@ proc connGuard(conn: Conn): StreamGuard =
       try: conn.closeSync()
       except Exception: discard))
 
-proc muxGuard(mux: H2Mux, sid: uint32): StreamGuard =
+proc muxGuard(mux: H2Mux, stream: H2Stream): StreamGuard =
   newStreamGuard(proc() {.gcsafe, raises: [].} =
     runSoon(proc() {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
-        try: mux.dropStream(sid)
+        try: mux.dropStream(stream)
         except Exception: discard))
 
 when defined(naviHttp3):
@@ -160,10 +160,10 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
       # on an SSE connection -- which has no read bound at all -- the PING is the only
       # dark-peer detector, so a change has to reach a connection already up (#466).
       try:
-        let sid = await mux.sendAndReadHeaders(h2HeaderList(req), req.body,
+        let stream = await mux.sendAndReadHeaders(h2HeaderList(req), req.body,
           req.bodyStream, h2TrailerList(req), false, nil, cap, req.abort)
-        return StreamResponse(kind: skH2, mux: mux, sid: sid, guard: muxGuard(mux, sid),
-          resp: toResponse(mux.respSnapshot(sid)), client: client, key: origin,
+        return StreamResponse(kind: skH2, mux: mux, stream: stream, guard: muxGuard(mux, stream),
+          resp: toResponse(stream.respSnapshot), client: client, key: origin,
           decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
       except CatchableError as e:
         if not (isReplayClassError(e) and isReplayable(req) and
@@ -207,10 +207,10 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
 
   let (conn, mux) = await client.openFreshConn(req, origin, wantH2)
   if mux != nil:
-    let sid = await mux.sendAndReadHeaders(h2HeaderList(req), req.body,
+    let stream = await mux.sendAndReadHeaders(h2HeaderList(req), req.body,
       req.bodyStream, h2TrailerList(req), false, nil, cap, req.abort)
-    return StreamResponse(kind: skH2, mux: mux, sid: sid, guard: muxGuard(mux, sid),
-      resp: toResponse(mux.respSnapshot(sid)), client: client, key: origin,
+    return StreamResponse(kind: skH2, mux: mux, stream: stream, guard: muxGuard(mux, stream),
+      resp: toResponse(stream.respSnapshot), client: client, key: origin,
       decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
   else:
     let hook = onAbort(req.abort, shutdownConn(conn))
@@ -337,7 +337,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
   case sr.kind
   of skH2:
     try:
-      result = await sr.mux.readChunk(sr.sid)
+      result = await sr.mux.readChunk(sr.stream)
       if result.len == 0:                 # stream ended; readChunk dropped it
         sr.phase = spDrained
         disarm(sr.guard)
@@ -445,13 +445,13 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
           await sink(data))
   case sr.kind
   of skH2:
-    let hook = onAbort(abort, sr.mux.dropStream(sr.sid))
+    let hook = onAbort(abort, sr.mux.dropStream(sr.stream))
     defer: abort.disarmHook(hook)
     try:
       # `guard` is generic over the guarded future's result and has no void arm, so
       # give the drain a bool result to bound it by the remaining budget.
       proc drainH2(): Future[bool] {.async.} =
-        await sr.mux.drainDownload(sr.sid, sink); return true
+        await sr.mux.drainDownload(sr.stream, sink); return true
       if guarded: discard await guard(budget, drainH2(), sr.cancel, abort)
       else: discard await drainH2()
       sr.phase = spDrained                 # drainDownload freed the stream

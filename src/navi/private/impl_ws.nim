@@ -20,7 +20,7 @@ type
     of wkH1: conn: Conn
     of wkH2:
       mux: H2Mux
-      sid: uint32
+      stream: H2Stream
     of wkH3:
       when defined(naviHttp3):     # the h3 (QUIC) transport type is opt-in
         qc: QuicConn
@@ -48,7 +48,7 @@ proc writeFrame(ws: WebSocket, data: string): Future[bool] {.async.} =
   ## The write of `sendRaw`. The result only gives `guard` a value to carry.
   case ws.tr.kind
   of wkH1: await ws.tr.conn.sendAll(data)
-  of wkH2: await ws.tr.mux.tunnelSend(ws.tr.sid, data)
+  of wkH2: await ws.tr.mux.tunnelSend(ws.tr.stream, data)
   of wkH3:
     when defined(naviHttp3): await ws.tr.qc.tunnelSend(ws.tr.h3sid, data)
     else: raise newException(ValueError, "navi: h3 WebSocket without -d:naviHttp3")
@@ -107,7 +107,7 @@ proc recvRaw(ws: WebSocket): Future[string] =
   ## Read the next inbound chunk ("" on EOF / peer half-close).
   case ws.tr.kind
   of wkH1: ws.tr.conn.recvSome()
-  of wkH2: ws.tr.mux.tunnelRecv(ws.tr.sid)
+  of wkH2: ws.tr.mux.tunnelRecv(ws.tr.stream)
   of wkH3:
     when defined(naviHttp3): ws.tr.qc.tunnelRecv(ws.tr.h3sid)
     else: raise newException(ValueError, "navi: h3 WebSocket without -d:naviHttp3")
@@ -122,13 +122,13 @@ proc closeRaw(ws: WebSocket): Future[void] {.async.} =
   disarm(ws.guard)
   case ws.tr.kind
   of wkH1: await ws.tr.conn.close()
-  of wkH2:
-    await ws.goodbye(ws.tr.mux.tunnelClose(ws.tr.sid))
-    await ws.tr.mux.close()
+  of wkH2:                     # the connection goes even if the goodbye is cancelled
+    try: await ws.goodbye(ws.tr.mux.tunnelClose(ws.tr.stream))
+    finally: await ws.tr.mux.close()
   of wkH3:
     when defined(naviHttp3):
-      await ws.tr.qc.tunnelClose(ws.tr.h3sid)
-      await ws.tr.qc.closeConn()
+      try: await ws.tr.qc.tunnelClose(ws.tr.h3sid)
+      finally: await ws.tr.qc.closeConn()
 
 proc orphanGuard(client: Navi, mux: H2Mux): StreamGuard =
   ## The guard for the dedicated h2 connection of a WebSocket (h1: `connGuard`).
@@ -214,12 +214,12 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
     # the h1-only handshake fields and the hop-by-hop ones, and adds
     # sec-websocket-version. h2ConnectHeaderList then applies the h2 rules.
     let reqHeaders = initHeaders(wsExtraFields(headers))
-    let sid = await mux.openConnect(h2ConnectHeaderList(u, "websocket", reqHeaders))
-    let status = mux.respSnapshot(sid).status
+    let stream = await mux.openConnect(h2ConnectHeaderList(u, "websocket", reqHeaders))
+    let status = stream.respSnapshot.status
     if status < 200 or status >= 300:   # RFC 8441 5: any 2xx accepts the tunnel
       raise newException(IOError,
         "navi: WebSocket over h2 rejected with :status " & $status)
-    result = WebSocket(tr: WsTransport(kind: wkH2, mux: mux, sid: sid), open: true,
+    result = WebSocket(tr: WsTransport(kind: wkH2, mux: mux, stream: stream), open: true,
                        guard: client.orphanGuard(mux),
                        sendMs: client.config.totalMs,
                        maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)

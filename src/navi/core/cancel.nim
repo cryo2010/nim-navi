@@ -58,3 +58,12 @@ proc disarmHook*(t: CancelToken, id: int) =
     if t.hooks[i].id == id:
       t.hooks.delete(i)
       return
+
+template raiseCancellation*(e: typed) =
+  ## Re-raise `e` if it is a structured cancellation: an expired `timeouts.total` or
+  ## `attempt`, a CancelToken, or the caller cancelling the future. chronos delivers it
+  ## once, as an ordinary exception, so a handler that goes on to replay or retry has
+  ## swallowed it and the request runs on without any limit. `CancelledError` is looked
+  ## up where this is used, so it does nothing on the other backends.
+  when declared(CancelledError):
+    if e of CancelledError: raise

@@ -63,8 +63,9 @@ type
     ## closed, and for one that was still connecting when it was. Never retried.
 
   UnprocessedError* = object of CatchableError
-    ## Raised when the peer signalled (HTTP/2 REFUSED_STREAM or a GOAWAY above the
-    ## stream id) that the request was not processed. Safe to retry regardless of
+    ## Raised when the server did not process the request: it said so (HTTP/2
+    ## REFUSED_STREAM, or a GOAWAY that leaves out the request's stream), or nothing of the
+    ## request had been sent when the connection was over. Safe to retry regardless of
     ## method idempotency; the retry layer does so automatically.
 
   KeepAliveRaceError* = object of IOError

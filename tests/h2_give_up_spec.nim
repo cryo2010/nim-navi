@@ -84,6 +84,15 @@ template eventually(cond: untyped) =
     await pause(5)
   doAssert cond
 
+template untilStuck(mux: H2Mux) =
+  ## Until the first request's write is stuck: the kernel takes some of it even while the
+  ## peer does not read, and until then another request can still go out.
+  eventually blocked.load
+  var framed = -1
+  while framed != mux.h2.bodySent(1):
+    framed = mux.h2.bodySent(1)
+    await pause(100)
+
 suite "h2 requests in line behind a write that is stuck, " & backendName:
   test "one that is given up should send nothing, not even what the window lets go":
     var th: Thread[BlockedPeer]
@@ -91,7 +100,7 @@ suite "h2 requests in line behind a write that is stuck, " & backendName:
     proc run(): Future[(string, bool, string)] {.async.} =
       let mux = await connectMux(port)
       let first = mux.outcome(repeat('a', bigBody))
-      eventually blocked.load
+      untilStuck mux
       let abort = newCancelToken()
       let given = mux.request(post(), repeat('b', 100_000), abort = abort)
       await pause(100)
@@ -119,7 +128,7 @@ suite "h2 requests in line behind a write that is stuck, " & backendName:
       let mux = await connectMux(port)
       let abortFirst, abortSecond = newCancelToken()
       let first = mux.request(post(), repeat('a', bigBody), abort = abortFirst)
-      eventually blocked.load
+      untilStuck mux
       let second = mux.request(post(), "b", abort = abortSecond)
       await pause(50)
       giveUp(first, abortFirst)
@@ -150,7 +159,7 @@ suite "h2 requests in line behind a write that is stuck, " & backendName:
       proc run(): Future[array[3, string]] {.async.} =
         let mux = await connectMux(port)
         let first = mux.outcome(repeat('a', bigBody))
-        eventually blocked.load
+        untilStuck mux
         let second = mux.outcome("b")
         proc headers(): Future[string] {.async.} =
           try: discard await mux.sendAndReadHeaders(hdrs(), "")
@@ -176,7 +185,7 @@ suite "h2 requests in line behind a write that is stuck, " & backendName:
       await pause(50)                        # the peer's SETTINGS
       let abortFirst = newCancelToken()
       let first = mux.request(post(), repeat('a', bigBody), abort = abortFirst)
-      eventually blocked.load
+      untilStuck mux
       let before = getOccupiedMem()
       let abort = newCancelToken()
       var waiting: seq[Future[string]]
@@ -210,7 +219,7 @@ suite "h2 requests in line behind a write that is stuck, " & backendName:
     proc run(): Future[(string, bool)] {.async.} =
       let mux = await connectMux(port)
       let first = mux.outcome(repeat('a', bigBody))
-      eventually blocked.load
+      untilStuck mux
       mux.retire()
       doAssert not mux.canReuse
       await pause(50)

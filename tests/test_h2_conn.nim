@@ -880,6 +880,81 @@ suite "h2 streamed upload framing":
     check endStreamCount(out1 & out2) == 1
     check c.sendDrained(sid2)                        # untouched by the flush
 
+suite "h2 staged request bodies":
+  # The async mux frames request DATA right before it writes it, and nowhere else: what is
+  # framed earlier could be overtaken, or be left out after it has been counted.
+  let head = @[(":method", "POST"), (":scheme", "https"),
+               (":path", "/"), (":authority", "x")]
+
+  proc opened(c: H2Conn, body: string): uint32 =
+    result = c.openStream()
+    discard c.encodeRequestHead(result, head)
+    c.stage(result, body)
+
+  proc released(c: H2Conn, limit = high(int)): seq[(uint32, string)] =
+    var wire = ""
+    c.release(wire, limit)
+    for f in allFrames(wire): result.add (f.streamId, f.payload)
+
+  test "receiving a WINDOW_UPDATE frames nothing":
+    let c = newServerConn()
+    let sid = c.opened(repeat("a", 65_535) & "tail")
+    check c.released().len == 4                      # the window, in frames of 16 KiB
+    check not c.sendable
+    let answer = c.receive(encodeWindowUpdate(sid, 100) & encodeWindowUpdate(0, 100) &
+                           encodePing("12345678"))
+    check answer == encodePing("12345678", ack = true)
+    check c.touchedStreams == @[sid]
+    check c.sendable
+    check c.released() == @[(sid, "tail")]
+
+  test "a SETTINGS that widens the windows frames nothing either":
+    let c = newServerConn()
+    discard c.receive(encodeSettings([(settingsInitialWindowSize, 1'u32)]))
+    let sid = c.opened("ab")
+    check c.released() == @[(sid, "a")]
+    check c.receive(encodeSettings([(settingsInitialWindowSize, 2'u32)])) ==
+      encodeSettingsAck()
+    check c.released() == @[(sid, "b")]
+
+  test "what is staged tells when it is out":
+    let c = newServerConn()
+    let sid = c.opened("")
+    check c.stage(sid, "abc") == 3
+    check c.stage(sid, "de") == 5
+    check c.bodySent(sid) == 0
+    check c.released() == @[(sid, "abcde")]
+    check c.bodySent(sid) == 5
+    c.stageEnd(sid)
+    check c.sendable                                 # the end of the stream, without DATA
+    check c.released() == @[(sid, "")]
+    check c.bodySent(sid) == high(int)
+    check not c.sendable
+
+  test "streams share what is released, and take turns when it is little":
+    let c = newServerConn()
+    discard c.receive(encodeWindowUpdate(0, 1_000_000) &
+                      encodeSettings([(settingsInitialWindowSize, 1_000_000'u32)]))
+    let a = c.opened(repeat("a", 100_000))
+    let b = c.opened(repeat("b", 100_000))
+    var got: seq[uint32]
+    for _ in 0 ..< 4:                                # one frame each time
+      for (sid, _) in c.released(16_384): got.add sid
+    check got == @[a, b, a, b]
+    var bytes = [0, 0]
+    for (sid, data) in c.released(65_536): bytes[ord(sid == b)] += data.len
+    check bytes == [32_768, 32_768]
+
+  test "a stream that is over does not hold up the others":
+    let c = newServerConn()
+    let a = c.opened("a")
+    let b = c.opened("b")
+    let d = c.opened("d")
+    discard c.receive(encodeRstStream(a, errCancel))
+    discard c.resetStream(b)
+    check c.released() == @[(d, "d")]
+    check not c.sendable
+
 suite "h2 incremental response body":
   # The engine drains the body per feed via takeBody (bounded memory) instead of
   # buffering the whole response, decoding content-encoding as chunks arrive.
@@ -1013,6 +1088,16 @@ suite "h2 graceful GOAWAY does not truncate in-flight streams (#240)":
     discard c.feed(encodeFrame(ftGoAway, 0, 0, goAwayNoErrLast1))
     check c.streamDone(b)
     check c.streamUnprocessed(b)
+
+  test "a stream that was answered keeps its response whatever a GOAWAY says":
+    let c = newServerConn()
+    discard c.openStream()                        # id 1
+    let b = c.openStream()                        # id 3 > lastId 1
+    c.respond(b)
+    discard c.feed(encodeData(b, "all", endStream = true))
+    discard c.feed(encodeFrame(ftGoAway, 0, 0, goAwayNoErrLast1))
+    check not c.streamUnprocessed(b)              # or the request would be sent again
+    check c.takeResponse(b).body == "all"
 
   test "a covered stream is terminal under GOAWAY with a non-NO_ERROR code":
     let c = newServerConn()

@@ -32,7 +32,7 @@ proc cappedRequest(mux: H2Mux, path: string, cap: int): Future[string] {.async.}
     return $e.name & ": " & e.msg
   return ""
 
-proc collect(mux: H2Mux, sid: uint32): Future[seq[string]] {.async.} =
+proc collect(mux: H2Mux, sid: H2Stream): Future[seq[string]] {.async.} =
   ## Drain a sink stream to its end, collecting the decoded chunks.
   while true:
     let c = await mux.readChunk(sid)

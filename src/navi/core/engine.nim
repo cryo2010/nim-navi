@@ -197,15 +197,6 @@ template sendRequest(conn, req: typed; asyncStream: typed = nil) =
   h1SendHead(conn, req, asyncStream, expectContinue = false, packSmallBody = true)
   h1SendBody(conn, req, asyncStream, packSmallBody = true)
 
-template raiseCancellation*(e: typed) =
-  ## Re-raise `e` if it is a structured cancellation: an expired `timeouts.total` or
-  ## `attempt`, a CancelToken, or the caller cancelling the future. chronos delivers it
-  ## once, as an ordinary exception, so a handler that goes on to replay or retry has
-  ## swallowed it and the request runs on without any limit. `CancelledError` is looked
-  ## up where this is used, so it does nothing on the other backends.
-  when declared(CancelledError):
-    if e of CancelledError: raise
-
 template h1ClassifySend(sendErr, hasProducer: typed) =
   ## WRITE-TIME classification of an h1 send that failed BEFORE any response, shared
   ## by the plain send and by both phases of the expect-gated send.
@@ -446,19 +437,29 @@ type H2Terminal* = object
   noResponse*: bool         ## no final response status (`r.status == 0`): gone away before
                             ## a response. With `done` this is the abrupt-GOAWAY terminal;
                             ## without it, and with no response begun, it is the race
-  done*: bool               ## END_STREAM seen (false => truncated mid-stream)
+  done*: bool               ## the stream is over: ended, reset, or given up by the peer
+                            ## with a GOAWAY
+  ended*: bool              ## END_STREAM seen (false => truncated mid-stream)
   lengthBad*: bool          ## content-length / DATA length mismatch
   decoderComplete*: bool    ## body decoder ended cleanly
+
+proc h2Terminal*(h2: H2Conn, sid: uint32, decoderComplete = true): H2Terminal =
+  ## Read off `h2` how `sid` ended. Before `takeResponse`, which drops the stream.
+  H2Terminal(connErr: h2.connError, tooLarge: h2.streamTooLarge(sid),
+    unprocessed: h2.streamUnprocessed(sid), wasReset: h2.streamReset(sid),
+    responseBegan: h2.responseBegan(sid), noResponse: not h2.headersReady(sid),
+    done: h2.streamDone(sid), ended: h2.streamEnded(sid),
+    lengthBad: h2.streamLengthMismatch(sid), decoderComplete: decoderComplete)
 
 template raiseH2Terminal*(t: H2Terminal) =
   ## The canonical "h2 stream reached a terminal point" -> exception cascade,
   ## shared by every h2 read path (`h2ReadChunk`, `h2Stream`, `h2DrainBody`) and the
   ## pre-header classifier in `h2SendAndReadHeaders`. Order is load-bearing: a
   ## connection error and the oversize/unprocessed/reset outcomes take precedence over
-  ## the race/truncation checks. `done` is whether END_STREAM was seen (false => the
-  ## peer died mid-stream); `decoderComplete` is whether the body decoder ended cleanly
-  ## (a compressed body cut short is also a truncation). Falls through silently on a
-  ## clean end.
+  ## the race/truncation checks. `ended` is whether END_STREAM was seen (false => the
+  ## peer died mid-stream, or gave the stream up with a GOAWAY); `decoderComplete` is
+  ## whether the body decoder ended cleanly (a compressed body cut short is also a
+  ## truncation). Falls through silently on a clean end.
   ##
   ## The keep-alive-race branch is the one consolidation point for every h2 read path:
   ## a drop with NO response begun (not even a 1xx interim), NO raw reset, NO connection
@@ -482,7 +483,7 @@ template raiseH2Terminal*(t: H2Terminal) =
     raise newException(KeepAliveRaceError, "navi: http/2 connection closed")
   if t.noResponse:
     raise newException(IOError, "navi: http/2 request did not complete")
-  if not t.done:
+  if not t.ended:
     raise newException(IOError, h2TruncatedErr)
   if t.lengthBad:
     raise newException(IOError, bodyLengthErr)
@@ -507,19 +508,9 @@ template h2ReadChunk*(transport, h2, sid, capped: typed): string =
         res = decoded
         break
       if h2.streamDone(sid):                  # no more body: terminal, drop the stream
-        let wasReset = h2.streamReset(sid)
-        let tooLarge = h2.streamTooLarge(sid)
-        let unprocessed = h2.streamUnprocessed(sid)
-        let connErr = h2.connError
-        let responseBegan = h2.responseBegan(sid)     # capture before takeResponse
-        let lengthBad = h2.streamLengthMismatch(sid)  # capture before takeResponse
+        let terminal = h2Terminal(h2, sid, capped.streamComplete)
         discard h2.takeResponse(sid)
-        # Reached only from the body-read path (headers were in), so END_STREAM was seen
-        # (done=true) and a response began: the race branch never fires here.
-        raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: tooLarge,
-          unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-          noResponse: false, done: true,
-          lengthBad: lengthBad, decoderComplete: capped.streamComplete))
+        raiseH2Terminal(terminal)
         break                                 # clean end: res ""
       let chunk = await recvSome(transport)
       if chunk.len == 0:                       # transport EOF before END_STREAM:
@@ -609,24 +600,11 @@ template h2Stream(transport, h2, req, sink, decompress, cap: typed): Response =
       if toSend.len > 0: await sendAll(transport, toSend)
       if not sink.isNil:
         deliverChunk(cd, sink, h2.takeBody(sid), h2.respHeader(sid, "content-encoding"))
-    let wasReset = h2.streamReset(sid)
-    let tooLarge = h2.streamTooLarge(sid)
-    let unprocessed = h2.streamUnprocessed(sid)
-    let connErr = h2.connError
-    let done = h2.streamDone(sid)  # END_STREAM seen (else the loop broke on transport EOF)
-    let responseBegan = h2.responseBegan(sid)      # final OR 1xx headers; before takeResponse
-    let lengthBad = h2.streamLengthMismatch(sid)   # capture before takeResponse drops it
+    # On the buffered path the decoder-complete check only applies when streaming to a
+    # sink.
+    let terminal = h2Terminal(h2, sid, sink.isNil or cd.streamComplete)
     var r = toResponse(h2.takeResponse(sid))
-    # The pre-header keep-alive-race classification now lives in raiseH2Terminal's shared
-    # cascade: pass the RAW reset flag (NOT coerced with `r.status == 0`, which would
-    # pre-empt the race branch since "no response began" implies `r.status == 0`) plus
-    # `responseBegan` and `noResponse = r.status == 0` (gone away before a response),
-    # which the cascade coerces to a plain reset AFTER the race branch. On the buffered
-    # path the decoder-complete check only applies when streaming to a sink.
-    raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: tooLarge,
-      unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-      noResponse: r.status == 0, done: done,
-      lengthBad: lengthBad, decoderComplete: sink.isNil or cd.streamComplete))
+    raiseH2Terminal(terminal)
     if not sink.isNil: r.body = ""  # delivered incrementally above
     r
 
@@ -668,21 +646,9 @@ template h2GatedStream(transport, h2, req, userSink, gate,
       r.bodyTruncated = true
       r
     else:
-      let wasReset = h2.streamReset(sid)
-      let tooLarge = h2.streamTooLarge(sid)
-      let unprocessed = h2.streamUnprocessed(sid)
-      let connErr = h2.connError
-      let done = h2.streamDone(sid)
-      let responseBegan = h2.responseBegan(sid)   # headers were in (this path read them)
-      let lengthBad = h2.streamLengthMismatch(sid)
+      let terminal = h2Terminal(h2, sid, eff.isNil or cd.streamComplete)
       var r = toResponse(h2.takeResponse(sid))
-      # Headers were already read here (h2SendAndReadHeaders), so a response began: the
-      # race branch never fires. Pass the RAW reset + `noResponse = r.status == 0` so the
-      # cascade classifies an abrupt GOAWAY / truncation exactly as before.
-      raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: tooLarge,
-        unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-        noResponse: r.status == 0, done: done,
-        lengthBad: lengthBad, decoderComplete: eff.isNil or cd.streamComplete))
+      raiseH2Terminal(terminal)
       if not eff.isNil: r.body = ""      # delivered incrementally above
       r
 
@@ -702,22 +668,9 @@ template h2SendAndReadHeaders*(transport, h2, req: typed; cap: typed = -1): uint
       let toSend = h2.feed(chunk)
       if toSend.len > 0: await sendAll(transport, toSend)
     if not h2.headersReady(sid):            # stream died before a response
-      let connErr = h2.connError
-      let unprocessed = h2.streamUnprocessed(sid)
-      let wasReset = h2.streamReset(sid)     # capture before takeResponse drops the stream
-      let responseBegan = h2.responseBegan(sid)  # 1xx or final headers (before takeResponse)
-      let done = h2.streamDone(sid)          # abrupt GOAWAY / conn error is terminal
+      let terminal = h2Terminal(h2, sid)
       discard h2.takeResponse(sid)
-      # Delegate to the shared cascade: connErr -> IOError, unprocessed -> UnprocessedError,
-      # a raw RST before headers (not REFUSED, which is `unprocessed`) -> plain IOError (the
-      # peer may have processed it), a drop with no response begun (not even a 1xx interim)
-      # -> KeepAliveRaceError (retryable idempotent / with an Idempotency-Key), a 1xx-then-
-      # drop where a response DID begin -> plain IOError. `noResponse` = true (no final
-      # status): with `done` (abrupt GOAWAY) it stays a plain IOError, after the race branch.
-      raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: false,
-        unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-        noResponse: true, done: done,
-        lengthBad: false, decoderComplete: true))
+      raiseH2Terminal(terminal)
       # Unreachable on a death (the cascade always raises), but keeps the `while` block
       # well-typed on the (impossible) fall-through.
       raise newException(KeepAliveRaceError, "navi: http/2 connection closed")
@@ -740,20 +693,9 @@ template h2DrainBody*(transport, h2, sid, sink, decompress, cap: typed) =
       let toSend = h2.feed(chunk)
       if toSend.len > 0: await sendAll(transport, toSend)
       deliver()
-    let wasReset = h2.streamReset(sid)
-    let tooLarge = h2.streamTooLarge(sid)
-    let unprocessed = h2.streamUnprocessed(sid)
-    let connErr = h2.connError
-    let done = h2.streamDone(sid)      # END_STREAM seen (else the loop broke on EOF)
-    let responseBegan = h2.responseBegan(sid)      # headers were in (this drains the body)
-    let lengthBad = h2.streamLengthMismatch(sid)   # capture before takeResponse
+    let terminal = h2Terminal(h2, sid, cd.streamComplete)
     discard h2.takeResponse(sid)       # body delivered; drop the stream
-    # The body drain runs only after headers, so a response began: the race branch does
-    # not fire. A mid-body EOF (not done) surfaces as the usual truncation.
-    raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: tooLarge,
-      unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-      noResponse: false, done: done,
-      lengthBad: lengthBad, decoderComplete: cd.streamComplete))
+    raiseH2Terminal(terminal)
 
 template h1GatedFinish*(transport, parser, sink, gate, keep,
                         decompress, cap: typed): Response =
