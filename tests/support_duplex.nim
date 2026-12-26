@@ -18,6 +18,8 @@
 ##   /stall/ID    200 and "hi" at once; the body is not read (h2: gets no window) until
 ##                `/release/ID`, and then treated like /echo.
 ##   /slow/ID     (h1) like /sink, reading 5 MB/s for two seconds, then all the rest.
+##                Its receive buffer is small: one that took the whole body at once
+##                would leave the client waiting for a server that shows no progress.
 ##   /cut/ID      (h1) a complete 413 at once, then the connection is closed for good:
 ##                more of the body is answered with a reset.
 ##   /lazy/ID     (h1) "early" at once, then like /sink at some 7 MB/s.
@@ -35,10 +37,13 @@
 ##   /outcome/ID  "<attempts> <pending|complete|aborted> <body bytes> <trailers>"
 ##   /release/ID
 import std/[atomics, net, os, strutils, tables, times, locks]
-from std/nativesockets import SocketHandle, accept, osInvalidSocket, selectRead
+from std/nativesockets import SocketHandle, accept, osInvalidSocket, selectRead,
+  setSockOptInt, SOL_SOCKET
 when defined(ssl): import std/openssl
-when defined(posix): from std/posix import shutdown
-else: from std/winlean import shutdown
+when defined(posix): from std/posix import shutdown, SO_RCVBUF
+else:
+  from std/winlean import shutdown
+  const SO_RCVBUF = 0x1002           # winlean lacks it
 import navi/proto/h2/frame
 import navi/proto/h2/hpack
 
@@ -139,8 +144,10 @@ proc take(b: var H1Body): string =
       if not b.parseTrailers(): b.buf = saved
       return
     if b.buf.len < eol + 2 + size + 2: return
-    result.add b.buf[eol + 2 ..< eol + 2 + size]
-    b.buf = b.buf[eol + 2 + size + 2 .. ^1]
+    # (`substr` copies in bulk. A slice goes byte by byte, which takes over a second for
+    # a large chunk under a sanitizer, and the client waits.)
+    result.add b.buf.substr(eol + 2, eol + 1 + size)
+    b.buf = b.buf.substr(eol + 2 + size + 2)
 
 proc respond(c: Socket, status, body: string, extra = "") =
   c.put("HTTP/1.1 " & status & "\r\ncontent-length: " & $body.len & "\r\n" & extra &
@@ -201,6 +208,7 @@ proc serveH1(c: Socket, first: string) =
       c.respond("413 Content Too Large", "slam", "connection: close\r\n")
       return
     of "drop": return
+    of "slow": setSockOptInt(c.getFd, SOL_SOCKET.int, int(SO_RCVBUF), 128 * 1024)
     of "expect":
       c.respond("417 Expectation Failed", "no")
       return
