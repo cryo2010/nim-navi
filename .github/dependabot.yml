@@ -1,5 +1,5 @@
 # Dependabot moves the pins it understands: at most one pull request a month for each of
-# the four groups. The rest (the Nim build and packages, the HTTP/3 toolchain, ...) is
+# the five groups. The rest (the Nim build and packages, the HTTP/3 toolchain, ...) is
 # reported by .github/workflows/pins.yml and moved with tests/packaging/pins.py.
 #
 # It cannot merge anything: its pull requests run CI with a read-only token and no
@@ -62,6 +62,19 @@ updates:
       default-days: 7
     groups:
       compose-images:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  # Only the benchmark's Rust client. Cargo.lock is what its image builds from.
+  - package-ecosystem: cargo
+    directory: /tests/bench/clients/rust_client
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      crates:
         patterns: ["*"]
     commit-message:
       prefix: ci

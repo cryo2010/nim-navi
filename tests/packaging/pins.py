@@ -2,24 +2,36 @@
 """Keep the pinned inputs of CI and the Docker images consistent, and move them.
 
     python3 tests/packaging/pins.py check             no network; CI runs it on every PR
+    python3 tests/packaging/pins.py verify [--changed REVISION]
+                                                      look up whether each pinned commit is
+                                                      still its release's (or only those that
+                                                      differ from REVISION's)
     python3 tests/packaging/pins.py outdated          report newer releases, as Markdown
     python3 tests/packaging/pins.py bump NAME [VERSION]   rewrite one pin everywhere
     python3 tests/packaging/pins.py bump --all        ... or everything `outdated` lists
 
-Dependabot (.github/dependabot.yml) moves what it understands: actions, base images and
-Python packages. This moves the rest: the Nim build, the Nim packages, the HTTP/3
-toolchain, actionlint and MSYS2's OpenSSL. `outdated` and `bump` need git and an
-authenticated `gh`. Neither installs or runs anything they look up: review the diff the
-report links to, then let the PR's CI judge the bump.
+Dependabot (.github/dependabot.yml) moves what it understands: actions, base images,
+Python packages and Rust crates. This moves the rest: the Nim build, the Nim packages,
+Node, the HTTP/3 toolchain, actionlint and MSYS2's OpenSSL. `check` and `verify` need
+PyYAML; the lookups need git and an authenticated `gh`. None installs or runs anything
+they look up: review the diff the report links to, then let the PR's CI judge the bump.
 """
+import functools
+import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+import policy
+import shell
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = "tests/packaging/nimble_deps.sh"
@@ -27,6 +39,7 @@ SETUP_NIM = ".github/actions/setup-nim/action.yml"
 SETUP_WINDOWS = ".github/actions/setup-navi-windows/action.yml"
 DISTRO = "tests/packaging/distro_smoke.sh"
 CI = ".github/workflows/ci.yml"
+IMAGES = ".github/workflows/images.yml"
 DEPENDABOT = ".github/dependabot.yml"
 H3_IMAGES = ["tests/interop/http3/Dockerfile", "tests/stress/Dockerfile.h3",
              "tests/bench/Dockerfile.h3"]
@@ -42,6 +55,7 @@ LIBRARIES = {
     "nghttp3": ("NGHTTP3_COMMIT", "ngtcp2/nghttp3", r"v(\d+\.\d+\.\d+)"),
     "ngtcp2": ("NGTCP2_COMMIT", "ngtcp2/ngtcp2", r"v(\d+\.\d+\.\d+)"),
 }
+NODE = r"(node-version: *\"?)([\d.]+)"
 MSYS2 = "https://repo.msys2.org/mingw/mingw64/"
 MSYS2_OPENSSL = r"mingw-w64-x86_64-openssl-(3\.\d+\.\d+-\d+)-any\.pkg\.tar\.zst"
 
@@ -59,20 +73,19 @@ def write(path, text):
 
 
 def files(*patterns):
-    """Repo-relative paths under the directories that hold pins."""
-    skip = {"nimcache", "target", "node_modules", "corpus", "__pycache__"}
+    """Repo-relative paths, by file name. Not build output, nor hidden folders but .github."""
+    skip = {"nimcache", "target", "node_modules", "corpus", "__pycache__", "nimbledeps", "htmldocs"}
     found = []
-    for top in (".github", "demos", "tests", "examples"):
-        for folder, folders, names in os.walk(ROOT / top):
-            folders[:] = sorted(d for d in folders if d not in skip)
-            for name in sorted(names):
-                if any(re.fullmatch(p, name) for p in patterns):
-                    found.append((Path(folder) / name).relative_to(ROOT).as_posix())
-    return found
+    for folder, folders, names in os.walk(ROOT):
+        folders[:] = sorted(d for d in folders if d not in skip and (d[0] != "." or d == ".github"))
+        for name in sorted(names):
+            if any(re.fullmatch(p, name, re.I) for p in patterns):
+                found.append((Path(folder) / name).relative_to(ROOT).as_posix())
+    return sorted(found)
 
 
 def dockerfiles():
-    return files(r".*Dockerfile.*")
+    return files(r".*(Dockerfile|Containerfile).*")
 
 
 def compose_files():
@@ -123,6 +136,9 @@ def repeated_pins():
         + grab(DEPS, r'\[\{"version":"([^"]+)"\}\]'),
         "the Nim build": grab(SETUP_NIM, r"NIM_BUILD: (\S+)")
         + grab(DISTRO, r'^nim_build="([^"]+)"'),
+        "the Node version": [(path, version) for path in workflow_files() for version in
+                             re.findall(r"node-version: *[\"']?([^\"'\s]+)", read(path))]
+        or [(CI, None)],
         "the vortex commit": grab("tests/stress/Dockerfile.h3", r"^ARG VORTEX_REF=(\S+)")
         + [(DEPS, nim_packages().get("vortex", (None, None))[1])],
     }
@@ -137,108 +153,453 @@ def repeated_pins():
 
 # --- check ---------------------------------------------------------------------
 
-def check():
-    problems = []
+# Workflows get no more than this. Every job not listed here has its workflow's top level.
+READ_ONLY = ({}, {"contents": "read"})
+JOB_PERMISSIONS = {
+    (".github/workflows/pins.yml", "report"): {"contents": "read", "issues": "write"},
+    (".github/workflows/pins.yml", "verify"): {"contents": "read", "issues": "write"},
+    (".github/workflows/skip-ci.yml", "scope"): {"pull-requests": "read"},
+}
+# None of these gives a fork's code a token that can write, or a secret.
+EVENTS = {"push", "pull_request", "schedule", "workflow_dispatch"}
+# The distros job tests what a user's stock image has today, so these float on purpose.
+STOCK_IMAGES = r"(debian|ubuntu|fedora|alpine):[\w.]+"
+INSTRUCTIONS = {"FROM", "RUN", "COPY", "ARG", "ENV", "WORKDIR", "EXPOSE", "USER", "LABEL",
+                "CMD", "ENTRYPOINT"}
 
-    def problem(path, line, text):
-        problems.append(f"{path}:{line}: {text}" if line else f"{path}: {text}")
 
-    for name, places in repeated_pins().items():
-        if len({value for _, value in places}) != 1 or places[0][1] is None:
-            listing = "".join(f"\n    {path}: {value or 'not found'}" for path, value in places)
-            problems.append(f"{name} differs between files:{listing}")
+class Text(str):
+    """A YAML scalar, with its line and what follows it there."""
+    line, after = 0, ""
 
-    for name, (version, commit, url) in nim_packages().items():
-        if not (re.fullmatch(VERSION, version) and re.fullmatch(SHA, commit)
-                and url.startswith("https://github.com/")):
-            problem(DEPS, 0, f"{name} needs a version, a full commit hash and a GitHub URL")
 
-    # Actions: a tag can be moved to other code, a commit cannot.
-    actions = {}
-    for path in workflow_files():
-        text = read(path)
-        for number, line in enumerate(text.splitlines(), 1):
-            used = re.match(r"\s*(?:- )?uses:\s*(.*?)\s*$", line)
-            if not used or used[1].startswith("./"):
-                continue
-            pinned = re.fullmatch(rf"([\w.-]+/[\w./-]+)@({SHA}) # (v{VERSION})", used[1])
-            if not pinned:
-                problem(path, number, f"`uses: {used[1]}` must be owner/repo@<commit> # vX.Y.Z")
-                continue
-            first = actions.setdefault(pinned[1], pinned.group(2, 3))
-            if first != pinned.group(2, 3):
-                problem(path, number, f"{pinned[1]} is pinned to {first[1]} elsewhere")
-            if pinned[1] == "actions/checkout":
-                step = re.split(r"\n\s*- ", "\n".join(text.splitlines()[number:]))[0]
-                if not re.search(r"^\s*persist-credentials: false$", step, re.M):
-                    problem(path, number, "checkout without persist-credentials: false")
-        if path.startswith(".github/workflows/") and not re.search(r"^permissions:", text, re.M):
-            problem(path, 0, "no top-level `permissions:`, so its jobs get the default token")
+@functools.lru_cache(maxsize=None)
+def yaml_tree(source):
+    """YAML as dicts, lists and Text, in whatever way it is spelled."""
+    try:
+        import yaml
+    except ImportError:
+        raise SystemExit("pins: this needs PyYAML (Debian and Ubuntu: python3-yaml)")
+    lines = source.splitlines()
 
-    # Base images. The two groups are separate because Dependabot moves them in separate
-    # pull requests, neither of which could pass a comparison between them.
-    def image(path, number, reference, seen):
+    def convert(node):
+        if isinstance(node, yaml.MappingNode):
+            keys = [k.value for k, _ in node.value]
+            if len(set(map(str, keys))) != len(keys) or "<<" in keys:
+                raise ValueError(f"line {node.start_mark.line + 1}: duplicate or merged keys")
+            return {k.value: convert(v) for k, v in node.value}
+        if isinstance(node, yaml.SequenceNode):
+            return [convert(v) for v in node.value]
+        text = Text(node.value)
+        text.line = node.start_mark.line + (2 if node.style in ("|", ">") else 1)
+        if node.end_mark.line < len(lines) and node.style not in ("|", ">"):
+            text.after = lines[node.end_mark.line][node.end_mark.column:].strip()
+        return text
+
+    try:
+        return convert(yaml.compose(source, Loader=yaml.SafeLoader))
+    except yaml.YAMLError as error:
+        raise ValueError(f"not readable as YAML: {error}")
+
+
+def mappings(tree):
+    if isinstance(tree, dict):
+        yield tree
+    for child in tree.values() if isinstance(tree, dict) else tree if isinstance(tree, list) else ():
+        yield from mappings(child)
+
+
+def with_matrix(text, job):
+    """TEXT once for each value of the matrix expressions in it. Any other expression in a
+    command would be pasted into the shell, so it is an error: it belongs in `env:`."""
+    results = [str(text)]
+    matrix = (job.get("strategy") or {}).get("matrix") or {}
+    for expression, name in sorted(set(re.findall(r"(\$\{\{\s*(.*?)\s*\}\})", text))):
+        key = name.removeprefix("matrix.")
+        values = matrix.get(key, []) if isinstance(matrix, dict) and key != name else None
+        if isinstance(values, list):
+            values = values + [row[key] for row in matrix.get("include", []) if key in row]
+        if not isinstance(values, list) or not values:
+            raise ValueError(f"line {text.line}: {expression} in a command: pass it through env:")
+        results = [r.replace(expression, v) for r in results for v in dict.fromkeys(values)]
+    return results
+
+
+def refuses_wrong_archive(path, script):
+    """Whether SCRIPT, given a download that is not the pinned one, stops before unpacking
+    it. Runs it with a fake curl and tar; then again with the fake's own hash pinned, when it
+    has to get as far as tar, or the first run proved nothing."""
+    archive = b"not the pinned archive"
+    fake = hashlib.sha256(archive).hexdigest()
+
+    def unpacked(text):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            for name, body in {
+                "curl": 'while [ $# -gt 1 ]; do if [ "$1" = -o ]; then out="$2"; fi; shift; done\n'
+                        f'printf %s "{archive.decode()}" > "$out"',
+                "System32/tar.exe": f'echo > "{home}/unpacked"',
+                "tar": f'echo > "{home}/unpacked"',
+                "cygpath": 'shift; echo "$1"',
+                "sleep": "", "apt-get": "",
+            }.items():
+                program = home / name
+                program.parent.mkdir(exist_ok=True)
+                program.write_text(f"#!/bin/sh\n{body}\n")
+                program.chmod(0o755)
+            result = subprocess.run(["bash", "-c", text], capture_output=True, timeout=60, cwd=home, env={
+                "PATH": f"{home}:{os.environ['PATH']}", "HOME": folder, "RUNNER_TEMP": folder,
+                "TMPDIR": folder, "SYSTEMROOT": folder, "GITHUB_PATH": f"{folder}/path",
+                "NIM_VERSION": "1.0.0", "NIM_BUILD": "build", "PLATFORM": path.partition(" ")[2],
+                "RUNNER_OS": path.partition(" ")[2].partition("-")[0]})
+            return (home / "unpacked").exists(), result.returncode
+
+    wrong = unpacked(script)
+    return wrong[0] is False and wrong[1] != 0 and unpacked(re.sub(r"\b[0-9a-f]{64}\b", fake, script))[0]
+
+
+@functools.lru_cache(maxsize=None)
+def script_problems(path, source):
+    """[(line, problem)] for a .sh file."""
+    try:
+        found = [(c.line, policy.script_command(c, path)) for c in shell.commands(source)]
+    except ValueError as error:
+        found = [(0, str(error))]
+    return [(line, text) for line, text in found if text]
+
+
+@functools.lru_cache(maxsize=None)
+def unverified_downloads(setup_nim, distro):
+    """The files whose script unpacks an archive without comparing its SHA-256."""
+    runs = [(SETUP_NIM, platform, setup_nim) for platform in ("Linux-X64", "macOS-ARM64", "Windows-X64")]
+    # The part before the packages needs the distro itself.
+    runs.append((DISTRO, "", distro.replace(". /etc/os-release", "ID=debian PRETTY_NAME=test")))
+    return sorted({path for path, platform, script in runs
+                   if not refuses_wrong_archive(f"{path} {platform}", script)})
+
+
+class Checker:
+    def __init__(self):
+        self.problems = []
+        self.actions = {}
+        self.built = set()          # the Dockerfiles built for pull requests
+        self.dockerfiles = dockerfiles()
+        self.composes = compose_files()
+        self.scripts = set(files(r".*\.(sh|py)"))
+        self.images = {}            # what workflows run: job containers, `docker run`
+
+    def problem(self, path, line, text):
+        self.problems.append(f"{path}:{line}: {text}" if line else f"{path}: {text}")
+
+    def tree(self, path):
+        try:
+            return yaml_tree(read(path)) or {}
+        except ValueError as error:
+            self.problem(path, 0, str(error))
+            return {}
+
+    def image(self, path, line, reference, seen):
         parts = re.fullmatch(rf"([\w./-]+):([\w.-]+)@({DIGEST})", reference)
         if not parts:
-            problem(path, number, f"image {reference} must be name:tag@sha256:<digest>")
+            self.problem(path, line, f"image {reference} must be name:tag@sha256:<digest>")
         elif seen.setdefault(parts[1], reference) != reference:
-            problem(path, number, f"{reference} is {seen[parts[1]]} elsewhere")
+            self.problem(path, line, f"{reference} is {seen[parts[1]]} elsewhere")
 
-    seen = {}
-    for path in dockerfiles():
+    # --- repeated pins
+
+    def repeated(self):
+        for name, places in repeated_pins().items():
+            if len({value for _, value in places}) != 1 or places[0][1] is None:
+                listing = "".join(f"\n    {path}: {value or 'not found'}" for path, value in places)
+                self.problems.append(f"{name} differs between files:{listing}")
+        for name, (version, commit, url) in nim_packages().items():
+            if not (re.fullmatch(VERSION, version) and re.fullmatch(SHA, commit)
+                    and url.startswith("https://github.com/")):
+                self.problem(DEPS, 0, f"{name} needs a version, a full commit hash and a GitHub URL")
+
+    # --- workflows
+
+    def workflow(self, path):
+        tree = self.tree(path)
+        for mapping in mappings(tree):
+            if "uses" in mapping:
+                self.uses(path, mapping)
+            for name, value in (mapping.get("with") or {}).items() if isinstance(mapping.get("with"), dict) else ():
+                if name.endswith("-version") and not re.fullmatch(VERSION, value):
+                    self.problem(path, value.line, f"{name}: {value} floats: name the exact version")
+        jobs = {"": tree.get("runs", {})} if "runs" in tree else tree.get("jobs") or {}
+        if path.startswith(".github/workflows/"):
+            self.privileges(path, tree)
+        self.for_pull_requests = "pull_request" in (tree.get("on") or ())
+        for name, job in jobs.items():
+            containers = [job.get("container"), *(job.get("services") or {}).values()]
+            for used in filter(None, containers):
+                reference = used.get("image", Text("")) if isinstance(used, dict) else used
+                self.image(path, reference.line, reference, self.images)
+            for step in job.get("steps") or []:
+                if "run" in step:
+                    self.run(path, name, job, step)
+
+    def privileges(self, path, tree):
+        if "permissions" not in tree:
+            self.problem(path, 0, "no top-level `permissions:`, so its jobs get the default token")
+        elif tree["permissions"] not in READ_ONLY:
+            self.problem(path, 0, "top-level `permissions:` must be `{}` or `contents: read`")
+        for name, job in (tree.get("jobs") or {}).items():
+            wanted = job.get("permissions", {})
+            if wanted not in READ_ONLY and wanted != JOB_PERMISSIONS.get((path, name)):
+                self.problem(path, 0, f"job {name} has permissions that JOB_PERMISSIONS in pins.py does not list")
+        events = tree.get("on") or []
+        for event in [events] if isinstance(events, str) else events:
+            if event not in EVENTS:
+                self.problem(path, 0, f"event {event} is not one of {', '.join(sorted(EVENTS))}")
+        if any("defaults" in place for place in (tree, *(tree.get("jobs") or {}).values())):
+            self.problem(path, 0, "`defaults:` changes the shell unseen: name it in the step")
+
+    def uses(self, path, step):
+        used = step["uses"]
+        if not isinstance(used, Text):
+            return self.problem(path, 0, "`uses:` must be a string")
+        if used.startswith("./"):
+            if f"{used[2:]}/action.yml" not in workflow_files():
+                self.problem(path, used.line, f"`uses: {used}` is not in .github/actions")
+            return
+        pinned = re.fullmatch(rf"([\w.-]+/[\w./-]+)@({SHA})", used)
+        label = re.fullmatch(rf"# (v{VERSION})", used.after)
+        if not pinned or not label:
+            return self.problem(path, used.line,
+                                f"`uses: {used}` must be owner/repo@<commit> # vX.Y.Z")
+        pin = (pinned[2], label[1])
+        first = self.actions.setdefault(pinned[1].lower(), pin)
+        if first != pin:
+            self.problem(path, used.line, f"{pinned[1]} is pinned to {first[1]} elsewhere")
+        if pinned[1].lower() == "actions/checkout":
+            settings = step.get("with") or {}
+            if settings.get("persist-credentials") != "false":
+                self.problem(path, used.line, "checkout without persist-credentials: false")
+            if "repository" in settings:
+                self.problem(path, used.line, "checkout of another repository")
+
+    def run(self, path, name, job, step):
+        script, kind = step["run"], step.get("shell")
+        if kind == "pwsh":
+            for text in policy.powershell(script):
+                self.problem(path, script.line, text)
+            return
+        if kind not in (None, "bash") or (kind is None and "windows" in job.get("runs-on", "")):
+            return self.problem(path, script.line, "the step's shell must be bash (or pwsh, named)")
+        try:
+            for variant in with_matrix(script, job):
+                for command in shell.commands(variant, script.line):
+                    form = self.command(path, command)
+                    if form:
+                        self.form(path, name, job, step, command, form.groupdict())
+        except ValueError as error:
+            self.problem(path, 0, str(error))
+
+    def form(self, path, name, job, step, command, form):
+        """What a form's named parts have to be, in a workflow."""
+        target = form.get("script") or form.get("python")
+        if target and target not in self.scripts:
+            self.problem(path, command.line, f"{target} is not a file of this repository")
+        if form.get("image") and not re.fullmatch(r"navi-[\w-]+", form["image"]):   # built here
+            stock = (path, name) == (CI, "distros") and re.fullmatch(STOCK_IMAGES, form["image"])
+            if not stock:
+                self.image(path, command.line, form["image"], self.images)
+        if form.get("dockerfile"):
+            variable = re.fullmatch(r"\$(\w+)", form["dockerfile"])
+            named = (step.get("env") or {}).get(variable[1], Text("")) if variable else form["dockerfile"]
+            for dockerfile in with_matrix(named, job) if variable else [named]:
+                if dockerfile not in self.dockerfiles:
+                    self.problem(path, command.line, f"{dockerfile} is not a Dockerfile of this repository")
+                if self.for_pull_requests:
+                    self.built.add(dockerfile)
+        if form.get("compose"):
+            if form["compose"] not in self.composes:
+                self.problem(path, command.line, f"{form['compose']} is not a compose file of this repository")
+            if self.for_pull_requests:
+                self.built.update(self.compose_builds(form["compose"]))
+        if form.get("commit"):
+            self.problem(path, command.line, "git fetch in a workflow: use actions/checkout or nimble_deps.sh")
+
+    def command(self, path, command):
+        text, form = policy.ci_command(command, path)
+        if text:
+            self.problem(path, command.line, text)
+        return form
+
+    # --- images
+
+    def compose_builds(self, path):
+        folder = os.path.dirname(path)
+        for mapping in mappings(self.tree(path)):
+            build = mapping.get("build")
+            if build:
+                context = build if isinstance(build, str) else build.get("context", ".")
+                name = "Dockerfile" if isinstance(build, str) else build.get("dockerfile", "Dockerfile")
+                yield os.path.normpath(os.path.join(folder, context, name))
+
+    def compose(self, path, seen):
+        for mapping in mappings(self.tree(path)):
+            if "image" in mapping:
+                self.image(path, mapping["image"].line, mapping["image"], seen)
+            for key in ("dockerfile_inline", "additional_contexts", "include", "extends"):
+                if key in mapping:
+                    self.problem(path, 0, f"`{key}:` is not checked, so it is not allowed")
+            for key in ("command", "entrypoint"):
+                words = mapping.get(key) or []
+                self.starts(path, 0, [words] if isinstance(words, str) else words)
+        for dockerfile in self.compose_builds(path):
+            if dockerfile not in self.dockerfiles:
+                self.problem(path, 0, f"it builds {dockerfile}, which is not in this repository")
+
+    def starts(self, path, line, words):
+        """A container's own command."""
+        if policy.fetchers(words):
+            self.problem(path, line, "a container that starts by fetching something")
+
+    def dockerfile(self, path, seen):
+        try:
+            instructions = shell.dockerfile(read(path))
+        except ValueError as error:
+            return self.problem(path, 0, str(error))
         stages = {"scratch"}
-        for number, line in code(read(path)):
-            base = re.match(r"\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", line, re.I)
-            if base:
-                if base[1] not in stages:
-                    image(path, number, base[1], seen)
-                stages.add(base[2])
-            copied = re.search(r"--from=([^\s,]+)", line)
-            if copied and copied[1] not in stages:
-                problem(path, number, f"--from={copied[1]}: Dependabot only sees FROM lines; "
-                                      "name it as a stage")
-    seen = {}
-    for path in compose_files():
-        for number, line in code(read(path)):
-            used = re.match(r"\s*image:\s*(\S+)", line)
-            if used:
-                image(path, number, used[1], seen)
+        for line, name, flags, rest in instructions:
+            if name == "ADD":
+                self.problem(path, line, "ADD can download: use COPY")
+            elif name not in INSTRUCTIONS:
+                self.problem(path, line, f"instruction {name} is not checked, so it is not allowed")
+            elif name == "FROM":
+                base = re.fullmatch(r"(\S+)(?:\s+AS\s+(\S+))?", rest, re.I)
+                if base and base[1].lower() not in stages:
+                    self.image(path, line, base[1], seen)
+                stages.add((base and base[2] or "").lower())
+            elif name == "COPY":
+                for flag in flags:
+                    source = re.fullmatch(r"--from=(\S+)", flag)
+                    if source and source[1].lower() not in stages:
+                        self.problem(path, line, f"{flag}: Dependabot only sees FROM lines; "
+                                                 "name it as a stage")
+            elif name == "RUN":
+                if flags:
+                    self.problem(path, line, f"RUN {flags[0]} is not allowed")
+                try:
+                    for command in shell.commands(rest, line):
+                        form = self.command(path, command)
+                        if form:
+                            self.build_form(path, command, form.groupdict())
+                except ValueError as error:
+                    self.problem(path, line, str(error))
+            elif name in ("CMD", "ENTRYPOINT"):
+                self.starts(path, line, re.findall(r'[^\s",\[\]]+', rest))
 
-    # Unpinned downloads. The two scripts are the ones that wrap nimble.
-    command = r"(?:^|[;&|({]|\b(?:RUN|run:|then|do|else|sudo)\s)\s*(?:\w+=\S*\s+)*"
-    wrappers = {DEPS, "tests/packaging/installed_build.sh"}
-    for path in dockerfiles() + workflow_files() + files(r".*\.sh"):
-        for number, line in code(read(path)):
-            if re.search(rf"{command}nimble\s+(-\S+\s+)*install\b", line) and path not in wrappers:
-                problem(path, number, "nimble exits 0 when it installed nothing: "
-                                      "use tests/packaging/nimble_deps.sh")
-            if re.search(r"\b(curl|wget)\b[^;&]*\|\s*(sudo\s+(-\S+\s+)*)?(/\S+/)?(ba|da|z)?sh\b", line):
-                problem(path, number, "pipes a download into a shell")
-            if re.search(r"\bgit\b[^;&|]*\bclone\b", line):
-                problem(path, number, "git clone takes a branch or tag: fetch a commit")
-            if re.search(rf"{command}(python3? -m )?pip3?\s+install\b", line) \
-                    and "requirements.txt" not in line:
-                problem(path, number, "pip install without a locked requirements.txt")
+    def build_form(self, path, command, form):
+        script = form.get("script")
+        if script and os.path.basename(script) != os.path.basename(DEPS):
+            self.problem(path, command.line, f"{script}: an image runs only nimble_deps.sh while it is built")
+        commit = form.get("commit")
+        if commit:
+            values = re.findall(rf"\b{commit}(?:=|\s+)(\S*)", re.sub(r"\$\{?" + commit, "", read(path)))
+            if not values or not all(re.fullmatch(SHA, v) for v in values):
+                self.problem(path, command.line, f"${commit} must be an ARG with a full commit hash")
+        for used in ("dockerfile", "image", "compose", "python"):
+            if form.get(used):
+                self.problem(path, command.line, f"`{command.text[:80]}` in an image")
 
-    for path in files(r"requirements.*\.txt"):
-        for number, line in code(read(path)):
-            if line.strip() and not re.match(r"[\w.\[\],-]+==\S+(\s*;.*?)?\s+--hash=sha256:", line):
-                problem(path, number, "not locked by version and hash: regenerate it from "
-                                      "requirements.in (see TESTING.md)")
+    def coverage(self):
+        """Every Dockerfile is built by a pull request, and images.yml runs when its images change."""
+        for path in self.dockerfiles:
+            if path not in self.built:
+                self.problem(IMAGES, 0, f"no pull request builds {path}: add it to the matrix")
+        tree = self.tree(IMAGES)
+        events = tree.get("on") or {}
+        paths = (events.get("pull_request") or {}).get("paths") or []
+        listed = {str(i) for job in (tree.get("jobs") or {}).values()
+                  for i in ((job.get("strategy") or {}).get("matrix") or {}).get("image", [])}
 
-    # A directory Dependabot is not told about is never updated.
-    listed = read(DEPENDABOT) if (ROOT / DEPENDABOT).exists() else ""
-    blocks = {m[1]: m[2] for m in re.finditer(
-        r"- package-ecosystem: (\S+)\n(.*?)(?=\n  - package-ecosystem|\Z)", listed, re.S)}
-    for ecosystem, paths in {
-        "docker": dockerfiles(), "docker-compose": [
-            f for f in compose_files() if re.search(r"^\s*image:", read(f), re.M)],
-        "pip": files(r"requirements.*\.txt"),
-    }.items():
-        for folder in sorted({"/" + os.path.dirname(f) for f in paths}):
-            if not re.search(rf"^\s*- {re.escape(folder)}$", blocks.get(ecosystem, ""), re.M):
-                problem(DEPENDABOT, 0, f"{ecosystem} does not list {folder}")
-    return problems
+        def covered(source):
+            return any(re.fullmatch(glob(p), name) for p in paths for name in (source, f"{source}/x"))
+
+        for path in sorted(listed & set(self.dockerfiles)):
+            context = os.path.dirname(path) if path.endswith(".server") else "."
+            try:
+                copies = [rest.split()[:-1] for _, name, flags, rest in shell.dockerfile(read(path))
+                          if name == "COPY" and not any(f.startswith("--from") for f in flags)]
+            except ValueError:
+                continue        # reported already
+            for source in {path, ".dockerignore", *(os.path.normpath(os.path.join(context, s))
+                                                    for words in copies for s in words)}:
+                if source in (".", "src"):
+                    if "schedule" not in events:
+                        self.problem(IMAGES, 0, f"{path} copies {source}, which only a schedule covers")
+                elif not covered(source):
+                    self.problem(IMAGES, 0, f"its paths do not cover {source}, which {path} uses")
+
+    # --- the rest
+
+    def scripts_and_locks(self):
+        for path in files(r".*\.sh"):
+            for line, text in script_problems(path, read(path)):
+                self.problem(path, line, text)
+        for path in unverified_downloads(self.setup_nim_script(), read(DISTRO)):
+            self.problem(path, 0, "unpacks an archive that does not have the pinned SHA-256")
+        for path in files(r"requirements.*\.txt"):
+            for number, line in code(read(path)):
+                if line.strip() and not re.match(r"[\w.\[\],-]+==\S+(\s*;.*?)?\s+--hash=sha256:", line):
+                    self.problem(path, number, "not locked by version and hash: regenerate it from "
+                                               "requirements.in (see TESTING.md)")
+        for path in files(r"go\.mod"):
+            if "require" in read(path):
+                self.problem(path, 0, "needs a go.sum and an entry in dependabot.yml")
+        for path in files(r"Cargo\.toml"):
+            if not (ROOT / os.path.dirname(path) / "Cargo.lock").exists():
+                self.problem(path, 0, "has no Cargo.lock")
+
+    def setup_nim_script(self):
+        steps = self.tree(SETUP_NIM).get("runs", {}).get("steps", [])
+        return next((str(s["run"]) for s in steps if "curl" in s.get("run", "")), "")
+
+    def dependabot(self):
+        """A directory Dependabot is not told about is never updated."""
+        listed = {}
+        for entry in (self.tree(DEPENDABOT) if (ROOT / DEPENDABOT).exists() else {}).get("updates", []):
+            listed.setdefault(entry["package-ecosystem"], set()).update(
+                entry.get("directories", [entry.get("directory")]))
+        for ecosystem, paths in {
+            "github-actions": ["x"],
+            "docker": self.dockerfiles,
+            "docker-compose": [f for f in self.composes if any("image" in m for m in mappings(self.tree(f)))],
+            "pip": files(r"requirements.*\.txt"),
+            "cargo": files(r"Cargo\.lock"),
+        }.items():
+            for folder in sorted({"/" + os.path.dirname(f) for f in paths} - listed.get(ecosystem, set())):
+                self.problem(DEPENDABOT, 0, f"{ecosystem} does not list {folder}")
+
+    def all(self):
+        self.repeated()
+        # Base images and compose images are compared apart: different pull requests of
+        # Dependabot move them, neither of which could pass a comparison between them.
+        bases, composed = {}, {}
+        for path in workflow_files():
+            self.workflow(path)
+        for path in self.dockerfiles:
+            self.dockerfile(path, bases)
+        for path in self.composes:
+            self.compose(path, composed)
+        self.coverage()
+        self.scripts_and_locks()
+        self.dependabot()
+        return list(dict.fromkeys(self.problems))
+
+
+def glob(pattern):
+    """GitHub's path filter as a regular expression."""
+    parts = re.split(r"(\*\*/|\*\*|\*)", pattern)
+    return "".join({"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*"}.get(p, re.escape(p)) for p in parts)
+
+
+def check():
+    return Checker().all()
 
 
 # --- lookups -------------------------------------------------------------------
@@ -429,6 +790,17 @@ def move_actionlint(_, wanted):
                                    f"rhysd/actionlint:{new}@{image_digest('rhysd/actionlint', new)}")]}))
 
 
+def move_node(_, wanted):
+    # The 22 line: moving to another one is a decision, like OpenSSL's.
+    version = re.search(NODE, read(CI))[2]
+    new = newest(tags("nodejs/node", r"v(22\.\d+\.\d+)"), "node", wanted)
+    if new == version or (not wanted and key(new) < key(version)):
+        return None
+    paths = [p for p in workflow_files() if re.search(NODE, read(p))]
+    return (version, new, f"https://github.com/nodejs/node/compare/v{version}...v{new}",
+            lambda: rewrite({p: [(NODE, rf"\g<1>{new}")] for p in paths}))
+
+
 def move_msys2_openssl(_, wanted):
     version = re.search(MSYS2_OPENSSL, read(SETUP_WINDOWS))[1]
     new = newest(set(re.findall(MSYS2_OPENSSL, fetch(MSYS2)[1])), "msys2-openssl", wanted)
@@ -445,7 +817,7 @@ def movers():
     return {"nim": move_nim, "nim-image": move_nim_image,
             **{name: move_library for name in LIBRARIES},
             **{name: move_package for name in nim_packages()},
-            "actionlint": move_actionlint, "msys2-openssl": move_msys2_openssl}
+            "node": move_node, "actionlint": move_actionlint, "msys2-openssl": move_msys2_openssl}
 
 
 def outdated():
@@ -461,6 +833,83 @@ def outdated():
     return rows
 
 
+# --- are the pins what they are labelled as? -------------------------------------
+
+def releases():
+    """name -> (kind, repository, label, pinned value): a "tag" has to point at the commit,
+    a "branch" to contain it. GitHub also serves a fork's commits under the name of the
+    original, so a commit by itself does not show that it is the project's own."""
+    checker = Checker()
+    for path in workflow_files():
+        for step in mappings(checker.tree(path)):
+            if "uses" in step:
+                checker.uses(path, step)
+    found = {name: ("tag", "/".join(name.split("/")[:2]), label.removeprefix("v"), commit)
+             for name, (commit, label) in checker.actions.items()}
+    for name, (version, commit, url) in nim_packages().items():
+        repository = url.removeprefix("https://github.com/")
+        found[name] = ("branch", repository, "main", commit) if name == "vortex" else (
+            "tag", repository, version, commit)
+    for name, (argument, repository, _) in LIBRARIES.items():
+        label, commit = re.search(rf"^# (.*)\.\nARG {argument}=(\S+)", read(H3_IMAGES[0]), re.M).groups()
+        released = re.fullmatch(rf"{name} ({VERSION})", label)
+        found[name] = ("tag", repository, released[1], commit) if released else (
+            "branch", repository, re.match(r"[\w.-]+", label)[0], commit)
+    setup, distro = read(SETUP_NIM), read(DISTRO)
+    version = re.search(r'NIM_VERSION: "([^"]+)"', setup)[1]
+    build = re.search(r"NIM_BUILD: (\S+)", setup)[1]
+    found["nim"] = ("tag", "nim-lang/Nim", version, build[-40:])
+    for end, text in [(e, setup) for e in NIM_ARCHIVES[SETUP_NIM]] + [("tar.xz", distro)]:
+        sha256 = re.search(rf'{re.escape(end)}"\n\s*sha256=([0-9a-f]{{64}})', text) if text is setup \
+            else re.search(r'^nim_sha256="([0-9a-f]{64})"', text, re.M)
+        name = f"nim-{version}{'-' if text is setup else '.'}{end}"
+        found[name] = ("asset", "nim-lang/nightlies", build, sha256[1])
+    return found
+
+
+def releases_at(revision):
+    """The same for another commit of this repository; {} if it had no such pins."""
+    global ROOT
+    result = subprocess.run(["git", "-C", str(ROOT), "archive", revision], capture_output=True)
+    if result.returncode:
+        raise SystemExit(f"pins: cannot read {revision}: {result.stderr.decode().strip()}")
+    here = ROOT
+    with tempfile.TemporaryDirectory() as folder:
+        with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+            archive.extractall(folder, filter="data")
+        ROOT = Path(folder)
+        try:
+            return releases()
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return {}       # an older layout: then all count as changed
+        finally:
+            ROOT = here
+
+
+def moved(revision=None):
+    """[(name, release, pinned, now)] for the pins that are not what their label says."""
+    before = releases_at(revision) if revision else {}
+    rows = []
+    for name, pin in releases().items():
+        if before.get(name) == pin:
+            continue
+        kind, repository, label, pinned = pin
+        if kind == "tag":
+            # Dots are literal; status-im tags have a v, others do not.
+            now = tags(repository, rf"v?({re.escape(label)})").get(label, "no such tag")
+        elif kind == "branch":
+            ahead = api(f"repos/{repository}/compare/{label}...{pinned}")["ahead_by"]
+            now = f"not on {label}" if ahead else pinned
+        else:
+            now = next((a["digest"].removeprefix("sha256:") for a in
+                        api(f"repos/{repository}/releases/tags/{label}")["assets"] if a["name"] == name),
+                       "no such file")
+        print(f"pins: {name}: {repository} {label}: {'ok' if now == pinned else now}", file=sys.stderr)
+        if now != pinned:
+            rows.append((name, f"{repository} {label}", pinned, now))
+    return rows
+
+
 def main(arguments):
     if arguments == ["check"]:
         problems = check()
@@ -468,6 +917,21 @@ def main(arguments):
             print(text)
         print(f"pins: {len(problems)} problem(s)" if problems else "pins: consistent")
         return 1 if problems else 0
+    if arguments == ["verify"] or (arguments[:2] == ["verify", "--changed"] and len(arguments) == 3):
+        # 1 is for a pin that is not its release, 2 for not being able to tell.
+        try:
+            rows = moved(*arguments[2:])
+        except SystemExit as error:
+            print(error, file=sys.stderr)
+            return 2
+        if rows:
+            print("These pins are not the commit of the release they name. If upstream did not "
+                  "announce it, treat the release as compromised: do not bump to it.\n")
+            print("| Pin | Release | Pinned | Now |\n|---|---|---|---|")
+            for row in rows:
+                print("| {} | {} | `{}` | `{}` |".format(*row))
+                print(f"::error::{row[0]}: {row[1]} is {row[3]}, but {row[2]} is pinned", file=sys.stderr)
+        return 1 if rows else 0
     if arguments == ["outdated"]:
         rows = outdated()
         if rows:

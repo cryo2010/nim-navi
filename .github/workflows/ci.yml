@@ -20,19 +20,31 @@ permissions:
   contents: read
 
 jobs:
-  # Fails when a pin is missing, or when two places that repeat one disagree.
+  # Fails when a pin is missing, when two places that repeat one disagree, when a command
+  # that could fetch something is not on policy.py's list, or when a pin this change moves
+  # is not the commit of the release it names.
   pins:
     runs-on: ubuntu-latest
     name: pinned inputs and workflow lint
     timeout-minutes: 10
     steps:
+      # With the parent commit, to tell which pins this change moves.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Install a YAML parser
+        run: python3 -c 'import yaml' || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
       - name: Compare the pins
         run: python3 tests/packaging/pins.py check
       - name: Prove the comparison can fail
         run: python3 tests/packaging/pins_test.py
+      # Asks the network only about pins that differ from the parent commit's, so an outage
+      # cannot fail a pull request that moves none. pins.yml asks about all, every week.
+      - name: Look up the releases of the pins this change moves
+        run: python3 tests/packaging/pins.py verify --changed HEAD^1
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: Lint the workflows
         run: >-
           docker run --rm -v "$PWD:/repo:ro" -w /repo
@@ -209,7 +221,7 @@ jobs:
       # against a native echo server (the only runtime test of the js backend).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "22.24.0"
       - name: Install checksums
         run: sh tests/packaging/nimble_deps.sh checksums   # the native echo server pulls in proto/ws
 
@@ -352,7 +364,7 @@ jobs:
       # The WebSocket-over-h2 Extended CONNECT interop uses a Node h2 TLS server.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "22.24.0"
 
       # nghttpd (the nghttp2 reference server) validates navi's HPACK encoder,
       # ALPN, real h2 framing, multiplexing, and receive-side flow control.
@@ -612,7 +624,7 @@ jobs:
       # brotli-decompression check run for real (it skips cleanly without it).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "22.24.0"
       - name: Install brotli runtime
         run: sudo apt-get update && sudo apt-get install -y libbrotli1
 

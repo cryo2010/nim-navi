@@ -1,19 +1,26 @@
 name: pins
 
-# Once a month, list the pinned inputs Dependabot cannot move (the Nim build and packages,
-# the HTTP/3 toolchain, actionlint, MSYS2's OpenSSL) that have a newer release, in one
-# issue. A person then runs `python3 tests/packaging/pins.py bump ...` and opens the PR.
+# verify, every week: does each pinned commit still belong to the release it is labelled
+# with? A tag that moved means that upstream replaced a release, or somebody else did. The
+# pins keep us on the old code either way, so this is a warning and not an outage: it
+# fails the run and opens a "Pinned tag moved" issue.
+#
+# report, once a month: list the pinned inputs Dependabot cannot move (the Nim build and
+# packages, Node, the HTTP/3 toolchain, actionlint, MSYS2's OpenSSL) that have a newer
+# release, in one issue. A person then runs `python3 tests/packaging/pins.py bump ...` and
+# opens the PR.
 #
 # Why an issue and not a pull request: opening one takes a token that can write to the
 # repository, and GitHub does not run CI on a pull request opened with the workflow's own
-# token, so it could not show whether the bump works. This job can write issues, nothing
-# else, and it only reads version lists: it neither downloads nor runs a new release.
+# token, so it could not show whether the bump works. These jobs can write issues, nothing
+# else, and they only read version lists: they neither download nor run a new release.
 #
-# No spam: the one issue is edited in place, which notifies nobody, and closed when
-# nothing is outdated. Closing it by hand silences it until the list changes.
+# No spam: each issue is edited in place, which notifies nobody, and closed when it has
+# nothing left to say. Closing it by hand silences it until the list changes.
 on:
   schedule:
-    - cron: "0 7 1 * *"     # 07:00 UTC on the 1st
+    - cron: "0 7 1 * *"     # 07:00 UTC on the 1st: report
+    - cron: "0 7 * * 1"     # 07:00 UTC on Mondays: verify
   workflow_dispatch:
 
 permissions:
@@ -22,7 +29,51 @@ permissions:
 concurrency: pins
 
 jobs:
+  verify:
+    if: github.event.schedule != '0 7 1 * *'
+    runs-on: ubuntu-latest
+    name: verify pinned tags
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install a YAML parser
+        run: python3 -c 'import yaml' || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
+
+      # The issue is updated either way; the last step then fails the run. A failed lookup
+      # (2, or a crash) stops here and leaves the issue alone.
+      - name: Look up every pinned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          status=0
+          python3 tests/packaging/pins.py verify > "$RUNNER_TEMP/moved.md" || status=$?
+          cat "$RUNNER_TEMP/moved.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ] && { [ "$status" -ne 1 ] || [ ! -s "$RUNNER_TEMP/moved.md" ]; }; then
+            exit "$status"
+          fi
+
+      - name: Update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash tests/packaging/pins_issue.sh "$RUNNER_TEMP/moved.md" "Pinned tag moved"
+
+      - name: Fail if a tag moved
+        run: |
+          if grep . "$RUNNER_TEMP/moved.md"; then
+            echo "::error::a pinned tag moved: see the issue 'Pinned tag moved'"
+            exit 1
+          fi
+
   report:
+    if: github.event.schedule != '0 7 * * 1'
     runs-on: ubuntu-latest
     name: report outdated pins
     timeout-minutes: 15
