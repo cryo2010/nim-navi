@@ -25,6 +25,7 @@ type
       when defined(naviHttp3):     # the h3 (QUIC) transport type is opt-in
         qc: QuicConn
         h3sid: int64
+        readMs: int                ## `timeouts.read`, which the others leave to `Conn`
   WsLink = ref object
     ## What a WebSocket shares with the task that writes its pings and pongs. The task
     ## must not know the WebSocket itself: that one could then not be dropped while the
@@ -64,13 +65,37 @@ proc newWebSocket(client: Navi, tr: WsTransport, guard: StreamGuard, headers: He
             guard: guard, headers: headers, maxMessageBytes: maxMessageBytes,
             keepAlive: min(keepAlive, maxBudgetMs))
 
-proc writeFrame(tr: WsTransport, data: string): Future[bool] {.async.} =
+proc takenBytes(tr: WsTransport): int =
+  ## What the peer has taken so far.
+  case tr.kind
+  of wkH1: tr.conn.takenBytes
+  of wkH2: tr.mux.takenBytes
+  of wkH3:
+    when defined(naviHttp3): tr.qc.tunnelWritten(tr.h3sid).int
+    else: 0
+
+when defined(naviHttp3):
+  proc h3Send(tr: WsTransport, data: string, control: bool) {.async.} =
+    ## One write, which ends once the peer has taken nothing for `timeouts.read`.
+    let sending = tr.qc.tunnelSend(tr.h3sid, data, control)
+    if tr.readMs > 0:
+      var taken = tr.takenBytes
+      try:
+        while not await sending.settlesWithin(tr.readMs):
+          let now = tr.takenBytes
+          if now <= taken:
+            raise newException(TimeoutError, writeTimeoutMsg(tr.readMs))
+          taken = now
+      finally: dropTask(sending)
+    await sending
+
+proc writeFrame(tr: WsTransport, data: string, control = false): Future[bool] {.async.} =
   ## The write of one frame. The result only gives `guard` a value to carry.
   case tr.kind
   of wkH1: await tr.conn.sendAll(data)
   of wkH2: await tr.mux.tunnelSend(tr.stream, data)
   of wkH3:
-    when defined(naviHttp3): await tr.qc.tunnelSend(tr.h3sid, data)
+    when defined(naviHttp3): await tr.h3Send(data, control)
     else: raise newException(ValueError, "navi: h3 WebSocket without -d:naviHttp3")
   return true
 
@@ -94,11 +119,12 @@ proc abort*(ws: WebSocket): Future[void] {.async.} =
   disarm(ws.guard)
   await cut(ws.tr)
 
-proc sendRaw(ws: WebSocket, data: string): Future[void] {.async.} =
+proc sendRaw(ws: WebSocket, data: string, control = false): Future[void] {.async.} =
   ## Write raw bytes to the underlying transport (an encoded WS frame), within
   ## `sendMs` and without the peer stalling for the read limit. A send that times out
-  ## ends the WebSocket.
-  try: discard await guard(ws.link.sendMs, writeFrame(ws.tr, data), nil)
+  ## ends the WebSocket. Over h3 a `control` frame is left to the connection's reader,
+  ## see `tunnelSend`.
+  try: discard await guard(ws.link.sendMs, writeFrame(ws.tr, data, control), nil)
   except TimeoutError as e:
     if ws.failure == nil: ws.failure = e
     await ws.abort()
@@ -107,22 +133,15 @@ proc sendRaw(ws: WebSocket, data: string): Future[void] {.async.} =
 const goodbyeMs = 1000
   ## How long a goodbye waits for a peer that takes nothing.
 
-proc takenBytes(ws: WebSocket): int =
-  ## What the peer has taken so far, over h1 and h2.
-  case ws.tr.kind
-  of wkH1: ws.tr.conn.takenBytes
-  of wkH2: ws.tr.mux.takenBytes
-  of wkH3: 0
-
 proc goodbye(ws: WebSocket, last: Future[void]) {.async.} =
   ## Wait for `last`, the last thing this WebSocket writes. It queues behind a send that
   ## is still under way, and that one may never end: `close` has to, so a peer that takes
   ## nothing for `goodbyeMs` gets no goodbye. One that is only slow gets everything that
-  ## was sent before. (Over h3 the driver takes every write at once.)
-  var taken = ws.takenBytes
+  ## was sent before.
+  var taken = ws.tr.takenBytes
   try:
     while not await last.settlesWithin(goodbyeMs):
-      let now = ws.takenBytes
+      let now = ws.tr.takenBytes
       if now <= taken:
         await ws.abort()
         break
@@ -143,7 +162,7 @@ proc writeControl(link: WsLink): Future[void] {.async.} =
       else:
         link.pingDue = false
         frame = encodeFrame(opPing, "")
-      discard await guard(link.sendMs, writeFrame(link.tr, frame), nil)
+      discard await guard(link.sendMs, writeFrame(link.tr, frame, control = true), nil)
   except TimeoutError as e:
     link.failure = e
     link.open = false
@@ -172,33 +191,44 @@ proc startRead(ws: WebSocket): Future[string] =
 
 proc peerBusy(ws: WebSocket, last: var int): bool =
   ## Whether the peer is still taking what was sent, so that a ping cannot have been
-  ## answered yet. Over h3 nothing tells.
+  ## answered yet.
   case ws.tr.kind
   of wkH1: ws.tr.conn.peerBusy(last)
   of wkH2: ws.tr.mux.peerBusy(last)
-  of wkH3: false
+  of wkH3:
+    when defined(naviHttp3): ws.tr.qc.tunnelBusy(ws.tr.h3sid, last)
+    else: false
 
 proc awaitData(ws: WebSocket): Future[void] {.async.} =
   ## Wait until `takeData` has something to say, within `timeouts.read`, and ping the peer
   ## whenever nothing came for `keepAlive`. Nothing is taken here: a cancellation can
   ## arrive together with the data, and the next `receive` finds it then.
-  let limited = ws.tr.kind == wkH1 and ws.tr.conn.readMs > 0
-  var limit: ReadLimit
-  if limited: limit = ws.tr.conn.readLimit
-  var taken = ws.takenBytes
+  let readMs = case ws.tr.kind
+               of wkH1: ws.tr.conn.readMs
+               of wkH2: 0                          # its connection sees to that
+               of wkH3: (when defined(naviHttp3): ws.tr.readMs else: 0)
+  let limited = readMs > 0
+  var limit: ReadLimit                             # h1
+  var ends = deadlineAfter(readMs)                 # h3
+  if limited and ws.tr.kind == wkH1: limit = ws.tr.conn.readLimit
+  template limitMs(): int =
+    if ws.tr.kind == wkH1: limit.waitMs else: max(remainingMs(ends), 1)
+  template expired(): bool =
+    if ws.tr.kind == wkH1: ws.tr.conn.readExpired(limit) else: remainingMs(ends) <= 0
+  var taken = ws.tr.takenBytes
   var ping = deadlineAfter(ws.keepAlive)
   while ws.failure == nil and not ws.closed:
     if ws.reading == nil: ws.reading = ws.startRead()
     if ws.reading.finished: break
-    let ms = min(if limited: limit.waitMs else: high(int32).int,
+    let ms = min(if limited: limitMs() else: high(int32).int,
                  if ws.keepAlive > 0: max(remainingMs(ping), 1) else: high(int32).int)
     if not limited and ws.keepAlive <= 0:
       await sharedWait(ws.reading)
       continue
     if await ws.reading.arrives(ms): break
     if ws.reading == nil: continue             # another `receive` was given the data
-    if limited and ws.tr.conn.readExpired(limit):
-      raise newException(TimeoutError, readTimeoutMsg(ws.tr.conn.readMs))
+    if limited and expired():
+      raise newException(TimeoutError, readTimeoutMsg(readMs))
     if ws.keepAlive <= 0 or remainingMs(ping) > 0: continue
     ping = deadlineAfter(ws.keepAlive)
     if ws.peerBusy(taken): discard             # the ping, or its answer, has to wait
@@ -381,7 +411,8 @@ when defined(naviHttp3):
       if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
         raise rejected(status, initHeaders(fields),
           "WebSocket over h3 rejected with :status " & $status)
-      result = client.newWebSocket(WsTransport(kind: wkH3, qc: qc, h3sid: sid),
+      result = client.newWebSocket(WsTransport(kind: wkH3, qc: qc, h3sid: sid,
+                                               readMs: client.config.readMs),
                                    client.orphanGuard(qc), initHeaders(fields),
                                    maxMessageBytes, keepAlive)
     except CatchableError:
@@ -444,7 +475,7 @@ proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} 
 proc ping*(ws: WebSocket, data = ""): Future[void] {.async.} =
   ## Send a ping. Raises `IOError` on a closed WebSocket (see `send`).
   if not ws.open: raise newException(IOError, "navi: ping on a closed WebSocket")
-  await ws.sendRaw(encodeFrame(opPing, data))
+  await ws.sendRaw(encodeFrame(opPing, data), control = true)
 
 proc failClose(ws: WebSocket, code: uint16, e: ref CatchableError): Future[void] {.async.} =
   ## Fail the connection after the protocol error `e` (RFC 6455 7.1.7): tell the peer why

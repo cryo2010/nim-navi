@@ -40,6 +40,8 @@ type
                                       ## queued stream credit; only chronos acts on it
                                       ## (this backend must never poke -- see below)
     scratch: string                   ## reusable body-read buffer (see quic_common)
+    sendKey: int64                    ## see `tunnelSend`
+    control: ControlBacklog
     alive*: bool
     clientClosed: bool                ## closed because its client was (see `closeConn`)
     abandoned: bool                   ## another address won: end this handshake
@@ -68,6 +70,7 @@ proc step(qc: QuicConn) {.async.} =
     n = navi_h3_send(qc.c, addr buf[0], csize_t(buf.len))
   if n < 0:
     raise newException(QuicError, h3Reason("navi HTTP/3: send failed"))
+  qc.wakeSenders()
 
   # Cap the wait so a lost wake costs at most ~100 ms even on an idle connection.
   # That cap is also what bounds this timer's retention, so this one stays a plain

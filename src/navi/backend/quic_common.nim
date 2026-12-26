@@ -377,24 +377,51 @@ proc openConnect*(qc: QuicConn, path: string, headers: seq[(string, string)],
     qc.freeStream(sid)   # reset before headers (#277): free the C stream, don't leak it
     raise
 
-proc tunnelSend*(qc: QuicConn, sid: int64, data: string): Future[void] {.async.} =
-  ## Send `data` as tunnel DATA on `sid` (never END_STREAM); the reader flushes it.
-  if not qc.alive: raise newException(QuicError, "navi HTTP/3 connection closed")
-  var d = data
-  let p = if d.len > 0: cast[pointer](addr d[0]) else: nil
-  if navi_h3_tunnel_send(qc.c, sid, p, csize_t(d.len)) != 0:   # copies d into the driver
-    raise newException(QuicError, "navi: HTTP/3 tunnel send failed")
+proc tunnelWritten*(qc: QuicConn, sid: int64): int64 =
+  ## The bytes of the tunnel that the peer has had room for so far.
+  var queued, written: uint64
+  if qc.c != nil: discard navi_h3_tunnel_progress(qc.c, sid, addr queued, addr written)
+  written.int64
+
+proc tunnelBusy*(qc: QuicConn, sid: int64, last: var int): bool =
+  ## Whether the peer has made room for some of the tunnel since the look that left `last`,
+  ## with more still waiting for it.
+  var queued, written: uint64
+  if qc.c != nil: discard navi_h3_tunnel_progress(qc.c, sid, addr queued, addr written)
+  result = written.int > last and written < queued
+  last = written.int
+
+proc tunnelSend*(qc: QuicConn, sid: int64, data: string,
+                 control = false): Future[void] {.async.} =
+  ## Send `data` as tunnel DATA on `sid` (never END_STREAM) and wait until it is written,
+  ## which takes room in the peer's window. Tunnel bytes go out in the order of the calls.
+  ## A `control` frame does not wait, within the limit of `ControlBacklog`.
+  ## Raises `IOError` if the tunnel ends before all of `data` is out.
+  if not qc.alive: raise qc.lost(IOError, tunnelClosedErr)
+  if data.len == 0: return
+  if navi_h3_tunnel_send(qc.c, sid, unsafeAddr data[0], csize_t(data.len)) != 0:
+    raise newException(IOError, "navi: HTTP/3 tunnel send failed")     # (it copies)
+  var goal, queued, written: uint64
+  discard navi_h3_tunnel_progress(qc.c, sid, addr goal, addr written)
   wake(qc)
+  if control and qc.control.admits(data.len, goal.int64, written.int64): return
+  # Several sends may wait, beside a receive: each parks under a key of its own.
+  dec qc.sendKey
+  let key = sendKeys + qc.sendKey
+  while true:
+    if qc.c == nil: raise qc.lost(IOError, tunnelClosedErr)
+    let over = navi_h3_tunnel_progress(qc.c, sid, addr queued, addr written) != 0
+    if written >= goal: return
+    if over or not qc.alive: raise qc.lost(IOError, tunnelClosedErr)
+    await qc.waitProgress(key)
 
 proc tunnelRecv*(qc: QuicConn, sid: int64): Future[string] =
   ## The next inbound tunnel chunk, or "" once the peer half-closes.
   qc.readStreamBody(sid)
 
 proc tunnelClose*(qc: QuicConn, sid: int64) {.async.} =
-  ## Half-close the send side, then drop the stream. What `tunnelSend` queued goes out
-  ## first: the caller closes the connection right after this, and the reader, which
-  ## would have sent it, ends without another cycle. A WebSocket's close frame was
-  ## lost that way.
+  ## Half-close the send side, then drop the stream. The caller closes the connection
+  ## right after this and the reader ends without another cycle, so the end goes out here.
   if qc.alive and qc.c != nil:
     discard navi_h3_tunnel_close(qc.c, sid)
     discard navi_h3_flush(qc.c)

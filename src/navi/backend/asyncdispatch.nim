@@ -540,13 +540,13 @@ proc retireFailure(fut: Future[void] | Future[string]) =
   fut.addCallback(proc() {.gcsafe.} =
     if fut.failed: discard fut.error)
 
-proc boundedSend(c: Conn, fut: Future[void]) {.async.} =
+proc boundedSend(c: Conn, fut: Future[void], size = high(int)) {.async.} =
   ## Wait until a write can go on, which must not take `readMs` without the peer taking
   ## anything. On expiry the socket is shut down, since part of a record or frame may
   ## be out: that also ends `fut`, which asyncdispatch cannot cancel.
   if c.readMs > 0 and not fut.finished:
     let waits = c.gate.waits
-    let wait = beginWait(waits)
+    let wait = beginWait(waits, size)
     defer: endWait(waits, wait)
     var limit = startSend(waits, c.fd.SocketHandle, c.readMs)
     while not await withinMs(fut, limit.waitMs):
@@ -1188,7 +1188,7 @@ template writeOut(c: Conn, data: string) =
         let piece = send(c.fd, unsafeAddr data[off], n, {})
         if not piece.finished:
           piece.addCallback(proc() {.gcsafe.} = discard data.len)
-        awaitFairVoid(c.boundedSend(wakeable(c.fd, piece)))
+        awaitFairVoid(c.boundedSend(wakeable(c.fd, piece), data.len))
         if not piece.finished:                   # woken by a shutdown
           raise newException(IOError, "navi: connection closed")
         off += n

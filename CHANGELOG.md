@@ -78,6 +78,25 @@ onward (pre-1.0, minor versions may include breaking changes).
   fewer errors with `retry.noReplay`. A request with `Connection: close` also ends the
   connection if the server does not. See the README on what this cannot cover
   (vortex #432).
+- **sync: `parallel()` no longer returns made-up responses.** When an h2 connection ended,
+  sent a GOAWAY or reset a stream, the requests it left unanswered came back with status 0
+  and an empty body, as if they had been answered. A body shorter than its
+  `content-length` passed as complete, and `maxResponseBytes` was the one that the
+  connection was opened with. Such a request is now sent again where that is safe, as for a
+  single request: on a fresh connection if the pooled one was dead, or if the server says
+  that it did not process it, else by the retry policy. If that does not help, `parallel()`
+  raises its error. Errors were not retried at all before, over http/1.1 either.
+  `timeouts.total` now covers a batch with several origins as a whole.
+- **sync: an idle HTTP/2 or HTTP/3 connection that the server has closed, or given up with
+  a GOAWAY, is not used for the next request.** A `POST` on one failed. navi now takes in
+  what the server sent meanwhile before it uses the connection again, and answers its
+  pings and SETTINGS.
+- **A WebSocket send over HTTP/3 waits for the peer, as it does over h1 and h2.** It
+  returned at once, whatever the peer did, so a peer that did not read made memory grow
+  without limit, and neither `timeouts.read` nor `timeouts.total` could end a send. Both do
+  now, and so does the end of the tunnel, with an `IOError`. Pings and pongs are not waited
+  for, so `receive` goes on while a send is blocked. On asyncdispatch and chronos a
+  `receive` over h3 now ends at `timeouts.read` too, which it ignored.
 - **sync: a read that times out frees its 64 KiB buffer.** Nim does not free a string
   that a proc has assigned to `result` when it then raises, so every timed-out read lost
   one. Truncated compressed bodies, invalid Huffman strings in an h2 header and refused

@@ -46,6 +46,8 @@ type
     flushPending: bool                ## a consumer queued frames (stream-window credit
                                       ## from a body read): the next park pokes the reader
     scratch: string                   ## reusable body-read buffer (see quic_common)
+    sendKey: int64                    ## see `tunnelSend`
+    control: ControlBacklog
     alive*: bool
     clientClosed: bool                ## closed because its client was (see `closeConn`)
     readerDone: Future[void]
@@ -109,6 +111,7 @@ proc step(qc: QuicConn): Future[bool] {.async.} =
     n = navi_h3_send(qc.c, addr buf[0], csize_t(buf.len))
   if n < 0:
     raise newException(QuicError, h3Reason("navi HTTP/3: send failed"))
+  qc.wakeSenders()
 
   # Wait for readability, the QUIC timer or a poke: one future per cycle, against the
   # connection's single re-armed timer (no `one()`, whose loser leaks -- see armTimer).

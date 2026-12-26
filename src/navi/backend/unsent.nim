@@ -56,6 +56,7 @@ type
     waiting*: int        ## callers waiting for a write that found no room
     over*: int           ## such waits so far that have ended
     accepted*: int       ## bytes the kernel has taken so far
+    small: int           ## bytes in slow small writes that have not counted yet
     queued*: int         ## chronos only: writes not finished yet, waited for or not
 
   Progress* = object
@@ -164,13 +165,27 @@ proc stalled*(s: var SendLimit, waits: ref SendWaits, fd: SocketHandle): bool
 type SendWait* = object
   ## One wait of a writer for room.
   since: MonoTime
+  size: int          ## of a write too small to say anything by itself, else 0
 
-proc beginWait*(waits: ref SendWaits): SendWait {.raises: [].} =
+proc beginWait*(waits: ref SendWaits, size = high(int)): SendWait {.raises: [].} =
+  ## `size` is that of the whole write. It matters only where a write waits even if
+  ## there is room: on a busy machine the wait of a ping can then take any time, and
+  ## pings must not keep a read alive that nobody answers.
+  when quickWaitMs > 0:
+    result.since = getMonoTime()
+    if waits.small + min(size, chatter + 1) <= chatter:
+      result.size = size
+      return
   inc waits.waiting
-  when quickWaitMs > 0: result.since = getMonoTime()
 
 proc endWait*(waits: ref SendWaits, w: SendWait) {.raises: [].} =
-  dec waits.waiting
   when quickWaitMs > 0:
-    if (getMonoTime() - w.since).inMilliseconds < quickWaitMs: return
+    let quick = (getMonoTime() - w.since).inMilliseconds < quickWaitMs
+    if w.size > 0:
+      if not quick: waits.small += w.size    # many of them are an upload after all
+      return
+    dec waits.waiting
+    if quick: return
+    waits.small = 0
+  else: dec waits.waiting
   inc waits.over

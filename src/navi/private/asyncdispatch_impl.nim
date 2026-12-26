@@ -23,6 +23,7 @@ from std/times import Duration, initDuration, inMilliseconds  # deadline (sync p
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic_async
+  from navi/backend/timing import readTimeoutMsg, writeTimeoutMsg
 
 claimEntry("navi/asyncdispatch")
 export public, asyncdispatch
