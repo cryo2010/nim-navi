@@ -52,6 +52,20 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A `Request` no longer holds the proxy's credentials.** They stay with the connection
   and are added when the request is written, so middleware that logs a request cannot
   log them.
+- **A malformed HTTP/2 response is refused** on all three native clients, as RFC 9113 8.1.1
+  demands: DATA before the headers, a missing, repeated or senseless `:status`, unknown or
+  misplaced pseudo-header fields, uppercase names, control characters. One without headers
+  was reported as a response with status 0. On http/1.1 a CR, LF or NUL inside a header,
+  a trailer or a chunk size, and a status that is not three digits, are errors as well.
+- **A request is not sent again once its h2 response has begun**, whatever the server says
+  afterwards. A GOAWAY or REFUSED_STREAM that came after the headers made it count as
+  unprocessed, so that a POST could be processed several times.
+- **asyncdispatch, chronos: a `stream()` given up while nobody reads it sends no more of its
+  body.** After a cancelled token or `timeouts.total` the upload went on as soon as the
+  server took data again, and was completed: always over h2 if the body was a string, and
+  otherwise by what had been handed to the connection.
+- **A server can no longer crash the client with a huge `Alt-Svc` lifetime.** `ma=` near
+  2^63 raised an `OverflowDefect`. It is cut to ten years.
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
@@ -72,6 +86,36 @@ onward (pre-1.0, minor versions may include breaking changes).
   leaks a TLS context** (about 850 KB), and no longer goes on to shake hands.
 - **A request that outlives `close` closes its connection** instead of returning it to a
   pool that nobody empties again.
+- **An error that ended a response, an event stream or a WebSocket is raised by every later
+  read**, on all four clients. The next `readChunk` returned `""`, the next `next` `none`,
+  as if the body had been complete; a `receive` could wait for good.
+- **asyncdispatch, chronos: a WebSocket loses nothing to a `receive` that timed out or was
+  cancelled**, and on http/1.1 `timeouts.read` no longer ends it. It goes on receiving while
+  a large send is stuck, and answers pings without holding up the messages behind them.
+- **A keepalive no longer ends a slow upload.** The answer to its ping is behind the data
+  that the server has yet to take, over h2 (`timeouts.h2KeepAlive`) as on a WebSocket
+  (`keepAlive`). While the server takes any, it counts as alive.
+- **An upload that the server stops taking is reported as a write timeout** also when it
+  happens while the response is read.
+- **`bodySent` on asyncdispatch and chronos is true once the body has been written**, not
+  once it was framed for h2, when it could still be waiting for a server that never took it.
+- **sync: a TLS record that trickles in during an upload no longer renews
+  `timeouts.read`** with every byte.
+- **asyncdispatch, chronos: thousands of h2 uploads that wait for the server's window take
+  next to no time.** What it cost to free their window grew with the square of their number.
+- **A dropped `stream()` whose upload never began, as the server answered an `Expect` with a
+  final status, closes its connection** although the producer refers to the handle.
+- **sync: a `stream()` that fails on a new connection closes it.**
+- **A host with very many addresses is tried on 16 of them** over TCP, as it was over QUIC.
+- **A timeout near `high(int)` no longer raises an `OverflowDefect`.** All are cut to about
+  24 days.
+- **`clearTlsSecrets` works on a closed client that had HTTP/3 enabled.**
+- **An answer that arrives after its request was reported as timed out or cancelled leaves
+  no cookies behind** (asyncdispatch).
+- **`ws.abort()` over h2 ends a pending `receive` or `send` with "connection closed"** and no
+  longer says that the client was.
+- **`navi/js`: a `CancelToken` ends the reading of a stream and an event stream**, not only
+  their opening.
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now
