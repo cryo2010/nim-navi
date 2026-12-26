@@ -19,6 +19,7 @@
 ##   /reset       RST_STREAM(CANCEL)
 ##   /short       an answer with less body than its content-length says
 ##   /silent      no answer
+##   /slow        an answer after 300 ms
 ##   /two/ID      answered twice per connection; then a GOAWAY leaves out the rest
 import std/[atomics, nativesockets, net, openssl, os, strutils]
 import navi/proto/h2/[frame, hpack]
@@ -101,6 +102,9 @@ proc serve(c: Socket, arg: Conn) =
         if first: c.put(encodeRstStream(sid, errRefusedStream)) else: answer()
       of "reset": c.put(encodeRstStream(sid, errCancel))
       of "short": answer(1000)
+      of "slow":
+        sleep(300)
+        answer()
       of "silent": discard
       of "two":
         answer()

@@ -160,3 +160,10 @@ suite "parallel() over h2 (sync)":
     expect TimeoutError: discard api.batch("/ok", "/silent")      # on a pooled one
     check epochTime() - t0 < 2
     api.close()
+
+  test "timeouts.total covers the origins of a batch together":
+    let api = newApi(noReplay = false)
+    api.config.timeouts.total = 500
+    discard api.batch("/slow")
+    expect TimeoutError: discard api.parallel([origin & "/slow", startH2Origin() & "/slow"])
+    api.close()
