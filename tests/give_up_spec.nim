@@ -322,6 +322,22 @@ template bothDue(opening: untyped) =
   check within(opening, 3000)
 
 suite "answers that come with the timeout, " & backendName:
+  test "an upload that was stopped should not report the end of its body":
+    # That would tell the server that what it has got so far is all of it. The stream is
+    # reset right after the stop, as a rule, but not when a token trips in the few steps of
+    # the event loop between the response headers and the handle.
+    for early in [false, true]:
+      let gate = newFuture[string]("test.gate")
+      proc waiting(on: Future[string]): AsyncBodyProducer =
+        result = proc(): Future[string] {.async.} = return await on
+      let up = newUpload(Request(), StreamSource(producer: waiting(gate)))
+      if early: up.stop()
+      let pull = up.nextChunk()
+      if not early: up.stop()
+      if not gate.finished: gate.complete("")
+      check within(pull, 1000)
+      check failure(pull) != nil
+
   test "a connection that was given up should not serve the next request":
     for perAttempt in [false, true]:
       for reused in [false, true]:

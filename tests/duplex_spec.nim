@@ -219,6 +219,33 @@ proc duplexSpec(leg: Leg) =
               await api.close()
           await other.close()
 
+    when not syncClient:
+      test "an upload that is cancelled at any moment never looks complete":
+        scenario:
+          let api = newApi(leg)
+          var ids: seq[string]
+          for turns in 0 ..< 240:
+            let id = fresh()
+            let token = newCancelToken()
+            proc trip() {.async.} =
+              for _ in 0 ..< turns div 2: await nap(0)
+              token.cancel()
+            proc open(): Future[string] {.async.} =
+              return failureOf:
+                let sr = await api.stream(POST, "/echo/" & id, cancel = token,
+                                          body = chunks(100_000_000, await nap(0)))
+                discard readAll(sr)
+            let opening = open()
+            await trip()
+            check "RequestCancelledError" in await opening
+            ids.add id
+          await nap(200)
+          for id in ids:
+            let got = (await api.get("/outcome/" & id)).body
+            checkpoint got
+            check "complete" notin got
+          await api.close()
+
     test "a handle that was closed has nothing more to read":
       scenario:
         let api = newApi(leg)

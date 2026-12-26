@@ -134,6 +134,11 @@ proc raiseUpload(up: StreamUpload, e: ref CatchableError) {.noreturn,
   if up.failure != nil: raise up.failure
   raise e
 
+proc checkStopped(up: StreamUpload) =
+  ## Raise if nobody wants the rest. To report the end of the body instead would have it
+  ## ended properly, and the server take a part of it for the whole.
+  if up.stopped: raise newException(IOError, "navi: the upload was stopped")
+
 proc checkGivenUp(up: StreamUpload) =
   ## Raise if the token has tripped or the total timeout is up.
   throwIfCancelled(up.cancel)
@@ -142,7 +147,7 @@ proc checkGivenUp(up: StreamUpload) =
 
 proc nextChunk(up: StreamUpload): Future[string] {.async.} =
   ## The next non-empty chunk, or "" at end of body. Any failure is recorded in `err`.
-  if up.stopped: return ""
+  up.checkStopped()
   try:
     up.checkGivenUp()
     up.pulled = true
@@ -160,6 +165,7 @@ proc nextChunk(up: StreamUpload): Future[string] {.async.} =
       # (`substr` copies in bulk, a slice byte by byte)
       result = up.body.substr(up.off, up.off + uploadSliceSize - 1)
       up.off += result.len
+    up.checkStopped()
   except CatchableError as e:
     up.pulling = nil
     if not up.unwanted:
@@ -201,6 +207,7 @@ proc closedCleanly(h: H1Side): bool = closedCleanly(h.conn)
 
 proc lastTrailers(up: StreamUpload): Headers {.gcsafe, raises: [CatchableError].} =
   ## The trailers to send, now that the body has ended.
+  up.checkStopped()                    # (it no longer has `trailersAtEnd` either)
   result = up.trailers
   if up.trailersAtEnd == nil: return
   try:
