@@ -502,7 +502,7 @@ proc failWith(sr: StreamResponse, e: ref CatchableError) {.async.} =
   try: raiseUpload(sr.up, e)
   except CatchableError as seen:
     if sr.phase != spClosed: sr.failed = lasting(seen)     # not what followed from it
-    raise seen
+    raise                                       # (`raise seen` would link it to itself)
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.

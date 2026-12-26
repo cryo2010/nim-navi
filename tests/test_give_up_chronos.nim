@@ -2,7 +2,8 @@
 import unittest
 import std/[importutils, monotimes, net, options, os, strutils]
 from std/times import inMilliseconds
-import navi/chronos {.all.}         # guard
+import navi/chronos
+from navi/chronos {.all.} import guard, newUpload, nextChunk, stop, StreamSource
 import navi/backend/api             # ProxyTarget
 import navi/backend/chronos as be
 import navi/core/[cancel, request]

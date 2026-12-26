@@ -110,7 +110,7 @@ proc limited(up: StreamUpload, work: Future[void]): Future[void] {.async.} =
   except CatchableError as e:
     if up.err == nil and not up.unwanted and
        (e of TimeoutError or e of RequestCancelledError): up.err = e
-    raise e
+    raise
 
 proc closeExchange(conn: Conn, up: StreamUpload): Future[void] {.async.} =
   ## Close an http/1.1 connection at the end of an exchange. One whose request body is
