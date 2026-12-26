@@ -267,7 +267,8 @@ proc sharedConnCap(client: Navi): int =
 
 proc close*(client: Navi): Future[void] {.async.} =
   ## Close all pooled connections and shared h2 connections, freeing their TLS
-  ## contexts. Any in-flight request on a shared connection fails with IOError.
+  ## contexts. Any in-flight request on a shared connection fails with
+  ## `ClientClosedError`, an `IOError`.
   ## Optional but recommended when done with the client.
   ##
   ## The TLS session cache is closed for good. That is deliberate: a
@@ -316,7 +317,7 @@ proc close*(client: Navi): Future[void] {.async.} =
       for mux in t.values: muxList.add mux     # any other, so `close` leaves no fd and
       t.clear()                                # ends a running stream (#466)
     for mux in muxList:
-      await mux.close()
+      await mux.close(clientClosed = true)
     when defined(naviHttp3):
       var pendingConns: seq[Future[QuicConn]]
       for f in client.pendingH3.values: pendingConns.add f
@@ -470,6 +471,14 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   markStreamDecoded(snap)                   # readChunk already decoded content-encoding
   result = snap
 
+proc poolIdle(client: Navi, key: string, conn: Conn, keep: bool): bool =
+  ## Hand `conn` to the pool after a clean exchange. If this returns false (the exchange
+  ## does not leave it reusable, or the pool is full) the caller has to close it. Every
+  ## put goes through here, since `keep` is about the exchange alone: whoever gave the
+  ## request up at its last moment may have shut the connection down under it.
+  keep and conn.isOpen and
+    pushIdle(client.pool, key, PooledConn[Conn](transport: conn))
+
 proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
               sink: BodySink,
               asyncStream: AsyncBodyProducer = nil,
@@ -496,9 +505,7 @@ proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
     raise
   finally:
     req.abort.disarmHook(hook)      # before the connection can serve anyone else
-  let pc = PooledConn[Conn](transport: conn)
-  if not (keep and pushIdle(client.pool, origin, pc)):
-    await close(conn)
+  if not client.poolIdle(origin, conn, keep): await close(conn)
 
 proc pruneDeadMuxes(client: Navi) =
   ## Drop shared h2 connections that can no longer be reused (reader exited / GOAWAY /
@@ -545,7 +552,7 @@ proc dropUnclaimed(client: Navi, sc: SharedConnect, origin: string) =
   ## Everyone who wanted the http/1.1 connection of `sc` has gone: pool it.
   if not sc.unclaimed: return
   sc.unclaimed = false
-  if not pushIdle(client.pool, origin, PooledConn[Conn](transport: sc.conn)):
+  if not client.poolIdle(origin, sc.conn, true):
     client.trackOrphan(closeQuietly(sc.conn))
 
 proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
@@ -561,14 +568,12 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
       let mux = await newH2Mux(conn, client.sharedConnCap,
                                client.config.wantsDecompress,
                                client.config.h2KeepAliveMs)
-      # Installing into `muxes` must not silently orphan a DIFFERENT live mux another
-      # racer cached in the meantime: its reader + keepalive would run forever, its fd
-      # unreachable for close. Close the displaced one off the request path, but keep
-      # the future reachable so close() reaps it; its own dead-guard no-ops if it
-      # already exited.
+      # Installing into `muxes` must not silently orphan a DIFFERENT live mux: its
+      # reader + keepalive would run forever, its fd unreachable for close. Others may
+      # still have streams on it (a request that the peer refused twice comes here while
+      # its siblings go on), so it closes once they are done.
       let prior = client.muxes.getOrDefault(origin, nil)
-      if prior != nil and prior != mux:
-        client.trackOrphan(closeOrphanMux(prior))
+      if prior != nil and prior != mux: prior.retire()
       client.muxes[origin] = mux
       sc.mux = mux
     else:
@@ -738,7 +743,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
                     client.config.wantsDecompress, client.config.maxResponseBytes)
         result = parser.toResponse()
       req.abort.disarmHook(hook)      # before the connection can serve anyone else
-      if not (keep and pushIdle(client.pool, origin, pc)): await close(pc.transport)
+      if not client.poolIdle(origin, pc.transport, keep): await close(pc.transport)
       return
     except CatchableError as e:
       req.abort.disarmHook(hook)

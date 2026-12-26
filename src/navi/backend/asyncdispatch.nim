@@ -352,6 +352,10 @@ proc shutdownConn*(c: Conn) =
   if not c.state.isNil and c.state[] == csOpen: c.state[] = csShutdown
   c.shutdownFd()
 
+proc isOpen*(c: Conn): bool =
+  ## False once the connection was closed or shut down, by whoever did it.
+  not c.state.isNil and c.state[] == csOpen
+
 proc retireFailure(fut: Future[void] | Future[string]) =
   ## Observe the outcome of an abandoned read or write from a callback and drop it.
   ## Nobody will await it, and an asyncdispatch future that fails unobserved orphans its

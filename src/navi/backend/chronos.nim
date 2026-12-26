@@ -663,5 +663,11 @@ proc shutdownConn*(c: Conn) =
       c.tls.shutdownTransport(); return
   if not c.transport.isNil: c.transport.close()
 
+proc isOpen*(c: Conn): bool =
+  ## False once the connection was closed or shut down, by whoever did it.
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.isOpen
+  not c.transport.isNil and not c.transport.closed
+
 proc sleep*(ms: int): Future[void] {.async.} =
   await sleepAsync(ms.milliseconds)

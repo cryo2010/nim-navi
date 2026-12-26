@@ -58,6 +58,12 @@ type
     msActive
     msClosing
     msTransportClosed
+  SendTurn = ref object
+    ## A place in the line of writers (see `sendFrames`).
+    sid: uint32              ## the stream it writes for; 0 for control frames
+    granted: bool            ## holds the right to write; `passTurn` takes it back
+    ready: Future[void]      ## completes when granted, or when the stream is given up;
+                             ## nil if there was no line
   H2Mux* = ref object
     transport: be.Conn
     h2: H2Conn
@@ -92,27 +98,22 @@ type
                                        ## connection). A request that passes its own
                                        ## `cap` overrides it for its stream alone
                                        ## (see `streamCap`)
-    sendTail: Future[void]   ## tail of the serialized send chain
+    sending: bool            ## a writer has the turn
+    turns: Deque[SendTurn]   ## the writers in line behind it
     alive: bool
     deliberateClose: bool    ## set by `close()` before it tears the mux down, so an
                              ## in-flight request woken by the close reports a plain
                              ## client-close `IOError`, not a retryable keep-alive race
-    sentStreams: HashSet[uint32]  ## streams whose request frames have finished being
-                             ## written to the wire (marked after the requester's send
-                             ## completes). A waiter still ABSENT here when the connection
-                             ## dies never reached the peer -- its HEADERS were queued
-                             ## behind the serialized send chain and never flushed -- so
-                             ## it is provably unprocessed (`UnprocessedError`), not the
-                             ## ambiguous keep-alive race (see `connDeathError`).
-    wireStreams: HashSet[uint32]  ## streams whose first frame has been HANDED TO THE
-                             ## TRANSPORT: `send` marks the stream after its last
-                             ## cancellable wait (the send chain, the fairness yield)
-                             ## and immediately before the write. Only these may be
-                             ## RST: a RST_STREAM for a stream whose HEADERS never left
-                             ## is a frame on an idle stream, which the peer must treat
-                             ## as a connection error (RFC 9113 5.1, 6.4), failing every
-                             ## sibling stream. A stream abandoned before this point is
-                             ## dropped locally without a frame (see `rstOrDrop`).
+    clientClosed: bool       ## ... and the client is closed as well, which makes it a
+                             ## `ClientClosedError`
+    retired: bool            ## replaced by another connection: closes when its last
+                             ## stream ends (see `retire`)
+    wireStreams: HashSet[uint32]  ## streams with a frame handed to the transport, which
+                             ## then goes out whatever becomes of the request. Any other
+                             ## stream is idle to the peer: a RST_STREAM or DATA frame on
+                             ## it is a connection error (RFC 9113 5.1, 6.4) that takes
+                             ## every sibling down, and a request on it is provably
+                             ## unprocessed (`UnprocessedError`, see `connDeathError`).
     readerDone: Future[void] ## completed once the reader has exited and the
                              ## transport is closed, so `close` can join it
     settingsSeen: Future[void]  ## completed once the peer's initial SETTINGS is seen
@@ -142,6 +143,7 @@ type
     drainSpent: int             ## body bytes `readChunk` has handed out (across every
                                 ## stream on this mux) since a body puller last parked
                                 ## or yielded; see the turn budget above (#461)
+    writeFailed: bool           ## a write failed: the reader is about to notice the end
     stalled: string             ## a write's TimeoutError message, once the peer stopped
                                 ## taking data: the connection is dead from then on
     readerError: string         ## the reader's terminal exception message, captured
@@ -169,17 +171,6 @@ proc isCancellation(e: ref CatchableError): bool {.gcsafe, raises: [].}
   ## keep-alive race. Defined per backend after the include: asyncdispatch has no
   ## cancellation so it is always false there; chronos checks `e of CancelledError`.
 
-proc chainWait(prev: Future[void]): Future[void] {.gcsafe, raises: [].}
-  ## The wait for the previous link of the send chain, defined per backend after the
-  ## include. It must not OWN `prev`: on chronos a cancelled sender's `await prev`
-  ## would cancel the previous sender's link, the sender queued behind would start
-  ## while that previous send is still parked before its write, and the two would
-  ## reach the wire out of order (new stream ids must rise, RFC 9113 5.1.1).
-
-proc releaseLink(prev, mine: Future[void]) {.gcsafe, raises: [].}
-  ## Complete a sender's link `mine` of the send chain, never before `prev`: a sender
-  ## cancelled on `chainWait` hands its link over to `prev` (defined per backend).
-
 const goAwayGraceMs = 30_000
   ## After a GOAWAY the peer promises (via last-stream-id) to finish the covered
   ## streams, so the reader keeps waiting for their responses. Bound that wait with
@@ -200,13 +191,51 @@ proc activeStreams(mux: H2Mux): int =
   ## (`waiters`) plus streaming (`sinkStreams`).
   mux.waiters.len + mux.sinkStreams.len
 
+proc grant(turn: SendTurn) {.raises: [].} =
+  turn.granted = true
+  if turn.ready != nil:
+    try: turn.ready.complete()
+    except Exception: discard
+
+proc takeTurn(mux: H2Mux, sid: uint32): SendTurn =
+  ## Join the line of writers. `granted` at once if there is none.
+  result = SendTurn(sid: sid)
+  if mux.sending:
+    result.ready = newFuture[void]("h2mux.turn")
+    mux.turns.addLast result
+  else:
+    mux.sending = true
+    result.granted = true
+
+proc passTurn(mux: H2Mux, turn: SendTurn) {.raises: [].} =
+  ## Give the turn, if `turn` has it, to the next in line that still wants it.
+  if not turn.granted: return
+  turn.granted = false
+  while mux.turns.len > 0:
+    let next = mux.turns.popFirst()
+    if not next.ready.finished:
+      next.grant()
+      return
+  mux.sending = false
+
+proc quitTurns(mux: H2Mux, sid: uint32) =
+  ## `sid` is given up: its writers leave the line now, and let go of what they were
+  ## about to send.
+  var quit: seq[SendTurn]                  # whoever wakes may join the line again
+  for turn in mux.turns:
+    if turn.sid == sid: quit.add turn
+  for turn in quit:
+    if not turn.ready.finished: turn.ready.complete()
+
 proc releaseSlot(mux: H2Mux) =
-  ## Wake one request waiting on MAX_CONCURRENT_STREAMS (a stream just freed up).
+  ## A stream has ended: wake one request waiting on MAX_CONCURRENT_STREAMS.
   while mux.pendingSlots.len > 0:
     let s = mux.pendingSlots.popFirst()
     if not s.finished:
       s.complete()
-      break
+      return
+  if mux.retired and mux.activeStreams == 0:
+    be.shutdownConn(mux.transport)       # that was the last: the reader sees EOF, closes
 
 proc streamCap(mux: H2Mux, sid: uint32): int =
   ## The decoded-body cap for `sid`: the cap the REQUEST registered on its own stream,
@@ -251,7 +280,6 @@ proc detachSink(mux: H2Mux, sid: uint32) =
   ## bookkeeping and drop the stream via `takeResponse` -- no RST, since it is
   ## already dead or the peer has gone away -- and release its concurrency slot.
   mux.sinkStreams.excl sid
-  mux.sentStreams.excl sid
   mux.wireStreams.excl sid
   mux.recvq.del(sid)
   discard mux.h2.takeResponse(sid)
@@ -277,7 +305,6 @@ proc dispatch(mux: H2Mux) =
       let err = mux.resetError(sid)          # classify before takeResponse clears flags
       discard mux.h2.takeResponse(sid)
       mux.waiters.del(sid)
-      mux.sentStreams.excl sid
       mux.wireStreams.excl sid
       mux.releaseSlot()
       fut.fail(err)
@@ -285,7 +312,6 @@ proc dispatch(mux: H2Mux) =
       let lengthBad = mux.h2.streamLengthMismatch(sid)   # before takeResponse drops it
       let resp = mux.h2.takeResponse(sid)
       mux.waiters.del(sid)
-      mux.sentStreams.excl sid
       mux.wireStreams.excl sid
       mux.releaseSlot()
       if lengthBad: fut.fail(newException(IOError, bodyLengthErr))  # body != Content-Length
@@ -296,7 +322,6 @@ proc dispatch(mux: H2Mux) =
       # (RFC 9113 6.8: the peer may still deliver it); the reader keeps running until
       # it ends, or `failAll` fails it on the real connection close.
       mux.waiters.del(sid)
-      mux.sentStreams.excl sid
       mux.wireStreams.excl sid
       mux.releaseSlot()
       fut.fail(newException(UnprocessedError, "navi: http/2 request not processed"))
@@ -321,6 +346,7 @@ proc wakeSenders(mux: H2Mux) =
 proc clearSendReady(mux: H2Mux, sid: uint32) =
   ## Complete and drop every sender parked on `sid` (they re-check state and exit),
   ## for the stream-teardown paths. Never strand a parked send future.
+  mux.quitTurns(sid)
   if not mux.sendReady.hasKey(sid): return
   let futs = mux.sendReady[sid]
   mux.sendReady.del(sid)
@@ -360,7 +386,6 @@ proc reapStream(mux: H2Mux, sid: uint32) {.gcsafe, raises: [].} =
     let onWire = sid in mux.wireStreams
     mux.waiters.del(sid)
     mux.sinkStreams.excl sid
-    mux.sentStreams.excl sid
     mux.wireStreams.excl sid
     mux.recvq.del(sid)
     mux.clearSendReady(sid)
@@ -397,9 +422,18 @@ proc awaitSlot(mux: H2Mux, abort: CancelToken) {.async.} =
   ## Wait for a stream to end. The caller checks again whether there is room for it.
   let slot = newFuture[void]("h2mux.slot")
   mux.pendingSlots.addLast(slot)
-  await slot
-  if abort.cancelled: mux.releaseSlot()    # it goes to the next in line
-  throwIfCancelled(abort)
+  let hook = abort.armHook(proc() {.gcsafe, raises: [].} =
+    try:
+      if not slot.finished: slot.complete()
+    except Exception: discard)
+  try:
+    await slot
+    throwIfCancelled(abort)
+  except CatchableError:                   # given up, perhaps just after its turn came:
+    mux.releaseSlot()                      # it goes to the next in line
+    raise
+  finally:
+    abort.disarmHook(hook)
 
 proc queueBody(mux: H2Mux, sid: uint32) =
   ## Move the body the connection holds for sink stream `sid` into its `recvq`.
@@ -434,25 +468,33 @@ proc withReaderReason(mux: H2Mux, msg: string): string {.gcsafe, raises: [].} =
   if mux.readerError.len > 0: msg & " (reader: " & mux.readerError & ")"
   else: msg
 
-proc connDeathError(mux: H2Mux, sid: uint32, msg: string,
-                    attemptedWrite = false): ref CatchableError {.gcsafe, raises: [].} =
+proc closeError(mux: H2Mux, msg: string): ref CatchableError {.gcsafe, raises: [].} =
+  ## What `close` ends a request with.
+  if mux.clientClosed: return closedError()
+  newException(IOError, msg)
+
+proc notSent(mux: H2Mux): ref CatchableError {.gcsafe, raises: [].} =
+  ## A request that cannot start on this connection. Nothing of it was sent, so it may be
+  ## replayed on another, unless the client is closed.
+  if mux.clientClosed: return closedError()
+  newException(UnprocessedError, "navi: http/2 request not processed")
+
+proc connDeathError(mux: H2Mux, sid: uint32,
+                    msg: string): ref CatchableError {.gcsafe, raises: [].} =
   ## The one classifier for a connection death observed by an in-flight stream `sid`
   ## (a buffered `waiter` in `failAll`, the sink/gated header-wait in
   ## `sendAndReadHeaders`, and the send-phase except blocks). Precedence, highest first:
-  ##   * a DELIBERATE client close (`close()`) -- everything is a plain `IOError`; the
-  ##     client tore the connection down, nothing is retryable on a fresh one.
+  ##   * a DELIBERATE client close (`close()`) -- `closeError`; the client tore the
+  ##     connection down, nothing is retryable on a fresh one.
   ##   * a connection PROTOCOL error (`connError`) -- a plain `IOError` carrying the
   ##     connError text: framing was violated, not a safe unprocessed-race replay.
   ##   * a PROVEN-unprocessed peer signal (`streamUnprocessed` -- RST REFUSED_STREAM or a
   ##     stream above GOAWAY's last id) -- `UnprocessedError`, retryable for any method.
   ##   * a terminal RST_STREAM (non-REFUSED) -- `resetError` (a plain reset, oversize, or
   ##     an unprocessed the line above already caught): the peer may have processed it.
-  ##   * the request was NEVER WRITTEN (`sid notin sentStreams`) -- its HEADERS were still
-  ##     queued behind the serialized send chain and never hit the wire, so it is provably
-  ##     unprocessed (`UnprocessedError`), retryable for any method. Suppressed when
-  ##     `attemptedWrite` is set (the caller's send RAISED mid-write): bytes may have gone
-  ##     out partially, which is ambiguous, so it falls through to the race below rather
-  ##     than claiming a proof of non-processing it does not have.
+  ##   * the request was NEVER WRITTEN (`sid notin wireStreams`) -- it was still in line
+  ##     to send, so it is provably unprocessed (`UnprocessedError`), retryable for any
+  ##     method. A request written in part does not qualify.
   ##   * the peer STOPPED TAKING DATA (`stalled`) -- a `TimeoutError`, as on h1: which
   ##     stream's bytes were stuck does not matter, one connection carries them all.
   ##   * a response BEGAN (`responseBegan` -- final or a 1xx interim) -- a plain `IOError`:
@@ -461,14 +503,14 @@ proc connDeathError(mux: H2Mux, sid: uint32, msg: string,
   ##     response began. `KeepAliveRaceError` (an `IOError` subtype, same `msg`) so the
   ##     retry layer may replay it (idempotent, or any method with an Idempotency-Key).
   if mux.deliberateClose:
-    return newException(IOError, msg)
+    return mux.closeError(msg)
   if mux.h2.connError.len > 0:
     return newException(IOError, "navi: http/2 " & mux.h2.connError)
   if mux.h2.streamUnprocessed(sid):
     return newException(UnprocessedError, "navi: http/2 request not processed")
   if mux.h2.streamReset(sid):
     return mux.resetError(sid)
-  if not attemptedWrite and sid notin mux.sentStreams:
+  if sid notin mux.wireStreams:
     return newException(UnprocessedError, "navi: http/2 request not processed")
   if mux.stalled.len > 0:
     return newException(response.TimeoutError, mux.stalled)
@@ -498,51 +540,61 @@ proc failAll(mux: H2Mux, msg: string) =
   mux.wakeSenders()                               # unblock in-flight streaming uploads
   mux.wakeRecvers()                               # unblock in-flight sink drains
 
-proc send(mux: H2Mux, data: string, sid = 0'u32) {.async.} =
-  ## Serialize writes (chained on the previous send) so concurrent streams don't
-  ## interleave frame bytes on the wire. `sid` names the stream whose frames `data`
-  ## carries (0: none, or not the first frame); it is recorded in `wireStreams` once
-  ## nothing can stop the write any more, so a cancelled request is RST only when the
-  ## peer can have seen it.
-  ##
-  ## Every cancellable wait comes BEFORE that record: the chain wait and the fairness
-  ## yield (#462), which runs here rather than inside `sendAll` (`fair = false`) for
-  ## exactly that reason. A cancellation that lands inside the transport write itself
-  ## counts as on the wire: a torn frame breaks the connection either way, and chronos
-  ## may still flush bytes it had queued.
-  ##
-  ## DATA frames in `data` already debited the send windows when they were framed. A
-  ## cancellation on one of those waits means the peer never sees them, so their
-  ## credit is refunded (`refundUnsent`); otherwise the connection window would lose
-  ## those bytes for good.
-  if data.len == 0: return
-  let prev = mux.sendTail
-  let mine = newFuture[void]("h2mux.send")
-  mux.sendTail = mine
-  # `await prev` must be INSIDE the try: on chronos a cancellation (guard timeout,
-  # CancelToken, SSE withTimeout) can land while we are parked here, and `mine` is
-  # already installed as `sendTail`. If it were not completed on that path, every
-  # later send on the connection would chain behind it forever (issue #258).
-  var handed = false
+proc write(mux: H2Mux, turn: SendTurn, data: string) {.async.} =
+  ## Write `data`, whole frames, and pass the turn on. Nobody cancels this (see
+  ## `awaitWrite`): a frame cut short breaks the connection for every stream on it.
   try:
-    if prev != nil and not prev.finished:
-      await chainWait(prev)        # chronos: a cancel here leaves `prev` alone
-      sliceRestart()               # really parked: the loop ran, a fresh slice
-    await be.fairYield()
-    if sid != 0'u32:
-      if not mux.live(sid):        # given up while it waited: nothing of it goes out
-        raise newException(RequestCancelledError, "navi: request cancelled")
-      mux.wireStreams.incl sid
-    handed = true                  # sendAll issues the write before it can suspend
     await be.sendAll(mux.transport, data, fair = false)
-  except response.TimeoutError as e:
-    mux.stalled = e.msg            # `sendAll` shut the connection down, so the reader
+  except CatchableError as e:
+    mux.writeFailed = true
+    if e of response.TimeoutError:
+      mux.stalled = e.msg          # `sendAll` shut the connection down, so the reader
     raise                          # fails every waiter (see `connDeathError`)
   finally:
-    if not handed: mux.h2.refundUnsent(data)   # cancelled before the write
-    releaseLink(prev, mine)        # never ahead of `prev`, even when cancelled
+    mux.passTurn(turn)
 
-proc canReuse*(mux: H2Mux): bool = mux.alive and mux.h2.canReuse
+template sendFrames(mux: H2Mux, stream: uint32, frames: untyped) =
+  ## Send `frames` for `stream` (0: control frames), one writer at a time in the order of
+  ## the calls, as the frames of a header block must not be interleaved and new stream ids
+  ## must rise (RFC 9113 4.3, 5.1.1).
+  ##
+  ## `frames` is evaluated when it is this writer's turn, right before the write, and not
+  ## at all if the stream or the connection is gone by then. So what the connection state
+  ## says was sent (a stream opened, flow-control credit used up) is what the peer gets,
+  ## and the state of a stream that never got its turn is untouched. A caller that finds
+  ## its stream gone learns why from the future or the checks it waits on next.
+  let turn = mux.takeTurn(stream)
+  var data = ""
+  try:
+    if not turn.granted:
+      await turn.ready
+      sliceRestart()               # really parked: the loop ran, a fresh slice
+    if turn.granted:
+      await be.fairYield()
+      if mux.alive and (stream == 0'u32 or mux.live(stream)):
+        if stream != 0'u32 and stream notin mux.wireStreams:
+          if mux.h2.goneAway or mux.writeFailed:    # no new streams (RFC 9113 6.8)
+            raise mux.notSent()
+          mux.wireStreams.incl stream
+        data = frames
+  except CatchableError:
+    mux.passTurn(turn)
+    raise
+  if data.len == 0: mux.passTurn(turn)
+  else: awaitWrite(mux.write(turn, move data))
+
+proc send(mux: H2Mux, frames: string) {.async.} =
+  ## Send control frames, which the connection has made already.
+  if frames.len > 0: sendFrames(mux, 0'u32, frames)
+
+proc canReuse*(mux: H2Mux): bool =
+  mux.alive and not mux.retired and not mux.writeFailed and
+    be.isOpen(mux.transport) and mux.h2.canReuse
+
+proc retire*(mux: H2Mux) =
+  ## Another connection has taken the place of this one. Its streams may finish.
+  mux.retired = true
+  mux.releaseSlot()
 
 proc streamBody(mux: H2Mux, sid: uint32, bodyStream: BodyProducer,
                 trailers: seq[(string, string)] = @[]) {.async.} =
@@ -559,9 +611,9 @@ proc streamBody(mux: H2Mux, sid: uint32, bodyStream: BodyProducer,
       var chunk: string
       {.cast(gcsafe).}: chunk = bodyStream()
       if chunk.len == 0:
-        await mux.send(mux.h2.finishSend(sid, trailers))
+        sendFrames(mux, sid): mux.h2.finishSend(sid, trailers)
         break
-      await mux.send(mux.h2.queueSend(sid, chunk))
+      sendFrames(mux, sid): mux.h2.queueSend(sid, chunk)
     else:
       await mux.waitSendable(sid)
 
@@ -584,9 +636,9 @@ proc streamBodyAsync(mux: H2Mux, sid: uint32, producer: be.AsyncBodyProducer,
           chunk = await producer()
       if not mux.live(sid): break       # given up, or answered, in the meantime
       if chunk.len == 0:
-        await mux.send(mux.h2.finishSend(sid, trailers))
+        sendFrames(mux, sid): mux.h2.finishSend(sid, trailers)
         break
-      await mux.send(mux.h2.queueSend(sid, chunk))
+      sendFrames(mux, sid): mux.h2.queueSend(sid, chunk)
     else:
       await mux.waitSendable(sid)
 
@@ -601,7 +653,6 @@ proc endStream(mux: H2Mux, sid: uint32) =
   mux.recvReady.del(sid)
   mux.recvq.del(sid)
   mux.sinkStreams.excl sid
-  mux.sentStreams.excl sid
   mux.wireStreams.excl sid
   mux.decoders.del(sid)
   if wasActive and mux.alive and not mux.h2.streamEnded(sid) and
@@ -688,17 +739,9 @@ proc readChunk*(mux: H2Mux, sid: uint32): Future[string] {.async.} =
           decoded = cd[].feed(raw,
             if cd[].encodingResolved: "" else: mux.h2.respHeader(sid, "content-encoding"))
         let ack = mux.h2.ackRecv(sid, rawLen)          # replenish window: gated by the puller
-        if mux.alive and ack.len > 0:
-          try:
-            await mux.send(ack)
-          except CatchableError as e:
-            # The transport failed under the ack. For a stream that already ended
-            # cleanly every byte is here: deliver the chunk (it is off the queue)
-            # rather than lose it, and let the next calls drain the rest. Any other
-            # stream still needs the connection, so its failure stands.
-            if isCancellation(e) or not mux.h2.streamEnded(sid) or
-               mux.h2.streamReset(sid):
-              raise
+        # Not awaited: the chunk is off the queue, so neither a cancellation nor a dead
+        # transport may get between it and the caller. The checks above see the latter.
+        if mux.alive and ack.len > 0: mux.fireSend(ack)
         if decoded.len > 0: return decoded
         continue                                     # decoder buffered input; pull more
       if mux.h2.streamEnded(sid):                    # ended and the queue is drained
@@ -790,20 +833,18 @@ proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: strin
   ## `abort` (`Request.abort`) resets the stream until this returns; from then on the
   ## caller has to see to it.
   if not mux.alive:                        # died between the router's canReuse check and
-    raise newException(UnprocessedError,   # here (TOCTOU): the request was NEVER sent on
-      "navi: http/2 request not processed") # this connection -> provably unprocessed
+    raise mux.notSent()                    # here (TOCTOU)
   throwIfCancelled(abort)
   while mux.alive and mux.activeStreams >= mux.h2.maxConcurrentStreams:
     await mux.awaitSlot(abort)
   if not mux.alive:                        # closed while parked on a concurrency slot:
-    raise newException(UnprocessedError,   # still never sent, still provably unprocessed
-      "navi: http/2 request not processed")
+    raise mux.notSent()
   if mux.h2.goneAway:       # a GOAWAY landed while we waited: opening a new stream now
-    raise newException(UnprocessedError,   # would break RFC 9113 6.8 (peer PROTOCOL_ERRORs
-      "navi: http/2 request not processed") # and drops the conn). Retry on a fresh conn.
+    raise mux.notSent()     # would break RFC 9113 6.8 (peer PROTOCOL_ERRORs and drops the
+                            # conn). Retry on a fresh conn.
   if mux.h2.nextStreamExhausted:   # 2^31 stream ids used (RFC 9113 5.1.1): opening one
-    raise newException(UnprocessedError,   # more would alias an old id. Retry on a fresh
-      "navi: http/2 request not processed") # connection; canReuse already retires this one.
+    raise mux.notSent()            # more would alias an old id. Retry on a fresh
+                                   # connection; canReuse already retires this one.
   let sid = mux.h2.openStream()
   if cap >= 0: mux.h2.setStreamMaxBody(sid, cap)   # this requester's cap, not the conn's
   mux.h2.setSinkMode(sid)                 # gate the receive window; drainDownload acks it
@@ -812,33 +853,30 @@ proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: strin
   defer: abort.disarmHook(hook)
   try:
     if connectTunnel:
-      await mux.send(mux.h2.encodeRequestHead(sid, headers), sid)   # no END_STREAM: send side open
+      sendFrames(mux, sid): mux.h2.encodeRequestHead(sid, headers)   # no END_STREAM: send side open
     elif asyncStream != nil:
-      await mux.send(mux.h2.encodeRequestHead(sid, headers), sid)
+      sendFrames(mux, sid): mux.h2.encodeRequestHead(sid, headers)
       await mux.streamBodyAsync(sid, asyncStream, trailers)
     elif bodyStream != nil:
-      await mux.send(mux.h2.encodeRequestHead(sid, headers), sid)
+      sendFrames(mux, sid): mux.h2.encodeRequestHead(sid, headers)
       await mux.streamBody(sid, bodyStream, trailers)
     else:
-      await mux.send(mux.h2.encodeRequest(sid, headers, body, trailers), sid)
-    mux.sentStreams.incl sid              # request fully on the wire (see connDeathError)
+      sendFrames(mux, sid): mux.h2.encodeRequest(sid, headers, body, trailers)
   except CatchableError as e:
     # The send raised at WRITE time (a transport OSError/AsyncStreamError), or the user's
     # BodyProducer raised. A genuine cancellation (chronos guard timeout / CancelToken) is
     # NOT a keep-alive race: reap and re-raise it untouched. Otherwise, re-raising the raw
     # transport error would hand the retry layer something it does not recognize (neither
     # KeepAliveRaceError nor UnprocessedError) and it would decline the replay. Classify
-    # BEFORE reapStream clears the per-stream flags (`attemptedWrite`: bytes may have gone
-    # out partially, so an unmarked stream is the ambiguous race, not a proof of
-    # non-processing). A producer error surfaces the same way -- nothing on this connection
-    # reached the peer -- the intended behavior for a rewindable body. reapStream RSTs +
-    # frees the slot (#261).
+    # BEFORE reapStream clears the per-stream flags. Bytes may have gone out partially,
+    # so this is the ambiguous race, not a proof of non-processing. A producer error
+    # surfaces the same way, the intended behavior for a rewindable body. reapStream RSTs
+    # + frees the slot (#261).
     if isCancellation(e) or e of KeepAliveRaceError or e of UnprocessedError or
-       e of RequestCancelledError:
+       e of ClientClosedError:
       mux.reapStream(sid)
       raise
-    let err = mux.connDeathError(sid, "navi: http/2 connection closed",
-                                 attemptedWrite = true)
+    let err = mux.connDeathError(sid, "navi: http/2 connection closed")
     mux.reapStream(sid)
     raise err
   # Wait for the response headers. As in drainDownload, there is no yield between the
@@ -901,7 +939,8 @@ proc tunnelSend*(mux: H2Mux, sid: uint32, data: string) {.async.} =
   ## Send `data` as DATA frames on a tunnel stream (never END_STREAM), waiting on
   ## the flow-control window like `streamBody` so buffered memory stays bounded.
   if not mux.alive: raise newException(IOError, "navi: http/2 connection closed")
-  await mux.send(mux.h2.queueSend(sid, data))
+  sendFrames(mux, sid): mux.h2.queueSend(sid, data)
+  if sid notin mux.sinkStreams: raise newException(IOError, "navi: http/2 stream closed")
   while mux.alive and not mux.h2.sendDrained(sid) and not mux.h2.streamDone(sid):
     await mux.waitSendable(sid)
 
@@ -916,18 +955,19 @@ proc tunnelClose*(mux: H2Mux, sid: uint32) {.async.} =
   ## Half-close the send side (END_STREAM) if still open, best-effort. The caller
   ## then closes the whole mux (a WebSocket owns a dedicated h2 connection).
   if mux.alive and sid in mux.sinkStreams and not mux.h2.streamDone(sid):
-    try: await mux.send(mux.h2.finishSend(sid))
+    try:
+      sendFrames(mux, sid): mux.h2.finishSend(sid)
     except CatchableError: discard
 
-proc dropStream*(mux: H2Mux, sid: uint32) =
+proc dropStream*(mux: H2Mux, sid: uint32): bool {.discardable.} =
   ## Non-awaiting cleanup of an abandoned (never-drained) sink stream, for a
   ## destructor: free its slot and buffers so it cannot leak. A best-effort
   ## RST_STREAM is fired and forgotten (the event loop flushes it later); it may not
-  ## be sent if the connection is already gone.
+  ## be sent if the connection is already gone. False if there was nothing to drop.
   if sid notin mux.sinkStreams: return
+  result = true
   let onWire = sid in mux.wireStreams
   mux.sinkStreams.excl sid
-  mux.sentStreams.excl sid
   mux.wireStreams.excl sid
   mux.recvq.del(sid)
   mux.wakeRecver(sid)                          # wake a parked readChunk racing us
@@ -942,25 +982,13 @@ proc dropStream*(mux: H2Mux, sid: uint32) =
     discard mux.h2.takeResponse(sid)
 
 proc abandon*(mux: H2Mux, sid: uint32): Future[void] {.async.} =
-  ## Await-capable abandon (from `close`): RST the stream and flush it, then free its
-  ## slot and buffers.
-  if sid notin mux.sinkStreams: return
-  let onWire = sid in mux.wireStreams
-  mux.sinkStreams.excl sid
-  mux.sentStreams.excl sid
-  mux.wireStreams.excl sid
-  mux.recvq.del(sid)
-  mux.wakeRecver(sid)                          # wake a parked readChunk racing us
-  mux.clearSendReady(sid)                     # a tunnel may have a parked send
-  mux.decoders.del(sid)
-  mux.releaseSlot()
-  if mux.alive:
-    let rst = mux.rstOrDrop(sid, onWire)
-    if rst.len > 0:
-      try: await mux.send(rst)
-      except CatchableError: discard
-  else:
-    discard mux.h2.takeResponse(sid)
+  ## Await-capable abandon (from `close`): RST the stream, free its slot and buffers, and
+  ## wait for the RST to go out.
+  if not mux.dropStream(sid) or not mux.alive: return
+  let turn = mux.takeTurn(0'u32)         # in line behind the RST
+  try:
+    if not turn.granted: await turn.ready
+  finally: mux.passTurn(turn)
 
 proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
               bodyStream: BodyProducer = nil,
@@ -976,20 +1004,18 @@ proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
   ## `cap` is the REQUESTING client's `maxResponseBytes` for this stream alone (#466);
   ## see `sendAndReadHeaders`.
   if not mux.alive:                        # the mux died between the router's canReuse
-    raise newException(UnprocessedError,   # check and here (TOCTOU): the request was NEVER
-      "navi: http/2 request not processed") # sent on this connection -> provably unprocessed
+    raise mux.notSent()                    # check and here (TOCTOU)
   throwIfCancelled(abort)
   while mux.alive and mux.activeStreams >= mux.h2.maxConcurrentStreams:
     await mux.awaitSlot(abort)
   if not mux.alive:                        # closed while parked on a concurrency slot:
-    raise newException(UnprocessedError,   # still never sent, still provably unprocessed
-      "navi: http/2 request not processed")
+    raise mux.notSent()
   if mux.h2.goneAway:       # a GOAWAY landed while we waited: opening a new stream now
-    raise newException(UnprocessedError,   # would break RFC 9113 6.8 (peer PROTOCOL_ERRORs
-      "navi: http/2 request not processed") # and drops the conn). Retry on a fresh conn.
+    raise mux.notSent()     # would break RFC 9113 6.8 (peer PROTOCOL_ERRORs and drops the
+                            # conn). Retry on a fresh conn.
   if mux.h2.nextStreamExhausted:   # 2^31 stream ids used (RFC 9113 5.1.1): opening one
-    raise newException(UnprocessedError,   # more would alias an old id. Retry on a fresh
-      "navi: http/2 request not processed") # connection; canReuse already retires this one.
+    raise mux.notSent()            # more would alias an old id. Retry on a fresh
+                                   # connection; canReuse already retires this one.
   # Streaming responses go through sendAndReadHeaders + readChunk/drainDownload on
   # the handle, not here, so this path is buffered: it waits for the whole response.
   # (`bodyStream` still streams the request body up.)
@@ -1001,43 +1027,30 @@ proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
   defer: abort.disarmHook(hook)
   try:
     if asyncStream != nil:
-      await mux.send(mux.h2.encodeRequestHead(sid, headers), sid)
+      sendFrames(mux, sid): mux.h2.encodeRequestHead(sid, headers)
       await mux.streamBodyAsync(sid, asyncStream, trailers)
     elif bodyStream != nil:
-      await mux.send(mux.h2.encodeRequestHead(sid, headers), sid)
+      sendFrames(mux, sid): mux.h2.encodeRequestHead(sid, headers)
       await mux.streamBody(sid, bodyStream, trailers)
     else:
-      await mux.send(mux.h2.encodeRequest(sid, headers, body, trailers), sid)
-    mux.sentStreams.incl sid              # request fully on the wire (see connDeathError)
+      sendFrames(mux, sid): mux.h2.encodeRequest(sid, headers, body, trailers)
   except CatchableError as e:
     # The send raised at WRITE time (transport error), or the user's BodyProducer raised.
-    # A genuine cancellation (chronos guard timeout / CancelToken) is NOT a keep-alive
-    # race: reap and re-raise it untouched. Otherwise the waiter is registered but no
-    # END_STREAM/RST is on the wire and the slot is held; left alone the mux stays pooled
-    # and repeated producer failures exhaust MAX_CONCURRENT_STREAMS. Two orderings can
-    # reach here (issue #261 + the keep-alive race): the send raised first (failAll has not
-    # run), or a concurrent reader close ran `failAll` first and already CLASSIFIED + failed
-    # `fut`. In the latter case consume `fut`'s classified error (so asyncdispatch does not
-    # warn about an unread failed future) and prefer it; otherwise classify the raw
-    # transport error ourselves (`attemptedWrite`: a partial write is the ambiguous race,
-    # not proof of non-processing) so the retry layer sees a KeepAliveRaceError/
-    # UnprocessedError it can act on rather than a raw OSError it declines. reapStream RSTs
-    # + frees the slot.
-    if isCancellation(e) or e of RequestCancelledError:
-      if fut.finished and fut.failed: discard fut.readError()    # see below
-      mux.reapStream(sid)
-      raise
-    var chosen: ref CatchableError =
-      if e of KeepAliveRaceError or e of UnprocessedError: e
-      else: mux.connDeathError(sid, "navi: http/2 connection closed",
-                               attemptedWrite = true)
+    # Left alone, the stream would hold its slot with no END_STREAM/RST on the wire
+    # (#261): reapStream RSTs + frees it. If the outcome is known already (`failAll` or an
+    # abort came first), that is the one to report; reading it also keeps asyncdispatch
+    # from complaining about it. A cancellation (chronos) goes through untouched, and
+    # anything else is classified, so the retry layer sees an error it can act on rather
+    # than a raw OSError it declines.
+    var outcome: ref CatchableError = e
     if fut.finished and fut.failed:
-      let prior = fut.readError()          # consume failAll's already-classified failure
-                                           # (else asyncdispatch warns on the unread future)
-      if prior of KeepAliveRaceError or prior of UnprocessedError:
-        chosen = (ref CatchableError)(prior)   # prefer the reader's classification
+      let known = (ref CatchableError)(fut.readError())
+      if not isCancellation(e): outcome = known
+    elif not (isCancellation(e) or e of KeepAliveRaceError or e of UnprocessedError or
+              e of ClientClosedError):
+      outcome = mux.connDeathError(sid, "navi: http/2 connection closed")
     mux.reapStream(sid)
-    raise chosen
+    raise outcome
   try: result = await fut
   except CatchableError as e:
     # Cancelled (chronos): reset the stream now. `dispatch` would do it as well, but not

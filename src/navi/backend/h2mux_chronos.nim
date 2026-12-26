@@ -10,6 +10,7 @@ import ./fairness                # sliceRestart after a real park (#462)
 from ../proto/h2/frame import encodePing   # keepalive PING (a non-stream control frame)
 import ../core/response          # for ResponseTooLargeError
 import ../core/request           # for BodyProducer
+import ./lifetime                # closedError
 import ../core/cancel            # for giving a request up
 import ../core/decompress        # for streaming response decompression
 import ./chronos as be           # for Conn / BodySink
@@ -27,6 +28,13 @@ proc yieldTurn(): Future[void] {.async: (raw: true, raises: [CancelledError]).} 
   ## completes on the next `poll`, after its I/O pass.
   sleepAsync(ZeroDuration)
 
+template awaitWrite(task: Future[void]) =
+  ## Wait for a write. A caller that is cancelled leaves it running: chronos would pass the
+  ## cancellation on to it.
+  let write = task
+  if not write.finished: await write.join()
+  if write.failed: raise write.error
+
 include ./h2mux_common
 
 proc isCancellation(e: ref CatchableError): bool {.gcsafe, raises: [].} =
@@ -34,20 +42,6 @@ proc isCancellation(e: ref CatchableError): bool {.gcsafe, raises: [].} =
   ## Such a cancellation is NOT a keep-alive race: the shared send-phase classifier
   ## re-raises it untouched so structured cancellation propagates.
   e of CancelledError
-
-proc chainWait(prev: Future[void]): Future[void] {.gcsafe, raises: [].} =
-  ## `join`: completes with `prev` but cancels alone. chronos propagates a
-  ## cancellation into the future being awaited, so a bare `await prev` from a
-  ## cancelled sender would cancel the previous sender's link.
-  prev.join()
-
-proc releaseLink(prev, mine: Future[void]) {.gcsafe, raises: [].} =
-  ## A sender cancelled on `chainWait` gets here with `prev` still pending: its
-  ## link is handed over to `prev`, so the senders behind it keep waiting for it.
-  if prev == nil or prev.finished():
-    mine.complete()
-  else:
-    prev.addCallback(proc(udata: pointer) {.gcsafe, raises: [].} = mine.complete())
 
 proc trySend(mux: H2Mux, data: string) {.async.} =
   ## Fire-and-forget send that swallows errors, so it is safe to `asyncSpawn`.
@@ -181,11 +175,11 @@ proc newH2Mux*(transport: be.Conn, maxBody = 0, decompress = false,
                   waiters: initTable[uint32, Future[H2Response]](),
                   sendReady: initTable[uint32, seq[Future[void]]](),
                   sinkStreams: initHashSet[uint32](),
-                  sentStreams: initHashSet[uint32](),
                   recvq: initTable[uint32, Deque[string]](),
                   recvReady: initTable[uint32, Future[void]](),
                   decoders: initTable[uint32, CappedDecoder](),
-                  pendingSlots: initDeque[Future[void]]())
+                  pendingSlots: initDeque[Future[void]](),
+                  turns: initDeque[SendTurn]())
   try:
     await be.sendAll(transport, mux.h2.preamble())
   except CatchableError:
@@ -215,7 +209,7 @@ proc newH2TunnelMux*(transport: be.Conn, keepAliveMs = 0): Future[H2Mux] {.async
   ##   through verbatim, as on the sync, h1 and h3 legs.
   result = await newH2Mux(transport, 0, false, keepAliveMs)
 
-proc close*(mux: H2Mux) {.async.} =
+proc close*(mux: H2Mux, clientClosed = false) {.async.} =
   ## Shut the shared connection down: fail any in-flight streams, close the
   ## transport so the reader's parked read completes with EOF, then let the reader
   ## unwind on its own. We deliberately do NOT cancel the reader: cancelling a
@@ -227,6 +221,7 @@ proc close*(mux: H2Mux) {.async.} =
                                        # already mid-teardown (it may have set
                                        # msTransportClosed while parked at its own be.close);
                                        # the msTransportClosed guard below then skips (#314)
+  mux.clientClosed = clientClosed
   mux.deliberateClose = true           # so a woken sink/gated request reports a plain
   mux.alive = false                    # client-close IOError, not a retryable race
   mux.failAll("navi: client closed")

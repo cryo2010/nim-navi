@@ -390,6 +390,9 @@ when defined(ssl):
   proc takenBytes*(t: ChronosTls): int =
     look(t.waits, SocketHandle(t.transport.fd)).taken
 
+  proc isOpen*(t: ChronosTls): bool =
+    not t.sslp.isNil and not t.transport.isNil and not t.transport.closed
+
   proc shutdownTransport*(t: ChronosTls) =
     ## Initiate transport close without awaiting, to unblock a reader parked on a
     ## pending read (used by the h2 mux's `close`). The reader then observes EOF.

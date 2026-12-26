@@ -10,9 +10,9 @@
 ## overtake. Control: a request cancelled after its HEADERS went out is still RST, so
 ## the peer can free it.
 ##
-## The same cancel points also abandon DATA frames that were already framed, and
-## framing debits the connection send window: the window must get those bytes back,
-## or every such cancel shrinks it for good and the mux eventually cannot upload.
+## The same cancel points also abandon upload chunks. Framing one debits the connection
+## send window, so it must not be framed before it is sent, or every such cancel would
+## shrink the window for good and the mux eventually could not upload.
 ##
 ## asyncdispatch has no cancellation, so no request can be abandoned before its
 ## first write there; this is chronos only.

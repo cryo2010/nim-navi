@@ -1,13 +1,13 @@
 ## h2 streams of abandoned requests, on asyncdispatch; see h2_give_up_spec.nim.
 import unittest
-import std/[atomics, monotimes, times]
+import std/[atomics, monotimes, strutils, times]
 import std/asyncdispatch
 import navi/backend/asyncdispatch as be
 import navi/backend/h2mux {.all.}
 import navi/backend/fairness       # naviFairSliceUs
 import navi/backend/api            # TlsConfig / ProxyTarget
 import navi/core/cancel
-import ./support_h2peer
+import ./support_h2peer, ./support_h2blocked
 
 const
   backendName = "asyncdispatch"
