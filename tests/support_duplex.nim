@@ -24,6 +24,9 @@
 ##                would leave the client waiting for a server that shows no progress.
 ##   /cut/ID      (h1) a complete 413 at once, then the connection is closed for good:
 ##                more of the body is answered with a reset.
+##   /refuse/ID   a 103, then a complete 413 ("no") at once. The body is not read (h2: gets
+##                no window), and the connection stays open, until `/release/ID`.
+##   /half/ID     the head of a 413 and half of its body, then the end of the connection.
 ##   /lazy/ID     (h1) "early" at once, then like /sink at some 7 MB/s.
 ##   /hold/ID     nothing: the body is read, and never answered.
 ##   /hangup/ID   the connection is closed once the first body bytes are in.
@@ -202,6 +205,15 @@ proc serveH1(c: Socket, first: string) =
     of "cut":
       c.respond("413 Content Too Large", "cut", "connection: close\r\n")
       raise newException(IOError, "cut")
+    of "refuse":
+      c.put("HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n")
+      c.respond("413 Content Too Large", "no")
+      var waited = 0
+      while not isReleased(id) and waited < 20_000: (sleep(10); waited += 10)
+      return
+    of "half":
+      c.put("HTTP/1.1 413 Content Too Large\r\ncontent-length: 4\r\n\r\nno")
+      return
     of "last":
       c.respond("200 OK", "last")
       return
@@ -362,6 +374,16 @@ proc serveH2(c: Socket, first: string) =
               case s.route
               of "early": (answer(sid, "200"); s.reply = "early"; s.finishing = true)
               of "trailed": (answer(sid, "200"); s.reply = "body"; s.finishing = true)
+              of "refuse":
+                c.put(encodeHeaders(sid, block4(@[(":status", "103"), ("link", "</x>")]),
+                                    endStream = false, endHeaders = true))
+                answer(sid, "413")
+                s.reply = "no"
+                s.finishing = true
+              of "half":
+                answer(sid, "413", @[("content-length", "4")])
+                c.put(encodeData(sid, "no", false))
+                return
               of "to": s.parts = parts
               of "hop": redirect(sid, s, parts)
               of "stall": (answer(sid, "200"); s.reply = "hi")
@@ -395,7 +417,8 @@ proc serveH2(c: Socket, first: string) =
               c.put(encodeWindowUpdate(0, n.uint32))
               if streams[sid].route == "stall" and not isReleased(streams[sid].id):
                 streams[sid].owed += n
-              else: c.put(encodeWindowUpdate(sid, n.uint32))
+              elif streams[sid].route != "refuse":
+                c.put(encodeWindowUpdate(sid, n.uint32))
             if streams[sid].route in ["echo", "stall"]: streams[sid].reply.add f.payload
             if (f.flags and flagEndStream) != 0: requestEnded(streams[sid])
         else: discard

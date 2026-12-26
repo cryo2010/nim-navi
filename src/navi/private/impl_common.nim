@@ -482,33 +482,47 @@ proc poolIdle(client: Navi, key: string, conn: Conn, keep: bool): bool =
   keep and conn.isOpen and
     pushIdle(client.pool, key, PooledConn[Conn](transport: conn))
 
+include navi/private/impl_upload
+
 proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
               sink: BodySink,
               asyncStream: AsyncBodyProducer = nil,
               userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
+  ## One http/1.1 exchange on `conn`, pooled or fresh, which goes back to the pool or is
+  ## closed, on any failure too.
+  ##
+  ## The response is read while the body goes out: a server that has its answer may stop
+  ## reading, or close, and one that comes back complete is returned whatever became of
+  ## the rest of the body. Only a request that went out in full leaves the connection fit
+  ## for another.
+  let gated = userSink != nil and gate != nil
+  let produced = asyncStream != nil or req.bodyStream != nil
+  let up =
+    if h1NeedsUpload(req, produced):
+      newUpload(req, StreamSource(producer: asyncStream, cancel: req.abort, coalesce: true))
+    else: nil
+  let side = H1Side(conn: conn, up: up, readMs: client.config.readMs)
   var keep = false
-  # The exchange can raise (timeout, RST/close mid-body, malformed response, a
-  # cancelled `total` guard). On any raise the success-path pool/close below is
-  # skipped, so close `conn` here or its fd/socket leaks -- a hostile or slow peer
-  # that makes every request time out would otherwise leak one connection each
-  # (surfaced by the chaos stress harness's FD assertion). A clean exchange still
-  # takes the pool-or-close path unchanged.
-  let hook = onAbort(req.abort, shutdownConn(conn))
+  let hook = onAbort(req.abort, (stop(up); shutdownConn(conn)))
   try:
-    if not userSink.isNil and not gate.isNil:
-      var parser = h1SendAndReadHeaders(conn, req, true, asyncStream)
-      result = h1GatedFinish(conn, parser, userSink, gate, keep,
+    var parser = await h1OpenDuplex(conn, req, up, side.readMs, sink != nil or gated)
+    if gated:
+      result = h1GatedFinish(side, parser, userSink, gate, keep,
                              client.config.wantsDecompress, client.config.maxResponseBytes)
     else:
-      result = h1Exchange(conn, req, sink, keep,
-                          client.config.wantsDecompress, client.config.maxResponseBytes,
-                          asyncStream)
-  except CatchableError:
-    await close(conn)
-    raise
+      h1DrainBody(side, parser, sink, keep,
+                  client.config.wantsDecompress, client.config.maxResponseBytes)
+      result = parser.toResponse()
+    if up.failure != nil: raise up.failure   # it shut the connection down, which a
+                                             # response without a length takes for its end
+    keep = await(settle(up)) and keep
+  except CatchableError as e:
+    stop(up)
+    await closeExchange(conn, up)
+    raiseUpload(up, e)
   finally:
     req.abort.disarmHook(hook)      # before the connection can serve anyone else
-  if not client.poolIdle(origin, conn, keep): await close(conn)
+  if not client.poolIdle(origin, conn, keep): await closeExchange(conn, up)
 
 proc pruneDeadMuxes(client: Navi) =
   ## Drop shared h2 connections that can no longer be reused (reader exited / GOAWAY /
@@ -734,25 +748,10 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
     # opened with, honoring navi's live-config contract (issue #360). The whole-request
     # deadline is enforced by the async entry's `guard`, so only `readMs` is re-armed.
     rearm(pc.transport, client.config.readMs)
-    let gated = not userSink.isNil and not gate.isNil
-    let hook = onAbort(req.abort, shutdownConn(pc.transport))
     try:
-      var keep = false
-      var parser = h1SendAndReadHeaders(pc.transport, req, not sink.isNil or gated,
-                                        asyncStream)
-      if gated:
-        result = h1GatedFinish(pc.transport, parser, userSink, gate, keep,
-                               client.config.wantsDecompress, client.config.maxResponseBytes)
-      else:
-        h1DrainBody(pc.transport, parser, sink, keep,
-                    client.config.wantsDecompress, client.config.maxResponseBytes)
-        result = parser.toResponse()
-      req.abort.disarmHook(hook)      # before the connection can serve anyone else
-      if not client.poolIdle(origin, pc.transport, keep): await close(pc.transport)
-      return
-    except CatchableError as e:
-      req.abort.disarmHook(hook)
-      await close(pc.transport)  # stale
+      return await client.h1OnConn(pc.transport, origin, req, sink, asyncStream,
+                                   userSink, gate)
+    except CatchableError as e:             # the connection was stale
       raiseCancellation(e)
       throwIfCancelled(req.abort)
       # A half-delivered gated body must never be replayed onto a fresh connection.
@@ -1132,7 +1131,6 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
     requestResolved(client, verb, target, headers, toBody(body), form, params,
                     cancel, trailers, nil, wrapSink(sink, gate), gate)
 
-include navi/private/impl_upload
 include navi/private/impl_stream
 include navi/private/stream_verbs
 include navi/private/impl_sse

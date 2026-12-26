@@ -239,7 +239,7 @@ proc sharedConnCap(client: Navi): int =
   ## A real client answers with its own.
   ##
   ## For a pooled h2 connection it is only a fallback: every request registers its own
-  ## cap on its own stream (`setStreamMaxBody`, via `h2SendAndReadHeaders`). For h3 the
+  ## cap on its own stream (`setStreamMaxBody`, via `h2OpenDuplex`). For h3 the
   ## driver holds it as the connection's `max_body` and enforces it on a BUFFERED
   ## response, which it accumulates in C memory and so has to bound there. A STREAMING
   ## h3 read (so every SSE stream) is submitted with `cap_body = 0` (`submitStream`),
@@ -428,6 +428,9 @@ when defined(naviHttp3):
         client.evictH3(origin, conn)
         raise
 
+include navi/private/stream_upload
+include navi/private/sync_transport
+
 proc transport(client: Navi, req: Request, sink: BodySink,
                asyncStream: BodyProducer = nil,
                userSink: BodySink = nil, gate: SinkGate = nil): Response =
@@ -470,8 +473,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
     if fallbackMs > 0:
       var rq = req                     # copied only here: the body may be large
       rq.deadlineMs = fallbackMs
-      poolTransport(client, rq, sink, nil, userSink, gate)
-    else: poolTransport(client, req, sink, nil, userSink, gate)
+      poolTransport(client, rq, sink, userSink, gate)
+    else: poolTransport(client, req, sink, userSink, gate)
   when defined(naviHttp3):
     let alt = result.headers.get("alt-svc")
     if alt.len > 0:
@@ -591,7 +594,6 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
   requestResolved(client, verb, target, headers, toBody(body), form, params,
                   cancel, trailers, wrapSink(sink, gate), gate)
 
-include navi/private/stream_upload
 include navi/private/stream_download
 include navi/private/stream_verbs
 include navi/private/sse_stream

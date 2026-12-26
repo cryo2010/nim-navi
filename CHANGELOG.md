@@ -244,12 +244,16 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`sse()` sends its `body`.** The parameter was there, but the sync, asyncdispatch and
   chronos clients left it out of the request. It now goes with the first connection and
   with every reconnect.
-- **`request()` returns the answer to an upload the server refused half way** (http/1.1).
-  A server that sends, say, a 507 and closes while the body is going out made the request
-  fail with a write error; the answer is now read first, as `stream()` does, and an async
-  producer is not asked for more. A server that closes with some of the body unread
-  resets the connection, and over TLS or on Windows that may still take the answer with
-  it; `stream()` reads while it sends and is the safer choice there.
+- **A complete response is returned even when it came before the server had the whole
+  body**, by `request()` as by `stream()`, over http/1.1 and h2 on the sync, asyncdispatch
+  and chronos clients. `request()` used to read nothing until its body was out (http/1.1,
+  and h2 on the sync client), so a server that sent a 413 or a 401 and then closed, or
+  just stopped reading, made it fail or wait for a timeout. The response is now read while
+  a body of more than 16 KiB goes out. Once it is complete the rest of the body is not
+  sent, a producer is not asked for more, and an http/1.1 connection is not used again.
+  A response that is cut short is still an error, and nothing is sent a second time for
+  it. A server that closes with some of the body unread resets the connection, and what
+  had not arrived by then is lost.
 - **`request()` sends what an async producer has made while it works on the next chunk**
   (http/1.1). Small chunks are still collected into one write if they come at once, but no
   longer held back over a pause.

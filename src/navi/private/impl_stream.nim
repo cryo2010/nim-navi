@@ -113,60 +113,6 @@ when defined(naviHttp3):
           try: qc.freeStream(sid)
           except Exception: discard))
 
-proc raiseUpload(up: StreamUpload, e: ref CatchableError) {.noreturn,
-                                                           raises: [CatchableError].} =
-  ## Re-raise a failure of the response side, or the upload failure that caused it. A
-  ## cancellation of the caller's own await always goes through untouched.
-  when declared(CancelledError):
-    if e of CancelledError: raise e
-  if up.failure != nil: raise up.failure
-  raise e
-
-proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int):
-    Future[H1Parser] {.async.} =
-  ## Send the head, start the upload task, and read up to the end of the response
-  ## headers. The duplex counterpart of the engine's `h1SendAndReadHeaders`, which
-  ## writes the whole body before it reads anything. Raises like it does.
-  let chunked = up.producer != nil or up.bodyStream != nil or req.trailers.len > 0 or
-                up.trailersAtEnd != nil
-  let gated = req.expectContinueMs > 0 and req.sendsExpectContinue()
-  var parser = initH1Parser(true, req.verb == HEAD)
-  let head = serializeHead(req, chunked, gated, conn.proxyAuth)   # (may refuse, too)
-  try:
-    await sendAll(conn, head)
-  except CatchableError as e:
-    when declared(CancelledError):
-      if e of CancelledError: raise e
-    if e of TimeoutError: raise
-    throwIfCancelled(req.abort)
-    raise newException(KeepAliveRaceError,
-      "navi: http/1.1 send failed before any response: " & e.msg)
-  let hungUp = gated and h1AwaitExpect(conn, parser, req.expectContinueMs)
-  if parser.headersReady or parser.finished:
-    # Answered without a 100: the server does not want the body. It may still wait for
-    # it, so this connection must not carry another request (see `markBodySkipped`).
-    parser.markBodySkipped()
-    stop(up)
-  elif hungUp:
-    stop(up)        # nobody to send it to: the producer stays untouched, for a replay
-  else:
-    let task = h1Upload(conn, up, chunked)
-    if not task.finished: up.task = task
-    spawnTask(task)
-  let side = H1Side(conn: conn, up: up, readMs: readMs)
-  while not hungUp and not parser.headersReady and not parser.finished:
-    let chunk = await recvSome(side)
-    if chunk.len == 0: parser.eof(); break
-    parser.feed(chunk)
-  if not parser.headersReady and not parser.finished:
-    if up.failure != nil: raise up.failure
-    if parser.responseBegan:
-      raise newException(IOError,
-        "navi: http/1.1 connection closed after an interim response")
-    raise newException(KeepAliveRaceError,
-      "navi: http/1.1 connection closed before response")
-  return parser
-
 proc openH1(client: Navi, conn: Conn, req: Request, up: StreamUpload,
             origin: string): Future[StreamResponse] {.async.} =
   ## Run the open phase on an http/1.1 connection, which it closes on any failure.
@@ -176,9 +122,7 @@ proc openH1(client: Navi, conn: Conn, req: Request, up: StreamUpload,
   defer: req.abort.disarmHook(hook)
   try:
     throwIfCancelled(req.abort)
-    var parser: H1Parser
-    if up != nil: parser = await h1OpenDuplex(conn, req, up, client.config.readMs)
-    else: parser = h1SendAndReadHeaders(conn, req, true)
+    let parser = await h1OpenDuplex(conn, req, up, client.config.readMs, true)
     return StreamResponse(kind: skH1, transport: conn, parser: parser,
       guard: connGuard(conn, up),
       resp: parser.toResponse(), client: client, key: origin, up: up,
@@ -231,11 +175,7 @@ proc openStreamConn(client: Navi, req: Request,
     if needed: newUpload(req, source) else: nil
   proc replayable(up: StreamUpload): bool =
     up == nil or isReplayable(req) or not up.pulled
-  # On http/1.1 a small buffered body goes out in one write with the head. Anything
-  # larger, or produced, is sent while the response is read: a server that answers as it
-  # reads would otherwise stop reading once nobody takes its answer. So is any body on
-  # h2 and h3, where flow control may hold it up; the h2 mux does it for a buffered one.
-  let h1Duplex = produced or req.body.len > h1CoalesceSize
+  let h1Duplex = h1NeedsUpload(req, produced)
   let wantH2 = client.config.wantsH2 and req.url.isTls
   client.pruneDeadMuxes()          # evict muxes that died since the last request (#312)
 
@@ -506,9 +446,6 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
     streamResolved(client, verb, target, headers, params, cancel, toBody(body),
                    trailers, trailersAtEnd)
 
-const lastWriteMs = 1_000
-  ## How long a response that has ended waits for the last write of its request.
-
 proc remainingMs(sr: StreamResponse): int =
   ## Milliseconds left on the whole-exchange deadline for a body read; a positive
   ## value to guard the read by, or <= 0 once the budget is spent (the caller raises
@@ -517,22 +454,10 @@ proc remainingMs(sr: StreamResponse): int =
   result = (sr.deadline - getMonoTime()).inMilliseconds.int
   if result <= 0: result = 0    # spent; the caller turns this into a timeout
 
-proc settle(sr: StreamResponse): Future[bool] {.async.} =
-  ## The response has ended: end the upload with it. True when the whole request went
-  ## out, so an http/1.1 connection may be reused; false leaves it with a request cut
-  ## short, which only closing it can end.
-  ##
-  ## The write of the last bytes can be reported done well after the response they
-  ## provoked (Windows completes the two in either order), so one in flight is waited
-  ## for. It is not done within `lastWriteMs` only if the server answered without reading
-  ## the whole request, and then the request did not go out.
-  if sr.up == nil: return true
-  if sr.up.ending and not sr.up.sent and sr.up.task != nil:
-    var patience = lastWriteMs
-    if sr.bounded: patience = clamp(sr.remainingMs() div 2, 1, patience)
-    discard await sr.up.task.settlesWithin(patience)
-  stop(sr.up)
-  return sr.up.sent
+proc settle(sr: StreamResponse): Future[bool] =
+  ## The response has ended: end the upload with it (see `settle` in impl_upload).
+  settle(sr.up, if sr.bounded: clamp(sr.remainingMs() div 2, 1, lastWriteMs)
+                else: lastWriteMs)
 
 proc checkUpload(sr: StreamResponse) =
   ## Raise the upload's error once the response has ended. Its connection was shut down

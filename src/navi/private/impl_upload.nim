@@ -1,6 +1,6 @@
-## The request body of a `stream()` call on the async backends, sent by its own task
-## while the response is read. `include`d by impl_common before impl_stream; shares its
-## imports. Not a standalone module.
+## The request body of a `stream()` call on the async backends, or of a `request()` over
+## http/1.1, sent by its own task while the response is read. `include`d by impl_common;
+## shares its imports. Not a standalone module.
 ##
 ## Full duplex means neither direction may wait for the other: the task below owns the
 ## request side (pull a chunk, write it, wait for room), the `StreamResponse` handle
@@ -20,6 +20,7 @@ type
     cancel: CancelToken
     deadline: MonoTime
     bounded: bool
+    coalesce: bool
 
   StreamUpload = ref object
     producer: AsyncBodyProducer      ## awaited source, or
@@ -31,6 +32,9 @@ type
     cancel: CancelToken
     deadline: MonoTime               ## the whole-exchange deadline; see `bounded`
     bounded: bool
+    coalesce: bool      ## collect small chunks of a sync producer into one write (#299).
+                        ## Not for `stream()`, whose server may answer each before the
+                        ## next is made.
     pulled: bool        ## the source has been asked for a chunk: a producer cannot be
                         ## replayed from here on
     sent: bool          ## the whole body, end marker included, went to the transport
@@ -58,7 +62,8 @@ const uploadSliceSize = 64 * 1024   ## most of a body to write at once
 proc newUpload(req: Request, source: StreamSource): StreamUpload =
   StreamUpload(producer: source.producer, bodyStream: req.bodyStream, body: req.body,
                trailers: req.trailers, trailersAtEnd: source.trailersAtEnd,
-               cancel: source.cancel, deadline: source.deadline, bounded: source.bounded)
+               cancel: source.cancel, deadline: source.deadline, bounded: source.bounded,
+               coalesce: source.coalesce)
 
 proc stop(up: StreamUpload) {.gcsafe, raises: [].} =
   ## Give up on the rest of the body. The caller ends the exchange on the wire (it
@@ -79,6 +84,15 @@ proc failure(up: StreamUpload): ref CatchableError =
   ## The error that ended the upload, or nil. It outranks what the response side saw
   ## (a closed connection, a reset stream), which is only its consequence.
   if up == nil: nil else: up.err
+
+proc raiseUpload(up: StreamUpload, e: ref CatchableError) {.noreturn,
+                                                           raises: [CatchableError].} =
+  ## Re-raise a failure of the response side, or the upload failure that caused it. A
+  ## cancellation of the caller's own await always goes through untouched.
+  when declared(CancelledError):
+    if e of CancelledError: raise e
+  if up.failure != nil: raise up.failure
+  raise e
 
 proc release(up: StreamUpload) =
   ## The upload is over: let go of the caller's closures. One written next to the handle
@@ -111,7 +125,8 @@ proc nextChunk(up: StreamUpload): Future[string] {.async.} =
     elif up.bodyStream != nil:
       {.cast(gcsafe).}: result = up.bodyStream()
     elif up.off < up.body.len:
-      result = up.body[up.off ..< min(up.off + uploadSliceSize, up.body.len)]
+      # (`substr` copies in bulk, a slice byte by byte)
+      result = up.body.substr(up.off, up.off + uploadSliceSize - 1)
       up.off += result.len
   except CatchableError as e:
     up.pulling = nil
@@ -163,7 +178,8 @@ proc lastTrailers(up: StreamUpload): Headers {.gcsafe, raises: [CatchableError].
 proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
   ## Send the body on an http/1.1 connection, coalescing small chunks (#299) but never
   ## holding one back while the producer makes the next: the peer may be waiting for it.
-  ## A sync producer cannot say whether its next chunk is ready, so each goes out alone.
+  ## A sync producer cannot say whether its next chunk is ready, so each goes out alone
+  ## unless the caller says that nobody waits for it (`coalesce`).
   var pending = ""
   template flush() =
     # In slices, whatever size the producer deals in: each write done is a sign that the
@@ -171,7 +187,7 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
     var at = 0
     while at < pending.len and not up.stopped:
       let n = min(uploadSliceSize, pending.len - at)
-      let slice = if n == pending.len: move(pending) else: pending[at ..< at + n]
+      let slice = if n == pending.len: move(pending) else: pending.substr(at, at + n - 1)
       at += n
       await sendAll(conn, if chunked: encodeChunk(slice) else: slice)
       up.movedAt = getMonoTime()
@@ -193,7 +209,7 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
       if pending.len + chunk.len > h1CoalesceSize: flush()
       pending.add chunk
       if not chunked and up.off == up.body.len: up.ending = true
-      if pending.len >= h1CoalesceSize or up.bodyStream != nil: flush()
+      if pending.len >= h1CoalesceSize or (up.bodyStream != nil and not up.coalesce): flush()
   except CatchableError as e:
     # A failed write is the reader's to report: the server may have answered early and
     # closed, and its response is still readable. Anything else, a server that takes
@@ -205,6 +221,72 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
     if up.err != nil: shutdownConn(conn)
     else: up.stop()
   finally: up.release()
+
+proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int,
+                  streaming: bool): Future[H1Parser] {.async.} =
+  ## Send a request, and read up to the end of the response headers while its body goes
+  ## out. `up` is nil when the body, if any, fits into one write with the head (see
+  ## `h1NeedsUpload`). Raises `KeepAliveRaceError` if the connection ends without a
+  ## response.
+  let produced = up != nil and (up.producer != nil or up.bodyStream != nil or
+                                up.trailersAtEnd != nil)
+  let chunked = produced or req.trailers.len > 0
+  let expectMs = h1ExpectMs(req, produced)
+  var parser = initH1Parser(streaming, req.verb == HEAD)   # HEAD: the answer has no body
+  var head = serializeHead(req, chunked, expectMs > 0, conn.proxyAuth)
+  if up == nil: head.add req.body
+  var sendErr: ref CatchableError
+  var hungUp = false
+  try:
+    await sendAll(conn, head)
+    if expectMs > 0: hungUp = h1AwaitExpect(conn, parser, expectMs)
+  except CatchableError as e:
+    raiseCancellation(e)
+    throwIfCancelled(req.abort)
+    if e of TimeoutError: raise        # the peer stalled; that is no keep-alive race
+    sendErr = e                        # it may have answered all the same: read on
+  if hungUp: raiseUnanswered(parser)   # (the producer is untouched, for a replay)
+  if sendErr != nil or parser.headersReady or parser.finished:
+    # A FINAL status instead of the 100 (413, 401, 417, ...): the server does not want the
+    # body, so it never gets it. It may still wait for it, and would take the next request
+    # on this connection for it, so the connection is retired (`markBodySkipped`). A 417
+    # is an ordinary response, not a reason to send the request again without the field:
+    # `expectContinueMs = 0` is for a server that rejects it.
+    stop(up)
+  elif up != nil:
+    # Either the 100 came, or nothing did in time, and then a client SHOULD send the body
+    # all the same (RFC 9110 10.1.1). A late 100 is just an interim to the parser.
+    let task = h1Upload(conn, up, chunked)
+    if not task.finished: up.task = task
+    spawnTask(task)
+  let side = H1Side(conn: conn, up: up, readMs: readMs)
+  while not parser.headersReady and not parser.finished:
+    let chunk = await recvSome(side)
+    if chunk.len == 0: parser.eof(); break
+    parser.feed(chunk)
+  if sendErr != nil or (up != nil and up.stopped): parser.markBodySkipped()
+  if not parser.headersReady and not parser.finished:
+    if up.failure != nil: raise up.failure
+    raiseUnanswered(parser, sendErr)
+  return parser
+
+const lastWriteMs = 1_000
+  ## How long a response that has ended waits for the last write of its request.
+
+proc settle(up: StreamUpload, patience = lastWriteMs): Future[bool] {.async.} =
+  ## The response has ended: end the upload with it. True when the whole request went
+  ## out, so an http/1.1 connection may be reused; false leaves it with a request cut
+  ## short, which only closing it can end.
+  ##
+  ## The write of the last bytes can be reported done well after the response they
+  ## provoked (Windows completes the two in either order), so one in flight is waited
+  ## for. It is not done within `patience` only if the server answered without reading
+  ## the whole request, and then the request did not go out.
+  if up == nil: return true
+  if up.ending and not up.sent and up.task != nil:
+    discard await up.task.settlesWithin(patience)
+  stop(up)
+  return up.sent
 
 proc h2Upload(mux: H2Mux, up: StreamUpload) {.async.} =
   ## Send the body on an h2 stream. A failed upload drops the stream: RST_STREAM tells

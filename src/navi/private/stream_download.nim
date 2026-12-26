@@ -25,9 +25,9 @@ type
                                ## before drain/close (see navi/private/streamguard)
     capped: CappedDecoder      ## decode + size-cap state carried across readChunk
                                ## calls (the decoder is chosen on the first chunk)
-    up: UploadBody             ## the request body, sent while the response is read; nil
-                               ## when it went out with the request (see stream_upload)
-    duplex: Duplex             ## the h1/h2 connection in that case, else nil
+    up: UploadBody             ## the request body, sent while the response is read (see
+                               ## stream_upload); nil on h3 when there is none
+    duplex: Duplex             ## the h1/h2 connection, nil on h3
     sentAll: bool              ## the whole request body went out (see `bodySent`)
     case kind: StreamKind
     of skH1:
@@ -92,18 +92,11 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
   ## A produced body is sent once: a failed attempt moves on to another connection only
   ## if its producer was never asked for a chunk.
   var rq = req0
-  let produced = req0.bodyStream != nil or trailersAtEnd != nil
   var up: UploadBody
-  proc freshUpload(needed: bool): UploadBody =
-    up = if needed: newUpload(req0, trailersAtEnd, cancel) else: nil
+  proc freshUpload(): UploadBody =
+    up = newUpload(req0, trailersAtEnd, cancel)
     up
   proc replayable(): bool = up == nil or isReplayable(req0) or not up.pulled
-  # A small buffered body goes out in one write with the head on http/1.1. Anything else
-  # is sent while the response is read: a server that answers as it reads would otherwise
-  # stop reading once nobody takes its answer (and on h2/h3 flow control may hold up any
-  # body).
-  let h1Duplex = produced or req0.body.len > h1CoalesceSize
-  let muxDuplex = produced or req0.body.len > 0 or req0.trailers.len > 0
   let proxy = resolveProxy(client.config, rq.url)
   rq.applyProxy(proxy)
   let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
@@ -143,7 +136,9 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
           for k, v in rq.headers:
             let lk = k.toLowerAscii
             if lk notin h3SkipHeaders: fwd.add((lk, v))
-          discard freshUpload(muxDuplex)
+          let hasBody = req0.bodyStream != nil or trailersAtEnd != nil or
+                        req0.body.len > 0 or req0.trailers.len > 0
+          up = if hasBody: freshUpload() else: nil
           let sid =
             if up == nil: conn.submitStream($rq.verb, rq.url.requestTarget, fwd)
             else: conn.submitUpload($rq.verb, rq.url.requestTarget, fwd)
@@ -173,23 +168,15 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       if pc.h2 != nil:
         # The cap is THIS client's, not the one the pooled connection was opened with:
         # the pool is shared with an `sse()` stream's view, whose cap is off (#466).
-        var duplex: Duplex
-        let sid =
-          if freshUpload(muxDuplex) == nil:
-            h2SendAndReadHeaders(pc.transport, pc.h2, rq, cap)
-          else:
-            duplex = h2OpenDuplex(pc.transport, pc.h2, rq, up, cap)
-            duplex.sid
+        let duplex = h2OpenDuplex(pc.transport, pc.h2, rq, freshUpload(), cap)
+        let sid = duplex.sid
         StreamResponse(kind: skH2, h2pc: pc, sid: sid, up: up, duplex: duplex,
                        resp: toResponse(pc.h2.respSnapshot(sid)), client: client,
                        key: key, decompress: decompress, cap: cap,
                        capped: initCappedDecoder(decompress, cap))
       else:
-        var duplex: Duplex
         var parser: H1Parser
-        if freshUpload(h1Duplex) == nil:
-          parser = h1SendAndReadHeaders(pc.transport, rq, true)
-        else: duplex = h1OpenDuplex(pc.transport, rq, up, parser)
+        let duplex = h1OpenDuplex(pc.transport, rq, freshUpload(), true, parser)
         StreamResponse(kind: skH1, pc: pc, parser: parser, up: up, duplex: duplex,
                        resp: parser.toResponse(), client: client, key: key,
                        decompress: decompress, cap: cap,
@@ -377,12 +364,9 @@ proc readChunk*(sr: StreamResponse): string =
   of skH2:
     try:
       result =
-        if sr.duplex != nil: h2ReadChunk(sr.duplex, sr.h2pc.h2, sr.sid, sr.capped,
-                                         sr.resp.trailers)
-        else: h2ReadChunk(sr.h2pc.transport, sr.h2pc.h2, sr.sid, sr.capped,
-                         sr.resp.trailers)
+        h2ReadChunk(sr.duplex, sr.h2pc.h2, sr.sid, sr.capped, sr.resp.trailers)
       if result.len == 0:                       # end of stream
-        let idle = sr.duplex == nil or sr.duplex.finish()
+        let idle = sr.duplex.finish()
         sr.noteSent()
         sr.phase = spDrained
         if idle and sr.h2pc.h2.canReuse and pushIdle(sr.client.pool, sr.key, sr.h2pc): disarm(sr.guard)
@@ -396,11 +380,10 @@ proc readChunk*(sr: StreamResponse): string =
   of skH1:
     try:
       result =
-        if sr.duplex != nil: h1ReadChunk(sr.duplex, sr.parser, sr.capped)
-        else: h1ReadChunk(sr.pc.transport, sr.parser, sr.capped)
+        h1ReadChunk(sr.duplex, sr.parser, sr.capped)
       if result.len == 0:                       # end of body
         sr.resp.trailers = sr.parser.trailers
-        if sr.duplex != nil: discard sr.duplex.finish()
+        discard sr.duplex.finish()
         sr.noteSent()
         sr.phase = spDrained
         if sr.sentAll and sr.parser.keepAliveAfter() and pushIdle(sr.client.pool, sr.key, sr.pc):

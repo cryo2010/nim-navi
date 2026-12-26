@@ -529,6 +529,63 @@ proc duplexSpec(leg: Leg) =
           check api.outcome(id, sent).startsWith(sent)
           await api.close()
 
+    if leg.version != "HTTP/3":
+      # Of these bodies, none fits into the buffers on the way.
+      template eachBody(what, body: untyped) =
+        block:
+          template what: untyped = repeat('x', 12_000_000)
+          body
+        block:
+          template what: untyped = blobs(250, repeat('x', 48 * 1024))
+          body
+
+      test "request() returns an answer that is complete before the body has gone out":
+        scenario:
+          let api = newApi(leg)
+          api.config.throwHttpErrors = false
+          let other = newApi(leg)
+          for (route, want) in [("refuse", "413 no"), ("slam", "413 slam"),
+                                ("early", "200 early")]:
+            if route == "slam" and leg.version == "HTTP/2": continue
+            eachBody(what):
+              checkpoint route
+              let id = fresh()
+              let t0 = epochTime()
+              let r = await api.request(POST, "/" & route & "/" & id, body = what)
+              check $r.status & " " & r.body == want
+              check epochTime() - t0 < 5
+              check other.outcome(id, "aborted").startsWith("1 ")
+              # Whatever became of that connection, the next request does not suffer.
+              check (await api.post("/sink/" & fresh(), body = "after")).body == "5"
+              discard await other.get("/release/" & id)
+          await other.close()
+          await api.close()
+
+      test "request() raises when the early answer is not complete, and sends nothing twice":
+        scenario:
+          let api = newApi(leg)
+          eachBody(what):
+            let id = fresh()
+            let why = failureOf: discard await api.request(POST, "/half/" & id, body = what)
+            check why.len > 0 and "HttpError" notin why
+            check api.outcome(id, "aborted").startsWith("1 ")
+          await api.close()
+
+      test "request() takes an early answer while its producer is busy":
+        if not syncClient:                      # (which does one thing at a time)
+          scenario:
+            let api = newApi(leg)
+            api.config.throwHttpErrors = false
+            let id = fresh()
+            let t0 = epochTime()
+            let body = chunks(3):
+              if i == 1: await nap(4_000)
+            let r = await api.request(POST, "/refuse/" & id, body = body)
+            check r.status == 413 and r.body == "no"
+            check epochTime() - t0 < 3
+            await api.close()
+        else: check true
+
     when not syncClient:
       test "one token cancels every exchange it was given to":
         scenario:
