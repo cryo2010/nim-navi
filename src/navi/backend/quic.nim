@@ -22,6 +22,7 @@ import ../core/response   # ResponseTooLargeError, raised when a body exceeds ma
 import ./api              # TlsConfig: the full TLS policy the QUIC leg honours (#419)
 import ./timing           # establishMs precedence + shared timeout wording
 import ./happyeyeballs    # address resolution, attempt stagger, which failure to keep
+import ./lifetime         # a closed client opens no connection
 import ./ossl_rpath       # run-time search path for this OpenSSL + the h3 stack
 export altsvc.AltSvcEndpoint
 export api.TlsConfig
@@ -463,16 +464,19 @@ type H3Dial* = ref object
   budgetMs: int
   failure: ref CatchableError     ## what to raise if every address fails
   rejectedAt: MonoTime            ## when `failure` became a certificate rejection
+  store: RootRef                  ## the client's: nothing starts once it is closed
 
-proc initH3Dial*(ips: seq[string], connectMs, totalMs: int): H3Dial =
+proc initH3Dial*(ips: seq[string], connectMs, totalMs: int, tls: TlsConfig): H3Dial =
   ## The handshakes to `ips`, or the first `h3MaxAddresses` of them, are bounded by
   ## `connectMs`, else `totalMs`, else `h3HandshakeDefaultMs`, all of them together.
   let budgetMs = establishMs(connectMs, totalMs, h3HandshakeDefaultMs)
   H3Dial(ips: ips[0 ..< min(ips.len, h3MaxAddresses)], budgetMs: budgetMs,
-         deadline: deadlineAfter(budgetMs))
+         deadline: deadlineAfter(budgetMs), store: tls.contextStore)
 
-proc h3Addrs*(host: string, port: int): seq[string] =
-  ## The numeric addresses of `host`, address families alternating.
+proc h3Addrs*(host: string, port: int, tls: TlsConfig): seq[string] =
+  ## The numeric addresses of `host`, address families alternating. Not looked up for a
+  ## client that is closed.
+  requireOpen(tls.contextStore)
   try:
     result = resolveAddrs(host, port)
   except CatchableError as e:
@@ -544,8 +548,13 @@ proc startNext*(d: H3Dial, inFlight, port: int, name, authority: string,
   ## it could not be created, which is recorded. `authority` "" means `name` on `port`,
   ## which is right only when the origin itself is dialled there.
   ##
+  ## Raises `ClientClosedError` once the client is closed. This is the only way to a new
+  ## connection, and so to the driver's cache of TLS contexts: nothing is added to it
+  ## after `h3ReleaseTlsContexts`, under an address that a later client may have.
+  ##
   ## Catches here rather than in the async openers: an `except` in a Nim async proc
   ## leaks the exception (as of 2.2.10). They use `finally` for the same reason.
+  requireOpen(d.store)
   let ip = d.takeNext(inFlight)
   if ip.len > 0:
     try: result = d.h3Start(ip, port, name, authority, tls, maxBody)
@@ -558,6 +567,7 @@ proc h3Finish*(handle: pointer, name: string, tls: TlsConfig) =
   if navi_h3_bind(handle) != 0:
     quicFail("navi HTTP/3 connect to " & name & " failed")
   h3PostHandshakeVerify(handle, name, tls)
+  requireOpen(tls.contextStore)       # the verify callback may have closed the client
   if navi_h3_draining(handle) != 0:
     raise newException(QuicError, "navi HTTP/3: the peer closed the new connection")
 
@@ -612,7 +622,8 @@ proc h3OpenAcross*(ips: seq[string], port: int, sni: string, tls = TlsConfig(),
   ## `h3Open` to a host already resolved to the numeric addresses `ips`. Exported for
   ## the interop tests; navi reaches it through `h3Open`.
   # Connected before the constructor: Nim leaks the object it has begun if a field raises.
-  let h = h3Connect(initH3Dial(ips, connectMs, totalMs), port, sni, authority, tls, maxBody)
+  let h = h3Connect(initH3Dial(ips, connectMs, totalMs, tls), port, sni, authority, tls,
+                    maxBody)
   QuicConn(handle: h)
 
 proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
@@ -631,8 +642,9 @@ proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
   ## Every address of `host` is tried (`H3Dial`) within one budget: `connectMs`, else
   ## `totalMs`, else `h3HandshakeDefaultMs`. Raises `QuicError` on a connect
   ## failure -- `QuicTlsError`, carrying the driver's reason, when TLS was what
-  ## refused it (#446) -- and `ValueError` on a pin / callback rejection.
-  h3OpenAcross(h3Addrs(host, port), port, (if sni.len > 0: sni else: host), tls, maxBody,
+  ## refused it (#446) -- `ValueError` on a pin / callback rejection, and
+  ## `ClientClosedError` once the client that `tls` belongs to is closed.
+  h3OpenAcross(h3Addrs(host, port, tls), port, (if sni.len > 0: sni else: host), tls, maxBody,
                connectMs, totalMs, authority)
 
 proc alive*(c: QuicConn): bool =
@@ -991,7 +1003,7 @@ when compileOption("threads"):
     ## bound `wsRecv` enforces, mirroring h1/h2 where each read is bounded by the
     ## configured readMs.
     let name = if sni.len > 0: sni else: host
-    let dial = initH3Dial(h3Addrs(host, port), connectMs, totalMs)
+    let dial = initH3Dial(h3Addrs(host, port, tls), connectMs, totalMs, tls)
     # maxBody 0: WebSocket frames stream via read_body, so there is no buffered cap.
     let h = h3Connect(dial, port, name, authority, tls, 0)
     template failWs(msg: string) =

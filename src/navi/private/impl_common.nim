@@ -280,7 +280,7 @@ proc close*(client: Navi): Future[void] {.async.} =
   ## closing the client ends that stream (#466): close the client when you are done
   ## with its streams, not while one is running.
   ##
-  ## The client is closed for good: whatever still needs a new TCP or TLS connection
+  ## The client is closed for good: whatever still needs a new connection
   ## fails with `ClientClosedError`, and so does a connect that is under way, at once and
   ## without sending anything more. A connection already handed out (an open WebSocket, a
   ## request in progress on http/1.1) carries on until it is done.

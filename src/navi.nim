@@ -252,7 +252,7 @@ proc sharedConnCap(client: Navi): int =
 proc close*(client: Navi) =
   ## Close all idle pooled connections, freeing their TLS contexts and cached
   ## sessions. Optional but recommended when done with a client, and final: a later
-  ## request that needs a TCP or TLS connection raises `ClientClosedError`. Without it,
+  ## request that needs a new connection raises `ClientClosedError`. Without it,
   ## pooled connections are reclaimed only at process exit (and their OpenSSL contexts
   ## leak until then).
   ##
