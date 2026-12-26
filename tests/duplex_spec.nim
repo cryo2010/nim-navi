@@ -827,8 +827,9 @@ proc duplexSpec(leg: Leg) =
               checkpoint "took " & $took
               check "timed out" in why
               check took > 1.9
-              check took < 3.7     # 2.2, and some if the system goes on taking bytes for a
-                                   # while, but not a whole second wait (4.0)
+              # 2.2, and some if the system goes on taking bytes for a while, but not a
+              # whole second wait (4.0; 6 on Windows, which takes bytes for up to 3 s).
+              check took < (when defined(windows): 5.5 else: 3.7)
               discard await newApi(leg).get("/release/" & id)
               await api.close()
 
