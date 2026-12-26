@@ -1,0 +1,2 @@
+# Shell scripts run under Git Bash in the Windows jobs, where a checkout may convert them.
+*.sh text eol=lf
