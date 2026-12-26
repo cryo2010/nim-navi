@@ -123,11 +123,17 @@ layers alone included, and requires that suite to fail; `tests/interop/http3/ver
 rules); `tls_pin.sh` (SPKI pins and the verify callback); `mtls.sh`
 (client-certificate handshake). TESTING.md lists what these cannot catch.
 
-**Residual risk:** on a Mac without OpenSSL 3, navi falls back to Apple's LibreSSL. The
-copy `std/openssl` loads there cannot bind the expected name into the handshake, so a
-wrong name is refused only after it: before any request data, but after a client
-certificate, if one is configured, was shown to the peer. It also accepts MD5
-signatures, which OpenSSL 3 refuses. Install OpenSSL 3 (see README). SPKI/public-key pinning (`tls.pinnedKeys`) and a custom verify
+On a Mac without OpenSSL 3, navi falls back to Apple's LibreSSL. The copy `std/openssl`
+loads there can neither be told the expected name nor refuse weak signatures, so on any
+LibreSSL, and any other library without those functions, navi runs that part of the
+verification itself, inside the handshake: the name or address, and OpenSSL's security
+level 2 for the chain (no MD5 or SHA-1 signature, no RSA key under 2048 or elliptic
+curve under 224 bits). A wrong server is therefore refused before a client certificate
+is shown to it. `tls_conformance.sh` runs its whole list on that library on macOS. If
+the library lacks even what this check needs, building the TLS context fails.
+
+**Residual risk:** that LibreSSL is old (2.5.5) and unmaintained, and speaks at most TLS
+1.2. Prefer OpenSSL 3 (see README). SPKI/public-key pinning (`tls.pinnedKeys`) and a custom verify
 callback (`tls.verifyCallback`) are available but off by default; revocation is
 left to OpenSSL's defaults (no added OCSP/CRL). See
 [Application responsibilities](#application-responsibilities).

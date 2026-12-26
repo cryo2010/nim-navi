@@ -247,6 +247,7 @@ end-to-end suites drive).
 | `test_tls_session.nim` | TLS session cache: which `CRYPTO_EX_INDEX` class the `ex_data` slot is allocated from across OpenSSL/LibreSSL versions (#439), and the insert policy driven with real `SSL_SESSION` objects -- a closed cache declining a late ticket and never reopening (#441), and a peer rejected after the handshake having its session evicted and later ones refused (#440) |
 | `test_tls_exdata.nim` | Allocating the session cache's `ex_data` index (#439) against the library the suite links: the index is valid, two allocations differ, and where `SSL_get_ex_new_index` is a real export (LibreSSL, OpenSSL 1.0.x) navi's index comes from the same SSL-class counter as a direct call's |
 | `test_tls_options.nim` | Which libraries may be handed an `SSL_OP_*` bit (#444): the `SSL_OP_NO_RENEGOTIATION` number is OpenSSL 1.1.0's, and OpenSSL 1.0.x and LibreSSL spend that bit on unrelated options, so the version gate must exclude them (LibreSSL's pinned 0x20000000 included) |
+| `test_tls_weak_chain.nim` | Which certificate signatures and keys navi refuses itself on a library without security levels (LibreSSL): MD5 and SHA-1, RSA-PSS by its digest, unknown algorithms, short keys, and truncated or damaged DER |
 | `test_tls_identity.nim` | The "verify on, no host" refusal happens before an SSL exists (#435): both client-SSL constructors raise it ahead of `SSL_new`, rather than from `bindExpectedIdentity` afterwards, which abandoned the SSL and its memory BIOs; plus the `insecureSkipVerify` and named-host paths that must still build one |
 | `test_tls_secrets.nim` | In-memory TLS key material (#438): `cleanse` overwriting the bytes rather than only shortening the string (with `setLen` alone as the counter-example), and `clearTlsSecrets` clearing exactly `password`/`keyPem`/`certPem` on a config and on a live client -- after building every ALPN shape's context, leaving the caller's own copy alone, and keeping the material when the build fails; also the documented limit that a literal/`const`-backed secret cannot be wiped under arc/orc |
 
@@ -363,8 +364,9 @@ Windows it uses a `cacert.pem` beside a copy of the test binary. On macOS a smal
 library, `tls_store_redirect.c`, is loaded into the client process alone
 (`DYLD_INSERT_LIBRARIES`) and opens the bundle where the client opens
 `/etc/ssl/cert.pem`; it needs no privileges, and pointing it at an unchanged copy of the
-store must change nothing. macOS repeats the case on Apple's LibreSSL, navi's fallback
-there, which reads the same file. Linux and macOS compare the store's hash afterwards.
+store must change nothing. macOS also runs the whole suite with the sync client on
+Apple's LibreSSL, navi's fallback there, plus weak keys and a TLS 1.1 server, which
+OpenSSL 3 refuses by its security level and navi has to refuse itself there. Linux and macOS compare the store's hash afterwards.
 `NAVI_TLS_REQUIRE_DEFAULT_STORE=1`, which every CI job sets, turns a skip into a failure. A machine without IPv6 loopback prints a SKIP for the IPv6 cases, and
 fails under CI.
 

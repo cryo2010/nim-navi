@@ -29,8 +29,9 @@
 #            client gets one of its own.
 #   macOS    a library loaded into the client alone (tls_store_redirect.c) opens the
 #            system bundle plus the test CA where the client opens the system bundle.
-#            Takes no privileges. The sync client repeats it on Apple's LibreSSL,
-#            which navi falls back to on a Mac without OpenSSL 3.
+#            Takes no privileges.
+# On macOS the sync client also runs everything on Apple's LibreSSL, which navi falls
+# back to on a Mac without OpenSSL 3.
 set -euo pipefail
 umask 077
 
@@ -173,16 +174,42 @@ run_client() { # backend mode expected-checks command...
 work_native="$(navi_path "$work")"
 client() { navi_bin "$work/bin/$1/client"; }
 
-cases_checks=172
+cases_checks=182
 [ -z "$navi_on_windows" ] || cases_checks=$((cases_checks - 17))   # no Unix sockets
 [ -n "$has_ip6" ] || cases_checks=$((cases_checks - 5))
 reject_checks=3
 accept_checks=8
+weak_checks=8   # LibreSSL only: see runWeak in tls_conformance.nim
 
 echo "== certificate defects, trust from caFile =="
 for b in "${backends[@]}"; do
   run_client "$b" cases "$cases_checks" "${bounded[@]}" "$(client "$b")"
 done
+
+# --- Apple's LibreSSL ---------------------------------------------------------
+# What navi falls back to on a Mac without OpenSSL 3. It leaves part of the
+# verification to navi (`installChainCheck` in openssl_ctx.nim), so it gets every case
+# above, and the weak keys and protocols OpenSSL 3 refuses by its security level. One
+# backend will do: all three build their context, and bind the name, alike.
+libressl=""
+if [ "$(uname -s)" = Darwin ]; then
+  mkdir -p "$work/bin/libressl"
+  nim c --hints:off -d:ssl -d:naviTlsSync -d:naviTlsLabel=libressl -d:naviNoOpenSSLRpath \
+    --path:"$root/src" --nimcache:"$cache/libressl" -o:"$work/bin/libressl/client" \
+    "$root/tests/interop/tls_conformance.nim" >build-libressl.log 2>&1 </dev/null \
+    || { tail -n 40 build-libressl.log >&2; abort "the LibreSSL client did not build"; }
+  library="$("$work/bin/libressl/client" library)"
+  if [ "$library" != 20000000 ]; then
+    library="a client without navi's rpaths loads OpenSSL 0x$library, not LibreSSL"
+    [ -z "$require_store" ] || abort "LibreSSL must be tested here, but $library"
+    echo "SKIP: LibreSSL is NOT tested: $library"
+  else
+    libressl="$work/bin/libressl/client"
+    echo "== certificate defects on Apple's LibreSSL, sync only =="
+    run_client libressl cases "$cases_checks" "${bounded[@]}" "$libressl"
+    run_client libressl weak "$weak_checks" "${bounded[@]}" "$libressl"
+  fi
+fi
 
 # --- the default trust store --------------------------------------------------
 # std/net's own search order; the Linux and Windows halves below rely on it.
@@ -298,26 +325,15 @@ else
     done
 
     # std/net picks the store the same way whichever library is loaded, but the
-    # library opens it. One backend will do: all three build their context alike.
-    libressl="$work/bin/libressl/client"
-    mkdir -p "$work/bin/libressl"
-    nim c --hints:off -d:ssl -d:naviTlsSync -d:naviNoOpenSSLRpath --path:"$root/src" \
-      --nimcache:"$cache/libressl" -o:"$libressl" \
-      "$root/tests/interop/tls_conformance.nim" >build-libressl.log 2>&1 </dev/null \
-      || { tail -n 40 build-libressl.log >&2; abort "the LibreSSL client did not build"; }
-    library="$("$libressl" library)"
-    if [ "$library" != 20000000 ]; then
-      library="a client without navi's rpaths loads OpenSSL 0x$library, not LibreSSL"
-      [ -z "$require_store" ] || abort "LibreSSL must be tested here, but $library"
-      echo "SKIP: the default store is NOT tested on LibreSSL: $library"
-    else
-      echo "== the same three on Apple's LibreSSL, sync only =="
-      run_client sync store-reject "$reject_checks" "${bounded[@]}" "$libressl"
+    # library opens it.
+    if [ -n "$libressl" ]; then
+      echo "== the same three on Apple's LibreSSL =="
+      run_client libressl store-reject "$reject_checks" "${bounded[@]}" "$libressl"
       redirected "$work/plain.pem"
-      run_client sync store-reject "$reject_checks" \
+      run_client libressl store-reject "$reject_checks" \
         env "${store_env[@]}" "${bounded[@]}" "$libressl"
       redirected "$work/bundle.pem"
-      run_client sync store-accept "$accept_checks" \
+      run_client libressl store-accept "$accept_checks" \
         env "${store_env[@]}" "${bounded[@]}" "$libressl"
     fi
 

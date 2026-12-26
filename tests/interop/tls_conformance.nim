@@ -27,14 +27,14 @@
 import std/[net, openssl, os, strutils, tables]
 when defined(useAsync):
   import navi/asyncdispatch
-  const backend = "asyncdispatch"
+  const backend {.strdefine: "naviTlsLabel".} = "asyncdispatch"
 elif defined(useChronos):
   import navi/chronos
-  const backend = "chronos"
+  const backend {.strdefine: "naviTlsLabel".} = "chronos"
 else:
   import std/macros
   import navi
-  const backend = "sync"
+  const backend {.strdefine: "naviTlsLabel".} = "sync"
   template await(x: untyped): untyped = x
   macro async(p: untyped): untyped =
     ## Lets the sync build share the async signatures: Future[T] becomes T.
@@ -83,7 +83,20 @@ const badCases = [
   Bad(name: "client-eku", host: bareIp, code: 26, alert: "unsupported_certificate"),
   Bad(name: "bad-signature", host: bareIp, code: 7, alert: "decrypt_error"),
   Bad(name: "weak-digest", host: bareIp, code: 68, alert: "bad_certificate"),
+  Bad(name: "sha1-digest", host: bareIp, code: 68, alert: "bad_certificate"),
+  Bad(name: "sha1-intermediate", host: bareIp, code: 68, alert: "bad_certificate"),
 ]
+
+proc known(b: Bad): Bad =
+  ## `b` as LibreSSL reports it. It refuses the same certificates, with an alert and
+  ## sometimes a code of its own.
+  result = b
+  when backend == "libressl":
+    case b.code
+    of 18: result.code = 20      # a certificate that is no CA is not looked for
+    of 79: result.code = 24      # "invalid CA certificate"
+    of 62, 64, 66, 67, 68: result.alert = "certificate_unknown"
+    else: discard
 
 const pathCases = ["wrong-name", "expired"]
   ## What every further way of opening a connection must refuse: one certificate that
@@ -91,7 +104,7 @@ const pathCases = ["wrong-name", "expired"]
 
 proc bad(name: string): Bad =
   for b in badCases:
-    if b.name == name: return b
+    if b.name == name: return known(b)
   raise newException(ValueError, "no such case: " & name)
 
 # --- the recording server -----------------------------------------------------
@@ -345,6 +358,7 @@ proc runCases(s: Suite): Future[void] {.async.} =
                                              host & ", got '" & seen & "'")
 
   for b in badCases:
+    let b = known(b)
     if b.host == bareIp6 and not hasIp6: continue
     let target = s.url(b.name, b.host)
     await s.checkServed(b.name & "-control", b.name, s.config(verify = false), target)
@@ -357,8 +371,34 @@ proc runCases(s: Suite): Future[void] {.async.} =
                       s.url("wrong-ip", dnsName))
   await s.checkServed("untrusted-root-control", "untrusted-root-omitted",
                       s.config(ca = "rogue.crt"), s.url("untrusted-root-omitted", bareIp))
-  await s.checkServed("self-signed-control", "self-signed",
-                      s.config(ca = "self-signed.crt"), s.url("self-signed", bareIp))
+  when backend == "libressl":        # which wants a trust anchor to be a CA
+    let trusted = await attempt(s.config(ca = "self-signed.crt"),
+                                s.url("self-signed", bareIp))
+    discard s.take("self-signed")
+    s.verdict("self-signed-control", errorProblem(trusted, bad("self-signed")))
+  else:
+    await s.checkServed("self-signed-control", "self-signed",
+                        s.config(ca = "self-signed.crt"), s.url("self-signed", bareIp))
+
+  # A client certificate goes to the server it is meant for. A server with the wrong
+  # name is refused before it sees one: the record would then say "ok" and cert=true.
+  for (name, verify) in [("mtls", true), ("mtls-wrong-name", false),
+                         ("mtls-wrong-name", true)]:
+    var cfg = s.config(verify = verify)
+    cfg.tls.certFile = s.pki / "client-eku.pem"
+    cfg.tls.keyFile = s.pki / "server.key"
+    let target = s.url(name, dnsName)
+    if name == "mtls-wrong-name" and verify:
+      var b = bad("wrong-name")
+      b.name = name
+      await s.checkRejected(name, name, b, cfg, target)
+    else:
+      let outcome = await attempt(cfg, target)
+      let records = s.take(name)
+      var problem = servedProblem(outcome, records)
+      if problem.len == 0 and records[0].getOrDefault("cert") != "true":
+        problem = "no client certificate arrived: " & $records
+      s.verdict(name & (if verify: "" else: "-control"), problem)
 
   # Through an HTTP CONNECT and a SOCKS5 proxy. The wrong-name certificate does cover
   # 127.0.0.1, the proxy's own address, so checking the proxy's identity instead of
@@ -474,6 +514,25 @@ proc runCases(s: Suite): Future[void] {.async.} =
 
   await s.runResumed()
 
+proc runWeak(s: Suite): Future[void] {.async.} =
+  ## What navi itself has to refuse on a library without security levels (LibreSSL).
+  ## Where the library decides, it depends on the level the platform configured.
+  for b in [Bad(name: "weak-key", host: bareIp, code: 66, alert: "bad_certificate"),
+            Bad(name: "weak-ca-key", host: bareIp, code: 67, alert: "bad_certificate")]:
+    let target = s.url(b.name, b.host)
+    await s.checkServed(b.name & "-control", b.name, s.config(verify = false), target)
+    await s.checkRejected(b.name, b.name, known(b), s.config(), target)
+  # The old LibreSSL still offers TLS 1.0 and 1.1. std/net's cipher list, which holds
+  # nothing those can use, is what keeps them from being agreed on.
+  let outcome = await attempt(s.config(), s.url("tls11", bareIp))
+  let records = s.take("tls11")
+  s.verdict("tls11",
+    if outcome.err.len == 0: "ACCEPTED with status " & $outcome.status
+    elif records.len != 1 or records[0].getOrDefault("app") != "0" or
+        "no shared cipher" notin records[0].getOrDefault("detail").toLowerAscii:
+      "expected no common version, got " & $records
+    else: "")
+
 proc runStoreReject(s: Suite, label: string): Future[void] {.async.} =
   ## The control for `store-accept`, and for SSL_CERT_FILE/DIR being ignored.
   let b = Bad(name: "valid", host: bareIp, code: 20, alert: "unknown_ca")
@@ -503,6 +562,7 @@ proc main(): Future[void] {.async.} =
     s.server[line[0 ..< eq]] = line[eq + 1 .. ^1]
   case mode
   of "cases": await s.runCases()
+  of "weak": await s.runWeak()
   of "store-reject", "store-env-file", "store-env-dir": await s.runStoreReject(mode)
   of "store-accept": await s.runStoreAccept()
   else: quit("unknown mode " & mode, 3)

@@ -24,6 +24,8 @@ import subprocess
 import sys
 
 BACKENDS = ("sync", "asyncdispatch", "chronos")
+LIBRESSL = "libressl"   # the sync client on Apple's LibreSSL: macOS only. It has checks
+                        # of its own, so only the mutations that name it look at it.
 CTX = "src/navi/backend/openssl_ctx.nim"
 API = "src/navi/backend/api.nim"
 ASYNC = "src/navi/backend/asyncdispatch.nim"
@@ -33,7 +35,7 @@ CHRONOS_TLS = "src/navi/backend/chronos_tls.nim"
 # Case names are the labels tls_conformance.nim prints. Every way of opening a
 # connection refuses one certificate for its name and one for its dates.
 PATHS = ("proxy", "socks5", "wss", "redirect", "two-clients", "unbounded", "unix")
-IDENTITY = {"wrong-name", "wrong-ip", "wrong-ip6"} | {p + "-wrong-name" for p in PATHS}
+IDENTITY = {"wrong-name", "wrong-ip", "wrong-ip6", "mtls-wrong-name"} | {p + "-wrong-name" for p in PATHS}
 RESUMED_PATHS = ("direct", "unbounded", "proxy", "socks5", "wss", "unix")
 RESUMED_IDENTITY = {"resumed-direct-wrong-ip"} | {
     "resumed-%s-wrong-name" % p for p in RESUMED_PATHS}
@@ -44,10 +46,11 @@ TIME = {"expired", "not-yet-valid", "expired-intermediate",
 STORE_REJECT = {"store-reject", "store-env-file", "store-env-dir"}
 UNTRUSTED = {"self-signed", "untrusted-root", "untrusted-root-omitted",
              "missing-intermediate", "store-untrusted-root", "store-replaced"} | STORE_REJECT
+WEAK_DIGEST = {"weak-digest", "sha1-digest", "sha1-intermediate"}
 EVERY_DEFECT = IDENTITY | TIME | UNTRUSTED | {
-    "non-ca-issuer", "client-eku", "bad-signature", "weak-digest"}
+    "non-ca-issuer", "client-eku", "bad-signature"} | WEAK_DIGEST
 # Cases a good certificate passes only because a CA was loaded.
-NEEDS_CA = {"valid", "valid-ip6", "wrong-name-control", "wrong-ip-control",
+NEEDS_CA = {"valid", "mtls", "valid-ip6", "wrong-name-control", "wrong-ip-control",
             "untrusted-root-control", "self-signed-control", "proxy-valid",
             "socks5-valid", "wss-valid", "unbounded-valid", "unix-valid", "unix-pin-mismatch",
             "store-accept"}
@@ -103,8 +106,8 @@ def load_from_env(arguments):
 
 
 VERIFY_NONE = on_context("sabVerify(result.context, 0, nil)")
-NO_BINDING = [(CTX, "    if not verify: return true\n    resolveIdentityApi()",
-               "    return true\n    resolveIdentityApi()")]
+NO_BINDING = [(CTX, "    if not verify: return true\n    if needsChainCheck()",
+               "    return true\n    if needsChainCheck()")]
 NO_NAME_CHECK = [(CTX, "      if isIpAddress(host): checkCertIp(ssl, host)   "
                        "# match the iPAddress SAN\n      else: checkCertName(ssl, host)",
                   "      discard")]
@@ -210,9 +213,9 @@ MUTATIONS = {
         {"unbounded-wrong-name", "resumed-unbounded-wrong-name",
          "resumed-unbounded-expired"}, ("sync",), TAKEN),
     "no-identity-check-for-ipv6": (
-        [(CTX, "    if isIpAddress(host):\n      if paramSet1IpAsc",
+        [(CTX, "    if isIpAddress(host):\n      let param",
           "    if ':' in host: return true\n"
-          "    if isIpAddress(host):\n      if paramSet1IpAsc"),
+          "    if isIpAddress(host):\n      let param"),
          (CTX, NO_NAME_CHECK[0][1], "      if ':' in host: discard\n      el" +
           NO_NAME_CHECK[0][1].lstrip())],
         {"wrong-ip6"}, BACKENDS, TAKEN),
@@ -240,6 +243,20 @@ MUTATIONS = {
         [(CTX, "discard SSL_set_tlsext_host_name(result, host.cstring)", "discard"),
          (CTX, "discard SSL_set_tlsext_host_name(ssl, host.cstring)", "discard")],
         {"sni"}, BACKENDS, None),
+    # What navi checks itself where the library does not (`installChainCheck`).
+    "libressl-no-check-of-its-own": (
+        [(CTX, "    if cfg.wantsVerify: installChainCheck(result.context)\n", "")],
+        IDENTITY | WEAK_DIGEST | {"weak-key", "weak-ca-key"}, (LIBRESSL,), None),
+    "libressl-weak-signatures-accepted": (
+        [(CTX, "      if i < n - 1 and not strongSignature(certDer(cert)):",
+          "      if false:")], WEAK_DIGEST, (LIBRESSL,), TAKEN),
+    "libressl-weak-keys-accepted": (
+        [(CTX, "      if not strong:\n", "      if false:\n")],
+        {"weak-key", "weak-ca-key"}, (LIBRESSL,), TAKEN),
+    "libressl-only-the-leaf-is-checked": (
+        [(CTX, "    for i in 0 ..< n:\n      let cert = chainCheck",
+          "    for i in 0 ..< 1:\n      let cert = chainCheck")],
+        {"sha1-intermediate", "weak-ca-key"}, (LIBRESSL,), TAKEN),
 }
 
 
@@ -283,14 +300,17 @@ def judge(status, out, expected, backends, how):
     """What is wrong with this run, as a list; empty when the sabotage was caught."""
     if status != 1:
         return ["the suite exited with %d, not 1" % status]
-    failures = {b: {} for b in BACKENDS}
+    if LIBRESSL in backends and "on Apple's LibreSSL" not in out:
+        return ["the suite did not run on LibreSSL"]
+    looked_at = [b for b in BACKENDS + (LIBRESSL,) if b != LIBRESSL or b in backends]
+    failures = {b: {} for b in BACKENDS + (LIBRESSL,)}
     for backend, case, detail in re.findall(r"(?m)^FAIL \[(\w+)\] ([\w-]+): (.*)$", out):
         failures[backend].setdefault(case, []).append(detail)
     for notice, cases in SKIPPABLE.items():
         if notice in out:
             expected = expected - cases
     problems = []
-    for backend in BACKENDS:
+    for backend in looked_at:
         got = failures[backend]
         want = expected if backend in backends else set()
         for case in sorted(want - set(got)):
@@ -334,6 +354,11 @@ def main():
 
     for name in chosen:   # a pattern that no longer fits is better found now than halfway
         restore(apply(tree, MUTATIONS[name][0]))
+    if sys.platform != "darwin":
+        skipped = [name for name in chosen if LIBRESSL in MUTATIONS[name][2]]
+        chosen = [name for name in chosen if name not in skipped]
+        if skipped:
+            print("SKIP: needs Apple's LibreSSL: " + " ".join(skipped), flush=True)
 
     status, out = run_suite(tree, cache)
     if status != 0:

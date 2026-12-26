@@ -25,6 +25,12 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **HTTP/3 no longer goes around a configured proxy or Unix socket.** Once an origin had
   advertised h3, later requests went to it directly over UDP. A WebSocket over h3 with
   a proxy raises instead (#483).
+- **On a Mac without OpenSSL 3, a wrong server is refused during the handshake.** Apple's
+  LibreSSL cannot be told the expected name, so navi checked it afterwards, when a
+  configured client certificate had already been shown to the wrong server. It also
+  accepted certificates signed with MD5 or SHA-1, or with 1024-bit keys. navi now checks
+  all of that itself, inside the handshake, on every LibreSSL and on any library without
+  these functions, for proxies as well as targets.
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).

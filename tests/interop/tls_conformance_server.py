@@ -34,16 +34,20 @@ import ssl
 import sys
 import threading
 import time
+import warnings
 
 SECRET = b"navi-tls-conformance-secret"
 CASES = (
     "valid expired not-yet-valid wrong-name wrong-ip self-signed untrusted-root "
     "untrusted-root-omitted missing-intermediate expired-intermediate non-ca-issuer "
-    "client-eku bad-signature weak-digest"
+    "client-eku bad-signature weak-digest sha1-digest sha1-intermediate weak-key "
+    "weak-ca-key mtls mtls-wrong-name tls11"
 ).split()
 IP6_CASES = ("valid-ip6", "wrong-ip6")
 UNIX_CASES = ("valid", "wrong-name", "expired")
-KEYS = {"self-signed": "self-signed.key"}   # every other leaf shares server.key
+KEYS = {"self-signed": "self-signed.key",   # every other leaf shares server.key
+        "weak-key": "weak-key.key"}
+CHAINS = {"mtls": "valid", "mtls-wrong-name": "wrong-name", "tls11": "valid"}
 MAX_LIFETIME = 900   # seconds; never outlive a suite that was killed uncleanly
 TAKE_TIMEOUT = 15
 
@@ -211,11 +215,13 @@ def serve_tls(rec, sock, ctx):
                 # Handshake accepted, connection dropped: `finish` records it only
                 # when no request was served, or when part of one arrived.
                 fields = dict(hs="ok", ended=ended, sni=sni_seen.name, app=len(head),
-                              secret=SECRET in head, reused=conn.tls.session_reused)
+                              secret=SECRET in head, reused=conn.tls.session_reused,
+                              cert=conn.tls.getpeercert(True) is not None)
                 rec.report(**fields) if head else rec.finish(**fields)
                 return
             path = head.split(b" ", 2)[1]
             rec.report(hs="ok", sni=sni_seen.name, app=len(head), secret=SECRET in head,
+                       cert=conn.tls.getpeercert(True) is not None,
                        path=path.decode("latin-1"), reused=conn.tls.session_reused)
             if not respond(conn, head, path):
                 return
@@ -406,9 +412,18 @@ def ip6_listener():
 
 def make_context(pki, case):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    if case == "weak-digest":
-        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")   # or OpenSSL will not serve MD5
-    ctx.load_cert_chain(os.path.join(pki, case + ".pem"),
+    if case.startswith(("weak-", "sha1-", "tls11")):
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")   # or OpenSSL will not serve these
+    if case == "tls11":
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_1
+    if case.startswith("mtls"):
+        # Asked for, not required: the record says whether the client showed one.
+        ctx.verify_mode = ssl.CERT_OPTIONAL
+        ctx.load_verify_locations(os.path.join(pki, "ca.crt"))
+        ctx.load_verify_locations(os.path.join(pki, "int.crt"))
+    ctx.load_cert_chain(os.path.join(pki, CHAINS.get(case, case) + ".pem"),
                         os.path.join(pki, KEYS.get(case, "server.key")))
 
     def on_sni(_obj, name, _ctx):

@@ -140,7 +140,9 @@ nimble add navi
   that is all. Nim finds OpenSSL by name, which on its own lands on Apple's
   LibreSSL; navi records the Homebrew (both prefixes) and MacPorts OpenSSL 3
   directories in the binary as rpaths, so the same name finds OpenSSL 3 instead,
-  with no `nim.cfg` or environment. A Mac without it keeps running on LibreSSL.
+  with no `nim.cfg` or environment. A Mac without it keeps running on LibreSSL
+  (TLS 1.2 at most), where navi itself refuses a wrong name, a client certificate
+  request from a wrong server, and MD5, SHA-1 or short-key chains.
   Apple Silicon is what CI tests; Intel Macs have limited support (see
   [TESTING.md](TESTING.md#macos)).
   Set `NAVI_OPENSSL_DIR` at build time to prefer another directory holding
