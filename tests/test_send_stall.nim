@@ -7,6 +7,7 @@ import std/[atomics, monotimes, net, os, strutils, times]
 import navi
 import navi/core/response          # navi's TimeoutError
 import ./support_ws
+when defined(linux): import ./support_reader
 
 let big = repeat('x', 32 shl 20)   # more than any kernel buffers
 
@@ -81,3 +82,21 @@ suite "sends to a peer that stops reading (sync)":
     ws.close()
     api.close()
     joinThread(th)
+
+when defined(linux):
+  suite "sync: a peer that is slow to take an upload":
+    test "timeouts.read should start when it has taken all of it":
+      # The body fits in the kernel's buffers, so the client is done writing at once.
+      let peer = startReader(rkSlow, chunk = 2048,
+                             reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      var cfg = initNaviConfig()
+      cfg.timeouts = default(typeof(cfg.timeouts))
+      cfg.timeouts.read = 800
+      cfg.retry.limit = 0
+      let api = newNavi(cfg)
+      let res = api.post("http://127.0.0.1:" & $peer.port & "/",
+                         body = repeat('x', 200_000))
+      check res.status == 200
+      check peer.received == 200_000
+      api.close()
+      peer.stop()

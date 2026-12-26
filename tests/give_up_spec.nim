@@ -196,6 +196,19 @@ suite "giving up, " & backendName:
         waitFor api.close()
         peer.stop()
 
+  test "drain should not start on a budget that is spent":
+    let peer = startReader(rkSlow, reply = "HTTP/1.1 200 OK\r\n" &
+                           "Content-Length: 1000\r\n\r\nsome")
+    let api = newNavi(config(total = 300))
+    let stream = waitFor api.stream(GET, peer.url)
+    pause(400)
+    let reading = stream.readAll(new(string), drained = true)
+    check within(reading, 3000)
+    check failure(reading) of naviresp.TimeoutError
+    check waitUntil peer.over
+    waitFor api.close()
+    peer.stop()
+
   test "an event stream should end with its token":
     let peer = startReader(rkSlow, reply = "HTTP/1.1 200 OK\r\n" &
                            "Content-Type: text/event-stream\r\n\r\ndata: one\n\n")

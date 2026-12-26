@@ -100,8 +100,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **chronos: a cancelled h2 request gives its stream back at once.** It counted against
   the server's limit until the server sent something, and for good if it was cancelled
   while waiting for the response headers.
-- **A TLS write of more than 2 GiB works**; its length did not fit the C int that OpenSSL
-  takes.
+- **asyncdispatch, chronos: a body of more than 2 GiB can be sent over TLS.** Its length
+  did not fit the C int that OpenSSL takes: the first crashed with a `RangeDefect`, the
+  second failed the request.
 - **http targets through an authenticating HTTP proxy work.** The credentials in the
   proxy URL were sent only with a `CONNECT`, so every http request got a 407 (#483).
 - **Reused proxy connections keep the absolute request form.** On asyncdispatch and
