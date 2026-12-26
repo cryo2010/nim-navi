@@ -60,3 +60,10 @@ when defined(ssl):
     ## `obtainContext`, so this only mints the per-connection link.
     if cfg.wantsResume and not cfg.sessionCache.isNil:
       result = newSlot(cast[TlsSessionCache](cfg.sessionCache), origin)
+
+  proc proxyResumeSlot*(cfg: TlsConfig, host: string, port: int): SessionSlot =
+    ## `resumeSlot` for the hop to an https:// proxy. The key can never equal a
+    ## target's "host:port", even when the proxy is also requested as an origin: a
+    ## session made under the proxy's policy (no pins, no callback) must not be offered
+    ## where the target's applies, nor the other way round.
+    resumeSlot(cfg, "proxy " & host & ":" & $port)

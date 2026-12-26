@@ -221,6 +221,10 @@ type
       ctx: SslContext   ## the (usually shared) SSL_CTX this connection used
       ownsCtx: bool     ## true only for an unshared ctx `close` must destroy
       slot: SessionSlot ## keeps the resumption link alive for the SSL's lifetime
+      hop: SslPtr       ## the https:// proxy's session that `ssl` runs inside, which
+                        ## owns it (`newClientSslOver`); nil without one. An http
+                        ## target has no session of its own: `ssl` is the proxy's then
+      hopSlot: SessionSlot  ## `slot`, for the proxy's session
       uncleanEof: ref bool
                         ## set when the transport ended without a TLS close_notify (a
                         ## RST, a bare FIN, a dead peer). Shared across value copies
@@ -321,7 +325,11 @@ when defined(ssl):
       let n = SSL_read(c.ssl, addr result[0], result.len.cint).int
       if n > 0:
         result.setLen(n); return
-      case SSL_get_error(c.ssl, n.cint)
+      let err = SSL_get_error(c.ssl, n.cint)
+      if err != SSL_ERROR_ZERO_RETURN and hopEnded(c.hop):
+        c.markUncleanEof()
+        result.setLen(0); return
+      case err
       of SSL_ERROR_WANT_READ: await waitRead(c.fd)
       of SSL_ERROR_WANT_WRITE: await waitWrite(c.fd)
       of SSL_ERROR_ZERO_RETURN:
@@ -368,25 +376,33 @@ when defined(ssl):
         result.setLen(0); return   # any other code -> treat as EOF, unauthenticated
 
 # Byte-I/O primitives the shared tunnel drivers (backend/tunnel) mix in.
-proc sockWrite(fd: AsyncFD, s: string): Future[void] = send(fd, s)
+# `c` is the half-built connection: an fd, plus the session with an https:// proxy.
+proc sockWrite(c: Conn, s: string): Future[void] =
+  when defined(ssl):
+    if not c.ssl.isNil: return sslWrite(c, s)
+  send(c.fd, s)
 
-proc sockReadExactly(fd: AsyncFD, n: int): Future[string] {.async.} =
+proc sockReadExactly(c: Conn, n: int): Future[string] {.async.} =
   ## Read exactly `n` bytes or raise; SOCKS5 replies are fixed-size frames.
   result = ""
   while result.len < n:
-    let chunk = await recv(fd, n - result.len)
+    let chunk = await recv(c.fd, n - result.len)
     if chunk.len == 0: raise newException(IOError, "navi: SOCKS5 proxy closed the connection")
     result.add chunk
 
-proc sockReadSome(fd: AsyncFD, max: int): Future[string] = recv(fd, max)
+proc sockReadSome(c: Conn, max: int): Future[string] =
   ## One read of up to `max` bytes; returns "" at EOF. The CONNECT driver loops
-  ## on this until the reply head is terminated, so a short read is expected.
+  ## on this until the reply head is terminated, so a short read is expected. From an
+  ## https:// proxy it is one TLS record, which can be longer than `max`.
+  when defined(ssl):
+    if not c.ssl.isNil: return sslRead(c)
+  recv(c.fd, max)
 
-proc proxyConnect(fd: AsyncFD, host: string, port: int, user, pass: string) {.async.} =
-  proxyConnectDriver(fd, host, port, user, pass)
+proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
+  proxyConnectDriver(c, host, port, user, pass)
 
-proc socksConnect(fd: AsyncFD, host: string, port: int, user, pass: string) {.async.} =
-  socksConnectDriver(fd, host, port, user, pass)
+proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
+  socksConnectDriver(c, host, port, user, pass)
 
 proc unixConnect(path: string): Future[AsyncFD] {.async.} =
   ## Connect a non-blocking AF_UNIX/SOCK_STREAM socket to `path`, awaiting
@@ -530,7 +546,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   conn.state = new(ConnectionState)   # csOpen; shared teardown state (see Conn.state)
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`
   when defined(ssl):
-    if tls: conn.uncleanEof = new(bool)   # close_notify verdict (see closedCleanly)
+    if tls or proxy.tls: conn.uncleanEof = new(bool)   # see closedCleanly
   # Set by the connectMs path below when it gives up on `establish` and raises
   # TimeoutError. asyncdispatch cannot cancel, so this cell is the only way to tell
   # the still-running `establish` that its result has no owner any more (issue #443).
@@ -563,7 +579,9 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
     ## shared one belongs to the client's context store) and the socket itself, or
     ## every retry leaks one of each. Used by both branches of `establish`.
     when defined(ssl):
-      if not conn.ssl.isNil: SSL_free(conn.ssl); conn.ssl = nil
+      freeFailedSsl(conn.ssl, conn.hop)
+      conn.ssl = nil
+      conn.hop = nil
       if conn.ownsCtx and not conn.ctx.isNil: conn.ctx.destroyContext()
       conn.ctx = nil
       conn.ownsCtx = false
@@ -634,11 +652,33 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
         raise abandonedErr()
       conn.fd = fd
       try:
-        # SOCKS5 tunnels every target; an HTTP proxy tunnels only https (CONNECT).
+        if proxy.tls:
+          when defined(ssl):
+            # Verified before the first byte of the CONNECT, the credentials or the
+            # request is written (#483).
+            let (hopCtx, hopOwned) = obtainProxyContext(cfg)
+            conn.hopSlot = proxyResumeSlot(cfg, proxy.host, proxy.port)
+            try:
+              try:
+                conn.ssl = newClientSsl(hopCtx, fd.SocketHandle, proxy.host, true,
+                                        conn.hopSlot)
+              finally:
+                # The SSL holds its own reference, so an unshared context can go.
+                if hopOwned: hopCtx.destroyContext()
+              await driveHandshake(conn.ssl, fd, proxy.host, true)
+              verifyPeer(conn.ssl, proxy.host, true, conn.hopSlot)
+            except CatchableError as e:
+              blameProxy(e)
+              raise
+            # Do not hand credentials over for a caller that has given up.
+            if abandonedNow(): raise abandonedErr()
+          else:
+            raise newException(ValueError, "navi: an https:// proxy requires -d:ssl")
+        # SOCKS5 tunnels every target; an HTTP proxy only what needs a CONNECT.
         if proxy.kind == pkSocks5:
-          await socksConnect(fd, host, port, proxy.user, proxy.pass)
-        elif proxy.isSet and tls:
-          await proxyConnect(fd, host, port, proxy.user, proxy.pass)
+          await socksConnect(conn, host, port, proxy.user, proxy.pass)
+        elif proxy.usesConnect(tls):
+          await proxyConnect(conn, host, port, proxy.user, proxy.pass)
         # A tunnel that completed just as the deadline fired must not be followed by a
         # fresh handshake either; `tearDownAttempt` in the `except` closes the fd.
         if abandonedNow(): raise abandonedErr()
@@ -650,8 +690,15 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             # sync and chronos backends).
             (conn.ctx, conn.ownsCtx) = obtainContext(cfg.contextStore, cfg, alpn)
             conn.slot = resumeSlot(cfg, host & ":" & $port)
-            conn.ssl = newClientSsl(conn.ctx, fd.SocketHandle, host,
+            if conn.ssl.isNil:
+              conn.ssl = newClientSsl(conn.ctx, fd.SocketHandle, host,
                                     cfg.wantsVerify, conn.slot)
+            else:
+              let hop = conn.ssl       # `newClientSslOver` owns it from here on
+              conn.ssl = nil
+              conn.ssl = newClientSslOver(conn.ctx, hop, host, cfg.wantsVerify,
+                                          conn.slot)
+              conn.hop = hop
             await driveHandshake(conn.ssl, fd, host, cfg.wantsVerify)
             # The slot makes a rejection evict this peer's cached session (#440).
             verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)
@@ -891,7 +938,7 @@ proc freeConn(c: Conn) =
   when defined(ssl):
     if not c.ssl.isNil:
       discard SSL_shutdown(c.ssl)
-      SSL_free(c.ssl)
+      SSL_free(c.ssl)      # shuts down and frees the proxy's session (`hop`) as well
   if c.fd != invalidFd: closeSocket(c.fd)
   when defined(ssl):
     # A shared ctx is freed with the client's context store, not here; only an

@@ -891,8 +891,8 @@ when defined(ssl):
   type
     TlsContextStore* = ref object of RootObj
       ## Per-client cache of shared TLS contexts, keyed by the ALPN offered (a
-      ## client dials at most a couple of ALPN shapes: h2+http/1.1, or none over a
-      ## proxy tunnel). Held through `TlsConfig.contextStore`; freed with `close`.
+      ## client dials at most a couple of ALPN shapes: h2+http/1.1, or none), plus
+      ## one for the hop to an https:// proxy. Held through `TlsConfig.contextStore`; freed with `close`.
       contexts: Table[string, SslContext]
 
   proc newTlsContextStore*(): TlsContextStore =
@@ -900,7 +900,7 @@ when defined(ssl):
 
   proc contextCount*(store: TlsContextStore): int =
     ## Shared contexts built so far, i.e. how many ALPN shapes this client has
-    ## dialled. For tests and introspection, in the spirit of `sessionCount` and
+    ## dialled (plus one if it went through an https:// proxy). For tests and introspection, in the spirit of `sessionCount` and
     ## `h3CtxCacheStats`; `prebuildContexts` brings it to `naviAlpnShapes.len`.
     if store.isNil: 0 else: store.contexts.len
 
@@ -933,6 +933,20 @@ when defined(ssl):
       ctx = buildContext(cfg, alpn)
       s.contexts[key] = ctx
     (ctx, false)
+
+  proc obtainProxyContext*(cfg: TlsConfig): tuple[ctx: SslContext, owned: bool] =
+    ## `obtainContext` for the TLS hop to an https:// proxy: built from
+    ## `proxyTlsConfig`, so it verifies always and carries neither the client
+    ## certificate nor an ALPN list, and stored apart from the target's contexts. No
+    ## ALPN offer means http/1.1, the only thing navi speaks to a proxy.
+    let hop = proxyTlsConfig(cfg)
+    if hop.contextStore.isNil: return (buildContext(hop, []), true)
+    let s = cast[TlsContextStore](hop.contextStore)
+    const key = "proxy"          # never an ALPN key: "proxy" is not a protocol navi offers
+    result = (s.contexts.getOrDefault(key, nil), false)
+    if result.ctx.isNil:
+      result.ctx = buildContext(hop, [])
+      s.contexts[key] = result.ctx
 
   const naviAlpnShapes*: array[2, seq[string]] = [@[], @["h2", "http/1.1"]]
     ## Every ALPN shape navi's engines offer, and the complete key set of a
@@ -1109,6 +1123,79 @@ when defined(ssl):
     sslSetConnectState(ssl)
     (ssl, rbio, wbio)
 
+  # --- TLS inside TLS (an https:// proxy) --------------------------------
+  #
+  # The target's SSL reads and writes through a BIO_f_ssl BIO around the proxy's SSL,
+  # which stays on the socket (or on chronos's memory BIOs). A would-block of the
+  # proxy layer comes out of the target layer as the same WANT_READ / WANT_WRITE, so
+  # the backends keep waiting on the one fd exactly as they do for a single layer.
+
+  proc BIO_f_ssl(): PBIO_METHOD {.cdecl, dynlib: DLLSSLName, importc.}
+  proc SSL_set_bio(ssl: SslPtr, rbio, wbio: BIO)
+    {.cdecl, dynlib: DLLSSLName, importc.}
+  proc SSL_get_shutdown(ssl: SslPtr): cint {.cdecl, dynlib: DLLSSLName, importc.}
+  proc SSL_set_quiet_shutdown(ssl: SslPtr, mode: cint)
+    {.cdecl, dynlib: DLLSSLName, importc.}
+
+  proc newClientSslOver*(ctx: SslContext, hop: SslPtr, host: string, verify: bool,
+                         slot: SessionSlot = nil): SslPtr =
+    ## Create the client SSL for `host` that runs inside `hop`, an established session
+    ## with a proxy, set up like `newClientSsl`. TAKES OWNERSHIP of `hop`: freeing the
+    ## result shuts down and frees it too, and when this raises it has been freed.
+    const
+      BIO_C_SET_SSL = 109.cint
+      BIO_CLOSE = 1
+    var owned = hop          # what to free on failure: `hop`, then the SSL holding it
+    var ok = false
+    defer:
+      if not ok: SSL_free(owned)
+    requireVerifiableHost(host, verify)
+    let inner = SSL_new(ctx.context)
+    if inner.isNil: fail("SSL_new failed")
+    let bio = bioNew(BIO_f_ssl())
+    if bio.isNil:
+      SSL_free(inner)
+      fail("could not allocate the TLS proxy BIO")
+    # BIO_CLOSE makes the BIO the owner of `hop`; the one BIO serves both directions,
+    # which SSL_set_bio counts as a single reference.
+    discard BIO_ctrl(bio, BIO_C_SET_SSL, BIO_CLOSE, cast[cstring](hop))
+    SSL_set_bio(inner, bio, bio)
+    owned = inner
+    applySession(inner, slot)
+    if host.len > 0 and not isIpAddress(host):
+      discard SSL_set_tlsext_host_name(inner, host.cstring)   # SNI
+    if not bindExpectedIdentity(inner, host, verify):
+      fail("could not require the certificate to match " & host)
+    sslSetConnectState(inner)
+    ok = true
+    inner
+
+  proc hopEnded*(hop: SslPtr): bool {.raises: [].} =
+    ## Whether the proxy closed its own TLS session (`hop`, nil for a connection with
+    ## one layer). To the target's session inside that is the transport ending: unless
+    ## the target's close_notify came first it is a truncation, however cleanly the
+    ## proxy signed off. Asked after a read failed, because BIO_f_ssl reports this as
+    ## anything from a syscall error with a stale errno to a protocol error.
+    const SSL_RECEIVED_SHUTDOWN = 2
+    not hop.isNil and (SSL_get_shutdown(hop) and SSL_RECEIVED_SHUTDOWN) != 0
+
+  proc freeFailedSsl*(ssl, hop: SslPtr) {.raises: [].} =
+    ## `SSL_free` for a connection attempt that failed, with `hop` the proxy layer
+    ## inside `ssl` (nil without one). The BIO shuts the proxy layer down as it is
+    ## freed; on this path that must not write to a socket nobody is waiting on.
+    if ssl.isNil: return
+    if not hop.isNil: SSL_set_quiet_shutdown(hop, 1)
+    SSL_free(ssl)
+
+  proc blameProxy*(e: ref CatchableError) {.raises: [].} =
+    ## Reword a failed TLS setup so that it names the proxy: the certificate at fault
+    ## is not the target's, and the fix is in a different place. In place, so the type,
+    ## the X509 reason and the rejection mark stay.
+    const prefix = "navi: "
+    let cause = if e.msg.startsWith(prefix): e.msg[prefix.len .. ^1] else: e.msg
+    e.msg = (if e.isCertRejection: "navi: the proxy's certificate was refused: "
+             else: "navi: TLS to the proxy failed: ") & cause
+
   proc verifyPeer*(ssl: SslPtr, host: string, verify: bool,
                    slot: SessionSlot = nil) =
     ## After a completed handshake, confirm the chain and the certificate
@@ -1227,6 +1314,31 @@ when defined(ssl):
     ## each recv, and a peer trickling one byte just inside every window restarts it
     ## indefinitely, so the handshake outlives the connect budget (issue #452).
 
+  proc driveClientTls*(ssl: SslPtr, fd: SocketHandle, host: string, verify: bool,
+                       wait: TlsWait = nil) =
+    ## The handshake loop of the sync backend, for a connection straight to the peer
+    ## and for one inside an https:// proxy's session alike. See `startClientTls` for
+    ## `wait`. The caller runs `verifyPeer` and frees `ssl` on failure.
+    if not wait.isNil: fd.setBlocking(false)
+    defer:
+      # Every other path here expects a blocking socket.
+      if not wait.isNil: fd.setBlocking(true)
+    while true:
+      ErrClearError()   # SSL_get_error / the error text below are only reliable on an
+                        # empty per-thread queue (see the backends' read loops)
+      let r = SSL_connect(ssl)
+      if r == 1: break
+      let err = SSL_get_error(ssl, r)
+      if err == SSL_ERROR_WANT_READ or err == SSL_ERROR_WANT_WRITE:
+        # On a blocking socket (no `wait`) that is only OpenSSL between two records.
+        # `wait` normally raises the caller's TimeoutError when the budget is
+        # spent; a plain `false` (a bare readiness wait that just expired) is the
+        # same verdict, so report it rather than spinning.
+        if not wait.isNil and not wait(fd, err == SSL_ERROR_WANT_WRITE):
+          fail("TLS handshake timed out for " & host)
+      else:
+        raise tlsHandshakeError(ValueError, ssl, host, verify)
+
   proc startClientTls*(ctx: SslContext, fd: SocketHandle, host: string,
                        verify: bool, slot: SessionSlot = nil,
                        wait: TlsWait = nil): SslPtr =
@@ -1245,26 +1357,6 @@ when defined(ssl):
     var ok = false
     defer:
       if not ok: SSL_free(result)
-    if wait.isNil:
-      ErrClearError()   # SSL_get_error / the error text below are only reliable on an
-                        # empty per-thread queue (see the backends' read loops)
-      if SSL_connect(result) != 1:
-        raise tlsHandshakeError(ValueError, result, host, verify)
-    else:
-      fd.setBlocking(false)
-      defer: fd.setBlocking(true)   # every other path here expects a blocking socket
-      while true:
-        ErrClearError()             # see the comment above: per-thread error queue
-        let r = SSL_connect(result)
-        if r == 1: break
-        let err = SSL_get_error(result, r)
-        if err == SSL_ERROR_WANT_READ or err == SSL_ERROR_WANT_WRITE:
-          # `wait` normally raises the caller's TimeoutError when the budget is
-          # spent; a plain `false` (a bare readiness wait that just expired) is the
-          # same verdict, so report it rather than spinning.
-          if not wait(fd, err == SSL_ERROR_WANT_WRITE):
-            fail("TLS handshake timed out for " & host)
-        else:
-          raise tlsHandshakeError(ValueError, result, host, verify)
+    driveClientTls(result, fd, host, verify, wait)
     verifyPeer(result, host, verify, slot)   # a rejection also evicts the session
     ok = true

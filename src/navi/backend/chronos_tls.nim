@@ -23,6 +23,10 @@ when defined(ssl):
     ChronosTls* = ref object
       transport: StreamTransport
       sslp: SslPtr
+      hop: SslPtr           ## the https:// proxy's session that `sslp` runs inside
+                            ## (`stackTls`), owned by it; nil without one. The BIOs
+                            ## below are then its BIOs
+      hopSlot: SessionSlot  ## `slot`, for the proxy's session
       host: string          ## who the peer has to prove to be, for the error text
       verify: bool          ## whether a certificate problem fails the handshake
       rbio, wbio: BIO       ## owned by `sslp` (freed by SSL_free); handles for pumping
@@ -68,6 +72,22 @@ when defined(ssl):
                rbio: rbio, wbio: wbio,
                slot: slot, writeLock: newAsyncLock(),
                inBuf: newStringUninit(tlsBufSize))   # overwritten by every readOnce
+
+  proc stackTls*(t: ChronosTls, ctx: SslContext, host: string, verify: bool,
+                 slot: SessionSlot = nil) =
+    ## Turn an established session with an https:// proxy into one with `host` running
+    ## inside it, once the CONNECT has gone through. The caller then `await`s
+    ## `handshake`, as after `newChronosTls`. The pump does not change: it moves the
+    ## outer layer's ciphertext, and a target layer that wants bytes makes the proxy
+    ## layer want them. On an exception both sessions are gone; `close` still works.
+    let outer = t.sslp
+    t.sslp = nil                 # `newClientSslOver` owns it from here on
+    t.sslp = newClientSslOver(ctx, outer, host, verify, slot)
+    t.hop = outer
+    t.hopSlot = t.slot
+    t.slot = slot
+    t.host = host
+    t.verify = verify
 
   proc drainOut(t: ChronosTls) {.async.} =
     ## Push any ciphertext OpenSSL queued in the write-BIO onto the transport.
@@ -263,6 +283,9 @@ when defined(ssl):
         buf.setLen(n)
         return buf
       let err = SSL_get_error(t.sslp, n)
+      if err != SSL_ERROR_ZERO_RETURN and hopEnded(t.hop):
+        t.uncleanEof = true
+        return ""
       case err
       of SSL_ERROR_WANT_READ:
         await t.tryFlushOut()                # rare post-handshake output, never waiting
@@ -298,6 +321,7 @@ when defined(ssl):
     if not t.sslp.isNil:
       ErrClearError()          # see `readSome`: keep the thread's error queue clean
       discard SSL_shutdown(t.sslp)
+      if not t.hop.isNil: discard SSL_shutdown(t.hop)   # the proxy gets one as well
       try:
         discard await noCancel withTimeout(t.flushOut(), closeNotifyMs.milliseconds)
       except CatchableError: discard
@@ -317,7 +341,7 @@ when defined(ssl):
     try: await noCancel t.transport.closeWait()
     except CatchableError: discard
     if not t.sslp.isNil:
-      SSL_free(t.sslp); t.sslp = nil
+      SSL_free(t.sslp); t.sslp = nil; t.hop = nil
 
   proc closeSync*(t: ChronosTls) =
     ## Non-awaiting teardown for a GC-reclaimed handle: free the SSL and initiate
@@ -330,7 +354,7 @@ when defined(ssl):
       # backends' teardown.
       ErrClearError()
       discard SSL_shutdown(t.sslp)
-      SSL_free(t.sslp); t.sslp = nil
+      SSL_free(t.sslp); t.sslp = nil; t.hop = nil
     if not t.transport.isNil: t.transport.close()
 
   proc shutdownTransport*(t: ChronosTls) =

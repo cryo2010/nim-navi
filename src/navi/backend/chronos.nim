@@ -94,40 +94,54 @@ when defined(ssl):
     except Exception as e:
       raise newException(IOError, "navi: TLS context setup failed: " & e.msg)
 
+  proc obtainProxyCtx(cfg: TlsConfig): tuple[ctx: SslContext, owned: bool] =
+    try:
+      result = obtainProxyContext(cfg)
+    except CatchableError as e:
+      raise e
+    except Exception as e:
+      raise newException(IOError, "navi: TLS context setup failed: " & e.msg)
+
   proc destroyCtx(ctx: SslContext) =
     try: ctx.destroyContext()
     except CatchableError: discard
     except Exception: discard
 
 # Byte-I/O primitives the shared tunnel drivers (backend/tunnel) mix in.
-proc sockWrite(transport: StreamTransport, s: string) {.async.} =
-  discard await transport.write(s)
+# `c` is the half-built connection: a transport, plus the session with an https:// proxy.
+proc sockWrite(c: Conn, s: string) {.async.} =
+  when defined(ssl):
+    if not c.tls.isNil:
+      await c.tls.write(s)
+      return
+  discard await c.transport.write(s)
 
-proc sockReadExactly(transport: StreamTransport, n: int): Future[string] {.async.} =
+proc sockReadExactly(c: Conn, n: int): Future[string] {.async.} =
   ## Read exactly `n` bytes or raise; SOCKS5 replies are fixed-size frames.
   var buf = newString(n)
   var off = 0
   while off < n:
-    let r = await transport.readOnce(addr buf[off], n - off)
+    let r = await c.transport.readOnce(addr buf[off], n - off)
     if r <= 0: raise newException(IOError, "navi: SOCKS5 proxy closed the connection")
     off += r
   buf
 
-proc sockReadSome(transport: StreamTransport, max: int): Future[string] {.async.} =
+proc sockReadSome(c: Conn, max: int): Future[string] {.async.} =
   ## One read of up to `max` bytes; `readOnce` yields 0 only at EOF, so "" means
-  ## EOF. The CONNECT driver loops on this until the reply head is terminated.
+  ## EOF. The CONNECT driver loops on this until the reply head is terminated. From an
+  ## https:// proxy it is one TLS record, which can be longer than `max`.
+  when defined(ssl):
+    if not c.tls.isNil: return await c.tls.readSome()
   var buf = newString(max)
-  let n = await transport.readOnce(addr buf[0], max)
+  let n = await c.transport.readOnce(addr buf[0], max)
   buf.setLen(n)
   buf
 
-proc proxyConnect(transport: StreamTransport, host: string, port: int,
-                  user, pass: string) {.async.} =
-  proxyConnectDriver(transport, host, port, user, pass)
+proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
+  proxyConnectDriver(c, host, port, user, pass)
 
-proc socksConnect(transport: StreamTransport, host: string, port: int,
-                  user, pass: string) {.async.} =
-  socksConnectDriver(transport, host, port, user, pass)
+proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
+  socksConnectDriver(c, host, port, user, pass)
 
 proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
   ## RFC 8305 §4 family interleaving over resolved transport addresses, leading
@@ -276,7 +290,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       raise newException(IOError, "navi: could not resolve " & dialHost)
 
     when not defined(ssl):
-      if tls:
+      if tls or proxy.tls:
         raise newException(ValueError,
           "navi: the chronos backend requires -d:ssl for https")
       var lastErr: ref CatchableError
@@ -284,13 +298,20 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
         let (transport, idx) = await happyConnect(pool)
         conn.transport = transport
         try:
+          if proxy.kind == pkSocks5:
+            await socksConnect(conn, host, port, proxy.user, proxy.pass)
+          elif proxy.usesConnect(tls):
+            await proxyConnect(conn, host, port, proxy.user, proxy.pass)
           conn.reader = newAsyncStreamReader(transport)
           conn.writer = newAsyncStreamWriter(transport)
           return
+        except CancelledError:                 # see the TLS branch below
+          (try: await noCancel transport.closeWait() except CatchableError: discard)
+          raise
         except CatchableError as e:
           (try: await transport.closeWait() except CatchableError: discard)
           conn.reader = nil; conn.writer = nil
-          pool.delete(idx); lastErr = e
+          pool.delete(idx); lastErr.keepFailure(e)
       raise lastErr
     else:
       # Build the shared TLS context once (reused across address attempts); free it
@@ -316,15 +337,36 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             raise (if lastErr.isNil: e else: lastErr)
           conn.transport = transport
           try:
-            # SOCKS5 tunnels every target; an HTTP proxy tunnels only https (CONNECT).
+            if proxy.tls:
+              # Verified before the first byte of the CONNECT, the credentials or the
+              # request is written (#483).
+              let (hopCtx, hopOwned) = obtainProxyCtx(cfg)
+              let hopSlot = proxyResumeSlot(cfg, proxy.host, proxy.port)
+              try:
+                try:
+                  conn.tls = newChronosTls(transport, hopCtx, proxy.host, true, hopSlot)
+                finally:
+                  # The SSL holds its own reference, so an unshared context can go.
+                  if hopOwned: destroyCtx(hopCtx)
+                await conn.tls.handshake()
+                verifyPeer(conn.tls.sslPtr, proxy.host, true, hopSlot)
+              except CancelledError as e:
+                raise e
+              except CatchableError as e:
+                blameProxy(e)
+                raise e
+            # SOCKS5 tunnels every target; an HTTP proxy only what needs a CONNECT.
             if proxy.kind == pkSocks5:
-              await socksConnect(transport, host, port, proxy.user, proxy.pass)
-            elif proxy.isSet and tls:
-              await proxyConnect(transport, host, port, proxy.user, proxy.pass)
+              await socksConnect(conn, host, port, proxy.user, proxy.pass)
+            elif proxy.usesConnect(tls):
+              await proxyConnect(conn, host, port, proxy.user, proxy.pass)
             if tls:
               let slot = resumeSlot(cfg, host & ":" & $port)
-              let tlsc = newChronosTls(transport, ctx, host, cfg.wantsVerify, slot)
-              conn.tls = tlsc
+              if conn.tls.isNil:
+                conn.tls = newChronosTls(transport, ctx, host, cfg.wantsVerify, slot)
+              else:
+                conn.tls.stackTls(ctx, host, cfg.wantsVerify, slot)
+              let tlsc = conn.tls
               # Drive the handshake now so a verification failure raises here, not
               # mid-read; verifyPeer re-checks the chain + hostname/IP identity.
               await tlsc.handshake()
@@ -335,7 +377,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               conn.ctx = ctx
               conn.ownsCtx = owned
               keepCtx = owned          # the conn owns it now; don't free below
-            else:
+            elif not proxy.tls:        # else the proxy's session carries the request
               conn.reader = newAsyncStreamReader(transport)
               conn.writer = newAsyncStreamWriter(transport)
             return                                   # established
