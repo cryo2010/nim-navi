@@ -21,6 +21,8 @@
 ##   /hold/ID     nothing: the body is read, and never answered.
 ##   /hangup/ID   the connection is closed once the first body bytes are in.
 ##   /last/ID     (h1) like /early, then the connection is closed without notice.
+##   /wedge/ID    (h2) 200 and "hi" at once and all the window there is, but nothing more
+##                is read from the connection until `/release/ID`, which ends it.
 ##   /pings/ID    (h2) 200, then PING frames, reading nothing more.
 ##   /drop/ID     the connection is closed at once, with no answer.
 ##   /expect/ID   (h1) a 417 without reading the body.
@@ -326,6 +328,13 @@ proc serveH2(c: Socket, first: string) =
                 answer(sid, parts[2], @[("location", "/" & parts[3] & "/" & s.id)])
                 s.finishing = true
               of "stall": (answer(sid, "200"); s.reply = "hi")
+              of "wedge":
+                c.put(encodeWindowUpdate(0, 1 shl 30) & encodeWindowUpdate(sid, 1 shl 30))
+                answer(sid, "200")
+                c.put(encodeData(sid, "hi", false))
+                var waited = 0
+                while not isReleased(s.id) and waited < 20_000: (sleep(10); waited += 10)
+                return
               of "pings":
                 answer(sid, "200")
                 let pings = repeat(encodePing("12345678"), 1000)

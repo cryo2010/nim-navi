@@ -45,11 +45,11 @@ type
       else: discard
   StreamResponse* = ref StreamResponseObj
 
-proc close*(sr: StreamResponse): Future[void] {.async.} =
-  ## Dispose a streaming handle whose body will not be fully drained: closes the
-  ## http/1.1 connection (a partially-read response cannot be pooled) or resets the
-  ## h2 stream (the shared connection stays up). A request body still being sent stops,
-  ## and the server sees it cut short. Idempotent; a no-op once drained.
+proc teardown(sr: StreamResponse, flush: bool): Future[void] {.async.} =
+  ## Dispose an open handle. With `flush`, an h2 reset is out before this returns, which
+  ## takes as long as the writes queued ahead of it. Not when the exchange failed or its
+  ## own upload is among those writes: a peer that stopped reading would then hold up the
+  ## very deadline or `close` that gives up on it.
   if sr.phase != spOpen: return
   sr.phase = spClosed
   stop(sr.up)                         # a request body still being sent stops here, and
@@ -57,10 +57,19 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
   disarm(sr.guard)                    # we do the awaitable teardown ourselves
   case sr.kind
   of skH1: await closeExchange(sr.transport, sr.up)
-  of skH2: await sr.mux.abandon(sr.sid)
+  of skH2:
+    if flush and sr.up == nil: await sr.mux.abandon(sr.sid)
+    else: sr.mux.dropStream(sr.sid)
   of skH3:
     when defined(naviHttp3): sr.qc.freeStream(sr.h3sid)  # STOP_SENDING; conn stays up
     else: discard
+
+proc close*(sr: StreamResponse): Future[void] =
+  ## Dispose a streaming handle whose body will not be fully drained: closes the
+  ## http/1.1 connection (a partially-read response cannot be pooled) or resets the
+  ## h2 stream (the shared connection stays up). A request body still being sent stops,
+  ## and the server sees it cut short. Idempotent; a no-op once drained.
+  teardown(sr, flush = true)
 
 proc status*(sr: StreamResponse): int = sr.resp.status
   ## The response status code, available before the body is drained.
@@ -655,7 +664,7 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
     return await readChunkRaw(sr)
   let budget = if sr.bounded: sr.remainingMs() else: 0
   if sr.bounded and budget <= 0:
-    await sr.close()                 # budget already spent: tear down, then raise
+    await sr.teardown(flush = false)   # budget already spent: tear down, then raise
     raise newException(TimeoutError, "navi: request timed out")
   # Guard the read by the remaining budget. No cancel token for a plain download, where
   # cancellation is the caller's (`throwIfCancelled` on the stream's own `cancel` in
@@ -665,7 +674,7 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
   except CatchableError:
     # readChunkRaw tears down on its own errors, and when chronos cancels it. An
     # asyncdispatch read the guard abandoned is still parked: close under it.
-    await sr.close()
+    await sr.teardown(flush = false)
     raise
 
 proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
@@ -684,7 +693,7 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   let budget = if sr.bounded: sr.remainingMs() else: 0
   let guarded = sr.bounded or sr.uploadCancel != nil
   if sr.bounded and budget <= 0:
-    await sr.close()
+    await sr.teardown(flush = false)
     raise newException(TimeoutError, "navi: request timed out")
   case sr.kind
   of skH2:
@@ -701,7 +710,7 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
     except CatchableError as e:
       sr.phase = spDrained
       stop(sr.up)
-      await sr.mux.abandon(sr.sid)         # a no-op unless the guard gave up on a drain
+      sr.mux.dropStream(sr.sid)            # a no-op unless the guard gave up on a drain
                                            # asyncdispatch cannot cancel
       discard sr.mux.takeTrailers(sr.sid)
       raiseUpload(sr.up, e)
