@@ -43,6 +43,15 @@ onward (pre-1.0, minor versions may include breaking changes).
   closing it can no longer crash.** When it was part of a reference cycle, the cycle
   collector had freed what its destructor used. On all three native clients it now closes
   the connection in every case; a dropped WebSocket used to leave it open for good.
+- **asyncdispatch, chronos: a request that the server answered early is not sent twice.**
+  When an h2 server answered in full while the body was still being uploaded and then cut
+  the connection, or stopped reading, the response was thrown away. The request could be
+  sent again, and so be processed twice, although it was a POST. The response is now
+  returned. Only a request that the server refused, that its GOAWAY leaves out, or of
+  which nothing had been sent counts as unprocessed.
+- **A `Request` no longer holds the proxy's credentials.** They stay with the connection
+  and are added when the request is written, so middleware that logs a request cannot
+  log them.
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
@@ -92,6 +101,22 @@ onward (pre-1.0, minor versions may include breaking changes).
   its body, or a reset, on a stream it had never opened, which ends the connection for
   everyone, or take part of the send window with it. Nothing is framed now before it is
   its turn to be written.
+- **asyncdispatch, chronos: a WebSocket over h2 keeps its bytes in order.** With several
+  sends under way, or an automatic pong during a large one, frames could be written in
+  the wrong order once the server's window was full, and the server read garbage.
+- **asyncdispatch, chronos: `ws.send` over h2 raises when the connection ends before the
+  message was written.** One that was still in line reported success.
+- **asyncdispatch, chronos: an h2 server that shrinks its flow-control window during
+  uploads no longer ends the connection.** Data that had been made ready for the old
+  window was sent after the change had been acknowledged.
+- **asyncdispatch, chronos: `close` on a client ends every h2 connection it opened.** One
+  that took no new requests, after a refused stream or a GOAWAY, was left to finish the
+  requests on it.
+- **chronos: cancelling `ws.close()` closes the connection.** Over h2 and h3 it stayed
+  open. The cancellation now also reaches the caller.
+- **asyncdispatch, chronos: an exception raised by a body producer keeps its type over
+  h2**, and an h2 body that was cut off by a GOAWAY is an error on all three native
+  clients, not a complete response.
 - **asyncdispatch, chronos: h2 requests that were waiting when their connection failed are
   sent again** on a new one, as nothing of them had been sent. They failed with a
   `RequestCancelledError` that nobody had asked for.

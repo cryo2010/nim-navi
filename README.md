@@ -621,6 +621,11 @@ api.config.retry.statuses = @[429, 503]           # response statuses that trigg
 api.config.retry.maxDelay = 30_000                # cap the wait between attempts (ms)
 ```
 
+A request that the server provably did not process (an h2 stream it refused, or one that
+its GOAWAY leaves out) is safe to send again whatever its method, so navi does that at once,
+up to twice per attempt and with `retry.limit = 0` too. If that does not help either, the
+request fails with `UnprocessedError`, whose message says why.
+
 ### Timeouts
 
 Set `config.timeouts.total` to bound the whole request, including all retries and their backoff (raising `TimeoutError`). The async clients (asyncdispatch/chronos/js) enforce it with an outer guard that aborts in-flight IO; the sync client enforces it cooperatively, at each connect and read boundary.
