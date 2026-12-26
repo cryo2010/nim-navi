@@ -30,8 +30,8 @@ export public, chronos
 when defined(naviHttp3):
   type QuicConn = QuicConnChronos
   template openQuicConn(host, port, sni, tls, maxBody, connectMs,
-                        totalMs: untyped): untyped =
-    openConnChronos(host, port, sni, tls, maxBody, connectMs, totalMs)
+                        totalMs, authority: untyped): untyped =
+    openConnChronos(host, port, sni, tls, maxBody, connectMs, totalMs, authority)
 
 template msOf(ms: int): untyped = ms.milliseconds
 

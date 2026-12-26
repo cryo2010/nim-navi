@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <climits>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -268,11 +269,10 @@ struct H3Conn {
   int close_tls_alert = -1; // TLS alert to report in the CONNECTION_CLOSE written at
                             // teardown, as crypto_error(alert) instead of NO_ERROR:
                             // set when navi itself fails the connection over TLS
-                            // (no_application_protocol, #445). -1 = none.
+                            // (no_application_protocol, #445; a refused certificate,
+                            // #484), or OpenSSL did during the handshake. -1 = none.
   unsigned long long max_body = 0;  // navi maxResponseBytes: cap on a single response
                                     // body the driver will buffer (0 = unlimited)
-  unsigned long long handshake_timeout_ms = 0;  // navi connectMs; bounds the blocking
-                                    // handshake drive loop (0 = the 120s safety net)
   // The peer's SETTINGS (RFC 9114 7.2.4), recorded by on_recv_settings.
   // `peer_settings` flips once the server's SETTINGS frame has been received, and
   // `peer_connect_protocol` carries its SETTINGS_ENABLE_CONNECT_PROTOCOL. The
@@ -710,28 +710,31 @@ nghttp3_ssize read_tunnel(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *v
   return 1;
 }
 
-int udp_connect(const char *host, const char *port, H3Conn *c) {
+// Open the UDP socket for one connection attempt and record its path. `ip` is a
+// NUMERIC address: the caller resolves the host and makes one attempt per address,
+// because connect() on a UDP socket sends nothing and so says nothing about whether
+// anything answers there (#484). Returns the fd, or -1 with the reason recorded.
+int udp_connect(const char *ip, const char *port, H3Conn *c) {
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_DGRAM;
+  hints.ai_flags = AI_NUMERICHOST;
   addrinfo *raw = nullptr;
-  if (getaddrinfo(host, port, &hints, &raw) != 0) return -1;
-  AddrInfoPtr res{raw};                        // freed on every return below
-  int fd = -1;
-  for (addrinfo *rp = res.get(); rp; rp = rp->ai_next) {
-    fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-    if (fd < 0) continue;
-    if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
-      std::memcpy(&c->remote_ss, rp->ai_addr, rp->ai_addrlen);
-      c->path.remote.addr = reinterpret_cast<ngtcp2_sockaddr *>(&c->remote_ss);
-      c->path.remote.addrlen = rp->ai_addrlen;
-      break;
-    }
-    ::close(fd);
-    fd = -1;
+  if (const int rc = getaddrinfo(ip, port, &hints, &raw); rc != 0) {
+    set_error(NAVI_H3_ERR_NETWORK, "%s port %s is not a usable address: %s", ip, port,
+              gai_strerror(rc));
+    return -1;
   }
-  if (fd < 0) return -1;
-  FdGuard sock{fd};                            // closes fd on any early return below
+  AddrInfoPtr res{raw};                        // freed on every return below
+  FdGuard sock{socket(res->ai_family, res->ai_socktype, res->ai_protocol)};
+  if (sock.fd < 0 || connect(sock.fd, res->ai_addr, res->ai_addrlen) != 0) {
+    set_error(NAVI_H3_ERR_NETWORK, "could not open a UDP socket to %s port %s: %s", ip,
+              port, std::strerror(errno));
+    return -1;
+  }
+  std::memcpy(&c->remote_ss, res->ai_addr, res->ai_addrlen);
+  c->path.remote.addr = reinterpret_cast<ngtcp2_sockaddr *>(&c->remote_ss);
+  c->path.remote.addrlen = res->ai_addrlen;
   fcntl(sock.fd, F_SETFL, fcntl(sock.fd, F_GETFL, 0) | O_NONBLOCK);  // async reader
   socklen_t ll = sizeof c->local_ss;
   getsockname(sock.fd, reinterpret_cast<sockaddr *>(&c->local_ss), &ll);
@@ -739,6 +742,75 @@ int udp_connect(const char *host, const char *port, H3Conn *c) {
   c->path.local.addrlen = ll;
   c->path.user_data = nullptr;
   return sock.release();                        // hand the fd to the caller (H3Conn)
+}
+
+// Whether `err`, from send() or recv() on the connected UDP socket, says that nothing
+// is reachable at the peer's address: the ICMP errors the kernel matched to this socket.
+bool unreachable(int err) noexcept {
+  return err == ECONNREFUSED || err == EHOSTUNREACH || err == ENETUNREACH ||
+         err == EHOSTDOWN || err == ENETDOWN;
+}
+
+// Whether a failed send() lost only this datagram, which QUIC retransmits.
+bool send_retryable(int err) noexcept {
+  return err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS || err == EINTR;
+}
+
+// The TLS alert that tells the peer why its certificate was refused, for the
+// CONNECTION_CLOSE (RFC 9001 4.8). navi checks the certificate after the handshake, so
+// OpenSSL never picks one. The meanings are RFC 8446 6.2's; where that leaves a choice
+// this follows OpenSSL's own (internal) table, so a peer sees the same alert whichever
+// protocol navi used, except that a certificate that is not valid yet is
+// certificate_expired, as the RFC words it, and not bad_certificate.
+int verify_alert(long verify_result) noexcept {
+  switch (verify_result) {
+    case X509_V_ERR_CERT_HAS_EXPIRED:
+    case X509_V_ERR_CERT_NOT_YET_VALID:
+    case X509_V_ERR_CRL_HAS_EXPIRED:
+      return SSL_AD_CERTIFICATE_EXPIRED;
+    case X509_V_ERR_CERT_REVOKED:
+      return SSL_AD_CERTIFICATE_REVOKED;
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+    case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
+    case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+    case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+    case X509_V_ERR_CERT_CHAIN_TOO_LONG:
+    case X509_V_ERR_PATH_LENGTH_EXCEEDED:
+    case X509_V_ERR_INVALID_CA:
+    case X509_V_ERR_UNABLE_TO_GET_CRL:
+    case X509_V_ERR_UNABLE_TO_GET_CRL_ISSUER:
+      return SSL_AD_UNKNOWN_CA;
+    case X509_V_ERR_INVALID_PURPOSE:
+      return SSL_AD_UNSUPPORTED_CERTIFICATE;
+    case X509_V_ERR_CERT_SIGNATURE_FAILURE:
+    case X509_V_ERR_CRL_SIGNATURE_FAILURE:
+      return SSL_AD_DECRYPT_ERROR;
+    case X509_V_ERR_HOSTNAME_MISMATCH:
+    case X509_V_ERR_IP_ADDRESS_MISMATCH:
+    case X509_V_ERR_EMAIL_MISMATCH:
+    case X509_V_ERR_CA_KEY_TOO_SMALL:
+    case X509_V_ERR_CA_MD_TOO_WEAK:
+    case X509_V_ERR_EE_KEY_TOO_SMALL:
+    case X509_V_ERR_EC_KEY_EXPLICIT_PARAMS:
+    case X509_V_ERR_CERT_REJECTED:
+    case X509_V_ERR_CERT_UNTRUSTED:
+    case X509_V_ERR_CRL_NOT_YET_VALID:
+    case X509_V_ERR_DANE_NO_MATCH:
+    case X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD:
+    case X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD:
+    case X509_V_ERR_SUBJECT_ISSUER_MISMATCH:
+    case X509_V_ERR_UNABLE_TO_DECRYPT_CERT_SIGNATURE:
+    case X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY:
+      return SSL_AD_BAD_CERTIFICATE;
+    case X509_V_ERR_OUT_OF_MEM:
+    case X509_V_ERR_INVALID_CALL:
+    case X509_V_ERR_STORE_LOOKUP:
+    case X509_V_ERR_UNSPECIFIED:
+      return SSL_AD_INTERNAL_ERROR;
+    default:
+      return SSL_AD_CERTIFICATE_UNKNOWN;
+  }
 }
 
 // Fill buf with the next datagram to send: its length, 0 = nothing, <0 = error.
@@ -803,11 +875,6 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
     return wrote;
   }
 }
-
-// Blocking driver for the sync wrappers: advance the step functions with a poll
-// loop until *flag is set (handshake completed / request done).
-int drive_until(H3Conn *c, const bool *flag, unsigned long long budget_ms = 0);
-  // fwd decl (uses the extern "C" steps)
 
 // --- TLS configuration (NaviH3Tls -> SSL_CTX) --------------------------------
 // The QUIC leg used to receive only a CA file and a verify flag, so caBundle, the
@@ -1395,6 +1462,10 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
   // reported.
   if (g_err_code == NAVI_H3_ERR_NONE)
     set_error(NAVI_H3_ERR_NETWORK, "ngtcp2 read_pkt: %s", ngtcp2_strerror(rv));
+  // OpenSSL itself refused the handshake: pass its alert on in the CONNECTION_CLOSE.
+  if (rv == NGTCP2_ERR_CRYPTO)
+    if (const int alert = ngtcp2_conn_get_tls_alert(c->conn); alert != 0)
+      c->close_tls_alert = alert;
   return -1;
 }
 
@@ -1409,67 +1480,92 @@ std::uint64_t navi_h3_timeout_ms(H3Conn *c) {
 }
 
 int navi_h3_handle_timeout(H3Conn *c) {
-  if (ngtcp2_conn_handle_expiry(c->conn, now_ns()) != 0) {
-    set_error(NAVI_H3_ERR_NETWORK, "ngtcp2 handle_expiry failed");
+  if (const int rv = ngtcp2_conn_handle_expiry(c->conn, now_ns()); rv != 0) {
+    if (rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT)
+      set_error(NAVI_H3_ERR_NETWORK, "timed out");
+    else
+      set_error(NAVI_H3_ERR_NETWORK, "ngtcp2 handle_expiry: %s", ngtcp2_strerror(rv));
     return -1;
   }
   return 0;
 }
 
-// One blocking I/O cycle: flush all pending datagrams, then wait (bounded by the
-// QUIC timer) for one readable batch or the timer, and service it. The building
-// block for the sync blocking loops (handshake, buffered request, and the sync
-// streaming reader). Returns 0 on success, -1 on a transport error.
-int navi_h3_pump(H3Conn *c) {
-  clear_error();   // see navi_h3_new
-  std::array<std::uint8_t, 1500> buf{};
-  ngtcp2_ssize n;
-  while ((n = navi_h3_send(c, buf.data(), buf.size())) > 0)
-    if (send(c->fd, buf.data(), static_cast<std::size_t>(n), 0) < 0) {
-      set_error(NAVI_H3_ERR_NETWORK, "datagram send failed: %s",
-                std::strerror(errno));
-      return -1;
-    }
-  if (n < 0) return -1;
-  // Also poll the wake pipe (fd -1 if it failed to open -> poll ignores it) so
-  // another thread can interrupt this cycle via navi_h3_wake to flush a send.
-  pollfd pfds[2] = {{c->fd, POLLIN, 0}, {c->wake_r.fd, POLLIN, 0}};
-  int pr = poll(pfds, 2, static_cast<int>(navi_h3_timeout_ms(c)));
-  if (pr > 0) {
-    if (pfds[1].revents & POLLIN) {   // wakeup: drain the pipe (it is edge-agnostic)
-      std::array<std::uint8_t, 64> wb{};
-      while (::read(c->wake_r.fd, wb.data(), wb.size()) > 0) {}
-    }
-    if (pfds[0].revents & POLLIN)
-      for (;;) {   // drain EVERY queued datagram this cycle, not just one: a streamed
-        ssize_t r = recv(c->fd, buf.data(), buf.size(), 0);   // upload otherwise advances
-        if (r <= 0) break;                                    // one MAX_STREAM_DATA per
-        int rc = navi_h3_recv(c, buf.data(), static_cast<std::size_t>(r));  // cycle -> crawls
-        if (rc < 0) return -1;
-        if (rc > 0) break;   // peer closed gracefully; drive loops observe navi_h3_draining
-      }
-  }
-  if (navi_h3_timeout_ms(c) == 0 && navi_h3_handle_timeout(c) != 0) return -1;
-  return 0;
+// Classify `err`, the errno of a send() or recv() that failed on the connection's
+// socket. While the handshake is running, an unreachable peer fails the attempt (-1,
+// reason recorded) so that the caller can move to the host's next address at once.
+// Afterwards, and for any other error, 0: QUIC recovers a lost datagram itself.
+int navi_h3_io_error(H3Conn *c, int err) {
+  if (c->handshake_done || !unreachable(err)) return 0;
+  set_error(NAVI_H3_ERR_NETWORK, "nothing answered: %s", std::strerror(err));
+  return -1;
 }
 
-// Flush pending outgoing packets without waiting for input -- navi_h3_pump minus the
-// poll/recv. Used at teardown to push a stream FIN / CONNECTION_CLOSE promptly
-// instead of blocking on the QUIC timer.
+// Send every pending datagram without waiting for input. Returns 0, or -1 with the
+// reason recorded.
 int navi_h3_flush(H3Conn *c) {
   clear_error();   // see navi_h3_new
   std::array<std::uint8_t, 1500> buf{};
   ngtcp2_ssize n;
   while ((n = navi_h3_send(c, buf.data(), buf.size())) > 0)
-    if (send(c->fd, buf.data(), static_cast<std::size_t>(n), 0) < 0) {
-      // Recorded, like navi_h3_pump's identical send: this was the one driver entry
-      // point that could fail leaving the last-error slot empty, so a caller's
-      // h3Reason had no reason to append.
-      set_error(NAVI_H3_ERR_NETWORK, "datagram send failed: %s",
-                std::strerror(errno));
+    if (send(c->fd, buf.data(), static_cast<std::size_t>(n), 0) < 0 &&
+        !send_retryable(errno)) {
+      set_error(NAVI_H3_ERR_NETWORK, "datagram send failed: %s", std::strerror(errno));
       return -1;
     }
   return n < 0 ? -1 : 0;
+}
+
+// Feed every datagram that has already arrived to the connection, then run its timer
+// if that is due. Never waits and never sends. Returns 0, or -1 with the reason recorded.
+int navi_h3_service(H3Conn *c) {
+  clear_error();   // see navi_h3_new
+  std::array<std::uint8_t, 1500> buf{};
+  // EVERY queued datagram, not just one: a streamed upload otherwise advances one
+  // MAX_STREAM_DATA per cycle and crawls.
+  for (;;) {
+    ssize_t r = recv(c->fd, buf.data(), buf.size(), 0);
+    if (r < 0 && navi_h3_io_error(c, errno) != 0) return -1;
+    if (r <= 0) break;
+    int rc = navi_h3_recv(c, buf.data(), static_cast<std::size_t>(r));
+    if (rc < 0) return -1;
+    if (rc > 0) return 0;   // peer closed gracefully; callers check navi_h3_draining
+  }
+  if (navi_h3_timeout_ms(c) == 0 && navi_h3_handle_timeout(c) != 0) return -1;
+  return 0;
+}
+
+// Wait until any of the `n` connections has a datagram to read or a QUIC timer due,
+// `max_ms` at most. Watches the wake pipes too (an fd of -1 is ignored by poll), so
+// another thread can interrupt it with navi_h3_wake.
+void navi_h3_wait(H3Conn *const *cs, std::size_t n, int max_ms) {
+  try {
+    std::vector<pollfd> pfds;
+    pfds.reserve(2 * n);
+    std::uint64_t wait_ms = max_ms < 0 ? 0 : static_cast<std::uint64_t>(max_ms);
+    for (std::size_t i = 0; i < n; ++i) {
+      pfds.push_back({cs[i]->fd, POLLIN, 0});
+      pfds.push_back({cs[i]->wake_r.fd, POLLIN, 0});
+      wait_ms = std::min(wait_ms, navi_h3_timeout_ms(cs[i]));
+    }
+    if (poll(pfds.data(), static_cast<nfds_t>(pfds.size()), static_cast<int>(wait_ms)) <= 0)
+      return;
+    for (std::size_t i = 0; i < n; ++i)
+      if (pfds[2 * i + 1].revents & POLLIN) {   // drain the pipe (it is edge-agnostic)
+        std::array<std::uint8_t, 64> wb{};
+        while (::read(cs[i]->wake_r.fd, wb.data(), wb.size()) > 0) {}
+      }
+  } catch (...) {   // out of memory: the caller's next cycle simply starts sooner
+  }
+}
+
+// One blocking I/O cycle: flush all pending datagrams, then wait (bounded by the
+// QUIC timer) for one readable batch or the timer, and service it. The building
+// block for the sync blocking loops (buffered request, streaming reader, WebSocket
+// pump). Returns 0 on success, -1 on a transport error.
+int navi_h3_pump(H3Conn *c) {
+  if (navi_h3_flush(c) != 0) return -1;
+  navi_h3_wait(&c, 1, INT_MAX);
+  return navi_h3_service(c);
 }
 
 // Wake the pump's poll() from another thread so a just-enqueued outbound frame is
@@ -1492,12 +1588,14 @@ int navi_h3_bind(H3Conn *c) {
     X509Ptr cert{SSL_get1_peer_certificate(c->ssl)};   // freed on every path below
     if (!cert) {   // a TLS server always sends one; its absence is a failure
       set_error(NAVI_H3_ERR_TLS_VERIFY, "peer presented no certificate");
+      c->close_tls_alert = SSL_AD_DECODE_ERROR;   // RFC 8446 4.4.2.4
       return -1;
     }
     long vr = SSL_get_verify_result(c->ssl);   // chain + hostname (SSL_set1_host)
     if (vr != X509_V_OK) {
       set_error(NAVI_H3_ERR_TLS_VERIFY, "certificate verification failed: %s (%ld)",
                 X509_verify_cert_error_string(vr), vr);
+      c->close_tls_alert = verify_alert(vr);
       return -1;
     }
   }
@@ -1595,10 +1693,12 @@ int navi_h3_bind(H3Conn *c) {
   return 0;
 }
 
-// Create a connection and set up ngtcp2/nghttp3 + TLS, but do NOT drive the
-// handshake (no I/O, non-blocking).
-H3Conn *navi_h3_new(const char *host, const char *port, const char *sni,
-                    const NaviH3Tls *tls, unsigned long long max_body) {
+// Create a connection to one numeric address and set up ngtcp2/nghttp3 + TLS, but do
+// NOT drive the handshake (no I/O, non-blocking). `sni` is the host the peer must prove
+// to be; `authority` is what requests name in :authority (RFC 9110 7.2).
+H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
+                    const char *authority, const NaviH3Tls *tls,
+                    unsigned long long max_body) {
   clear_error();   // so a failure here is never confused with an older one (#446)
   static const NaviH3Tls defaultTls{};   // all-unset: no verification, no credential
   if (!tls) tls = &defaultTls;
@@ -1639,8 +1739,9 @@ H3Conn *navi_h3_new(const char *host, const char *port, const char *sni,
     // handles it has acquired; ownership is handed to the caller via release().
     auto c = std::make_unique<H3Conn>();
     c->max_body = max_body;
-    c->authority = std::string(sni) + ":" + port;
-    c->fd = udp_connect(host, port, c.get());
+    c->authority = authority;
+    c->fd = udp_connect(ip, port, c.get());
+    if (c->fd < 0) return nullptr;   // the reason is already recorded
     // Self-pipe for navi_h3_wake (nonblocking, close-on-exec). Best-effort: if it
     // fails the pump still works, a send just waits for the next QUIC timer wakeup.
     int wp[2];
@@ -1651,11 +1752,6 @@ H3Conn *navi_h3_new(const char *host, const char *port, const char *sni,
       }
       c->wake_r.fd = wp[0];
       c->wake_w.fd = wp[1];
-    }
-    if (c->fd < 0) {
-      set_error(NAVI_H3_ERR_NETWORK, "could not open a UDP socket to %s:%s: %s",
-                host, port, std::strerror(errno));
-      return nullptr;
     }
 
     // The whole TLS policy (trust store, client credential, cipher and version
@@ -1746,11 +1842,10 @@ H3Conn *navi_h3_new(const char *host, const char *port, const char *sni,
     // Bound the QUIC handshake by navi's connect budget. ngtcp2 defaults this to
     // UINT64_MAX, so a black-holed UDP port used to stall until the 30s idle timer
     // fired no matter what connectMs said (#432); with it set, ngtcp2 fails the
-    // connection itself and the drive loops below observe that immediately.
+    // connection itself and whoever drives the handshake observes that immediately.
     if (tls->handshake_timeout_ms > 0)
       settings.handshake_timeout =
         tls->handshake_timeout_ms * NGTCP2_MILLISECONDS;
-    c->handshake_timeout_ms = tls->handshake_timeout_ms;
 
     ngtcp2_transport_params params;
     ngtcp2_transport_params_default(&params);
@@ -1805,9 +1900,15 @@ H3Conn *navi_h3_new(const char *host, const char *port, const char *sni,
     }
     return c.release();   // ownership passes to the caller (freed via navi_h3_close)
   } catch (...) {
+    set_error(NAVI_H3_ERR_INTERNAL, "out of memory creating the connection");
     return nullptr;
   }
 }
+
+// Record that navi's own check (an SPKI pin or the verify callback, which run on the Nim
+// side) refused the peer's certificate, so that navi_h3_close reports
+// certificate_unknown: the certificate was unacceptable for a reason TLS does not name.
+void navi_h3_reject_cert(H3Conn *c) { c->close_tls_alert = SSL_AD_CERTIFICATE_UNKNOWN; }
 
 // Close the connection and free everything it owns. Before freeing, tell the peer we
 // are gone: write a CONNECTION_CLOSE (H3_NO_ERROR once h3 is up, transport NO_ERROR
@@ -1826,7 +1927,7 @@ void navi_h3_close(H3Conn *c) {
     ngtcp2_ccerr ccerr;
     ngtcp2_ccerr_default(&ccerr);     // transport NO_ERROR: valid at any stage
     if (c->close_tls_alert >= 0)
-      // navi failed the connection over TLS itself (no ALPN selected, #445): report
+      // The connection failed over TLS (no ALPN, #445; a refused certificate, #484): report
       // crypto_error(alert) so the peer learns why instead of seeing a clean close.
       // A transport CONNECTION_CLOSE is legal at any stage, unlike an application one.
       ngtcp2_ccerr_set_tls_alert(
@@ -1844,24 +1945,6 @@ void navi_h3_close(H3Conn *c) {
     }
   }
   delete c;
-}
-
-// Sync convenience: create, drive the handshake to completion with a blocking
-// poll loop, and bind the h3 session. Returns nullptr on failure.
-H3Conn *navi_h3_open(const char *host, const char *port, const char *sni,
-                     const NaviH3Tls *tls, unsigned long long max_body) {
-  H3Conn *c = navi_h3_new(host, port, sni, tls, max_body);
-  if (!c) return nullptr;
-  // The handshake drive loop is bounded by the caller's connectMs when one is
-  // configured, so a black-holed UDP path fails inside the connect budget instead
-  // of waiting out the 30s idle timer (#432). navi_h3_bind runs the post-handshake
-  // certificate + hostname check before any stream is opened.
-  if (drive_until(c, &c->handshake_done, c->handshake_timeout_ms) != 0 ||
-      navi_h3_bind(c) != 0) {
-    navi_h3_close(c);
-    return nullptr;
-  }
-  return c;
 }
 
 // The peer's leaf certificate in DER form, for navi's Nim-side post-handshake
@@ -2205,30 +2288,3 @@ void navi_h3_stream_free(H3Conn *c, std::int64_t sid) {
 // matching the async backend -- so a large buffered response is never truncated.)
 
 }  // extern "C"
-
-namespace {
-// Drive the blocking loops (handshake, buffered request, streamed upload) until
-// `*flag`. Bounded by wall-clock, not an iteration count: a large streamed upload
-// legitimately needs many cycles, but a genuinely stuck connection must still fail
-// rather than hang forever. `budget_ms` is the caller's own bound (the handshake
-// uses navi's connectMs, #432); 0 falls back to a generous 120s safety net.
-int drive_until(H3Conn *c, const bool *flag, unsigned long long budget_ms) {
-  const std::uint64_t start = now_ns();
-  const std::uint64_t budget = budget_ms > 0
-    ? budget_ms * NGTCP2_MILLISECONDS : 120ULL * NGTCP2_SECONDS;
-  while (!*flag) {
-    if (navi_h3_pump(c) != 0) return -1;
-    if (now_ns() - start > budget) {
-      // Recorded so the caller's message says what happened: the last pump cycle
-      // succeeded and therefore left the slot empty, so a black-holed UDP path used
-      // to surface as a bare "navi HTTP/3 connect failed" with no reason at all.
-      set_error(NAVI_H3_ERR_NETWORK,
-                "timed out after %llu ms waiting for the HTTP/3 connection to make "
-                "progress",
-                static_cast<unsigned long long>(budget / NGTCP2_MILLISECONDS));
-      return -1;
-    }
-  }
-  return 0;
-}
-}  // namespace

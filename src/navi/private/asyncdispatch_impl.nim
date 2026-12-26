@@ -30,8 +30,8 @@ export public, asyncdispatch
 when defined(naviHttp3):
   type QuicConn = QuicConnAsync
   template openQuicConn(host, port, sni, tls, maxBody, connectMs,
-                        totalMs: untyped): untyped =
-    openConnAsync(host, port, sni, tls, maxBody, connectMs, totalMs)
+                        totalMs, authority: untyped): untyped =
+    openConnAsync(host, port, sni, tls, maxBody, connectMs, totalMs, authority)
 
 template msOf(ms: int): int = ms
 

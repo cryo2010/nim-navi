@@ -7,7 +7,7 @@
 // so the two sides can never drift out of layout.
 //
 // Every `const char *` is a NUL-terminated buffer owned by the Nim caller and
-// borrowed only for the duration of the navi_h3_new / navi_h3_open call; a null
+// borrowed only for the duration of the navi_h3_new call; a null
 // pointer and an empty string both mean "unset".
 #ifndef NAVI_H3CLIENT_H
 #define NAVI_H3CLIENT_H

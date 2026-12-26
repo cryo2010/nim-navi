@@ -16,11 +16,12 @@
 when not defined(naviHttp3):
   {.error: "navi/backend/quic is a -d:naviHttp3-only module.".}
 
-import std/[strutils, os, times]
+import std/[strutils, os, times, monotimes]
 import ../core/altsvc
 import ../core/response   # ResponseTooLargeError, raised when a body exceeds maxResponseBytes
 import ./api              # TlsConfig: the full TLS policy the QUIC leg honours (#419)
 import ./timing           # establishMs precedence + shared timeout wording
+import ./happyeyeballs    # address resolution, attempt stagger, which failure to keep
 import ./ossl_rpath       # run-time search path for this OpenSSL + the h3 stack
 export altsvc.AltSvcEndpoint
 export api.TlsConfig
@@ -79,7 +80,8 @@ type
     ## a rejected origin paying a fresh QUIC handshake on every request. What it adds
     ## is that an application (or logging middleware) can tell a verification
     ## rejection from a transport failure, and `msg` names the reason the driver
-    ## recorded, including the X509 verify error text (#446).
+    ## recorded, including the X509 verify error text (#446). A rejection takes
+    ## precedence over the network failures of the host's other addresses (#484).
 
   QuicSubmittedError* = object of QuicError
     ## A QUIC/h3 failure raised AFTER the request was submitted on a stream: the
@@ -105,11 +107,11 @@ proc ngtcp2_version(least: cint): ptr Ngtcp2Info
 proc nghttp3_version(least: cint): ptr Nghttp3Info
   {.importc, cdecl, header: "nghttp3/nghttp3.h".}
 
-# From h3client.c. navi_h3_open completes the handshake (verifying the peer cert
-# unless verify=0; caFile "" uses the system store) and returns an opaque connection,
-# or nil on failure. `maxBody` caps a single response body the driver will buffer
-# (0 = unlimited). navi_h3_close frees it. Requests are issued with navi_h3_submit +
-# the size-safe navi_h3_take_response / streaming read primitives below.
+# From h3client.cpp. navi_h3_new makes an opaque connection to one numeric address, or
+# nil on failure, and does no I/O; the three openers drive its handshake. `maxBody` caps
+# a single response body the driver will buffer (0 = unlimited). navi_h3_close frees it.
+# Requests are issued with navi_h3_submit + the size-safe navi_h3_take_response /
+# streaming read primitives below.
 type H3BodyPull* = proc(env: pointer, outPtr: ptr cstring): int {.cdecl.}
   ## C-callable pull for a streamed request body: returns the next chunk's length
   ## and sets `outPtr[]` to its bytes (valid only for the call); 0 = end, < 0 = error.
@@ -118,7 +120,7 @@ type NaviH3Tls* {.importc: "NaviH3Tls", header: "h3client.h", bycopy.} = object
   ## navi's `TlsConfig` flattened for the h3 driver (see backend/h3client.h, which
   ## defines the layout both sides share). Built by `toH3Tls`; the cstrings borrow
   ## the caller's strings, so the `TlsConfig` they come from must outlive the
-  ## navi_h3_new / navi_h3_open call.
+  ## navi_h3_new call.
   caFile* {.importc: "ca_file".}: cstring
   caBundle* {.importc: "ca_bundle".}: cstring
   pkcs12File* {.importc: "pkcs12_file".}: cstring
@@ -139,8 +141,6 @@ type NaviH3Tls* {.importc: "NaviH3Tls", header: "h3client.h", bycopy.} = object
     ## address of its `TlsConfig.contextStore`, or 0 for a bare config with no
     ## store. Never dereferenced on the C side.
 
-proc navi_h3_open(host, port, sni: cstring, tls: ptr NaviH3Tls,
-                  maxBody: culonglong): pointer {.importc, cdecl.}
 proc navi_h3_close*(c: pointer) {.importc, cdecl.}
 proc navi_h3_peer_cert_der(c: pointer, outBuf: ptr char, cap: csize_t): clong
   {.importc, cdecl.}   ## leaf DER length (writes it when it fits), -1 if there is none
@@ -171,8 +171,9 @@ proc h3PullThunk*(env: pointer, outPtr: ptr cstring): int {.cdecl.} =
 # Non-blocking step functions (exported for the asyncdispatch driver in
 # quic_async.nim): create without driving the handshake, then pump send/recv/timer
 # from the caller's event loop until handshake / request completion.
-proc navi_h3_new*(host, port, sni: cstring, tls: ptr NaviH3Tls,
+proc navi_h3_new*(ip, port, sni, authority: cstring, tls: ptr NaviH3Tls,
                   maxBody: culonglong): pointer {.importc, cdecl.}
+  ## `ip` must be numeric; `sni` is the host the certificate must prove.
 proc navi_h3_fd*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_send*(c: pointer, buf: pointer, buflen: csize_t): int {.importc, cdecl.}
 proc navi_h3_recv*(c: pointer, pkt: pointer, len: csize_t): cint {.importc, cdecl.}
@@ -183,6 +184,14 @@ proc navi_h3_timeout_ms*(c: pointer): uint64 {.importc, cdecl.}
 proc navi_h3_handle_timeout*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_handshake_done*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_bind*(c: pointer): cint {.importc, cdecl.}
+proc navi_h3_reject_cert(c: pointer) {.importc, cdecl.}
+  ## close with a certificate alert: a check on this side refused the peer
+proc navi_h3_io_error(c: pointer, err: cint): cint {.importc, cdecl.}
+  ## -1 if this errno from the socket means a handshake has nothing to talk to
+proc navi_h3_service(c: pointer): cint {.importc, cdecl.}
+  ## feed the datagrams that have arrived and run a due timer; never waits
+proc navi_h3_wait(cs: ptr pointer, n: csize_t, maxMs: cint) {.importc, cdecl.}
+  ## poll `n` connections for input or a due timer
 proc navi_h3_pump*(c: pointer): cint {.importc, cdecl.}
   ## One blocking send/recv/timer cycle (for the sync buffered + streaming drivers).
 proc navi_h3_submit*(c: pointer, verb, path, reqHeaders: cstring, body: ptr char,
@@ -267,7 +276,7 @@ proc h3VersionCode(v: TlsVersion): cint =
 
 proc toH3Tls*(cfg: TlsConfig, handshakeMs = 0): NaviH3Tls =
   ## Flatten navi's `TlsConfig` for the h3 driver. The result BORROWS `cfg`'s
-  ## strings, so `cfg` must outlive every navi_h3_new / navi_h3_open call made with
+  ## strings, so `cfg` must outlive every navi_h3_new call made with
   ## it (the driver copies what it needs during the call and nothing after). The
   ## client's context store doubles as the identity of the built SSL_CTX the driver
   ## caches for this policy (`ctxOwner`, released by `h3ReleaseTlsContexts`).
@@ -344,8 +353,17 @@ proc quicFail*(what: string) {.noreturn.} =
   let msg = h3Reason(what)
   let code = navi_h3_last_error_code()
   if code == naviH3ErrTls or code == naviH3ErrTlsVerify:
-    raise newException(QuicTlsError, msg)
+    let e = newException(QuicTlsError, msg)
+    if code == naviH3ErrTlsVerify: e.markCertRejection()
+    raise e
   raise newException(QuicError, msg)
+
+proc h3CheckSocket*(handle: pointer, err: OSErrorCode) =
+  ## After a send or recv on the connection's socket failed with `err`: raise if the
+  ## handshake is still running and that says nothing answers at this address, so the
+  ## attempt ends now rather than at the deadline. Any other error is left to QUIC.
+  if navi_h3_io_error(handle, cint(err)) != 0:
+    raise newException(QuicError, h3Reason("navi HTTP/3 handshake failed"))
 
 proc h3TlsFail(msg: string) {.noreturn, raises: [ValueError].} =
   ## Same exception and wording as the TCP backends' `fail` (backend/openssl_ctx),
@@ -380,19 +398,184 @@ proc h3PostHandshakeVerify*(handle: pointer, host: string, cfg: TlsConfig)
   ## off, so an app that replaces verification entirely is still honoured on h3
   ## (#419). Called by every opener before the connection is handed out or pooled;
   ## a no-op when neither is configured. Raises `ValueError` on rejection.
+  ## A rejection also makes `navi_h3_close` tell the peer that its certificate was
+  ## refused, and is marked so that another address's failure cannot hide it (#484).
   if cfg.pinnedKeys.len == 0 and cfg.verifyCallback == nil: return
-  if cfg.pinnedKeys.len > 0:
-    let pin = h3PeerSpkiPin(handle)
-    if pin.len == 0 or pin notin cfg.pinnedKeys:
-      h3TlsFail("certificate public key does not match any pin for " & host)
-  if cfg.verifyCallback != nil:
-    let der = h3PeerCertDer(handle)
-    if der.len == 0: h3TlsFail("server presented no certificate")
-    if not cfg.verifyCallback(der):
-      h3TlsFail("the verify callback rejected the certificate for " & host)
+  try:
+    if cfg.pinnedKeys.len > 0:
+      let pin = h3PeerSpkiPin(handle)
+      if pin.len == 0 or pin notin cfg.pinnedKeys:
+        h3TlsFail("certificate public key does not match any pin for " & host)
+    if cfg.verifyCallback != nil:
+      let der = h3PeerCertDer(handle)
+      if der.len == 0: h3TlsFail("server presented no certificate")
+      if not cfg.verifyCallback(der):
+        h3TlsFail("the verify callback rejected the certificate for " & host)
+  except CatchableError as e:
+    navi_h3_reject_cert(handle)
+    e.markCertRejection()
+    raise
+
+# --- connecting: one attempt per address, staggered (#484) --------------------
+# connect() on a UDP socket succeeds whether or not anything answers, so an address is
+# only known to work once a QUIC handshake has completed on it. The host's addresses are
+# therefore raced the way Happy Eyeballs races TCP connects (RFC 8305), with the whole
+# handshake and the certificate check as the attempt: the first starts at once, the next
+# after `heAttemptDelayMs` or as soon as nothing is in flight, and all of them share one
+# deadline. So a dead address costs the others 250 ms, not a share of the budget, and a
+# slow one still has all of the budget. Every attempt has its own socket, SSL and ngtcp2
+# state; the first to be verified is the connection and the rest are closed.
+#
+# `H3Dial` holds what the three backends decide the same way. Each drives the attempts
+# with its own I/O.
+
+type H3Dial* = object
+  ips: seq[string]
+  next: int                       ## index of the next address to try
+  lastStart, deadline: MonoTime
+  budgetMs: int
+  failure: ref CatchableError     ## what to raise if every address fails
+
+proc initH3Dial*(ips: seq[string], connectMs, totalMs: int): H3Dial =
+  ## The handshakes to `ips` are bounded by `connectMs`, else `totalMs`, else
+  ## `h3HandshakeDefaultMs`, all of them together.
+  let budgetMs = establishMs(connectMs, totalMs, h3HandshakeDefaultMs)
+  H3Dial(ips: ips, budgetMs: budgetMs,
+         deadline: getMonoTime() + initDuration(milliseconds = budgetMs))
+
+proc h3Addrs*(host: string, port: int): seq[string] =
+  ## The numeric addresses of `host`, address families alternating.
+  try:
+    result = resolveAddrs(host, port)
+  except CatchableError as e:
+    raise newException(QuicError, "navi HTTP/3: could not resolve " & host & ": " & e.msg, e)
+  if result.len == 0:
+    raise newException(QuicError, "navi HTTP/3: could not resolve " & host)
+
+proc expired*(d: H3Dial): bool = getMonoTime() >= d.deadline
+
+proc timeoutError*(d: H3Dial): ref QuicError =
+  newException(QuicError, connectTimeoutMsg(d.budgetMs))
+
+proc staggerMs(d: H3Dial): int =
+  max(0, heAttemptDelayMs - int((getMonoTime() - d.lastStart).inMilliseconds))
+
+proc canStart*(d: H3Dial): bool =
+  ## Whether there is another address to try and time to try it. The first is always
+  ## tried, so that there is a failure to report.
+  d.next < d.ips.len and (d.next == 0 or not d.expired)
+
+proc takeNext(d: var H3Dial, inFlight: int): string =
+  ## The address to start an attempt on now, or "" when none is due.
+  if not d.canStart or (inFlight > 0 and d.staggerMs > 0): return ""
+  result = d.ips[d.next]
+  inc d.next
+  d.lastStart = getMonoTime()
+
+proc waitMs*(d: H3Dial): int =
+  ## How long to wait for the attempts in flight before looking again.
+  result = clamp(remainingMs(d.deadline), 0, h3HandshakeDefaultMs)
+  if d.canStart: result = min(result, d.staggerMs)
+
+proc failed*(d: var H3Dial, e: ref CatchableError) =
+  ## Record that one address failed. A certificate rejection is kept over a network
+  ## failure, including a timeout: silence is how a dead address looks to QUIC, so
+  ## letting it win would report an interception as an outage.
+  d.failure.keepFailure(e)
+
+proc giveUp*(d: H3Dial) {.noreturn.} =
+  ## Raise the failure that explains why no address worked.
+  if d.failure.isNil:
+    raise newException(QuicError, "navi HTTP/3: no address to connect to")
+  raise d.failure
+
+proc h3Start(d: H3Dial, ip: string, port: int, name, authority: string,
+             tls: TlsConfig, maxBody: uint64): pointer =
+  let auth =
+    if authority.len > 0: authority
+    elif ':' in name and not name.startsWith("["): "[" & name & "]:" & $port
+    else: name & ":" & $port
+  var t = toH3Tls(tls, max(1, remainingMs(d.deadline)))
+  result = navi_h3_new(ip.cstring, ($port).cstring, name.cstring, auth.cstring, addr t,
+                       culonglong(maxBody))
+  if result == nil:
+    quicFail("navi HTTP/3 connect to " & name & " at " & ip & " port " & $port & " failed")
+
+proc startNext*(d: var H3Dial, inFlight, port: int, name, authority: string,
+                tls: TlsConfig, maxBody: uint64): pointer =
+  ## Create the connection for the next attempt, without any I/O; nil if none is due or
+  ## it could not be created, which is recorded. `authority` "" means `name` on `port`,
+  ## which is right only when the origin itself is dialled there.
+  ##
+  ## Catches here rather than in the async openers: an `except` in a Nim async proc
+  ## leaks the exception (as of 2.2.10). They use `finally` for the same reason.
+  let ip = d.takeNext(inFlight)
+  if ip.len > 0:
+    try: result = d.h3Start(ip, port, name, authority, tls, maxBody)
+    except CatchableError as e: d.failed(e)
+
+proc h3Finish*(handle: pointer, name: string, tls: TlsConfig) =
+  ## The certificate and ALPN checks on a completed handshake, then the h3 session.
+  ## Must run before anything more is sent: the client's last handshake flight, with any
+  ## client certificate in it, is still unsent here, and so is every request.
+  if navi_h3_bind(handle) != 0:
+    quicFail("navi HTTP/3 connect to " & name & " failed")
+  h3PostHandshakeVerify(handle, name, tls)
+  if navi_h3_draining(handle) != 0:
+    raise newException(QuicError, "navi HTTP/3: the peer closed the new connection")
+
+proc h3Advance(handle: pointer, dial: H3Dial, name: string, tls: TlsConfig): bool =
+  ## One non-blocking step of an attempt's handshake: true once the peer is verified.
+  ## Raises if the attempt failed.
+  if navi_h3_service(handle) != 0: quicFail("navi HTTP/3 handshake failed")
+  if navi_h3_handshake_done(handle) != 0:
+    h3Finish(handle, name, tls)       # before the flush below, which would send more
+    return true
+  if navi_h3_draining(handle) != 0:
+    raise newException(QuicError,
+      "navi HTTP/3: the peer closed the connection during the handshake")
+  if dial.expired: raise dial.timeoutError()
+  if navi_h3_flush(handle) != 0: quicFail("navi HTTP/3 handshake failed")
+
+proc h3Connect(ips: seq[string], port: int, name, authority: string, tls: TlsConfig,
+               maxBody: uint64, connectMs, totalMs: int): pointer =
+  ## Blocking: race `ips` and return the verified connection, or raise.
+  var dial = initH3Dial(ips, connectMs, totalMs)
+  var live: seq[pointer]              # attempts in flight, owned here
+  try:
+    while true:
+      let started = dial.startNext(live.len, port, name, authority, tls, maxBody)
+      if started != nil: live.add started
+      var i = 0
+      while i < live.len:
+        let h = live[i]
+        try:
+          if h3Advance(h, dial, name, tls):
+            live.delete(i)            # the caller's now; the others are closed below
+            return h
+          inc i
+        except CatchableError as e:
+          dial.failed(e)
+          live.delete(i)
+          navi_h3_close(h)
+      if live.len > 0:
+        navi_h3_wait(addr live[0], csize_t(live.len), cint(dial.waitMs))
+      elif not dial.canStart: dial.giveUp()
+  finally:
+    for h in live: navi_h3_close(h)
+
+proc h3OpenAcross*(ips: seq[string], port: int, sni: string, tls = TlsConfig(),
+                   maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
+                   authority = ""): QuicConn =
+  ## `h3Open` to a host already resolved to the numeric addresses `ips`. Exported for
+  ## the interop tests; navi reaches it through `h3Open`.
+  # Connected before the constructor: Nim leaks the object it has begun if a field raises.
+  let h = h3Connect(ips, port, sni, authority, tls, maxBody, connectMs, totalMs)
+  QuicConn(handle: h)
 
 proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
-             maxBody: uint64 = 0, connectMs = 0, totalMs = 0): QuicConn =
+             maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
+             authority = ""): QuicConn =
   ## Open a persistent HTTP/3 connection and complete the handshake. `sni`
   ## defaults to `host`. `tls` is navi's full TLS policy and is honoured here as it
   ## is on the TCP backends: the chain and hostname are verified unless `verify` is
@@ -400,22 +583,15 @@ proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
   ## credential is presented for mTLS, the cipher bounds are applied, and
   ## `pinnedKeys`/`verifyCallback` are checked on the peer leaf before the
   ## connection is usable. `maxBody` caps a buffered response body (0 = unlimited,
-  ## navi maxResponseBytes). The handshake is bounded by `connectMs`, else
+  ## navi maxResponseBytes). `authority` is the origin's, for requests; pass it when
+  ## `host`/`port` are an Alt-Svc alternative.
+  ##
+  ## Every address of `host` is tried (`H3Dial`) within one budget: `connectMs`, else
   ## `totalMs`, else `h3HandshakeDefaultMs`. Raises `QuicError` on a connect
   ## failure -- `QuicTlsError`, carrying the driver's reason, when TLS was what
   ## refused it (#446) -- and `ValueError` on a pin / callback rejection.
-  let name = if sni.len > 0: sni else: host
-  var t = toH3Tls(tls, establishMs(connectMs, totalMs, h3HandshakeDefaultMs))
-  let h = navi_h3_open(host.cstring, ($port).cstring, name.cstring,
-                       addr t, culonglong(maxBody))
-  if h == nil:
-    quicFail("navi HTTP/3 connect to " & host & ":" & $port & " failed")
-  try:
-    h3PostHandshakeVerify(h, name, tls)
-  except CatchableError:
-    navi_h3_close(h)                   # fail closed: nothing was sent on this conn
-    raise
-  QuicConn(handle: h)
+  h3OpenAcross(h3Addrs(host, port), port, (if sni.len > 0: sni else: host), tls, maxBody,
+               connectMs, totalMs, authority)
 
 proc alive*(c: QuicConn): bool =
   ## Whether the connection is still usable: the handle is open and the peer has not
@@ -739,7 +915,7 @@ when compileOption("threads"):
 
   proc openWsH3*(host: string, port: int, sni: string, tls: TlsConfig,
                  path: string, headers: seq[(string, string)],
-                 connectMs = 0, readMs = 0, totalMs = 0):
+                 connectMs = 0, readMs = 0, totalMs = 0, authority = ""):
                  tuple[pump: WsH3Pump, status: int] =
     ## Open a dedicated h3 connection, do the Extended CONNECT handshake on this
     ## (single) thread, then hand the connection to a pump thread. Returns the pump
@@ -757,16 +933,9 @@ when compileOption("threads"):
     # connectMs wins, then totalMs, else a 30s handshake default (mirroring how the
     # sync `connect` resolves establishMs, but with an explicit backend floor).
     let handshakeMs = establishMs(connectMs, totalMs, h3HandshakeDefaultMs)
-    var t = toH3Tls(tls, handshakeMs)
-    let h = navi_h3_open(host.cstring, ($port).cstring, name.cstring,
-                         addr t,
-                         culonglong(0))   # WebSocket frames stream via read_body: no buffered cap
-    if h == nil: quicFail("navi: HTTP/3 connect failed")
-    try:
-      h3PostHandshakeVerify(h, name, tls)
-    except CatchableError:
-      navi_h3_close(h)                    # fail closed before the CONNECT is sent
-      raise
+    # maxBody 0: WebSocket frames stream via read_body, so there is no buffered cap.
+    let h = h3Connect(h3Addrs(host, port), port, name, authority, tls, 0, connectMs,
+                      totalMs)
     let deadline = epochTime() + float(handshakeMs) / 1000.0
     # RFC 9220 / RFC 8441 3: an Extended CONNECT may only be sent once the peer's
     # SETTINGS has arrived AND enabled SETTINGS_ENABLE_CONNECT_PROTOCOL. Drive the

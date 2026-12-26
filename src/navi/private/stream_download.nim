@@ -91,7 +91,8 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
                    tls = client.config.tls,
                    maxBody = uint64(max(0, client.sharedConnCap)),
                    connectMs = client.config.connectMs,
-                   totalMs = client.config.totalMs))
+                   totalMs = client.config.totalMs,
+                   authority = rq.url.authority))
           var fwd: seq[(string, string)]
           for k, v in rq.headers:
             let lk = k.toLowerAscii

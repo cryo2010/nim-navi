@@ -388,7 +388,8 @@ when defined(naviHttp3):
                  tls = client.config.tls,
                  maxBody = uint64(max(0, client.config.maxResponseBytes)),
                  connectMs = client.config.connectMs,
-                 totalMs = client.config.totalMs))
+                 totalMs = client.config.totalMs,
+                 authority = req.url.authority))
         client.h3conns[origin] = H3Cached(conn: conn, lastUse: epochTime())
       try:
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,

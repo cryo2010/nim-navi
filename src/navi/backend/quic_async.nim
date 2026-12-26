@@ -11,10 +11,9 @@
 when not defined(naviHttp3):
   {.error: "navi/backend/quic_async is a -d:naviHttp3-only module.".}
 
-import std/[asyncdispatch, strutils, tables, times]
+import std/[asyncdispatch, nativesockets, os, strutils, tables]
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ./quic
-import ./timing   # establishMs precedence + shared timeout wording
 export quic
 
 proc sockSend(fd: cint, buf: pointer, len: csize_t, flags: cint): int
@@ -22,13 +21,15 @@ proc sockSend(fd: cint, buf: pointer, len: csize_t, flags: cint): int
 proc sockRecv(fd: cint, buf: pointer, len: csize_t, flags: cint): int
   {.importc: "recv", header: "<sys/socket.h>".}
 
+let invalidFd = osInvalidSocket.AsyncFD
+
 template rawFd(fd: AsyncFD): cint = fd.int.cint
 
 type
   QuicConnAsync* = ref object
     ## One multiplexed HTTP/3 connection to an origin. Reused across requests.
     c: pointer                        ## H3Conn* (nil once closed)
-    fd: AsyncFD
+    fd: AsyncFD                       ## registered with the dispatcher, or invalid
     waiters: Table[int64, Future[void]]  ## buffered request: stream id -> done future
     recvReady: Table[int64, Future[void]] ## streaming: stream id -> "progress" future,
                                           ## woken each reader cycle so a parked
@@ -39,6 +40,7 @@ type
                                       ## (this backend must never poke -- see below)
     scratch: string                   ## reusable body-read buffer (see quic_common)
     alive*: bool
+    abandoned: bool                   ## another address won: end this handshake
     readerDone: Future[void]
   QuicConn = QuicConnAsync            ## the name the shared quic_common fragment uses
 
@@ -55,7 +57,8 @@ proc step(qc: QuicConn) {.async.} =
   var buf: array[1500, uint8]
   var n = navi_h3_send(qc.c, addr buf[0], csize_t(buf.len))
   while n > 0:
-    discard sockSend(rawFd(qc.fd), addr buf[0], csize_t(n), 0)
+    if sockSend(rawFd(qc.fd), addr buf[0], csize_t(n), 0) < 0:
+      h3CheckSocket(qc.c, osLastError())
     n = navi_h3_send(qc.c, addr buf[0], csize_t(buf.len))
   if n < 0:
     raise newException(QuicError, h3Reason("navi HTTP/3: send failed"))
@@ -82,6 +85,7 @@ proc step(qc: QuicConn) {.async.} =
 
   while true:                                   # drain incoming datagrams
     let r = sockRecv(rawFd(qc.fd), addr buf[0], csize_t(buf.len), 0)
+    if r < 0: h3CheckSocket(qc.c, osLastError())
     if r <= 0: break
     let rc = navi_h3_recv(qc.c, addr buf[0], csize_t(r))
     if rc < 0:
@@ -92,6 +96,14 @@ proc step(qc: QuicConn) {.async.} =
   if qc.alive and navi_h3_timeout_ms(qc.c) == 0:   # skip once a graceful close ended it (#278)
     if navi_h3_handle_timeout(qc.c) != 0:
       raise newException(QuicError, h3Reason("navi HTTP/3: handle_timeout failed"))
+
+proc release(qc: QuicConn) =
+  ## Give up the socket and free the connection. Idempotent.
+  qc.alive = false
+  if qc.c == nil: return
+  if qc.fd != invalidFd: unregister(qc.fd)
+  navi_h3_close(qc.c)
+  qc.c = nil
 
 proc reader(qc: QuicConn) {.async.} =
   ## The background reader: drive I/O and complete finished streams until the
@@ -114,9 +126,7 @@ proc reader(qc: QuicConn) {.async.} =
   for sid, fut in qc.recvReady:                    # unblock parked streaming pulls;
     if not fut.finished: fut.complete()             # they observe `not alive` and end
   qc.recvReady.clear()
-  unregister(qc.fd)
-  navi_h3_close(qc.c)
-  qc.c = nil
+  qc.release()
   if not qc.readerDone.finished: qc.readerDone.complete()
 
 proc waitProgress(qc: QuicConn, sid: int64) {.async.} =
@@ -138,58 +148,113 @@ proc waitProgress(qc: QuicConn, sid: int64) {.async.} =
   defer: qc.recvReady.del(sid)    # runs on cancellation/exception too, not just success
   await f
 
+type
+  Attempt = object
+    qc: QuicConn
+    done: Future[void]                ## completes once `qc` is verified, else fails
+  Race = ref object
+    changed: Future[void]             ## completed when an attempt ends or the next is due
+
+proc poker(race: Race): proc() {.closure, gcsafe.} =
+  ## A callback that wakes the race. Made here, so that it holds only `race`: a closure
+  ## made in the opener would hold the opener's frame, which holds the closure.
+  result = proc() =
+    if race.changed != nil and not race.changed.finished: race.changed.complete()
+
+proc handshake(qc: QuicConn, dial: H3Dial, c: pointer, name: string,
+               tls: TlsConfig) {.async.} =
+  ## Drive `c`, the connection of one attempt, until its peer is verified. On failure
+  ## everything the attempt held is released.
+  qc.c = c
+  qc.alive = true
+  var verified = false
+  try:
+    let fd = navi_h3_fd(c).int.AsyncFD
+    register(fd)
+    qc.fd = fd
+    # Persistent readable callback (matches chronos's addReader2): completes the
+    # reader's current wait when the socket is readable. Returns false to stay
+    # registered across cycles; dropped by unregister(fd) at teardown. Registering
+    # this per step() instead would leak callbacks and OOM a busy streaming read.
+    addRead(qc.fd, proc(a: AsyncFD): bool =
+      (if qc.wakeup != nil and not qc.wakeup.finished: qc.wakeup.complete()); false)
+    while navi_h3_handshake_done(c) == 0:
+      # The driver gave ngtcp2 the same deadline (settings.handshake_timeout), so a
+      # black-holed UDP path fails inside connectMs instead of waiting out the 30s
+      # idle timer (#432); this is the belt to that braces.
+      if dial.expired: raise dial.timeoutError()
+      if not qc.alive:
+        raise newException(QuicError,
+          "navi HTTP/3: the peer closed the connection during the handshake")
+      await step(qc)
+      if qc.abandoned: raise newException(QuicError, "navi HTTP/3: attempt abandoned")
+    h3Finish(c, name, tls)            # before the connection can carry a request (#419)
+    verified = true
+  finally:
+    if not verified: qc.release()
+
+proc abandon(a: Attempt) {.async.} =
+  ## End an attempt that lost, whatever state it is in, and wait until it is gone.
+  a.qc.abandoned = true
+  wake(a.qc)                          # no cancellation here: let its loop see the flag
+  yield a.done
+  a.qc.release()                      # it may have finished too, just later
+
+proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConfig,
+                          maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
+                          authority = ""): Future[QuicConnAsync] {.async.} =
+  ## `openConnAsync` to a host already resolved to the numeric addresses `ips`.
+  ## Exported for the interop tests; navi reaches it through `openConnAsync`.
+  var dial = initH3Dial(ips, connectMs, totalMs)
+  var live: seq[Attempt]
+  var winner: QuicConn
+  let race = Race()
+  try:
+    while winner == nil:
+      let c = dial.startNext(live.len, port, sni, authority, tls, maxBody)
+      if c != nil:
+        let qc = QuicConnAsync(fd: invalidFd, waiters: initTable[int64, Future[void]](),
+                               recvReady: initTable[int64, Future[void]](),
+                               readerDone: newFuture[void]("navi.h3.readerDone"))
+        let done = qc.handshake(dial, c, sni, tls)
+        live.add Attempt(qc: qc, done: done)
+        done.addCallback(race.poker)
+      var i = 0
+      while i < live.len and winner == nil:
+        let a = live[i]
+        if not a.done.finished: inc i; continue
+        live.delete(i)
+        if not a.done.failed: winner = a.qc
+        elif a.done.error of CatchableError:
+          dial.failed((ref CatchableError)(a.done.error))
+        else: raise a.done.error
+      if winner != nil: break
+      if live.len == 0:
+        if dial.canStart: continue
+        dial.giveUp()
+      race.changed = newFuture[void]("navi.h3.race")
+      if dial.canStart: sleepAsync(dial.waitMs).addCallback(race.poker)
+      await race.changed              # the attempts end themselves at the deadline
+  finally:
+    for a in live: await a.abandon()
+  asyncCheck reader(winner)
+  return winner
+
 proc openConnAsync*(host: string, port: int, sni: string, tls: TlsConfig,
-                    maxBody: uint64 = 0, connectMs = 0,
-                    totalMs = 0): Future[QuicConnAsync] {.async.} =
+                    maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
+                    authority = ""): Future[QuicConnAsync] {.async.} =
   ## Open a QUIC connection, complete the handshake, bind the h3 session, and
   ## start the background reader. `tls` is navi's full TLS policy, honoured as in
   ## `h3Open` (trust store, client credential, cipher bounds, SPKI pins and verify
   ## callback). `maxBody` caps a buffered response body (0 = unlimited, navi
-  ## maxResponseBytes). The handshake is bounded by `connectMs`, else `totalMs`,
-  ## else `h3HandshakeDefaultMs`. Raises `QuicError` on failure -- `QuicTlsError`,
-  ## carrying the driver's reason, when TLS refused the connection (#446) -- and
-  ## `ValueError` on a pin / callback rejection.
-  let name = if sni.len > 0: sni else: host
-  let handshakeMs = establishMs(connectMs, totalMs, h3HandshakeDefaultMs)
-  var t = toH3Tls(tls, handshakeMs)
-  let c = navi_h3_new(host.cstring, ($port).cstring, name.cstring, addr t,
-                      culonglong(maxBody))
-  if c == nil:
-    quicFail("navi HTTP/3 connect to " & host & ":" & $port & " failed")
-  let fd = navi_h3_fd(c).int.AsyncFD
-  register(fd)
-  let qc = QuicConnAsync(c: c, fd: fd, waiters: initTable[int64, Future[void]](),
-                         recvReady: initTable[int64, Future[void]](),
-                         alive: true,
-                         readerDone: newFuture[void]("navi.h3.readerDone"))
-  # Persistent readable callback (matches chronos's addReader2): completes the
-  # reader's current wait when the socket is readable. Returns false to stay
-  # registered across cycles; dropped by unregister(fd) at teardown. Registering
-  # this per step() instead would leak callbacks and OOM a busy streaming read.
-  addRead(fd, proc(a: AsyncFD): bool =
-    (if qc.wakeup != nil and not qc.wakeup.finished: qc.wakeup.complete()); false)
-  try:
-    # Bound by the same budget the driver gave ngtcp2 (settings.handshake_timeout),
-    # so a black-holed UDP path fails inside connectMs instead of waiting out the
-    # 30s idle timer (#432). The C side fails the connection at the deadline too;
-    # this is the belt to that braces, and owns the error wording.
-    let hsDeadline = epochTime() + float(handshakeMs) / 1000.0
-    while navi_h3_handshake_done(c) == 0:
-      if epochTime() > hsDeadline:
-        raise newException(QuicError, connectTimeoutMsg(handshakeMs))
-      await step(qc)
-    if navi_h3_bind(c) != 0:
-      quicFail("navi HTTP/3 bind failed")
-    # Pins / verify callback on the peer leaf, before the connection is returned
-    # (and therefore before it can be cached or carry a request) -- #419.
-    h3PostHandshakeVerify(c, name, tls)
-  except CatchableError:
-    qc.alive = false
-    unregister(fd)
-    navi_h3_close(c)
-    qc.c = nil
-    raise
-  asyncCheck reader(qc)
-  return qc
+  ## maxResponseBytes). `authority` is the origin's, as in `h3Open`.
+  ##
+  ## Every address of `host` is tried (quic.nim's `H3Dial`) within one budget:
+  ## `connectMs`, else `totalMs`, else `h3HandshakeDefaultMs`. Raises `QuicError` on
+  ## failure -- `QuicTlsError`, carrying the driver's reason, when TLS refused the
+  ## connection (#446) -- and `ValueError` on a pin / callback rejection.
+  return await openConnAcrossAsync(h3Addrs(host, port), port,
+                                   (if sni.len > 0: sni else: host), tls, maxBody,
+                                   connectMs, totalMs, authority)
 
 include ./quic_common

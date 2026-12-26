@@ -316,7 +316,8 @@ when defined(naviHttp3):
       let (pump, status) = openWsH3(u.host, u.port, u.host, client.config.tls,
                                     u.requestTarget,
                                     wsExtraFields(headers), client.config.connectMs,
-                                    client.config.readMs, client.config.totalMs)
+                                    client.config.readMs, client.config.totalMs,
+                                    u.authority)
       if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
         wsClose(pump)
         raise newException(IOError,

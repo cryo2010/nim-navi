@@ -724,7 +724,8 @@ when defined(naviHttp3):
         let qc = client.altSvc.openH3Tracked(req.url.host, req.url.port,
           await openQuicConn(ep.host, ep.port, req.url.host, client.config.tls,
                              uint64(max(0, client.sharedConnCap)),
-                             client.config.connectMs, client.config.totalMs))
+                             client.config.connectMs, client.config.totalMs,
+                             req.url.authority))
         # A dead-but-uncleaned prior conn can occupy this slot: the loop above only
         # returns a cached entry when it is `alive`, so a `not alive` one falls
         # through to here and would be silently overwritten. Its background reader may

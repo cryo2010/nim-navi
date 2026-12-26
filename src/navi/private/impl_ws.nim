@@ -158,7 +158,8 @@ when defined(naviHttp3):
         "allow H1 or H2 in config.http")
     # WS frames stream via read_body, so no buffered body cap.
     let qc = await openQuicConn(u.host, u.port, u.host, client.config.tls, 0'u64,
-                                client.config.connectMs, client.config.totalMs)
+                                client.config.connectMs, client.config.totalMs,
+                                u.authority)
     try:
       let (sid, status) = await qc.openConnect(u.requestTarget,
                                                wsExtraFields(headers), "websocket")
