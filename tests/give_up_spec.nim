@@ -288,3 +288,28 @@ suite "giving up, " & backendName:
     check gone
     check extra == 0                           # no ClientHello
     waitFor api.close()
+
+  test "a connect should leave nothing behind that only a cycle collector frees":
+    # `--mm:arc` has none, so whatever is in a cycle stays for good.
+    let listener = listenAnywhere()
+    let port = listener.getLocalAddr()[1].int
+    let api = newNavi(config())
+    let token = newCancelToken()
+    proc connects(n: int) =
+      for _ in 1 .. n:
+        let conn = waitFor be.connect("127.0.0.1", port, false, api.config.tls,
+                                      ProxyTarget(), abort = token)
+        var peer: Socket
+        listener.accept(peer)
+        be.closeSync(conn)
+        peer.close()
+        pause(1)
+    when declared(GC_disableOrc): GC_disableOrc()
+    connects(50)                               # fills whatever is cached
+    let before = getOccupiedMem()
+    connects(200)
+    let grown = getOccupiedMem() - before
+    when declared(GC_enableOrc): GC_enableOrc()
+    check grown < 200 * 200                    # one environment takes more
+    listener.close()
+    waitFor api.close()

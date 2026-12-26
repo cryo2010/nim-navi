@@ -35,7 +35,10 @@ proc onClose*(store: RootRef, abort: AbortProc): AbortHook {.raises: [].} =
   cast[ClientLifetime](store).connects.add result
 
 proc forget*(store: RootRef, hook: AbortHook) {.raises: [].} =
+  ## Also lets go of the hook's closure: the connect holds the hook and the closure holds
+  ## the connect, a cycle that `--mm:arc` would never free.
   if store.isNil or hook.isNil: return
+  hook.abort = nil
   let life = cast[ClientLifetime](store)
   let at = life.connects.find(hook)
   if at >= 0: life.connects.del(at)
@@ -47,4 +50,6 @@ proc closeLifetime*(store: RootRef) {.raises: [].} =
   let life = cast[ClientLifetime](store)
   life.closed = true
   let connects = move life.connects
-  for hook in connects: hook.abort()
+  for hook in connects:
+    let abort = hook.abort      # nil if an earlier one had this connect end
+    if abort != nil: abort()
