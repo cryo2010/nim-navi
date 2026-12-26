@@ -95,7 +95,13 @@ hostname are checked before the h3 session is bound, and the pins/verify callbac
 from Nim on the exported leaf before the connection carries a request or is pooled
 (#419). Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
-**Verified by:** `tls_conformance.sh` on Linux, Windows and macOS (expired, not yet
+An `https://` proxy gets the same verification, against the proxy's own name, before
+navi sends it a `CONNECT`, credentials or a request, and `insecureSkipVerify` does not
+switch that off. The target is then verified separately inside the tunnel, pins and
+callback included, so the proxy cannot stand in for it (#483).
+
+**Verified by:** `https_proxy.sh` on Linux for both hops of an `https://` proxy;
+`tls_conformance.sh` on Linux, Windows and macOS (expired, not yet
 valid, wrong DNS name, wrong IPv4 or IPv6 address, self-signed, untrusted root, missing
 or expired intermediate, non-CA issuer, client-only EKU, altered signature and MD5
 signature, each refused by every native client on a direct connection with the expected
@@ -156,6 +162,15 @@ should not receive it.
   replayed verbatim), and degrades a non-idempotent method to `GET` (dropping the
   body) on 301/302/303, matching browser/fetch behavior; 307/308 preserve method
   and body.
+- **Proxy credentials.** `Proxy-Authorization` is written only into a `CONNECT` or
+  into an absolute-form request that the proxy itself reads. The route is decided
+  again for each redirect and retry, and a caller-set field is dropped wherever the
+  origin would be the reader: direct, inside a tunnel, over h2 or h3, and in a
+  WebSocket handshake. No error message quotes a proxy URL. To an `http://` proxy
+  the credentials travel in cleartext; an `https://` one protects them.
+- **Going around the proxy.** An unusable proxy setting raises when the client is
+  built instead of meaning "no proxy", HTTP/3 is off for proxied targets, and
+  `navi/js`, which cannot honor `proxy`, refuses it.
 - **Cookie scoping.** The jar enforces RFC 6265 domain and path matching
   (`src/navi/core/cookies.nim`): a host-only cookie is not sent to a subdomain, a
   `Domain` cookie is, a `Set-Cookie` for an unrelated domain is rejected, path
@@ -163,10 +178,11 @@ should not receive it.
   Secure cookie is never sent over plaintext).
 - **Session-cache scoping.** TLS session resumption is scoped per origin
   (`host:port`), so a cached session is only ever presented back to the server it
-  came from.
+  came from. Sessions with an `https://` proxy are kept under keys of their own.
 
 **Verified by:** `test_cookies.nim` (RFC 6265 scoping), redirect coverage in
-`test_entries.nim`.
+`test_entries.nim`, `test_proxy.nim` and `https_proxy.sh` (proxy credentials and
+routing), `tests/interop/http3/proxy_test.nim`.
 
 **Residual risk:** a secret placed directly in a URL (query string) is the
 application's to manage; navi re-scopes headers and cookies, not URL contents.

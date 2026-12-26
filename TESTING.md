@@ -58,6 +58,7 @@ nimble tlsBudget          # sync establishment + read budgets as single wall clo
 nimble connectAbandon     # an abandoned connect must not re-race the address pool (needs python3)
 nimble socks              # SOCKS5 proxy + user/pass auth, all native clients (needs python3)
 nimble httpConnect        # HTTP CONNECT proxy: split / oversized / 407 replies (needs openssl + python3)
+nimble httpsProxy         # TLS to an https:// proxy, and the target's TLS inside it (needs openssl + python3)
 nimble unixSocket         # Unix socket transport + failed-TLS teardown (needs python3 + openssl)
 nimble servers            # h2 vs nginx / Caddy / h2o (needs Docker + openssl)
 nimble streamConcurrent   # 50x simultaneous streamed up+down over the h2 mux (needs Docker)
@@ -191,12 +192,11 @@ layer, which it does with `os.write(sslsock.fileno(), ...)`; on Windows
 that write cannot land there and the case would pass on the plain stall instead of
 on the late record it exists to measure. The thresholds are tight as well: a 1700 ms
 stall inside a 2000 ms budget, asserted under a 2900 ms ceiling, leaves under a
-second of slack for a loaded Windows runner. The one Windows-specific branch the
-test's fix touches, the WSAETIMEDOUT arm of `lastIoTimedOut`, is still reached on
-Windows by the unit suite: the #452 trickling-proxy case in `test_socks.nim` runs in
-the `test` job and spends an armed `SO_RCVTIMEO` on a blocking socket. What stays
-uncovered on Windows is only its `SSL_ERROR_SYSCALL` call site in `sslReadSome`,
-which needs a real handshake.
+second of slack for a loaded Windows runner. The one Windows-specific branch in this
+area, the WSAETIMEDOUT arm of `lastIoTimedOut`, is reached on Windows by the unit
+suite: the #452 trickling-proxy case in `test_socks.nim` runs in the `test` job and
+spends an armed `SO_RCVTIMEO` on a blocking socket. A bounded TLS read arms no socket
+timeout; it polls a non-blocking socket, as the handshake does.
 
 ---
 
@@ -302,6 +302,7 @@ own **`streaming`** matrix job (four separate checks) — see the row below and 
 | `tls_sabotage.sh` | nightly (`TLS conformance sabotage`) | That the suite above can fail: it runs against copies of `src/` with parts of the verification removed, and must fail in the cases each one breaks |
 | `ca_verify.sh` → `ca_verify.nim`, `host_verify.nim`, `host_wildcard.nim`, `tls_resume.nim` | **yes** (`interop`) | Private-CA verification: a server cert signed by a throwaway CA; navi (sync) trusts it via `TlsConfig.caFile` and rejects the same server without the CA (system trust lacks that root). Then the identity rules: a matching subject CN must not rescue a SAN mismatch (all three native clients) and partial wildcards are refused (sync). Then TLS session resumption on the second connection (all three) |
 | `http_connect.sh` → `http_connect{,_async}.nim` | **yes** (`TLS transport interop`) | HTTP CONNECT to a verified TLS origin, all three native clients: a 200 split across two TCP segments, one larger than a single read, and a 407, which must surface as the proxy's status line |
+| `https_proxy.sh` → `https_proxy.nim`, `https_proxy_leak.nim` | **yes** (`TLS transport interop`) | An `https://` proxy (#483), all three native clients. The proxy and the target have certificates that are valid for their own name only. Verified: h1 and h2 inside the tunnel with 5 MiB each way, WebSocket, SSE, http targets, resumption on both layers; each way to refuse the proxy, after which its log must show no request byte; that pins, the callback, the client certificate and `insecureSkipVerify` stay with the target; where the credentials go; 407, junk, stalls at every stage, trickled bytes and truncation. `https_proxy.sh leaks` runs a loop of good and failing connections under Valgrind (Linux) |
 | `socks5.sh` → `socks5{,_async}.nim` | **yes** (`TLS transport interop`) | SOCKS5 with no auth, user/pass and wrong credentials, all three native clients. The origin is plain http: this covers the SOCKS handshake; `tls_conformance.sh` covers TLS behind it |
 | `unixsocket.sh` → `unixsocket{,_async,_tls,_tls_leak}.nim` | **yes** (`TLS transport interop`) | Unix domain sockets: plain http on all three native clients; TLS on chronos, where a certificate for another name must be refused with the TLS reason (#420); and on asyncdispatch, 40 failed handshakes that must leak no descriptor (#427, needs `/proc`, so Linux) |
 | `tls_stall.sh` → `tls_stall.nim` | **yes** (`TLS transport interop`) | Cancellation through the chronos TLS pump (#430): a server that handshakes and never answers; the read and total timeouts must reach the caller, with no request replayed on a second connection |

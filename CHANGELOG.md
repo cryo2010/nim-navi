@@ -7,7 +7,48 @@ onward (pre-1.0, minor versions may include breaking changes).
 
 ## [Unreleased]
 
+### Security
+- **An `https://` proxy is now spoken to over TLS.** navi used to read `https://` as
+  "an HTTP proxy" and connect to it in cleartext, on port 80 by default, so the proxy
+  credentials, the target's name and every http request could be read on the way. The
+  sync, asyncdispatch and chronos clients now verify the proxy's certificate against
+  the proxy's host name before they send it anything, then run the target's own TLS
+  inside the tunnel. `caFile`, `caBundle`, TLS versions, ciphers and session resumption
+  apply to the proxy as well; `pinnedKeys`, `verifyCallback`, the client certificate
+  and `insecureSkipVerify` concern the target only, so the proxy is always verified.
+  The default port is 443, and a proxy that only speaks cleartext must now be written
+  as `http://` (#483).
+- **Proxy credentials go to the proxy only.** A `Proxy-Authorization` header set by the
+  caller was also sent to the origin: directly, inside a tunnel, over h2 and h3, and in
+  a WebSocket handshake. It is now written only where an HTTP proxy reads the request
+  itself, and is refused as a trailer field (#483).
+- **HTTP/3 no longer goes around a configured proxy or Unix socket.** Once an origin had
+  advertised h3, later requests went to it directly over UDP. A WebSocket over h3 with
+  a proxy raises instead (#483).
+- `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
+  `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
+  Windows, where the two are one variable (#483).
+
 ### Fixed
+- **http targets through an authenticating HTTP proxy work.** The credentials in the
+  proxy URL were sent only with a `CONNECT`, so every http request got a 407 (#483).
+- **Reused proxy connections keep the absolute request form.** On asyncdispatch and
+  chronos the second http request on a pooled connection to a proxy, and on sync every
+  request of `parallel()`, asked the proxy for a bare path (#483).
+- **`ws://` through an HTTP proxy uses a `CONNECT` tunnel**, as RFC 6455 4.1 requires,
+  instead of sending the handshake to the proxy itself (#483).
+- **Pooled connections are kept apart by proxy**, including its scheme and credentials,
+  so a client never reuses a connection made for another route (#483).
+- **sync: a TLS record that trickles in can no longer outlast a read or total
+  timeout.** Each byte restarted the socket timeout, so a peer sending one every few
+  hundred milliseconds held the read for as long as it liked (#483).
+- **sync: a proxy host with several addresses is raced like an origin's**, and an
+  address whose handshake or tunnel fails is followed by the next one (#483).
+- **chronos without `-d:ssl` tunnels through a SOCKS5 proxy** instead of sending the
+  request to it as if it were the origin (#483).
+- **IPv6 literals are bracketed** in a `CONNECT` request, in the h2 `:authority` and in
+  a WebSocket `Host` header. A proxy's status line has its control characters replaced
+  before it goes into an error message (#483).
 - **A rejected certificate is no longer reported as "connection refused".** When a
   host has several addresses (`localhost` is `127.0.0.1` and `::1`) and one of them
   answered with a certificate navi refused, the sync, asyncdispatch and chronos
@@ -65,6 +106,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   them up in the process image (`loadLib()`).
 
 ### Changed
+- **A proxy setting navi cannot use raises `ValueError` when the client is built.** An
+  unknown scheme used to mean a cleartext HTTP proxy, and a URL without a host, which
+  included `proxy:8080`, silently meant no proxy at all. `host:port` is now an HTTP
+  proxy, as in curl. The error names the setting and never quotes its value (#483).
+- **`navi/js` refuses `config.proxy`** instead of ignoring it: `fetch` cannot be told
+  which proxy to use (#483).
 - **TLS errors say why the certificate was rejected.** On the sync, asyncdispatch and
   chronos clients a failed verification now includes `certificate verification failed:
   <OpenSSL's reason> (<X509 code>)`, for example `certificate has expired (10)`, as the

@@ -93,7 +93,7 @@ discard main()
 - **Middleware:** onion-style functions that modify, observe, or short-circuit requests
 - **Cookies:** automatic and per-client; per-domain with expiration (RFC 6265)
 - **Authentication:** Basic, Bearer, and Digest (MD5/SHA-256) (RFC 7617, 6750, 7616)
-- **Proxy:** http absolute-URI, https CONNECT (with Proxy-Authorization), and SOCKS5 (RFC 1928)
+- **Proxy:** http absolute-URI, https CONNECT (with Proxy-Authorization), over TLS to an `https://` proxy, and SOCKS5 (RFC 1928)
 - **Unix domain sockets (UDS):** dial a socket path instead of TCP
 - **WebSockets** with fragmentation reassembly, message streaming, automatic ping/pong and keepalive (RFC 6455)
 
@@ -189,7 +189,7 @@ Every client shares the same API, and the below table details where they differ.
 | Streaming download (pull) | ✓ | ✓ | ✓ | ✓ |
 | Sink download (push, `sink =`) | ✓ | ✓ | ✓ | ✓ |
 | Cookie jar | ✓ | ✓ | ✓ | ✓ |
-| Proxy (HTTP + SOCKS5) | ✓ | ✓ | ✓ | ✗ |
+| Proxy (HTTP, HTTPS + SOCKS5) | ✓ | ✓ | ✓ | ✗ |
 | Unix domain sockets | ✓ | ✓ | ✓ | ✗ |
 
 Legend: ✓ supported · ✗ not supported · **opt-in** = requires a `-d:naviHttp3`
@@ -294,7 +294,7 @@ let api = newNavi(config)
 | `maxResponseBytes` | `int` | `0` | Max response body size in bytes; `0` is unlimited. |
 | `middleware` | `seq[NaviMiddleware]` | `@[]` | Onion-style steps wrapping each request. |
 | `prefixUrl` | `string` | `""` | Base URL that relative request targets resolve against. |
-| `proxy` | `string` | `""` | Proxy URL (`http://`, `https://`, or `socks5://`/`socks5h://`, with optional `user:pass@`); `""` falls back to `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`. |
+| `proxy` | `string` | `""` | Proxy URL (`http://`, `https://`, or `socks5://`/`socks5h://`, with optional `user:pass@`); `""` falls back to `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`. Anything else raises `ValueError` in `newNavi`, as does any value on `navi/js`. |
 | `retry.limit` | `int` | `2` | Retry attempts; `0` disables. |
 | `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms. |
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs eligible for retry. |
@@ -1308,16 +1308,38 @@ let api = newNavi(config)
 api.config.auth = bearerAuth("token")  # or basicAuth("user", "pass"); safe any time
 ```
 
-The proxy URL scheme selects the kind: `http://` / `https://` for an HTTP proxy
-(a `CONNECT` tunnel for https targets, absolute-URI for http), or `socks5://` /
-`socks5h://` for a SOCKS5 proxy (a raw TCP tunnel for every target). A `user:pass@`
-userinfo authenticates to the proxy: `Proxy-Authorization` on an HTTP `CONNECT`,
-or the RFC 1929 username/password method on SOCKS5. Proxies are supported on the
-three native clients (`navi/js` delegates connection setup to `fetch`).
+The proxy URL scheme selects the kind:
+
+| Scheme | Default port | What happens |
+|---|---|---|
+| `http://`, or just `host:port` | 80 | A `CONNECT` tunnel for https and WebSocket targets, an absolute-URI request for http |
+| `https://` | 443 | The same, inside TLS to the proxy |
+| `socks5://`, `socks5h://`, `socks://` | 1080 | A SOCKS5 tunnel for every target; the proxy resolves the name |
+
+An unknown scheme or a URL without a usable host raises `ValueError` when the client
+is built. A `user:pass@` userinfo authenticates to the proxy: `Proxy-Authorization`
+to an HTTP proxy, or the RFC 1929 username/password method on SOCKS5. Percent-encode
+special characters in it (`p%40ss`). navi sends these credentials to the proxy only.
+A `Proxy-Authorization` header you set yourself goes out with an http target through
+an HTTP proxy and is dropped everywhere else, so for tunnelled targets put the
+credentials in the proxy URL.
 
 ```nim
+config.proxy = "https://user:pass@proxy.internal"    # TLS to the proxy itself
 config.proxy = "socks5://user:pass@127.0.0.1:1080"   # SOCKS5 with auth
 ```
+
+For an `https://` proxy, navi verifies the proxy's certificate against the proxy's
+host name before it sends anything. The trust anchors (`caFile`, `caBundle`), TLS
+versions, ciphers and session resumption in `config.tls` apply to that connection
+too. `pinnedKeys`, `verifyCallback`, the client certificate and `insecureSkipVerify`
+concern the target only: the proxy's certificate is always verified, so for a proxy
+with a private certificate set `caFile` or `caBundle`. The target's own TLS runs
+end to end inside the tunnel.
+
+HTTP/3 is not used for a target that has a proxy, since QUIC would go around it.
+Proxies work on the three native clients. `navi/js` refuses `config.proxy`, because
+`fetch` cannot be told which proxy to use; configure the runtime instead.
 
 ### Unix domain sockets
 

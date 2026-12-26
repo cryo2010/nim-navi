@@ -434,10 +434,33 @@ stalled handshake rather than one per request.
 config.proxy = "http://proxy.internal:8080"
 ```
 
-Default `""` falls back to the `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`
-environment variables. For an https target the backend issues a `CONNECT` tunnel,
-so TLS is still end-to-end to the origin and the proxy sees only the encrypted
-stream. Set `proxy` explicitly to avoid depending on ambient environment.
+Default `""` falls back to the `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` /
+`NO_PROXY` environment variables. In a CGI process (`REQUEST_METHOD` is set)
+`HTTP_PROXY` is ignored, because a client's `Proxy:` header can set it ("httpoxy").
+Set `proxy` explicitly to avoid depending on ambient environment.
+
+For an https target the backend issues a `CONNECT` tunnel, so TLS is still
+end-to-end to the origin and the proxy sees only the encrypted stream. The way to an
+`http://` proxy is cleartext, though: the target's host name, the proxy credentials
+and the whole of any http request can be read on it. An `https://` proxy closes that:
+
+```nim
+config.proxy = "https://user:pass@proxy.internal"
+config.tls.caFile = "/etc/ssl/corp-ca.pem"   # only if the proxy's CA is private
+```
+
+* The proxy's certificate is verified (chain, dates, host name) before the `CONNECT`,
+  the credentials or any request byte is written, and there is no fallback to
+  cleartext. A refusal reads `the proxy's certificate was refused`.
+* `insecureSkipVerify` does **not** apply to the proxy, so switching the checks off
+  for a test origin cannot hand the proxy password to an interceptor.
+* `pinnedKeys` and `verifyCallback` are not applied to the proxy, and the client
+  certificate is never offered to it. All three stay in force for the target, inside
+  the tunnel. To narrow who may be the proxy, use a `caFile` with only its CA; it
+  then has to vouch for the target as well.
+* navi sends proxy credentials to the proxy only: not to the origin through a tunnel,
+  not to a host reached directly after a redirect, and not over h2 or h3.
+* HTTP/3 is not used for a target that has a proxy.
 
 ### Auth
 
