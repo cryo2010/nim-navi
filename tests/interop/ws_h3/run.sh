@@ -62,3 +62,12 @@ for backend in client_noconnect client_noconnect_chronos client_noconnect_sync; 
     -o:"$tmp/$backend" "$here/$backend.nim"
   echo "[$backend]"; WS_PORT="$noconnect_port" "$tmp/$backend"
 done
+
+WS_PORT="$deaf_port" WS_WINDOW=65536 WS_CERT="$tmp/cert.pem" WS_KEY="$tmp/key.pem" \
+  python3 "$here/server.py" >"$tmp/srv_deaf.out" 2>&1 & srv_deaf=$!
+wait_ready "$tmp/srv_deaf.out"
+for client in sync async chronos; do
+  nim c --hints:off --threads:on -d:ssl -d:naviHttp3 --path:"$root/src" \
+    -d:client=$client -o:"$tmp/backpressure_$client" "$here/backpressure.nim"
+  echo "[backpressure $client]"; WS_PORT="$deaf_port" "$tmp/backpressure_$client"
+done

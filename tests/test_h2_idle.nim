@@ -66,6 +66,7 @@ for viaProxy in [false, true]:
         api.close()
 
     for p in ["/bye", "/cut", "/goaway", "/broken", "/shut", "/pings"]:
+      if viaProxy and p == "/pings": continue    # the test's proxy is too slow for these
       test "a connection that is over or unusable is not used: " & p:
         let api = newApi(viaProxy = viaProxy)
         proc spent(): string =

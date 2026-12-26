@@ -135,8 +135,10 @@ proc serve(c: Socket, arg: Conn) =
           c.put(ping[10 .. ^1])
         of "pings":
           let some = repeat(encodePing("12345678"), 900)
+          following.atomicDec            # nobody waits for the end of these
+          defer: following.atomicInc
           for _ in 0 ..< 300: c.put(some)
-          deaf = true
+          return
         else: discard
 
 proc connection(arg: Conn) {.thread.} =
