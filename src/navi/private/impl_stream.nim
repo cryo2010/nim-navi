@@ -505,7 +505,9 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   ## out, and the response is read only as fast as it is consumed.
   ##
   ## * A response that ends first ends the exchange: the rest of the upload is
-  ##   cancelled and `bodySent` stays false.
+  ##   cancelled and `bodySent` stays false. The same goes for a server that answers and
+  ##   closes the connection. If it closes with some of the body unread, the connection is
+  ##   reset, and what had not arrived of the answer by then is lost.
   ## * A failing producer fails the exchange: its error is raised from here or from the
   ##   next read, and the server sees an aborted request, never a complete one.
   ## * `close`, `cancel` and `timeouts.total` stop the upload too. On chronos the

@@ -1,7 +1,7 @@
 nimcache/
 .git/
 tests/test_*
-!tests/test_duplex*.nim
+!tests/test_duplex*
 tests/leak
 tests/leak_sanitize
 .claude/

@@ -351,7 +351,7 @@ proc duplexSpec(leg: Leg) =
           let token = newCancelToken()
           let sr = await api.stream(POST, "/" & route & "/" & id, cancel = token,
                                     body = blobs(400, chunk))
-          var got = (await sr.readChunk()).len
+          var got = await sr.readChunk()
           var late = 0.0
           if how == "close":
             when not syncClient: await nap(200)            # the socket fills up
@@ -368,17 +368,18 @@ proc duplexSpec(leg: Leg) =
                   cancelled = epochTime()
                   token.cancel()
                 let tripping = trip()
-                let why = failureOf: got += readAll(sr).len
+                let why = failureOf: got.add readAll(sr)
                 check "RequestCancelledError" in why
                 await tripping
                 late = epochTime() - cancelled
             if how != "cancel":
-              let why = failureOf: got += readAll(sr).len
+              let why = failureOf: got.add readAll(sr)
               check why.len > 0
               late = epochTime() - t0 - 0.9
           checkpoint route & ", " & how & " took " & $late
           check late < 0.8
-          check got == "hi".len
+          if leg.version == "HTTP/3": check got.startsWith("hi")   # (its first window
+          else: check got == "hi"                                  # is echoed)
           check not sr.bodySent
           await api.close()                    # (with the write still blocked on h2)
           await nap(50)
@@ -607,6 +608,9 @@ proc duplexSpec(leg: Leg) =
 
     if leg.version == "HTTP/1.1":
       test "a server that answers and hangs up is heard":
+        # It reads on for a moment before it closes, as RFC 9112 9.6 asks of a server, so
+        # the answer always gets through. Without that a reset may overtake an answer
+        # that navi has not read yet; one it has read stays good (the next test).
         scenario:
           let api = newApi(leg)
           let sr = await api.stream(POST, "/slam/" & fresh(), body = chunks(3_000, await nap(1)))
