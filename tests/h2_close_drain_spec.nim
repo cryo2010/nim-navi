@@ -7,10 +7,11 @@
 ## Included by `test_h2_close_drain` (asyncdispatch) and `test_h2_close_drain_chronos`,
 ## which define `connectMux`, `napMs` and `backendName`. Adapted from the
 ## #461 review's repro.
-import std/[monotimes, times, strutils]
+import std/[deques, importutils, monotimes, times, strutils]
 import ./support_port
 
 const bodyBytes = 2_000_000
+const topUp = 4 * 1024 * 1024   # read this much, and the mux writes a WINDOW_UPDATE
 
 proc spin(us: int) =
   let t = getMonoTime()
@@ -19,10 +20,10 @@ proc spin(us: int) =
 proc closeHeaders(): seq[(string, string)] =
   @[(":method", "GET"), (":scheme", "http"), (":authority", "127.0.0.1"), (":path", "/x")]
 
-proc runCase(goaway: bool, spinUs: int, awaitMs = 0,
-             endStream = true): (int, string) =
+proc runCase(goaway: bool, spinUs: int, awaitMs = 0, endStream = true, reset = false,
+             size = bodyBytes, held: ptr int = nil): (int, string) =
   var th: Thread[ClosePeerArg]
-  createThread(th, runClosePeer, (bodyBytes, 150, goaway, endStream))
+  createThread(th, runClosePeer, (size, 150, goaway, endStream, reset))
   let port = awaitPort()
   proc run(): Future[(int, string)] {.async.} =
     let mux = await connectMux(port)
@@ -35,6 +36,11 @@ proc runCase(goaway: bool, spinUs: int, awaitMs = 0,
         let c = await mux.readChunk(sid)
         if c.len == 0: break
         got += c.len
+        if reset and got < topUp and got + c.len >= topUp:
+          spin(300_000)     # the reset comes now, and the mux has no turn to see it
+          held[] = got        # with what it has read and not handed out yet:
+          privateAccess(H2Stream)
+          for queued in sid.chunks: held[] += queued.len
         spin(spinUs)        # a CPU-bound consumer (parse/hash), no await
         if awaitMs > 0: await napMs(awaitMs)
     except CatchableError as e:
@@ -68,3 +74,13 @@ suite "h2 complete response vs server close (" & backendName & ")":
     check got == bodyBytes
     check err.startsWith("navi: http/2 connection closed")  # asyncdispatch appends
                                                             # the async traceback
+  when defined(posix):
+    test "a reset seen first by the client's own write: all that was read is delivered":
+      # Not all that was sent: a reset discards what is still in a buffer on either side.
+      var held = 0
+      const size = 7_000_000
+      let (got, err) = runCase(false, 0, endStream = false, reset = true,
+                               size = size, held = addr held)
+      checkpoint "got=" & $got & " held=" & $held & " err=" & err
+      check got >= held
+      check err.len > 0

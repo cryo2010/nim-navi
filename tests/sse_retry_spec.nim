@@ -39,6 +39,23 @@ suite "SSE reconnect floor (" & sseBackendName & ", #291)":
     drainSseFlap(port, 3, addr conns)
     joinThread(th)
 
+  test "a request body should be sent with the first connection and every reconnect":
+    var th: Thread[SseFlapSrv]
+    var port, conns: int
+    var cfg = SseFlapSrv(conns: addr conns, echo: true, total: 2)
+    startSseFlap(th, port, cfg)
+    proc run(): Future[seq[string]] {.async.} =
+      let api = newNavi()
+      let s = await api.sse("http://127.0.0.1:" & $port & "/events", verb = POST,
+                            body = "{\"q\":1}", retryMs = 20, minRetryMs = 20)
+      for _ in 0 ..< 2:
+        let ev = await s.next()
+        result.add(if ev.isSome: ev.get.data else: "")
+      await s.close()
+    check waitFor(run()) == @["POST {\"q\":1}", "POST {\"q\":1}"]
+    drainSseFlap(port, 2, addr conns)
+    joinThread(th)
+
   test "repeated zero-event closes should back off, and an event should reset it":
     # The first four connections answer 200 and close with nothing in them, so the
     # delay doubles per attempt: 40, 80, 160, 320 ms before the fifth connection

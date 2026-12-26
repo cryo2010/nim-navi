@@ -7,12 +7,14 @@
 ## it stays off navi's event loop. Used by `h2_close_drain_spec` (#461 round 2).
 import std/[net, monotimes, times]
 from std/nativesockets import selectRead
+when defined(posix):
+  from std/posix import TLinger, SOL_SOCKET, SO_LINGER, SockLen, setsockopt
 import ./support_port
 from navi/proto/h2/frame import encodeSettings, encodeSettingsAck, encodeHeaders,
   encodeData, encodeGoAway
 
 type ClosePeerArg* = tuple[bodyBytes: int, closeDelayMs: int,
-                           goaway: bool, endStream: bool]
+                           goaway: bool, endStream: bool, reset: bool]
 
 const clientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
@@ -67,5 +69,10 @@ proc runClosePeer*(arg: ClosePeerArg) {.thread.} =
                 if client.recv(65536).len == 0: break
               except CatchableError: break
           break serve
+  when defined(posix):
+    if arg.reset:            # closed with an RST, on which the client's next write fails
+      var now = TLinger(l_onoff: 1, l_linger: 0)
+      discard setsockopt(client.getFd(), SOL_SOCKET, SO_LINGER, addr now,
+                         sizeof(now).SockLen)
   client.close()
   listener.close()

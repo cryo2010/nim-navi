@@ -96,7 +96,7 @@ proc varyKeyFor(req: Request, names: seq[string]): string =
   ## The request's values for the `Vary` header names, joined -- two requests
   ## share a cached entry only when these match.
   for name in names:
-    result.add name & "=" & req.headers.get(name) & "\x00"
+    result.add name & "=" & req.headers.getAll(name).join(",") & "\x00"
 
 # --- freshness ----------------------------------------------------------------
 
@@ -182,8 +182,7 @@ proc refreshOn304*(store: CacheStore, req: Request, resp304: Response,
   e.lifetime = freshnessLifetime(resp304, cc)
   e.noCache = cc.noCache
   # A 304 may carry updated headers (e.g. a new ETag / Cache-Control); apply them.
-  for (k, v) in resp304.headers.pairs:
-    e.headers[k] = v
+  e.headers = merge(e.headers, resp304.headers)
   if resp304.headers.contains("etag"): e.etag = resp304.headers.get("etag")
   store.entries[key] = e
   initResponse(e.status, e.reason, e.httpVersion, e.headers, e.body)

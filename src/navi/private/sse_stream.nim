@@ -16,6 +16,7 @@ type
     verb: HttpVerb
     target: string
     headers: Headers
+    body: string
     params: seq[(string, string)]
     cancel: CancelToken
     reconnect: bool
@@ -37,7 +38,7 @@ proc openConn(s: SseStream) =
   var h = s.headers
   let lid = s.parser.lastEventId()
   if lid.len > 0: h["last-event-id"] = lid
-  let handle = s.client.stream(s.verb, s.target, h, s.params, s.cancel)
+  let handle = s.client.stream(s.verb, s.target, h, s.params, s.cancel, s.body)
   if handle.status != 200:
     handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
@@ -92,10 +93,6 @@ proc sse*(client: Navi, target: string, verb = GET,
   ##   one request at a time and every checkout re-arms its read timeout from the
   ##   checking-out config, so the stream's bound and the caller's never apply to the
   ##   same connection at once.
-  ## * the sync STREAMED HTTP/3 leg has no read bound of any kind: its body read drives
-  ##   the QUIC pump until a chunk lands, so neither `idleTimeoutMs` nor
-  ##   `timeouts.read` bounds it and a silent h3 server blocks the calling thread. Use
-  ##   an async backend, or h1/h2, for a stream that must come back from that.
   ## * a sync `SseStream` and the client it was opened on share MUTABLE state (the
   ##   connection pool, the cookie jar, and on an `-d:naviHttp3` build the h3
   ##   connection table), so the two are ONE thread-affine unit: do not hand the stream
@@ -108,8 +105,7 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## `timeouts.read` (and, when smaller, `timeouts.connect`) is set to, so any byte --
   ## including a keep-alive `:` comment -- resets it and a live-but-quiet stream is not
   ## disturbed; set 0 to disable (only for a server known to go silent for long
-  ## stretches without sending keep-alives). It does not reach the sync streamed h3
-  ## leg, which has no read bound (see above).
+  ## stretches without sending keep-alives).
   ##
   ## `minRetryMs` floors every reconnect delay, including one the server asked for
   ## with `retry:`, so a `retry: 0` (or a server that answers 200 and closes with no
@@ -137,7 +133,8 @@ proc sse*(client: Navi, target: string, verb = GET,
   # which would replace the TLS session cache and context store (#466).
   result = SseStream(
     client: client.sharedView(cfg),
-    verb: verb, target: target, headers: h, params: params, cancel: cancel,
+    verb: verb, target: target, headers: h, body: body, params: params,
+    cancel: cancel,
     reconnect: reconnect,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),

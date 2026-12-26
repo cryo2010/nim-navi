@@ -3,7 +3,7 @@
 ## backend `Conn` (aliased `be`) first, so `Future`, `newFuture`, `await`, `{.async.}` and
 ## the transport ops resolve per backend, and defines before this fragment what the two runtimes do
 ## not have in common: `yieldTurn`, `detach`, `settles`, `outlasting`, `firstOf`,
-## `readInGrace` and `hangUp`.
+## `readInGrace`, `hangUp`, `onPulled` and `dropPull`.
 ##
 ## Not a standalone module: it references symbols the includer imports, so do not
 ## `nim check` it directly.
@@ -70,6 +70,11 @@ type
     decoder: CappedDecoder   ## `sink` only, from the first chunk on (`decoding`)
     decoding: bool
     changed: Future[void]    ## whoever waits for the response is parked here
+    pulled: Future[void]     ## and here the upload that waits for its producer
+    allSent: bool            ## `over` only: the whole request had been framed by then
+  LateTrailers* = proc(): seq[(string, string)] {.closure, gcsafe,
+                                                 raises: [CatchableError].}
+    ## The request trailers, asked for once the body producer has ended.
   SendWait = object
     ## Someone who waits for request DATA to be written (see `written`).
     stream: H2Stream
@@ -182,6 +187,10 @@ proc parked(st: H2Stream): Future[void] =
   result = newFuture[void]("h2mux.stream")
   st.changed = result
 
+proc noteSent(mux: H2Mux, st: H2Stream) =
+  ## Before the stream is dropped, which forgets it.
+  if mux.h2.sendComplete(st.id): st.allSent = true
+
 proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
             discardBody = false) =
   ## The outcome of `st`: the response in `st.resp`, or `error`. With `discardBody` the
@@ -190,6 +199,7 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
   if st.over: return
   st.over = true
   st.error = error
+  mux.noteSent(st)
   if st.id != 0: mux.streams.del st.id
   else:                                   # still in line
     st.head.setLen(0)
@@ -202,6 +212,7 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
       mux.waiting = left
       mux.givenUp = 0
   st.wake()
+  finish st.pulled
   mux.sends.keepItIf:
     if it.stream == st: finish(it.done, false)
     it.stream != st
@@ -356,6 +367,7 @@ proc giveUp(mux: H2Mux, st: H2Stream, error: ref CatchableError) {.gcsafe, raise
   ## every other stream down.
   try:
     if not st.over and st.id != 0 and mux.alive:
+      mux.noteSent(st)
       mux.control.add mux.h2.resetStream(st.id)
     mux.settle(st, error, discardBody = true)
     mux.kick()
@@ -383,6 +395,7 @@ proc advance(mux: H2Mux, st: H2Stream) =
   let h2 = mux.h2
   if h2.streamReset(st.id):
     let error = mux.resetError(st)
+    mux.noteSent(st)
     discard h2.takeResponse(st.id)
     mux.settle(st, error, discardBody = true)
     return
@@ -398,6 +411,7 @@ proc advance(mux: H2Mux, st: H2Stream) =
       news = true
   if h2.streamEnded(st.id):
     let short = h2.streamLengthMismatch(st.id)   # body != declared Content-Length
+    mux.noteSent(st)
     st.resp = h2.takeResponse(st.id)
     mux.settle(st, if short: newException(IOError, bodyLengthErr) else: nil)
   elif news: st.wake()
@@ -603,9 +617,24 @@ proc armAbort(mux: H2Mux, st: H2Stream, abort: CancelToken): int =
     result = abort.armHook(proc() {.gcsafe, raises: [].} =
       mux.giveUp(st, newException(RequestCancelledError, "navi: request cancelled")))
 
+proc pulledInTime(st: H2Stream, pull: Future[string]): Future[bool] {.async.} =
+  ## Wait for a producer's chunk, but no longer than the stream wants one: a peer that
+  ## answered, reset the stream or went away must not have to wait for the next chunk
+  ## before the caller learns of it. A chunk that nobody wants any more is cancelled
+  ## (chronos) or ignored when it comes.
+  if not pull.finished and not st.over:
+    let ready = newFuture[void]("h2mux.pull")
+    st.pulled = ready
+    onPulled(pull, finish ready)
+    try: await ready
+    finally:
+      st.pulled = nil
+      if not pull.finished: dropPull(pull)
+  return pull.finished
+
 proc upload(mux: H2Mux, st: H2Stream, bodyStream: BodyProducer,
             asyncStream: be.AsyncBodyProducer,
-            trailers: seq[(string, string)]) {.async.} =
+            trailers: LateTrailers) {.async.} =
   ## Send what the producer gives, the next chunk only once the previous one is written,
   ## so that about one chunk is in memory. "" ends the body. Stops when the stream is over:
   ## a peer that answers early does not want the rest. `asyncStream` outranks `bodyStream`.
@@ -618,31 +647,46 @@ proc upload(mux: H2Mux, st: H2Stream, bodyStream: BodyProducer,
     try:
       {.cast(gcsafe).}:
         {.cast(raises: [CatchableError]).}:
-          chunk = if asyncStream != nil: await asyncStream() else: bodyStream()
+          if asyncStream != nil:
+            let pull = asyncStream()
+            if not pull.finished and not await st.pulledInTime(pull): return
+            chunk = await pull
+          else: chunk = bodyStream()
     except CatchableError as e:
       raiseCancellation(e)
       if st.over: return                       # it is the outcome that counts by now
       raise e
     if st.over: return
     if chunk.len == 0:
-      mux.h2.stageEnd(st.id, trailers)
+      mux.h2.stageEnd(st.id, trailers())
       mux.kick()
       return
     let goal = mux.h2.stage(st.id, move chunk)
     if not await mux.written(st, goal): return
 
-template carryOut(mux: H2Mux, st: H2Stream, bodyStream, asyncStream, trailers,
-                  abort: untyped) =
-  ## Send a streamed body and wait until `st` is over, or its headers are in (`sink`).
+template whileWanted(mux: H2Mux, st: H2Stream, abort, body: untyped) =
+  ## Run `body` for the one who waits for `st`, and give that up if it fails: it was
+  ## cancelled, or the producer raised.
   let hook = mux.armAbort(st, abort)
-  try:
-    if bodyStream != nil or asyncStream != nil:
-      await mux.upload(st, bodyStream, asyncStream, trailers)
-    while not (st.over or st.headersIn): await st.parked()
-  except CatchableError as e:                  # cancelled, or the producer raised
+  try: body
+  except CatchableError as e:
     mux.giveUp(st, e)
     raise e
   finally: abort.disarmHook(hook)
+
+template awaitHead(st: H2Stream) =
+  ## Until `st` is over, or its headers are in (`sink`).
+  while not (st.over or st.headersIn): await st.parked()
+
+template carryOut(mux: H2Mux, st: H2Stream, bodyStream, asyncStream, requestTrailers,
+                  abort: untyped) =
+  ## Send a streamed body and wait until `st` is over, or its headers are in (`sink`).
+  mux.whileWanted(st, abort):
+    if bodyStream != nil or asyncStream != nil:
+      let fields = requestTrailers
+      await mux.upload(st, bodyStream, asyncStream,
+        proc(): seq[(string, string)] {.gcsafe, raises: [].} = fields)
+    awaitHead(st)
 
 proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
               bodyStream: BodyProducer = nil,
@@ -683,8 +727,36 @@ proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: strin
   if st.error != nil and st.chunks.len == 0: raise st.error
   return st
 
+proc openRequest*(mux: H2Mux, headers: seq[(string, string)], body: string,
+                  trailers: seq[(string, string)] = @[], produced = false,
+                  cap = -1): H2Stream =
+  ## Start a request and return at once: it is sent while the response is read.
+  ## `awaitHeaders` waits for that. The body is `body`, or with `produced` what `uploadBody`
+  ## is given.
+  mux.start(headers, body, trailers, produced, sink = true, cap, nil)
+
+proc uploadBody*(mux: H2Mux, st: H2Stream, source: be.AsyncBodyProducer,
+                 trailers: LateTrailers): Future[void] =
+  ## Send what `source` gives, up to "", and then `trailers` as the body of a stream that
+  ## `openRequest` started. Raises what these two raise and leaves the stream to the caller,
+  ## whose `dropStream` tells the peer that the request was cut short.
+  mux.upload(st, nil, source, trailers)
+
+proc requestSent*(mux: H2Mux, st: H2Stream): bool =
+  ## Whether the whole request, with its end, went to the transport.
+  if st.over: st.allSent else: mux.h2.sendComplete(st.id)
+
+proc uploading*(st: H2Stream): bool = not st.over
+  ## Whether more of the request body is wanted.
+
+proc awaitHeaders*(mux: H2Mux, st: H2Stream, abort: CancelToken = nil) {.async.} =
+  ## Wait until the response headers of `st` are in (`respSnapshot`). Raises if there will
+  ## be none; the stream has then ended, as it has if this is cancelled or `abort` trips.
+  mux.whileWanted(st, abort): awaitHead(st)
+  if st.error != nil and st.chunks.len == 0: raise st.error
+
 proc respSnapshot*(st: H2Stream): H2Response = st.resp
-  ## Status and headers of a stream that `sendAndReadHeaders` returned.
+  ## Status and headers of a stream once they are in.
 
 proc trailers*(st: H2Stream): seq[(string, string)] = st.resp.trailers
   ## The trailers, once the body has been read to its end.

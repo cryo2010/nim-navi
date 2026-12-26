@@ -11,7 +11,7 @@
 when not defined(naviHttp3):
   {.error: "navi/backend/quic_async is a -d:naviHttp3-only module.".}
 
-import std/[asyncdispatch, nativesockets, os, strutils, tables]
+import std/[asyncdispatch, nativesockets, os, sets, strutils, tables]
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ../core/cancel     # Request.abort
 import ./quic, ./lifetime
@@ -44,7 +44,11 @@ type
     clientClosed: bool                ## closed because its client was (see `closeConn`)
     abandoned: bool                   ## another address won: end this handshake
     readerDone: Future[void]
+    unread: HashSet[int64]            ## streams whose response is still wanted
+    leftover: H3Leftover              ## `c` again, once only `unread` keeps it
   QuicConn = QuicConnAsync            ## the name the shared quic_common fragment uses
+
+include ./quic_end
 
 proc wake(qc: QuicConn) =
   ## Poke the reader so it sends a just-submitted request without waiting for its
@@ -99,13 +103,17 @@ proc step(qc: QuicConn) {.async.} =
     if navi_h3_handle_timeout(qc.c) != 0:
       raise newException(QuicError, h3Reason("navi HTTP/3: handle_timeout failed"))
 
+proc stopIo(qc: QuicConn) =
+  ## No datagram goes in or out any more. Idempotent.
+  if qc.fd != invalidFd: unregister(qc.fd)
+  qc.fd = invalidFd
+
 proc release(qc: QuicConn) =
   ## Give up the socket and free the connection. Idempotent.
   qc.alive = false
-  if qc.c == nil: return
-  if qc.fd != invalidFd: unregister(qc.fd)
-  navi_h3_close(qc.c)
-  qc.c = nil
+  if qc.c != nil:
+    qc.stopIo()
+    qc.freeDriver()
 
 proc reader(qc: QuicConn) {.async.} =
   ## The background reader: drive I/O and complete finished streams until the
@@ -121,15 +129,9 @@ proc reader(qc: QuicConn) {.async.} =
   except CatchableError:
     discard
   qc.alive = false
-  for sid, fut in qc.waiters:
-    if not fut.finished:
-      fut.fail(newException(QuicError, "navi HTTP/3 connection closed"))
-  qc.waiters.clear()
-  for sid, fut in qc.recvReady:                    # unblock parked streaming pulls;
-    if not fut.finished: fut.complete()             # they observe `not alive` and end
-  qc.recvReady.clear()
-  qc.release()
-  if not qc.readerDone.finished: qc.readerDone.complete()
+  qc.finishWaiters()
+  qc.stopIo()
+  qc.ended()
 
 proc waitProgress(qc: QuicConn, sid: int64) {.async.} =
   ## Park until the reader makes a cycle (headers/body may have advanced). We must

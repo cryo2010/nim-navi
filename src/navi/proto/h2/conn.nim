@@ -74,6 +74,8 @@ type
     trailers: seq[HeaderPair]  ## request trailer fields; when set, END_STREAM rides a
                           ## trailing HEADERS block after the body, not the last DATA
     endSent: bool         ## END_STREAM has already been emitted for this body
+    sendAborted: bool     ## `endSent` was set by `closeSendSide` with body still owed:
+                          ## the peer finished first and the rest was never sent
     isHead: bool          ## request was HEAD -> a declared content-length has no body
 
   H2Conn* = ref object
@@ -301,6 +303,7 @@ proc closeSendSide(streamId: uint32, s: Stream, outbuf: var string) =
   s.trailers.setLen(0)
   s.sendClosed = true
   s.endSent = true
+  s.sendAborted = true
 
 proc encodeRequestHead*(c: H2Conn, streamId: uint32, headers: openArray[HeaderPair],
                         endStream = false): string =
@@ -335,6 +338,13 @@ proc sendDrained*(c: H2Conn, streamId: uint32): bool =
   ## pull the next chunk -- keeping buffered upload memory to ~one chunk.
   let s = c.streams.getOrDefault(streamId)
   s == nil or s.sendOff >= s.sendBuf.len
+
+proc sendComplete*(c: H2Conn, streamId: uint32): bool =
+  ## True once the whole request (body, trailers, END_STREAM) has been framed for the
+  ## wire. False while any of it is still owed, when the peer finished the stream first
+  ## and the rest was aborted (`closeSendSide`), and for a stream already dropped.
+  let s = c.streams.getOrDefault(streamId)
+  s != nil and s.endSent and not s.sendAborted
 
 proc queueSend*(c: H2Conn, streamId: uint32, data: sink string): string =
   ## Send a streamed request-body chunk, as much of it as the send window allows now; the

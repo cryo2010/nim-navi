@@ -1,5 +1,8 @@
 import navi
-import std/[monotimes, os, times]
+import std/[monotimes, os, strutils, times]
+
+template await(x: untyped): untyped = x
+include ../ws_handshake.inc
 
 var cfg = initNaviConfig()
 cfg.tls.verify = false          # self-signed test cert
@@ -22,5 +25,6 @@ for i in 1 .. 3:
 let ms = (getMonoTime() - start).inMilliseconds
 doAssert ms < 2000, "three echoes took " & $ms & " ms"
 echo "H3_WS_SYNC_OK payload=", msg.data
-ws.close()
+ws.close(4321, "done")
+checkHandshake(api, "wss://127.0.0.1:" & port)
 api.close()

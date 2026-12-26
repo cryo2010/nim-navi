@@ -55,6 +55,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
     if pe != nil: GC_unref(pe)
     raise newException(QuicError, "navi HTTP/3 submit failed")
   let fut = newFuture[void]("navi.h3.stream")
+  qc.unread.incl sid
   qc.waiters[sid] = fut
   let hook =
     if abort.isNil: 0
@@ -69,6 +70,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
     if pe != nil: GC_unref(pe)
     if not consumed and qc.c != nil:       # cancelled, reset, or take failed: free the
       navi_h3_stream_free(qc.c, sid)       # C stream so an abandoned request isn't left
+    qc.wasRead(sid)
   wake(qc)
   # Submitted: from here a QUIC failure is indeterminate (the server may have
   # processed the request), so reclassify anything the reader fails this stream
@@ -85,6 +87,8 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
     if qc.clientClosed: raise closedError()
     raise newException(QuicSubmittedError, e.msg, e)
 
+  if qc.c == nil:                          # `closeConn` came between
+    raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
   if navi_h3_stream_reset(qc.c, sid) != 0:
     # The stream was reset/aborted, not answered. The defer frees its C-side entry;
     # raise so the engine falls back to h2/h1 instead of a bogus empty response.
@@ -156,6 +160,7 @@ proc submitStream*(qc: QuicConn, verb, path: string,
   result = navi_h3_submit(qc.c, verb.cstring, path.cstring, reqHdr.cstring, bp,
                           csize_t(if pull != nil: 0 else: b.len), pull, pullEnv,
                           reqTrl.cstring, 0)
+  if result >= 0: qc.unread.incl result
   wake(qc)
 
 proc awaitHeaders*(qc: QuicConn, sid: int64):
@@ -172,7 +177,8 @@ proc awaitHeaders*(qc: QuicConn, sid: int64):
   var hbuf = newString(16 * 1024)
   var ready: cint
   while true:
-    if not qc.alive: raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
+    if qc.c == nil or qc.clientClosed:
+      raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
     var hlen: csize_t
     if navi_h3_response_headers(qc.c, sid, addr status, cast[ptr char](addr hbuf[0]),
                                 csize_t(hbuf.len), addr hlen, addr ready) != 0:
@@ -194,6 +200,8 @@ proc awaitHeaders*(qc: QuicConn, sid: int64):
     # #277. Mirror the sync awaitHeaders and raise; the caller frees the stream.
     if navi_h3_stream_done(qc.c, sid) != 0:
       raise newException(QuicSubmittedError, "navi HTTP/3 stream ended before headers")
+    if not qc.alive:                    # checked last: the headers may have come first
+      raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
     await waitProgress(qc, sid)
 
 proc readStreamBody*(qc: QuicConn, sid: int64): Future[string] {.async.} =
@@ -208,11 +216,14 @@ proc readStreamBody*(qc: QuicConn, sid: int64): Future[string] {.async.} =
   ## scratch across the connection's streams is safe on both backends: the read into
   ## it and the copy out of it are one synchronous FFI call apart, with no await
   ## between them.
+  ##
+  ## A connection that has ended is reported only after everything that arrived on it.
   const readCap = 64 * 1024
   if qc.scratch.len < readCap: qc.scratch = newString(readCap)
   var eof: cint
   while true:
-    if not qc.alive: raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
+    if qc.c == nil or qc.clientClosed:
+      raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
     let n = navi_h3_read_body(qc.c, sid, cast[ptr char](addr qc.scratch[0]),
                               csize_t(readCap), addr eof)
     if n < 0: raise newException(QuicSubmittedError, "navi HTTP/3 stream gone")
@@ -224,6 +235,7 @@ proc readStreamBody*(qc: QuicConn, sid: int64): Future[string] {.async.} =
       copyMem(addr chunk[0], addr qc.scratch[0], int(n))
       return chunk
     if eof != 0: return ""
+    if not qc.alive: raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
     await waitProgress(qc, sid)
 
 proc streamTrailers*(qc: QuicConn, sid: int64): seq[(string, string)] =
@@ -254,15 +266,66 @@ proc streamTooLarge*(qc: QuicConn, sid: int64): bool =
   ## flagged it; readStreamBody then reports EOF). Check at EOF, before freeStream.
   qc.c != nil and navi_h3_stream_too_large(qc.c, sid) != 0
 
-proc freeStream*(qc: QuicConn, sid: int64) =
-  ## Drop `sid` (after an EOF+reset check, or to abandon an undrained handle).
-  if qc.c != nil: navi_h3_stream_free(qc.c, sid)
-  # Wake a read that is parked on the stream: it finds the stream gone and raises. Out of
-  # the table nothing else could wake it.
-  let parked = qc.recvReady.getOrDefault(sid, nil)
-  qc.recvReady.del(sid)
-  if parked != nil and not parked.finished:
-    {.cast(raises: []).}: parked.complete()
+proc uploadKey(sid: int64): int64 = -2 - sid
+  ## `recvReady` key an upload parks on, apart from the reader of the same stream. Real
+  ## ids are never negative and -1 is `settingsWaitId`.
+
+proc freeStream*(qc: QuicConn, sid: int64) {.gcsafe, raises: [].} =
+  ## Drop `sid` (after an EOF+reset check, or to abandon an undrained handle). A read or
+  ## an upload still parked on it is woken, to find it gone.
+  try:
+    if qc.c != nil: navi_h3_stream_free(qc.c, sid)
+    for key in [sid, uploadKey(sid)]:
+      let parked = qc.recvReady.getOrDefault(key, nil)
+      if parked != nil:
+        qc.recvReady.del(key)
+        if not parked.finished: parked.complete()
+  except Exception: discard   # asyncdispatch types `complete` as raising; it cannot here
+  qc.wasRead(sid)
+
+# --- duplex request bodies (stream() with a body) ----------------------------
+# The body is queued chunk by chunk while the response is read. The driver's reader
+# pauses when the queue is empty, so a producer that awaits is not a problem here, as it
+# is for the synchronous pull of `requestOnConn`.
+
+proc submitUpload*(qc: QuicConn, verb, path: string,
+                   headers: seq[(string, string)]): int64 =
+  ## Like `submitStream`, with the send side left open for `uploadSend`/`uploadFinish`.
+  if not qc.alive: return -1
+  let reqHdr = encodeH3Fields(headers)
+  result = navi_h3_upload_open(qc.c, verb.cstring, path.cstring, reqHdr.cstring)
+  if result >= 0: qc.unread.incl result
+  wake(qc)
+
+proc uploadPending*(qc: QuicConn, sid: int64): int64 =
+  ## Body bytes queued or unacknowledged; -1 once `sid` takes no more (see `uploading`).
+  if qc.c == nil: -1'i64 else: navi_h3_upload_pending(qc.c, sid)
+
+proc uploading*(qc: QuicConn, sid: int64): bool =
+  ## Whether the request body of `sid` is still wanted: false once the stream is gone or
+  ## its response has ended.
+  qc.alive and qc.uploadPending(sid) >= 0
+
+proc uploadSent*(qc: QuicConn, sid: int64): bool =
+  ## Whether the whole request, its end included, has been written to the wire.
+  qc.c != nil and navi_h3_upload_sent(qc.c, sid) != 0
+
+proc uploadSend*(qc: QuicConn, sid: int64, data: string) =
+  if data.len > 0 and
+     navi_h3_tunnel_send(qc.c, sid, unsafeAddr data[0], csize_t(data.len)) != 0:
+    raise newException(QuicSubmittedError, "navi HTTP/3 upload failed")
+  wake(qc)
+
+proc uploadFinish*(qc: QuicConn, sid: int64, trailers: seq[(string, string)]) =
+  ## End the request body, followed by `trailers`.
+  let blob = encodeH3Fields(trailers)
+  if navi_h3_upload_finish(qc.c, sid, blob.cstring) != 0:
+    raise newException(QuicSubmittedError, "navi HTTP/3 upload failed")
+  wake(qc)
+
+proc awaitUploadProgress*(qc: QuicConn, sid: int64): Future[void] =
+  ## Park an upload until the connection has moved (acknowledgements, window updates).
+  qc.waitProgress(uploadKey(sid))
 
 # --- WebSocket-over-h3 tunnel (RFC 9220 Extended CONNECT) ---------------------
 # A CONNECT stream kept open for full-duplex frames: openConnect handshakes,
@@ -284,8 +347,9 @@ proc awaitPeerSettings(qc: QuicConn) {.async.} =
     await waitProgress(qc, settingsWaitId)
 
 proc openConnect*(qc: QuicConn, path: string, headers: seq[(string, string)],
-                  protocol: string): Future[tuple[sid: int64, status: int]] {.async.} =
-  ## Open an Extended CONNECT tunnel with `:protocol` and await its :status. The
+                  protocol: string): Future[tuple[sid: int64, status: int,
+                                headers: seq[(string, string)]]] {.async.} =
+  ## Open an Extended CONNECT tunnel with `:protocol` and await its response head. The
   ## stream is left open for tunnelSend/tunnelRecv.
   ##
   ## Waits for the peer's SETTINGS and requires SETTINGS_ENABLE_CONNECT_PROTOCOL
@@ -304,10 +368,11 @@ proc openConnect*(qc: QuicConn, path: string, headers: seq[(string, string)],
   let reqHdr = encodeH3Fields(headers)
   let sid = navi_h3_open_connect(qc.c, path.cstring, reqHdr.cstring, protocol.cstring)
   if sid < 0: raise newException(QuicError, "navi: HTTP/3 Extended CONNECT failed to open")
+  qc.unread.incl sid
   wake(qc)
   try:
-    let (status, _) = await qc.awaitHeaders(sid)
-    return (sid, status)
+    let (status, fields) = await qc.awaitHeaders(sid)
+    return (sid, status, fields)
   except CatchableError:
     qc.freeStream(sid)   # reset before headers (#277): free the C stream, don't leak it
     raise
@@ -326,17 +391,22 @@ proc tunnelRecv*(qc: QuicConn, sid: int64): Future[string] =
   qc.readStreamBody(sid)
 
 proc tunnelClose*(qc: QuicConn, sid: int64) {.async.} =
-  ## Half-close the send side, then drop the stream.
+  ## Half-close the send side, then drop the stream. What `tunnelSend` queued goes out
+  ## first: the caller closes the connection right after this, and the reader, which
+  ## would have sent it, ends without another cycle. A WebSocket's close frame was
+  ## lost that way.
   if qc.alive and qc.c != nil:
     discard navi_h3_tunnel_close(qc.c, sid)
-    wake(qc)
+    discard navi_h3_flush(qc.c)
   qc.freeStream(sid)
 
 proc closeConn*(qc: QuicConn, clientClosed = false): Future[void] {.async.} =
-  ## Stop the reader and free the connection. Idempotent. With `clientClosed` the requests
-  ## on it end with `ClientClosedError`.
+  ## Stop the reader and free the connection, along with what has not been read. One that
+  ## ended by itself is left to its last reader (see `ended`). Idempotent. With
+  ## `clientClosed` the requests on it end with `ClientClosedError`.
   if qc.c != nil and qc.alive:
     qc.clientClosed = clientClosed
     qc.alive = false
     wake(qc)                      # let the reader observe `not alive` and exit
     await qc.readerDone
+    qc.freeDriver()

@@ -32,7 +32,13 @@ proc resolveAddrs*(host: string, port: int): seq[string] =
   var it = ai
   var raw: seq[string]
   while it != nil:
-    raw.add getAddrString(it.ai_addr)
+    # Into a buffer of our own. The overload that returns the string formats IPv4 with
+    # `inet_ntoa`, whose static buffer all threads share on macOS and musl: another
+    # thread at it (any `accept` does) garbled the address, or put its own there, and
+    # the connection went to that one.
+    var ip = newString(46)
+    getAddrString(it.ai_addr, ip)
+    raw.add ip
     it = it.ai_next
   interleaveFamilies(raw)
 

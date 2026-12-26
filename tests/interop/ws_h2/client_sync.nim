@@ -1,6 +1,9 @@
 import navi
 import std/[os, strutils]
 
+template await(x: untyped): untyped = x
+include ../ws_handshake.inc
+
 var cfg = initNaviConfig()
 cfg.tls.verify = false          # self-signed test cert
 cfg.http = {H2}                  # WebSocket over h2 Extended CONNECT (RFC 8441)
@@ -55,4 +58,5 @@ except ResponseTooLargeError: capped = true
 doAssert capped, "a 4 KiB h2 response passed maxResponseBytes = 1024"
 
 echo "H2_WS_SYNC_OK payload=", msg.data, " big=", $big.len, " cap=", cfg.maxResponseBytes
+checkHandshake(api, "wss://127.0.0.1:" & port)
 api.close()

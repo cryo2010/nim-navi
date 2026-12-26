@@ -13,8 +13,9 @@ import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[asyncdispatch, h2mux]
+from navi/backend/timing import deadlineAfter
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
-from std/monotimes import getMonoTime, MonoTime, `+`, `-`  # stream whole-exchange
+from std/monotimes import getMonoTime, MonoTime, `+`, `-`, `<`  # stream whole-exchange
 from std/times import Duration, initDuration, inMilliseconds  # deadline (sync parity)
 when defined(naviHttp3):
   import navi/core/altsvc
@@ -34,6 +35,16 @@ when defined(naviHttp3):
     openConnAsync(host, port, sni, tls, maxBody, connectMs, totalMs, authority)
 
 template msOf(ms: int): int = ms
+
+proc spawnTask(fut: Future[void]) =
+  ## Run a task that handles every error itself in the background.
+  asyncCheck fut
+
+proc cancelPull(fut: Future[string]) {.gcsafe, raises: [].} =
+  ## Tell a body producer that its pending chunk is no longer wanted. asyncdispatch
+  ## cannot cancel: the pull stays pending until the producer completes it, and the
+  ## chunk is then dropped.
+  discard fut
 
 proc awaitWithin[T](fut: Future[T], deadline: Future[void]): Future[bool] =
   ## Wait for `fut`, giving up once the long-lived `deadline` completes; true if `fut`
@@ -186,5 +197,5 @@ proc kaRecv(ws: WebSocket): Future[string] {.async.} =
       ws.pendingRecv = nil
       try: await ws.closeRaw() except CatchableError: discard
       raise newException(TimeoutError, "navi: websocket keepalive timed out")
-    await ws.sendRaw(encodeFrame(opPing, ""))
+    await ws.sendControl(opPing, "")
     ws.pingOutstanding = true

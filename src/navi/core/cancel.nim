@@ -41,8 +41,8 @@ proc throwIfCancelled*(t: CancelToken) =
 proc armHook*(t: CancelToken, h: CancelHook): int {.discardable.} =
   ## Backend-internal: register what aborts an in-flight request, and return the id to
   ## `disarmHook` it with. If the token is already tripped, runs it at once so that no
-  ## cancellation is missed. A nil token does nothing.
-  if t == nil: return
+  ## cancellation is missed. A nil token or hook does nothing.
+  if t == nil or h == nil: return
   if t.fired:
     h()
     return

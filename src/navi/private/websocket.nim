@@ -6,7 +6,7 @@
 
 export ws.WsMessage, ws.WsMessageKind, ws.closeNormal, ws.closeGoingAway,
        ws.closeProtocolError, ws.closeMessageTooBig, ws.closeNoStatus,
-       ws.closeAbnormal, ws.WsMessageTooLarge
+       ws.closeAbnormal, ws.WsMessageTooLarge, ws.WsHandshakeError
 
 type
   WsKind = enum wkH1, wkH2, wkH3
@@ -47,6 +47,7 @@ type
     open: bool                ## the WS protocol is open (not yet closed/closing)
     closed: bool              ## the transport has been torn down (closeRaw ran); keeps
                               ## teardown idempotent
+    headers*: Headers         ## of the server's handshake response; see `protocol`
     maxMessageBytes: int      ## cap on a reassembled message; 0 = unlimited
     keepAlive: int            ## ms between keepalive pings while receiving; 0 = off
     pingOutstanding: bool      ## a keepalive ping is awaiting any inbound byte
@@ -63,7 +64,10 @@ proc pumpH2(w: WsH2) =
     w.eof = true
     return
   let toSend = w.h2.feed(chunk)
-  if toSend.len > 0: w.sock.sendAll(toSend)
+  if toSend.len > 0:
+    try: w.sock.sendAll(toSend)
+    except TimeoutError: raise
+    except CatchableError: w.eof = true   # what was just read still counts
   let body = w.h2.takeBody(w.sid)         # drain before the eof check: a final DATA
   if body.len > 0: w.inbuf.add body       # frame can carry END_STREAM with its payload
   if w.h2.connError.len > 0 or w.h2.streamEnded(w.sid) or w.h2.streamReset(w.sid):
@@ -138,9 +142,10 @@ proc closeTransport(tr: WsTransport) =
   of wkH2: h2Close(tr.h2c)
   of wkH3: h3Close(tr)
 
-proc abort(ws: WebSocket) =
-  ## Drop the transport with no goodbye: part of a frame may be out, so nothing that
-  ## follows it could be understood.
+proc abort*(ws: WebSocket) =
+  ## Drop the connection without a close frame, which the server sees as an abnormal
+  ## closure (1006): for a caller whose own source of messages broke off. Idempotent.
+  # Not even an h2 half-close: part of a frame may be out.
   ws.open = false
   if ws.closed: return
   ws.closed = true
@@ -167,6 +172,14 @@ proc sendRaw(ws: WebSocket, data: string) =
   of wkH1: bounded(ws.tr.conn, ws.tr.conn.sendAll(data))
   of wkH2: bounded(ws.tr.h2c.sock, h2Send(ws.tr.h2c, data))
   of wkH3: h3Send(ws, data)
+
+proc sendControl(ws: WebSocket, opcode: Opcode, payload: string) =
+  ## Send a ping or pong. A failure is left to the read side: the peer may have gone, and
+  ## the frames that arrived before that must still reach the caller. Not a timeout: that
+  ## one has ended the WebSocket.
+  try: ws.sendRaw(encodeFrame(opcode, payload))
+  except TimeoutError: raise
+  except CatchableError: discard
 
 proc recvRaw(ws: WebSocket): string =
   ## Block for the next inbound chunk ("" on EOF / peer half-close).
@@ -231,12 +244,13 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
     buf.add chunk
     headEnd = scanHeadEnd(buf, scanned)
   headEnd += 4
+  let answer = parseHandshake(buf[0 ..< headEnd])
   if not validate101(buf[0 ..< headEnd], key):
-    raise newException(IOError, "navi: websocket upgrade rejected: " &
+    raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
       buf[0 ..< headEnd].splitLines[0])
   rearm(conn, client.config.readMs)     # `total` was for the open (see `sendRaw`)
   result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
-                     sendMs: client.config.totalMs,
+                     sendMs: client.config.totalMs, headers: answer.headers,
                      maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   if buf.len > headEnd:                 # server frames already buffered
     result.dec.feed(buf[headEnd .. ^1])
@@ -303,20 +317,25 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
     if chunk.len == 0:
       raise newException(IOError, "navi: websocket h2 handshake closed by peer")
     let toSend = h2.feed(chunk)
-    if toSend.len > 0: conn.sendAll(toSend)
+    if toSend.len > 0:
+      try: conn.sendAll(toSend)
+      except CatchableError:
+        if not h2.headersReady(sid): raise
+    if h2.headersReady(sid): break       # a refusal may end the stream along with it
     if h2.streamReset(sid):
       raise newException(IOError, "navi: websocket h2 tunnel reset before it opened")
     if h2.streamDone(sid):               # fatal conn error or GOAWAY before the 2xx
       raise newException(IOError, "navi: websocket h2 tunnel closed before it opened")
-  let status = h2.respSnapshot(sid).status
-  if status < 200 or status >= 300:      # RFC 8441 5: any 2xx accepts the tunnel
-    raise newException(IOError,
-      "navi: WebSocket over h2 rejected with :status " & $status)
+  let answer = h2.respSnapshot(sid)
+  if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
+    raise rejected(answer.status, initHeaders(answer.headers),
+      "WebSocket over h2 rejected with :status " & $answer.status)
   rearm(conn, client.config.readMs)      # `total` was for the open (see `sendRaw`)
   let w = WsH2(sock: conn, h2: h2, sid: sid)
   w.inbuf.add h2.takeBody(sid)           # any DATA already buffered behind the 2xx
   result = WebSocket(tr: WsTransport(kind: wkH2, h2c: w), open: true,
                      sendMs: client.config.totalMs,
+                     headers: initHeaders(answer.headers),
                      maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   result.guard = transportGuard(result.tr)
   handshakeOk = true
@@ -338,16 +357,17 @@ when defined(naviHttp3):
         "navi: sync WebSocket over h3 needs a --threads:on build (its connection is " &
         "kept alive by a background pump thread); or use navi/asyncdispatch")
     else:
-      let (pump, status) = openWsH3(u.host, u.port, u.host, client.config.tls,
+      let (pump, status, fields) = openWsH3(u.host, u.port, u.host, client.config.tls,
                                     u.requestTarget,
                                     wsExtraFields(headers), client.config.connectMs,
                                     client.config.readMs, client.config.totalMs,
                                     u.authority)
       if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
         wsClose(pump)
-        raise newException(IOError,
-          "navi: WebSocket over h3 rejected with :status " & $status)
+        raise rejected(status, initHeaders(fields),
+          "WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, pump: pump), open: true,
+                         headers: initHeaders(fields),
                          maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
       result.guard = transportGuard(result.tr)
 
@@ -414,7 +434,7 @@ proc kaRecv(ws: WebSocket): string =
       ws.open = false
       try: ws.closeRaw() except CatchableError: discard
       raise newException(TimeoutError, "navi: websocket keepalive timed out")
-    ws.sendRaw(encodeFrame(opPing, ""))
+    ws.sendControl(opPing, "")
     ws.pingOutstanding = true
 
 proc failClose(ws: WebSocket, code: uint16) =
@@ -472,7 +492,7 @@ proc receive*(ws: WebSocket): WsMessage =
       raise
     case o.reply
     of wrPong:
-      ws.sendRaw(encodeFrame(opPong, o.replyPayload))
+      ws.sendControl(opPong, o.replyPayload)
     of wrCloseEcho:
       if ws.open:
         try: ws.sendRaw(encodeFrame(opClose, o.replyPayload))
@@ -481,6 +501,11 @@ proc receive*(ws: WebSocket): WsMessage =
         ws.closeRaw()
     of wrNone: discard
     if o.ready: return o.message
+
+proc protocol*(ws: WebSocket): string =
+  ## The subprotocol the server selected from those offered in the
+  ## `Sec-WebSocket-Protocol` header; "" when it selected none.
+  ws.headers.get("sec-websocket-protocol")
 
 proc close*(ws: WebSocket, code = closeNormal, reason = "") =
   ## Send a close frame (if still open) and tear the transport down. Idempotent: safe
@@ -556,7 +581,7 @@ proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
       ws.failClose(closeProtocolError)
       raise newException(ValueError, "navi: masked WebSocket frame received from server")
     case f.opcode
-    of opPing: ws.sendRaw(encodeFrame(opPong, f.payload)); continue
+    of opPing: ws.sendControl(opPong, f.payload); continue
     of opPong: continue
     else: return (f, false)
 

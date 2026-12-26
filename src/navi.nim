@@ -16,14 +16,16 @@ import navi/core/[engine, pool, session, decompress, redirect, retry, proxy, h2g
 import navi/core/[cookies, digest, cancel, url, sinkgate]
 import navi/proto/h1
 import navi/proto/h2/conn
+from navi/proto/h2/frame import dataFrameLens
 import navi/proto/ws
-import navi/backend/sync
+import navi/backend/[sync, timing]
+from std/monotimes import getMonoTime, MonoTime, `+`, `-`
+from std/times import initDuration, inMilliseconds
 from std/strutils import startsWith, find, splitLines, strip, cmpIgnoreCase,
                          contains, toLowerAscii
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic
-  import navi/backend/timing
   from std/times import epochTime
 
   type H3Cached = object
@@ -79,7 +81,7 @@ type
       ## connections are opened, so change those by building a new client (or
       ## `extend`), not in place.
     pool*: Pool[PooledConn[Conn]]
-    jar*: CookieJar
+    jar*: CookieJar      ## nil: cookies are neither kept nor sent
     owner: Navi                ## non-nil only on a `sharedView`: the client this
                                ## handle borrows its connections from. A view owns
                                ## nothing, so neither `close` nor the guard below may
@@ -188,7 +190,7 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
                                                      # the parent's cache
   result = Navi(config: merged,
     pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs),
-    jar: newCookieJar())
+    jar: (if client.jar == nil: nil else: newCookieJar()))
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
     result.h3conns = newTable[string, H3Cached]()
@@ -589,6 +591,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
   requestResolved(client, verb, target, headers, toBody(body), form, params,
                   cancel, trailers, wrapSink(sink, gate), gate)
 
+include navi/private/stream_upload
 include navi/private/stream_download
 include navi/private/stream_verbs
 include navi/private/sse_stream

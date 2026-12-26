@@ -142,7 +142,7 @@ proc pollWait(fds: ptr PollFd, n, ms: int): int =
   else:
     var left = timeout
     var deadline: MonoTime
-    if left > 0: deadline = getMonoTime() + initDuration(milliseconds = left)
+    if left > 0: deadline = deadlineAfter(left)
     while true:
       result = posix.poll(fds, Tnfds(n), cint(left)).int
       if result >= 0: return
@@ -242,7 +242,7 @@ type
 proc startBudget(ms: int): EstablishBudget =
   ## Open an establishment budget of `ms` ms (<= 0 means unbounded).
   result.ms = ms
-  if ms > 0: result.deadline = getMonoTime() + initDuration(milliseconds = ms)
+  if ms > 0: result.deadline = deadlineAfter(ms)
 
 proc leftMs(b: EstablishBudget): int =
   ## What is left of the budget. 0 means "unbounded" (no budget was set); a budget
@@ -612,7 +612,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   result.readMs = readMs
   result.proxyAuth = proxy.absoluteFormAuth(tls)
   if totalMs > 0:
-    result.deadline = getMonoTime() + initDuration(milliseconds = totalMs)
+    result.deadline = deadlineAfter(totalMs)
     result.bounded = true
   # Release the socket and TLS context if we don't finish connecting -- a failed
   # proxy CONNECT or TLS handshake would otherwise leak the fd (and an unshared
@@ -703,7 +703,7 @@ proc armDeadline*(c: var Conn, totalMs: int) =
   ## none (0).
   c.bounded = totalMs > 0
   if c.bounded:
-    c.deadline = getMonoTime() + initDuration(milliseconds = totalMs)
+    c.deadline = deadlineAfter(totalMs)
 
 proc rearm*(c: var Conn, readMs = 0, totalMs = 0) =
   ## Re-apply the current config's read timeout and per-attempt total deadline to a
@@ -767,6 +767,14 @@ proc readTimedOut(c: Conn) {.noreturn.} =
 proc startLimit(c: Conn): ReadLimit {.inline.} =
   if c.readMs > 0: result = startRead(nil, c.fd, c.readMs)
 
+proc withinDeadline(c: Conn, ms: int): int =
+  ## A wait of `ms` (-1: any time), cut to what is left of the overall deadline. Raises
+  ## navi's TimeoutError if that has lapsed.
+  if not c.bounded: return ms
+  let left = remainingMs(c.deadline)
+  if left <= 0: c.readTimedOut()
+  if ms < 0: left else: min(ms, left)
+
 proc awaitData(c: Conn, limit: var ReadLimit, forWrite = false) =
   ## Wait until a read that would block can go on (`forWrite`: once the TLS layer has
   ## written something), or raise navi's TimeoutError. The per-read limit bounds the
@@ -778,10 +786,7 @@ proc awaitData(c: Conn, limit: var ReadLimit, forWrite = false) =
     if c.readMs > 0:
       if limit.due and limit.expired(nil, c.fd): c.readTimedOut()
       ms = limit.waitMs
-    if c.bounded:
-      let left = remainingMs(c.deadline)
-      if left <= 0: c.readTimedOut()
-      ms = if ms < 0: left else: min(ms, left)
+    ms = c.withinDeadline(ms)
     if (if forWrite: waitWritable(c.fd, ms) else: waitReadable(c.fd, ms)): return
 
 proc awaitSend(c: Conn, forRead = false) =
@@ -793,13 +798,11 @@ proc awaitSend(c: Conn, forRead = false) =
     # If this raises, the record under way can never be finished, so `close` must not
     # try to add a close_notify behind it.
     if not c.ssl.isNil: SSL_set_quiet_shutdown(c.ssl, 1)
-  var seen = look(nil, c.fd)
+  var limit = startSend(nil, c.fd, c.readMs)
   while true:
-    let budgetMs = c.readBudgetMs()   # raises if the total deadline already lapsed
-    let ms = if budgetMs > 0: budgetMs else: -1
+    let ms = c.withinDeadline(limit.waitMs)
     if (if forRead: waitReadable(c.fd, ms) else: waitWritable(c.fd, ms)): break
-    if c.bounded and remainingMs(c.deadline) <= 0: c.readTimedOut()
-    if not seen.progressed(nil, c.fd):
+    if limit.stalled(nil, c.fd):
       raise newException(response.TimeoutError, writeTimeoutMsg(c.readMs))
   when defined(ssl):
     if not c.ssl.isNil: SSL_set_quiet_shutdown(c.ssl, 0)
@@ -840,6 +843,38 @@ when defined(ssl):
     ## shared cell, so the flag survives the Conn being passed by value.
     if not c.uncleanEof.isNil: c.uncleanEof[] = true
 
+  const
+    sslWantsRead = -1
+    sslWantsWrite = -2
+
+  proc sslTryRead(c: Conn, buf: var string): int =
+    ## One SSL_read: the byte count (>0), 0 for the end of the stream (see
+    ## `closedCleanly`), or what it has to wait for. Raises IOError on a protocol error.
+    # OpenSSL's error queue is per THREAD, not per SSL, and `SSL_get_error` is
+    # documented to be reliable only when that queue was empty before the I/O call:
+    # a stale entry (another pooled connection's teardown, a failed handshake)
+    # otherwise reports SSL_ERROR_SSL for what is really a would-block and fails a
+    # healthy read. Clear it before every SSL_* call.
+    ErrClearError()
+    let n = SSL_read(c.ssl, addr buf[0], buf.len).int
+    if n > 0: return n
+    let err = SSL_get_error(c.ssl, n.cint)
+    if err != SSL_ERROR_ZERO_RETURN and hopEnded(c.hop):
+      c.markUncleanEof()
+      return 0
+    case err
+    of SSL_ERROR_ZERO_RETURN: 0            # peer sent close_notify: clean EOF
+    of SSL_ERROR_WANT_READ: sslWantsRead
+    of SSL_ERROR_WANT_WRITE: sslWantsWrite
+    of SSL_ERROR_SSL: raise newException(IOError, "navi: TLS read failed")
+    else:
+      # The transport ended or failed. Reported as a close, so an EOF before any
+      # response keeps being classified as a keep-alive race and replayed, but it
+      # is NOT a close_notify: record that so the engine can reject a
+      # read-until-close body that ends here (issue #426).
+      c.markUncleanEof()
+      0
+
   proc sslReadSome(c: Conn, buf: var string): int =
     ## One SSL_read of up to `buf.len` bytes, bounded by the read budget. Returns the
     ## byte count (>0), or 0 for a clean peer EOF; raises navi's TimeoutError when the
@@ -858,31 +893,9 @@ when defined(ssl):
     discard c.readBudgetMs()          # raises if the total deadline already lapsed
     var limit = c.startLimit()
     while true:
-      # OpenSSL's error queue is per THREAD, not per SSL, and `SSL_get_error` is
-      # documented to be reliable only when that queue was empty before the I/O call:
-      # a stale entry (another pooled connection's teardown, a failed handshake)
-      # otherwise reports SSL_ERROR_SSL for what is really a would-block and fails a
-      # healthy read. Clear it before every SSL_* call.
-      ErrClearError()
-      let n = SSL_read(c.ssl, addr buf[0], buf.len).int
-      if n > 0: return n
-      let err = SSL_get_error(c.ssl, n.cint)
-      if err != SSL_ERROR_ZERO_RETURN and hopEnded(c.hop):
-        c.markUncleanEof()
-        return 0
-      case err
-      of SSL_ERROR_ZERO_RETURN: return 0     # peer sent close_notify: clean EOF
-      of SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE:
-        c.awaitData(limit, forWrite = err == SSL_ERROR_WANT_WRITE)
-      of SSL_ERROR_SSL:
-        raise newException(IOError, "navi: TLS read failed")
-      else:
-        # The transport ended or failed. Reported as a close, so an EOF before any
-        # response keeps being classified as a keep-alive race and replayed, but it
-        # is NOT a close_notify: record that so the engine can reject a
-        # read-until-close body that ends here (issue #426).
-        c.markUncleanEof()
-        return 0
+      result = c.sslTryRead(buf)
+      if result >= 0: return
+      c.awaitData(limit, forWrite = result == sslWantsWrite)
 
 proc recvSome*(c: Conn): string =
   ## One chunk of up to `naviReadBufSize` bytes; "" means the peer closed. Waits up to
@@ -910,6 +923,68 @@ proc recvSome*(c: Conn): string =
       break
   buf.setLen(n)
   buf
+
+# --- full duplex: writing and reading without waiting for either ----------------
+# For a request body sent while the response is read (`stream()` with a body): one
+# thread serves both directions, so neither call may block on its own.
+
+proc trySend*(c: Conn, data: string, off: int): int =
+  ## Write as much of `data[off..^1]` as goes out without waiting, 64 KiB or one TLS
+  ## record at most: the count written, 0 when the socket takes nothing now. Raises IOError
+  ## when the connection is gone. After a 0 the next write must offer the same bytes again
+  ## (more may follow them, and the string may have moved).
+  let left = data.len - off
+  if left <= 0: return 0
+  when defined(ssl):
+    if not c.ssl.isNil:
+      discard SSL_ctrl(c.ssl, SSL_CTRL_MODE.cint, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, nil)
+      ErrClearError()
+      let n = SSL_write(c.ssl, cast[cstring](unsafeAddr data[off]), min(left, 16 * 1024)).int
+      # A record of which only a part is out must be finished before `close` may add a
+      # close_notify (see `awaitSend`).
+      SSL_set_quiet_shutdown(c.ssl, cint(n <= 0))
+      if n > 0: return n
+      case SSL_get_error(c.ssl, n.cint)
+      of SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_READ: return 0
+      else: raise newException(IOError, "navi: SSL_write failed")
+  # In slices: Windows takes a write of any size into its buffers whole, and then there is
+  # no telling a server that is busy with it from one that has gone silent.
+  result = sysSend(c.fd, unsafeAddr data[off], min(left, 64 * 1024))
+  if result < 0 and (wouldBlock() or interrupted()): return 0
+  if result <= 0: raise newException(IOError, "navi: socket write failed")
+
+proc tryRecv*(c: Conn): tuple[blocked: bool, data: string] =
+  ## `recvSome` without the wait: `blocked` when there is nothing to read now, else one
+  ## chunk, "" meaning that the peer closed. A TLS record that has arrived only in part
+  ## (or carries no application data) reads as `blocked`, where `recvSome` would wait
+  ## for the rest and hold up the write side.
+  if not c.waitReadable(0): return (true, "")
+  var buf = newStringUninit(naviReadBufSize)     # not `result`, see `recvSome`
+  var n: int
+  when defined(ssl):
+    if not c.ssl.isNil:
+      n = c.sslTryRead(buf)
+      buf.setLen(max(n, 0))
+      return (n < 0, buf)
+  n = sysRecv(c.fd, addr buf[0], buf.len)
+  if n < 0 and (wouldBlock() or interrupted()): return (true, "")
+  buf.setLen(max(n, 0))
+  (false, buf)
+
+proc checkDeadline*(c: Conn) =
+  ## Raise navi's TimeoutError once the overall deadline has lapsed. For a loop that may
+  ## go on without ever having to wait.
+  discard c.readBudgetMs()
+
+proc waitEither*(c: Conn, write: bool) =
+  ## Park until there is something to read or, with `write`, until the socket takes more.
+  ## Bounded like a read: by the read stall limit, which does not run while the peer is
+  ## still taking what was sent before, and by the overall deadline.
+  var limit = startSend(nil, c.fd, c.readMs)
+  while true:
+    var pfd = initPollFd(c.fd, if write: pollRead or pollWrite else: pollRead)
+    if pollWait(addr pfd, 1, c.withinDeadline(limit.waitMs)) > 0: return
+    if limit.stalled(nil, c.fd): c.readTimedOut()
 
 proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
   ## A bounded read that leaves the connection usable when it expires: waits at most
@@ -940,7 +1015,7 @@ proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
     if remaining <= 0: c.readTimedOut()      # no budget left: never start the wait
     clamped = remaining < ms
     waitMs = min(waitMs, remaining)
-  let deadline = getMonoTime() + initDuration(milliseconds = waitMs)
+  let deadline = deadlineAfter(waitMs)
   if not c.waitReadable(waitMs):
     # Decided by which bound was armed, not only by re-reading the clock: a poll can
     # wake a few ms early, and the time apparently left on the deadline would then pass

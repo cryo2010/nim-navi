@@ -59,6 +59,33 @@ suite "chronos websocket client end to end":
     joinThread(th)
     check outcome == "timeout"
 
+  test "what arrived before the server went is received, though its pings cannot be answered":
+    var th: Thread[WsSrv]
+    var port: int
+    startWsLastWords(th, port)
+    proc run(): Future[(seq[string], uint16)] {.async.} =
+      var got: seq[string]
+      var code: uint16
+      let api = newNavi()
+      let ws = await api.websocket("ws://127.0.0.1:" & $port & "/chat")
+      got.add (await ws.receive()).data
+      for _ in 0 ..< 2:                  # the server is gone: from here on a write fails
+        try: await ws.send("anyone?")
+        except CatchableError: discard
+        await sleepAsync(60.milliseconds)
+      while true:
+        let m = await ws.receive()
+        if m.kind == wmClose:
+          code = m.closeCode
+          break
+        got.add m.data
+      await ws.close()
+      return (got, code)
+    let (got, code) = waitFor run()
+    check got == @["one", "two", "three"]
+    check code == closeGoingAway
+    joinThread(th)
+
   test "keepalive should time out when the peer never responds":
     var th: Thread[WsSrv]
     var silentPort: int
@@ -552,3 +579,36 @@ suite "WebSocket transport selection (chronos)":
       except resp.ProtocolError: result = true
       await api.close()
     check waitFor run()
+
+suite "chronos websocket handshake response (vortex #432)":
+  test "the selected subprotocol should be readable, and abort should send no close frame":
+    var th: Thread[WsSrv]
+    var port: int
+    var after: string
+    startWsProtocol(th, port, after)
+    proc run(): Future[string] {.async.} =
+      let api = newNavi()
+      let ws = await api.websocket("ws://127.0.0.1:" & $port & "/chat",
+                                   initHeaders({"Sec-WebSocket-Protocol": "chat, json"}))
+      let selected = ws.protocol
+      await ws.abort()
+      await ws.abort()                          # idempotent
+      return selected
+    let selected = waitFor run()
+    joinThread(th)
+    check selected == "json"
+    check after == ""
+
+  test "a refused handshake should raise the status and headers":
+    var th: Thread[WsSrv]
+    var port: int
+    var after, got: string
+    startWsProtocol(th, port, after)
+    proc run(): Future[string] {.async.} =
+      let api = newNavi()
+      try: discard await api.websocket("ws://127.0.0.1:" & $port & "/chat")
+      except WsHandshakeError as e:
+        result = $e.status & " " & e.headers.get("x-reason")
+    got = waitFor run()
+    joinThread(th)
+    check got == "403 no protocol"

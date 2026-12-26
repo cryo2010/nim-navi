@@ -127,6 +127,31 @@ proc expired*(r: var ReadLimit, waits: ref SendWaits, fd: SocketHandle): bool
     r.ends = fromNow(r.ms)
   getMonoTime() >= r.ends
 
+type SendLimit* = object
+  ## When a write has waited for too long: once the peer has taken nothing for `ms`,
+  ## counted from the last time it was seen to take something. 0 is no limit.
+  ms: int
+  sends: Progress
+  ends: MonoTime
+
+proc startSend*(waits: ref SendWaits, fd: SocketHandle, ms: int): SendLimit
+    {.raises: [].} =
+  SendLimit(ms: ms, sends: look(waits, fd), ends: fromNow(ms))
+
+proc waitMs*(s: SendLimit): int {.raises: [].} =
+  ## How long to wait before asking `stalled` again; -1 for as long as it takes. Not the
+  ## whole limit, or the last progress would be noticed only when that is up, and a peer
+  ## that then stopped would get nearly two.
+  if s.ms <= 0: -1
+  else: clamp(int((s.ends - getMonoTime()).inMilliseconds) + 1, 1, s.ms div 4 + 1)
+
+proc stalled*(s: var SendLimit, waits: ref SendWaits, fd: SocketHandle): bool
+    {.raises: [].} =
+  ## Whether the limit is up. Call it after each wait that brought nothing.
+  if s.ms <= 0: return false
+  if s.sends.progressed(waits, fd): s.ends = fromNow(s.ms)
+  getMonoTime() >= s.ends
+
 type SendWait* = object
   ## One wait of a writer for room.
   since: MonoTime

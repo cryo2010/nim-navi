@@ -15,7 +15,7 @@
 when not defined(naviHttp3):
   {.error: "navi/backend/quic_chronos is a -d:naviHttp3-only module.".}
 
-import std/[os, strutils, tables]
+import std/[os, sets, strutils, tables]
 import pkg/chronos
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ../core/cancel     # Request.abort
@@ -49,7 +49,11 @@ type
     alive*: bool
     clientClosed: bool                ## closed because its client was (see `closeConn`)
     readerDone: Future[void]
+    unread: HashSet[int64]            ## streams whose response is still wanted
+    leftover: H3Leftover              ## `c` again, once only `unread` keeps it
   QuicConn = QuicConnChronos          ## the name the shared quic_common fragment uses
+
+include ./quic_end
 
 proc wake(qc: QuicConn) =
   ## Poke the reader so it flushes just-submitted or just-credited frames without
@@ -130,15 +134,20 @@ proc step(qc: QuicConn): Future[bool] {.async.} =
       raise newException(QuicError, h3Reason("navi HTTP/3: handle_timeout failed"))
   return moved or not qc.alive
 
+proc stopIo(qc: QuicConn) =
+  ## No datagram goes in or out any more. Idempotent.
+  if qc.fd == asyncInvalidSocket: return
+  discard removeReader2(qc.fd)
+  discard unregister2(qc.fd)
+  qc.fd = asyncInvalidSocket
+  GC_unref(qc)                      # release the ref the readable callback borrowed
+
 proc release(qc: QuicConn) =
   ## Give up the socket and free the connection. Idempotent.
   qc.alive = false
-  if qc.c == nil: return
-  discard removeReader2(qc.fd)
-  discard unregister2(qc.fd)
-  navi_h3_close(qc.c)
-  qc.c = nil
-  GC_unref(qc)                      # release the ref the readable callback borrowed
+  if qc.c != nil:
+    qc.stopIo()
+    qc.freeDriver()
 
 proc reader(qc: QuicConn) {.async.} =
   ## The background reader: drive I/O and complete finished streams until the
@@ -162,15 +171,9 @@ proc reader(qc: QuicConn) {.async.} =
   except CatchableError:
     discard
   qc.alive = false
-  for sid, fut in qc.waiters:
-    if not fut.finished:
-      fut.fail(newException(QuicError, "navi HTTP/3 connection closed"))
-  qc.waiters.clear()
-  for sid, fut in qc.recvReady:
-    if not fut.finished: fut.complete()
-  qc.recvReady.clear()
-  qc.release()
-  if not qc.readerDone.finished: qc.readerDone.complete()
+  qc.finishWaiters()
+  qc.stopIo()
+  qc.ended()
 
 proc waitProgress(qc: QuicConn, sid: int64) {.async.} =
   ## Park until the reader's next cycle that actually moved bytes, then re-check the
@@ -213,7 +216,7 @@ proc handshake(qc: QuicConn, dial: H3Dial, c: pointer, name: string,
   qc.fd = AsyncFD(navi_h3_fd(c))
   qc.alive = true
   # Register the fd once; the persistent onReadable completes qc.wakeup. GC_ref keeps
-  # qc alive for the raw pointer the callback borrows (dropped in `release`).
+  # qc alive for the raw pointer the callback borrows (dropped in `stopIo`).
   GC_ref(qc)
   var verified = false
   try:

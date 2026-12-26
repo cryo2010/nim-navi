@@ -492,9 +492,9 @@ proc boundedSend(c: Conn, fut: Future[void]) {.async.} =
     let waits = c.gate.waits
     let wait = beginWait(waits)
     defer: endWait(waits, wait)
-    var seen = look(waits, c.fd.SocketHandle)
-    while not await withinMs(fut, c.readMs):
-      if not seen.progressed(waits, c.fd.SocketHandle):
+    var limit = startSend(waits, c.fd.SocketHandle, c.readMs)
+    while not await withinMs(fut, limit.waitMs):
+      if limit.stalled(waits, c.fd.SocketHandle):
         retireFailure(fut)
         c.shutdownConn()
         raise newException(response.TimeoutError, writeTimeoutMsg(c.readMs))

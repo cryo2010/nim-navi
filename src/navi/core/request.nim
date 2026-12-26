@@ -58,6 +58,14 @@ type
     methods*: set[HttpVerb]         ## verbs eligible for retry (idempotent by default)
     statuses*: seq[int]             ## response statuses that trigger a retry
     maxDelay*: int                  ## upper bound on the wait between attempts, ms
+    noReplay*: bool                 ## never re-send a request because its connection
+                                    ## broke before an answer. By default an idempotent
+                                    ## or keyed request that meets a stale pooled
+                                    ## connection goes out once more on a fresh one,
+                                    ## outside `limit` and unseen by the caller. With
+                                    ## `limit = 0` and this set, a request is sent at
+                                    ## most once and the error is raised (redirects and
+                                    ## a digest challenge are still answered)
 
   Timeouts* = object
     ## Per-phase deadlines in milliseconds; 0 (default) disables that phase's
@@ -137,6 +145,12 @@ type
     ## stream cannot truncate the upload. `toBody` wraps it into a `BodyProducer`
     ## (see the `BodyIterator` overload).
 
+  TrailerProducer* = proc(): Headers {.closure, raises: [CatchableError].}
+    ## Late request trailers for `stream()`: called once, after the body producer has
+    ## reported end of body, so a caller that learns its trailers only then (a gateway
+    ## forwarding another request, a running checksum) does not have to buffer the body
+    ## first. The fields are sent after those given up front as `trailers`.
+
   Request* = object
     verb*: HttpVerb
     url*: Url
@@ -162,6 +176,7 @@ type
                                 ## `buildRequest`, so the h1 send path sees it whichever
                                 ## body arm is in play (buffered, `bodyStream`, or an
                                 ## async producer). 0 (default) = no `Expect` gate.
+    noReplay*: bool             ## copied from `RetryPolicy.noReplay` by `buildRequest`
     deadlineMs*: int            ## per-attempt connect/total budget override, in ms; 0
                                 ## means "use config.timeouts.total". The sync and batch
                                 ## retry loops set this to the REMAINING whole-request
@@ -321,6 +336,14 @@ proc toQuery*(t: Table[string, string]): seq[(string, string)] =
   ## use an `OrderedTable` or the pairs / `@{}` form when query order matters.
   for k, v in t: result.add (k, v)
 
+proc validateTrailers*(trailers: Headers) =
+  ## Reject CR, LF, or NUL in a trailer name or value. Part of `validateRequest`, and
+  ## applied on its own to the fields a `TrailerProducer` returns after the body.
+  for (k, v) in trailers.pairs:
+    if hasCtlChars(k) or hasCtlChars(v):
+      raise newException(ValueError,
+        "navi: invalid trailer '" & k & "' (name or value contains CR, LF, or NUL)")
+
 proc validateRequest*(req: Request) =
   ## Reject CR, LF, or NUL in the target host or any header name/value. On
   ## HTTP/1.1 such a character would let an attacker-influenced header value (or a
@@ -342,10 +365,7 @@ proc validateRequest*(req: Request) =
     if hasCtlChars(k) or hasCtlChars(v):
       raise newException(ValueError,
         "navi: invalid header '" & k & "' (name or value contains CR, LF, or NUL)")
-  for (k, v) in req.trailers.pairs:
-    if hasCtlChars(k) or hasCtlChars(v):
-      raise newException(ValueError,
-        "navi: invalid trailer '" & k & "' (name or value contains CR, LF, or NUL)")
+  validateTrailers(req.trailers)
 
 type
   ResolvedBody* = object
@@ -462,6 +482,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   result.body = resolved.content
   result.bodyStream = resolved.stream
   result.expectContinueMs = opts.expectContinueMs
+  result.noReplay = opts.retry.noReplay
   if resolved.stream != nil:
     result.hasStreamedBody = true   # a sync producer is non-replayable (see isReplayable)
   if resolved.contentType.len > 0 and not result.headers.contains("content-type"):

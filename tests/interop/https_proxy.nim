@@ -130,6 +130,26 @@ template runAll() =
     must atOrigin.startsWith("tls http/1.1 cert"), atOrigin
     true
 
+  check "stream() sends 5 MiB while it reads, on every route":
+    # The checksum shows that all of it came, in order. `plain` is asked for by the proxy
+    # itself, which must be given the credentials with the head.
+    for target in [origin, originH2, plain]:
+      with(cfgFor("PROXY"), api):
+        let all = big()
+        var at = 0
+        let source: BodyProducer = proc(): string {.closure, raises: [CatchableError].} =
+          result = all.substr(at, at + 99_999)
+          at += result.len
+        let sr = await api.stream(POST, target & "/", body = source)
+        var got = ""
+        while true:
+          let c = await sr.readChunk()
+          if c.len == 0: break
+          got.add c
+        must got == $bigLen & " " & adler32(big()), target & ": " & got
+        must sr.bodySent
+    true
+
   check "an https target over h2, 5 MiB down and up":
     with(cfgFor("PROXY"), api):
       let r = await api.get(originH2 & "/")

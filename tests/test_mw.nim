@@ -56,6 +56,21 @@ suite "cache core (RFC 9111 subset)":
     check s.lookup(req(GET, "http://x/f", {"accept": "application/json"})).kind == fFresh
     check s.lookup(req(GET, "http://x/f", {"accept": "text/xml"})).kind == fMiss
 
+  test "Vary should take every value of a repeated request header into account":
+    let s = newCacheStore()
+    s.storeResponse(req(GET, "http://x/f2", {"accept": "text/xml", "accept": "a/b"}),
+      resp(200, {"cache-control": "max-age=60", "vary": "Accept"}, "both"))
+    check s.lookup(req(GET, "http://x/f2", {"accept": "text/xml", "accept": "a/b"})).kind == fFresh
+    check s.lookup(req(GET, "http://x/f2", {"accept": "text/xml"})).kind == fMiss
+
+  test "a 304 refresh should keep every value of a repeated response header":
+    let s = newCacheStore()
+    s.storeResponse(req(GET, "http://x/g2"),
+      resp(200, {"cache-control": "max-age=0", "etag": "\"v1\"", "link": "old"}, "stored"))
+    let served = s.refreshOn304(req(GET, "http://x/g2"),
+      resp(304, {"cache-control": "max-age=60", "link": "a", "link": "b"}, ""))
+    check served.headers.getAll("link") == @["a", "b"]
+
   test "a 304 refresh renews freshness and serves the stored body":
     let s = newCacheStore()
     s.storeResponse(req(GET, "http://x/g"),

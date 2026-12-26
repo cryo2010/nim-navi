@@ -266,7 +266,7 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
       raise newException(RequestCancelledError, "navi: request cancelled")
     raise fetchRejected()
   finally:
-    if wantCancel: cancel.disarmHook(hook)
+    cancel.disarmHook(hook)
   if wantGated:
     # js `fetch` hides the negotiated version, so httpVersion is "" (protocolAllowed
     # passes on js, http == {}); the redirect/digest mirrors are inert (fetch follows

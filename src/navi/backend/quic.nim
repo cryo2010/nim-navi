@@ -258,6 +258,14 @@ proc navi_h3_tunnel_send*(c: pointer, sid: int64, data: pointer, len: csize_t): 
   {.importc, cdecl.}   ## queue outbound DATA + resume the stream (navi pumps after)
 proc navi_h3_tunnel_close*(c: pointer, sid: int64): cint {.importc, cdecl.}
   ## half-close the send side (flush EOF once the outbound queue drains)
+proc navi_h3_upload_open*(c: pointer, verb, path, reqHeaders: cstring): int64
+  {.importc, cdecl.}   ## request stream whose body is queued by navi (left open), or -1
+proc navi_h3_upload_finish*(c: pointer, sid: int64, trailers: cstring): cint
+  {.importc, cdecl.}   ## end of body, then `trailers` ("" = none)
+proc navi_h3_upload_pending*(c: pointer, sid: int64): int64
+  {.importc, cdecl.}   ## body bytes queued or unacknowledged; -1 = nothing more is wanted
+proc navi_h3_upload_sent*(c: pointer, sid: int64): cint
+  {.importc, cdecl.}   ## 1 once the end of the request has been written to the wire
 proc navi_h3_wake*(c: pointer) {.importc, cdecl.}
   ## interrupt navi_h3_pump's poll from another thread (flush a queued send); only
   ## touches the wake pipe, so it is safe off the pump thread
@@ -656,6 +664,19 @@ proc alive*(c: QuicConn): bool =
   ## connection; callers re-open on the resulting `QuicError`.
   c.handle != nil and navi_h3_draining(c.handle) == 0
 
+type H3Leftover* = object
+  ## Frees the driver of a dead connection whose last reader was dropped, not finished.
+  c*: pointer
+
+proc `=copy`(a: var H3Leftover, b: H3Leftover) {.error.}
+proc `=destroy`(x: H3Leftover) =
+  if x.c != nil: navi_h3_close(x.c)
+
+const h3UploadWindow* = 1024 * 1024
+  ## Body bytes a duplex upload (`stream()` with a body) keeps in the driver, queued or
+  ## in flight, before it asks its producer for more. Acknowledgements make room, so it
+  ## is also the most one stream uploads per round trip.
+
 proc encodeH3Fields*(fields: openArray[(string, string)]): string =
   ## Serialize name/value pairs to the "name\nvalue\n..." wire form the C driver reads
   ## (request headers and request trailers). "" when there are none. `\n` is the field
@@ -714,6 +735,11 @@ proc request*(c: QuicConn, verb: string, path = "/",
   if sid < 0:
     raise newException(QuicError, "navi HTTP/3 submit failed")
   let deadline = deadlineAfter(deadlineMs)         # meaningful only if deadlineMs > 0
+  var broken = false
+  defer:
+    if broken:
+      navi_h3_close(c.handle)
+      c.handle = nil
   while navi_h3_stream_done(c.handle, sid) == 0:   # drive until this stream completes
     if navi_h3_draining(c.handle) != 0: break      # peer closed gracefully (#278)
     let leftMs = if deadlineMs > 0: remainingMs(deadline) else: maxBudgetMs
@@ -722,6 +748,9 @@ proc request*(c: QuicConn, verb: string, path = "/",
       raise newException(TimeoutError,
         "navi: HTTP/3 request timed out after " & $deadlineMs & " ms")
     if navi_h3_pump(c.handle, cint(leftMs)) != 0:
+      if navi_h3_stream_done(c.handle, sid) != 0:    # the answer came before the failure
+        broken = true
+        break
       navi_h3_stream_free(c.handle, sid)
       raise newException(QuicSubmittedError, h3Reason("navi HTTP/3 pump failed"))
   if navi_h3_stream_done(c.handle, sid) == 0:      # connection drained before the response
@@ -787,18 +816,6 @@ proc limitReads*(c: QuicConn, readMs, totalMs: int) =
   c.bounded = totalMs > 0
   c.deadline = deadlineAfter(totalMs)
 
-proc pumpRead(c: QuicConn, stalled: MonoTime) =
-  ## One cycle on behalf of a read that may wait until `stalled` (if `readMs` is set).
-  var leftMs = maxBudgetMs
-  if c.bounded:
-    leftMs = remainingMs(c.deadline)
-    if leftMs <= 0: raise newException(TimeoutError, "navi: request timed out")
-  if c.readMs > 0:
-    leftMs = min(leftMs, remainingMs(stalled))
-    if leftMs <= 0: raise newException(TimeoutError, "navi: read timed out")
-  if navi_h3_pump(c.handle, cint(leftMs)) != 0:
-    raise newException(QuicSubmittedError, h3Reason("navi HTTP/3 pump failed"))
-
 proc submitStream*(c: QuicConn, verb, path: string,
                    headers: openArray[(string, string)] = [];
                    trailers: openArray[(string, string)] = []): int64 =
@@ -817,7 +834,66 @@ proc submitStream*(c: QuicConn, verb, path: string,
   navi_h3_submit(c.handle, verb.cstring, path.cstring, reqHdr.cstring, nil,
                  csize_t(0), nil, nil, reqTrl.cstring, 0)
 
-proc awaitHeaders*(c: QuicConn, sid: int64):
+type H3Turn* = proc(): int {.closure, raises: [CatchableError].}
+  ## Runs before each wait of a streaming read, on the same thread. Yields the longest
+  ## to wait in ms, -1 for no bound of its own. It is where a request body goes out while
+  ## the response is read, and where a deadline or a cancellation raises.
+
+proc submitUpload*(c: QuicConn, verb, path: string,
+                   headers: openArray[(string, string)] = []): int64 =
+  ## Like `submitStream`, with the send side left open for `uploadSend`/`uploadFinish`.
+  if c.handle == nil: return -1
+  navi_h3_upload_open(c.handle, verb.cstring, path.cstring, encodeH3Fields(headers).cstring)
+
+proc uploadPending*(c: QuicConn, sid: int64): int64 =
+  ## Body bytes queued or unacknowledged; -1 once `sid` takes no more.
+  if c.handle == nil: -1'i64 else: navi_h3_upload_pending(c.handle, sid)
+
+proc uploadSent*(c: QuicConn, sid: int64): bool =
+  ## Whether the whole request, its end included, has been written to the wire.
+  c.handle != nil and navi_h3_upload_sent(c.handle, sid) != 0
+
+proc uploadSend*(c: QuicConn, sid: int64, data: string) =
+  if data.len > 0 and
+     navi_h3_tunnel_send(c.handle, sid, unsafeAddr data[0], csize_t(data.len)) != 0:
+    raise newException(QuicSubmittedError, "navi HTTP/3 upload failed")
+
+proc uploadFinish*(c: QuicConn, sid: int64, trailers: openArray[(string, string)] = []) =
+  ## End the request body, followed by `trailers`.
+  if navi_h3_upload_finish(c.handle, sid, encodeH3Fields(trailers).cstring) != 0:
+    raise newException(QuicSubmittedError, "navi HTTP/3 upload failed")
+
+type StreamWait = object
+  ## A read that waits for the next piece of a response.
+  stalled: MonoTime      ## when `readMs` runs out
+  failure: string        ## how the connection broke. The caller looks at what arrived
+                         ## before that and then waits again, which raises it.
+
+proc startWait(c: QuicConn): StreamWait = StreamWait(stalled: deadlineAfter(c.readMs))
+
+proc pump(c: QuicConn, sid: int64, turn: H3Turn, wait: var StreamWait) =
+  ## One cycle on behalf of a read of `sid`. `readMs` bounds the wait for a silent
+  ## server, so it starts again whenever the server takes some of the request body or the
+  ## body producer comes up with more.
+  if wait.failure.len > 0: raise newException(QuicSubmittedError, wait.failure)
+  let queued = c.uploadPending(sid)
+  let turnMs = if turn == nil: -1 else: turn()
+  if c.uploadPending(sid) != queued: wait.stalled = deadlineAfter(c.readMs)
+  var leftMs = if turnMs < 0: maxBudgetMs else: turnMs
+  if c.bounded:
+    let ms = remainingMs(c.deadline)
+    if ms <= 0: raise newException(TimeoutError, "navi: request timed out")
+    leftMs = min(leftMs, ms)
+  if c.readMs > 0:
+    let ms = remainingMs(wait.stalled)
+    if ms <= 0: raise newException(TimeoutError, "navi: read timed out")
+    leftMs = min(leftMs, ms)
+  let unacked = c.uploadPending(sid)
+  if navi_h3_pump(c.handle, cint(leftMs)) != 0:
+    wait.failure = h3Reason("navi HTTP/3 pump failed")
+  if c.uploadPending(sid) != unacked: wait.stalled = deadlineAfter(c.readMs)
+
+proc awaitHeaders*(c: QuicConn, sid: int64, turn: H3Turn = nil):
     tuple[status: int, headers: seq[(string, string)]] =
   ## Drive the connection until `sid`'s response headers are in, then return status +
   ## headers (the stream stays open for the body). Raises on reset / transport error,
@@ -834,7 +910,7 @@ proc awaitHeaders*(c: QuicConn, sid: int64):
   var status: clong
   var hbuf = newString(16 * 1024)
   var ready: cint
-  let stalled = deadlineAfter(c.readMs)
+  var wait = c.startWait()
   while true:
     var hlen: csize_t
     if navi_h3_response_headers(c.handle, sid, addr status,
@@ -856,9 +932,9 @@ proc awaitHeaders*(c: QuicConn, sid: int64):
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully (#278)
       raise newException(QuicSubmittedError,
                          "navi HTTP/3 connection closed before headers")
-    c.pumpRead(stalled)
+    c.pump(sid, turn, wait)
 
-proc readStreamBody*(c: QuicConn, sid: int64): string =
+proc readStreamBody*(c: QuicConn, sid: int64, turn: H3Turn = nil): string =
   ## The next body chunk of `sid`, or "" at end of body (driving the connection until
   ## a chunk lands or the stream ends). Raises on a transport error. Like
   ## `awaitHeaders`, every failure here is post-submit, so it raises
@@ -867,7 +943,7 @@ proc readStreamBody*(c: QuicConn, sid: int64): string =
     raise newException(QuicSubmittedError, "navi HTTP/3: connection is closed")
   var buf = newString(64 * 1024)
   var eof: cint
-  let stalled = deadlineAfter(c.readMs)
+  var wait = c.startWait()
   while true:
     let n = navi_h3_read_body(c.handle, sid, cast[ptr char](addr buf[0]),
                               csize_t(buf.len), addr eof)
@@ -876,7 +952,7 @@ proc readStreamBody*(c: QuicConn, sid: int64): string =
     if eof != 0: return ""
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully mid-stream (#278)
       raise newException(QuicSubmittedError, "navi HTTP/3 connection closed mid-stream")
-    c.pumpRead(stalled)
+    c.pump(sid, turn, wait)
 
 proc streamTrailers*(c: QuicConn, sid: int64): seq[(string, string)] =
   ## The response trailer fields of `sid` (they land after the body EOF); "" if none.
@@ -967,16 +1043,22 @@ when compileOption("threads"):
   proc wsPumpLoop(p: ptr WsH3PumpObj) {.thread.} =
     var buf = newString(64 * 1024)
     var eof: cint
-    while not p.stop.load():
-      if not p.drainOutbound(): break              # send-side error: stop pumping
-      if navi_h3_pump(p.conn) != 0: break          # one cycle; blocks on timer or a wake
-      if navi_h3_draining(p.conn) != 0: break      # peer closed the connection (#278)
-      while p.toApp.peek() < wsInboundHighWater:    # drain only while the app keeps up
+    proc deliver(limit: int) =
+      ## Hand what has arrived to the app, while fewer than `limit` chunks wait for it.
+      while eof == 0 and p.toApp.peek() < limit:
         let n = navi_h3_read_body(p.conn, p.sid, cast[ptr char](addr buf[0]),
                                   csize_t(buf.len), addr eof)
         if n > 0: p.toApp.send(buf[0 ..< n.int])
-        if eof != 0: p.stop.store(true); break      # peer half-closed
-        if n <= 0: break
+        elif n == 0: break
+        else: eof = 1
+    while eof == 0 and not p.stop.load():
+      if not p.drainOutbound(): break              # send-side error: stop pumping
+      if navi_h3_pump(p.conn) != 0: break          # one cycle; blocks on timer or a wake
+      if navi_h3_draining(p.conn) != 0: break      # peer closed the connection (#278)
+      deliver(wsInboundHighWater)                  # only while the app keeps up
+    # However it ended, the app gets all that arrived before (no more than the stream's
+    # flow-control window), unless it has hung up itself.
+    if not p.stop.load(): deliver(int.high)
     # Flush any still-queued outbound (e.g. the WS Close frame the app just sent) BEFORE
     # the stream FIN, so a normal close delivers the close code/reason, not a bare FIN.
     # The app thread frees the conn (in wsClose, after join), so navi_h3_wake can never
@@ -989,10 +1071,10 @@ when compileOption("threads"):
   proc openWsH3*(host: string, port: int, sni: string, tls: TlsConfig,
                  path: string, headers: seq[(string, string)],
                  connectMs = 0, readMs = 0, totalMs = 0, authority = ""):
-                 tuple[pump: WsH3Pump, status: int] =
+                 tuple[pump: WsH3Pump, status: int, headers: seq[(string, string)]] =
     ## Open a dedicated h3 connection, do the Extended CONNECT handshake on this
     ## (single) thread, then hand the connection to a pump thread. Returns the pump
-    ## and the response :status (the caller checks 200). `tls` is navi's full TLS
+    ## and the response :status and fields (the caller checks 200). `tls` is navi's full TLS
     ## policy, honoured exactly as in `h3Open` (trust store, client credential,
     ## cipher bounds, SPKI pins and verify callback). ONE budget, `connectMs` (or,
     ## falling back like the sync `connect`, `totalMs`; 0 = a 30s default), covers
@@ -1040,7 +1122,10 @@ when compileOption("threads"):
       if navi_h3_response_headers(h, sid, addr status, cast[ptr char](addr hbuf[0]),
                                   csize_t(hbuf.len), addr hlen, addr ready) != 0:
         failWs("navi: h3 stream gone")
-      if ready != 0: break
+      if ready != 0:
+        if int(hlen) <= hbuf.len: break
+        hbuf = newString(int(hlen))                # it did not fit: grow and re-read
+        continue
       if navi_h3_stream_done(h, sid) != 0:         # reset: no response will come
         failWs("navi: the server reset the Extended CONNECT stream")
       pumpWs("the CONNECT response")
@@ -1059,7 +1144,8 @@ when compileOption("threads"):
       navi_h3_close(h)
       deallocShared(p)
       raise
-    (p, int(status))
+    hbuf.setLen(int(hlen))
+    (p, int(status), parseH3Fields(hbuf))
 
   proc wsSend*(p: WsH3Pump, data: string) =
     ## Queue an outbound frame and wake the pump to flush it.

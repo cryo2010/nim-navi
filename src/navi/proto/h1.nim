@@ -48,6 +48,17 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false,
     raise newException(ValueError,
       "navi: use a streaming body (bodyStream) for chunked transfer; " &
       "do not set a Transfer-Encoding request header manually")
+  if chunked:
+    # A field the caller did set has to end in `chunked`, once: the body below is framed
+    # that way, and under any other coding a peer cannot tell where it ends (RFC 9112
+    # 6.1), so it would read the framing as body, or the body as the next request.
+    let codings = req.headers.getAll("transfer-encoding").join(",").split(',')
+    for i, coding in codings:
+      if codings.len == 1 and coding.len == 0: break          # not set
+      if (cmpIgnoreCase(coding.strip, "chunked") == 0) != (i == codings.high):
+        raise newException(ValueError,
+          "navi: a streamed body is sent chunked; the Transfer-Encoding request header '" &
+          codings.join(",") & "' does not say so")
   # navi owns the length too: on the chunked path a caller-supplied Content-Length is
   # dropped rather than emitted next to Transfer-Encoding: chunked. Both framing
   # headers on one request is the CL.TE smuggling ambiguity (RFC 9112 6.1 tells a
@@ -149,8 +160,8 @@ proc encodeChunk*(data: string): string =
   result = newStringOfCap(data.len + 20)
   result.addChunk(data)
 
-proc finalChunk*(req: Request): string =
-  ## The terminating zero-length chunk plus any request trailer fields (RFC 9110
+proc finalChunk*(trailers: Headers): string =
+  ## The terminating zero-length chunk plus the request trailer fields (RFC 9110
   ## 7.1.2). With no trailers this is exactly `chunkTerminator` ("0\r\n\r\n").
   ##
   ## Fields that must not appear in a trailer section (framing and routing fields,
@@ -159,10 +170,12 @@ proc finalChunk*(req: Request): string =
   ## `Content-Length` or `Transfer-Encoding` smuggled in as a trailer would be written
   ## straight after the zero chunk, where a lenient intermediary may act on it (#296).
   result = "0\r\n"
-  for (k, v) in req.trailers.pairs:
+  for (k, v) in trailers.pairs:
     if isForbiddenTrailer(k): continue
     result.add(k & ": " & v & "\r\n")
   result.add("\r\n")
+
+proc finalChunk*(req: Request): string = finalChunk(req.trailers)
 
 type
   H1BodyMode = enum

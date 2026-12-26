@@ -1,6 +1,8 @@
 import navi/asyncdispatch
 import std/[os, strutils]
 
+include ../ws_handshake.inc
+
 proc main() {.async.} =
   var cfg = initNaviConfig()
   cfg.tls.verify = false          # self-signed test cert
@@ -51,6 +53,7 @@ proc main() {.async.} =
   doAssert capped, "a 4 KiB h2 response passed maxResponseBytes = 1024"
 
   echo "H2_WS_OK payload=", msg.data, " tunnelled=", total, " cap=", cfg.maxResponseBytes
+  checkHandshake(api, "wss://127.0.0.1:" & port)
   await api.close()
 
 waitFor main()

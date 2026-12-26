@@ -3,6 +3,7 @@ import unittest
 import std/[options, strutils]
 import navi/core/[headers, url, request, response, cookies]
 import navi   # the sync entry, for the client-level `cookies` accessor
+import ./support
 
 proc setCookieResp(setCookie: string): Response =
   var h = initHeaders()
@@ -239,3 +240,18 @@ suite "cookie jar inspection (#374)":
     let derived = api.extend(initNaviConfig())
     check cookies(api).len == 1
     check cookies(derived).len == 0       # extend gives a fresh jar
+
+  test "a client whose jar is nil should neither keep nor send cookies":
+    let api = newNavi()
+    api.jar = nil
+    let derived = api.extend(initNaviConfig())
+    for client in [api, derived]:
+      var th: Thread[ServerCtx]
+      var port: int
+      startCookies(th, port)
+      discard client.get("http://127.0.0.1:" & $port & "/")          # receives Set-Cookie
+      check client.get("http://127.0.0.1:" & $port & "/page").body == ""
+      joinThread(th)
+      check cookies(client).len == 0
+      check client.jar.len == 0
+      check $client.jar == ""

@@ -7,7 +7,7 @@
 
 export ws.WsMessage, ws.WsMessageKind, ws.closeNormal, ws.closeGoingAway,
        ws.closeProtocolError, ws.closeMessageTooBig, ws.closeNoStatus,
-       ws.closeAbnormal, ws.WsMessageTooLarge
+       ws.closeAbnormal, ws.WsMessageTooLarge, ws.WsHandshakeError
 
 type
   WsKind = enum wkH1, wkH2, wkH3
@@ -33,6 +33,7 @@ type
     open: bool                ## the WS protocol is open (not yet closed/closing)
     closed: bool              ## the transport has been torn down (closeRaw ran); keeps
                               ## teardown idempotent (h2/h3 own a dedicated connection)
+    headers*: Headers         ## of the server's handshake response; see `protocol`
     maxMessageBytes: int      ## cap on a reassembled message; 0 = unlimited
     keepAlive: int            ## ms between keepalive pings while receiving; 0 = off
     pingOutstanding: bool      ## a keepalive ping is awaiting any inbound byte
@@ -54,9 +55,10 @@ proc writeFrame(ws: WebSocket, data: string): Future[bool] {.async.} =
     else: raise newException(ValueError, "navi: h3 WebSocket without -d:naviHttp3")
   return true
 
-proc abort(ws: WebSocket) {.async.} =
-  ## Drop the transport with no goodbye: part of a frame may be out, so nothing that
-  ## follows it could be understood, and a half-close would queue behind it.
+proc abort*(ws: WebSocket): Future[void] {.async.} =
+  ## Drop the connection without a close frame, which the server sees as an abnormal
+  ## closure (1006): for a caller whose own source of messages broke off. Idempotent.
+  # Not even an h2/h3 half-close, which would queue behind a write that is stuck.
   ws.open = false
   if ws.closed: return
   ws.closed = true
@@ -102,6 +104,15 @@ proc goodbye(ws: WebSocket, last: Future[void]) {.async.} =
         break
       taken = now
   finally: dropTask(last)
+
+proc sendControl(ws: WebSocket, opcode: Opcode, payload: string): Future[void] {.async.} =
+  ## Send a ping or pong. A failure is left to the read side: the peer may have gone, and
+  ## the frames that arrived before that must still reach the caller. Not a timeout: that
+  ## one has ended the WebSocket.
+  try: await ws.sendRaw(encodeFrame(opcode, payload))
+  except CatchableError as e:
+    raiseCancellation(e)
+    if e of TimeoutError: raise
 
 proc recvRaw(ws: WebSocket): Future[string] =
   ## Read the next inbound chunk ("" on EOF / peer half-close).
@@ -172,12 +183,13 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
       buf.add chunk
       headEnd = scanHeadEnd(buf, scanned)
     headEnd += 4
+    let answer = parseHandshake(buf[0 ..< headEnd])
     if not validate101(buf[0 ..< headEnd], key):
-      raise newException(IOError, "navi: websocket upgrade rejected: " &
+      raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
         buf[0 ..< headEnd].splitLines[0])
     result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
-                       guard: connGuard(conn),
-                       sendMs: client.config.totalMs,
+                       guard: connGuard(conn, nil),
+                       sendMs: client.config.totalMs, headers: answer.headers,
                        maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     throwIfCancelled(abort)       # given up just now: nobody would close it
     if buf.len > headEnd:
@@ -215,13 +227,14 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
     # sec-websocket-version. h2ConnectHeaderList then applies the h2 rules.
     let reqHeaders = initHeaders(wsExtraFields(headers))
     let stream = await mux.openConnect(h2ConnectHeaderList(u, "websocket", reqHeaders))
-    let status = stream.respSnapshot.status
-    if status < 200 or status >= 300:   # RFC 8441 5: any 2xx accepts the tunnel
-      raise newException(IOError,
-        "navi: WebSocket over h2 rejected with :status " & $status)
+    let answer = stream.respSnapshot
+    if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
+      raise rejected(answer.status, initHeaders(answer.headers),
+        "WebSocket over h2 rejected with :status " & $answer.status)
     result = WebSocket(tr: WsTransport(kind: wkH2, mux: mux, stream: stream), open: true,
                        guard: client.orphanGuard(mux),
                        sendMs: client.config.totalMs,
+                       headers: initHeaders(answer.headers),
                        maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     throwIfCancelled(abort)       # given up just now: nobody would close it
   except CatchableError:
@@ -247,14 +260,15 @@ when defined(naviHttp3):
     let hook = onAbort(abort, client.trackOrphan(closeOrphanQuic(qc)))
     defer: abort.disarmHook(hook)
     try:
-      let (sid, status) = await qc.openConnect(u.requestTarget,
+      let (sid, status, fields) = await qc.openConnect(u.requestTarget,
                                                wsExtraFields(headers), "websocket")
       if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
-        raise newException(IOError,
-          "navi: WebSocket over h3 rejected with :status " & $status)
+        raise rejected(status, initHeaders(fields),
+          "WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, qc: qc, h3sid: sid), open: true,
                          guard: client.orphanGuard(qc),
                          sendMs: client.config.totalMs,
+                         headers: initHeaders(fields),
                          maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
       throwIfCancelled(abort)       # given up just now: nobody would close it
     except CatchableError:
@@ -374,7 +388,7 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
       raise
     case o.reply
     of wrPong:
-      await ws.sendRaw(encodeFrame(opPong, o.replyPayload))
+      await ws.sendControl(opPong, o.replyPayload)
     of wrCloseEcho:
       if ws.open:
         try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, o.replyPayload)))
@@ -383,6 +397,11 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
         await ws.closeRaw()
     of wrNone: discard
     if o.ready: return o.message
+
+proc protocol*(ws: WebSocket): string =
+  ## The subprotocol the server selected from those offered in the
+  ## `Sec-WebSocket-Protocol` header; "" when it selected none.
+  ws.headers.get("sec-websocket-protocol")
 
 proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.async.} =
   ## Send a close frame (if still open) and tear the transport down. Idempotent: safe
@@ -461,7 +480,7 @@ proc readDataFrame(ws: WebSocket): Future[tuple[f: Frame, eof: bool]] {.async.} 
       await ws.failClose(closeProtocolError)
       raise newException(ValueError, "navi: masked WebSocket frame received from server")
     case f.opcode
-    of opPing: await ws.sendRaw(encodeFrame(opPong, f.payload)); continue
+    of opPing: await ws.sendControl(opPong, f.payload); continue
     of opPong: continue
     else: return (f, false)
 

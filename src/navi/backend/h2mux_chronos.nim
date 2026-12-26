@@ -52,4 +52,11 @@ template hangUp(mux: untyped) =
   ## buffered. The read is not cancelled: that leaks its future and buffers.
   discard mux.closeTransport()
 
+template onPulled(pull: Future[string], then: untyped) =
+  ## Run `then` when a producer's pending chunk is there.
+  pull.addCallback(proc(_: pointer) {.gcsafe, raises: [].} = then)
+
+proc dropPull(pull: Future[string]) = pull.cancelSoon()
+  ## Cancel a producer's pending chunk, which nobody wants any more.
+
 include ./h2mux_common

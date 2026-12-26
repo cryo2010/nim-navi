@@ -1,4 +1,4 @@
-## Streaming-download verb sugar shared by every entry module via `include`.
+## Streaming verb sugar shared by every entry module via `include`.
 ##
 ## Not a standalone module: it is `include`d after the including entry module
 ## defines `Navi` and the full-control `stream(client, verb, target, ...)`. The
@@ -45,17 +45,29 @@ proc options*(sc: StreamClient, target: string, headers = initHeaders(),
   ## Open a streaming OPTIONS download. Sugar over `stream(client, OPTIONS, target, ...)`.
   stream(Navi(sc), OPTIONS, target, headers, params, cancel)
 
-proc post*(sc: StreamClient, target: string, headers = initHeaders(),
-           params: seq[(string, string)] = @[], cancel: CancelToken = nil): auto =
-  ## Open a streaming POST download. Sugar over `stream(client, POST, target, ...)`.
-  stream(Navi(sc), POST, target, headers, params, cancel)
+proc post*[B](sc: StreamClient, target: string, headers = initHeaders(),
+              params: seq[(string, string)] = @[], cancel: CancelToken = nil,
+              body: B = "", trailers = initHeaders(),
+              trailersAtEnd: TrailerProducer = nil): auto =
+  ## Open a streaming POST, with an optional request body that is sent while the
+  ## response is read. Sugar over `stream(client, POST, target, ...)`.
+  stream(Navi(sc), POST, target, headers, params, cancel, body, trailers,
+         trailersAtEnd)
 
-proc put*(sc: StreamClient, target: string, headers = initHeaders(),
-          params: seq[(string, string)] = @[], cancel: CancelToken = nil): auto =
-  ## Open a streaming PUT download. Sugar over `stream(client, PUT, target, ...)`.
-  stream(Navi(sc), PUT, target, headers, params, cancel)
+proc put*[B](sc: StreamClient, target: string, headers = initHeaders(),
+             params: seq[(string, string)] = @[], cancel: CancelToken = nil,
+             body: B = "", trailers = initHeaders(),
+             trailersAtEnd: TrailerProducer = nil): auto =
+  ## Open a streaming PUT, with an optional request body that is sent while the
+  ## response is read. Sugar over `stream(client, PUT, target, ...)`.
+  stream(Navi(sc), PUT, target, headers, params, cancel, body, trailers,
+         trailersAtEnd)
 
-proc patch*(sc: StreamClient, target: string, headers = initHeaders(),
-            params: seq[(string, string)] = @[], cancel: CancelToken = nil): auto =
-  ## Open a streaming PATCH download. Sugar over `stream(client, PATCH, target, ...)`.
-  stream(Navi(sc), PATCH, target, headers, params, cancel)
+proc patch*[B](sc: StreamClient, target: string, headers = initHeaders(),
+               params: seq[(string, string)] = @[], cancel: CancelToken = nil,
+               body: B = "", trailers = initHeaders(),
+               trailersAtEnd: TrailerProducer = nil): auto =
+  ## Open a streaming PATCH, with an optional request body that is sent while the
+  ## response is read. Sugar over `stream(client, PATCH, target, ...)`.
+  stream(Navi(sc), PATCH, target, headers, params, cancel, body, trailers,
+         trailersAtEnd)

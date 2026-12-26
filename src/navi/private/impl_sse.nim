@@ -17,6 +17,7 @@ type
     verb: HttpVerb
     target: string
     headers: Headers
+    body: string
     params: seq[(string, string)]
     cancel: CancelToken
     reconnect: bool
@@ -45,7 +46,7 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   # `idleTimeoutMs` bounds the open: the view has no total timeout.
   let handle =
     try: await s.client.openWithin(s.idleTimeoutMs, s.verb, s.target, h, s.params,
-                                   s.cancel)
+                                   s.cancel, toBody(s.body))
     except TimeoutError:
       raise newException(IOError, "navi: SSE connect timed out after " &
                          $s.idleTimeoutMs & " ms")
@@ -145,7 +146,7 @@ proc sse*(client: Navi, target: string, verb = GET,
   if not h.contains("accept"): h["accept"] = "text/event-stream"
   if not h.contains("cache-control"): h["cache-control"] = "no-cache"
   let s = SseStream(
-    client: client.sharedView(cfg), verb: verb, target: target, headers: h,
+    client: client.sharedView(cfg), verb: verb, target: target, headers: h, body: body,
     params: params, cancel: cancel, reconnect: reconnect,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
