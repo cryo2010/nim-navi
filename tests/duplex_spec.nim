@@ -631,6 +631,21 @@ proc duplexSpec(leg: Leg) =
           check readAll(sr) == "10000000"
           await api.close()
 
+      test "an Expect on a connection the server had closed is sent on a new one":
+        scenario:
+          let api = newApi(leg)
+          check (await api.get("/last/" & fresh())).body == "last"
+          await nap(100)
+          api.config.expectContinueMs = 500
+          let id = fresh()
+          var made = 0
+          let sr = await api.stream(PUT, "/sink/" & id, body = chunks(3, inc made))
+          check readAll(sr) == $wanted(3).len
+          check made == 3
+          check sr.bodySent
+          check api.outcome(id, "complete").startsWith("1 complete ")
+          await api.close()
+
       test "the read timeout does not count the time a producer takes":
         scenario:
           let api = newApi(leg, readMs = 250)

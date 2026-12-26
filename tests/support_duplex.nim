@@ -20,6 +20,7 @@
 ##   /slow/ID     (h1) like /sink, reading some 3 MB/s.
 ##   /hold/ID     nothing: the body is read, and never answered.
 ##   /hangup/ID   the connection is closed once the first body bytes are in.
+##   /last/ID     (h1) like /early, then the connection is closed without notice.
 ##   /drop/ID     the connection is closed at once, with no answer.
 ##   /expect/ID   (h1) a 417 without reading the body.
 ##   /to/STATUS/ROUTE/ID   STATUS at once, with `location: /ROUTE/ID`; like /early.
@@ -171,6 +172,9 @@ proc serveH1(c: Socket, first: string) =
         while not isReleased(id) and waited < 20_000: (sleep(10); waited += 10)
     of "raw": c.put("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
     of "early": c.respond("200 OK", "early")
+    of "last":
+      c.respond("200 OK", "last")
+      return
     of "trailed":
       c.put("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n" &
             "4\r\nbody\r\n0\r\nx-sum: 7\r\n\r\n")

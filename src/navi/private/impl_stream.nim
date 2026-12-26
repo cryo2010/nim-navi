@@ -124,16 +124,18 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int):
       if e of CancelledError: raise e
     raise newException(KeepAliveRaceError,
       "navi: http/1.1 send failed before any response: " & e.msg)
-  if gated: discard h1AwaitExpect(conn, parser, req.expectContinueMs)
+  let hungUp = gated and h1AwaitExpect(conn, parser, req.expectContinueMs)
   if parser.headersReady or parser.finished:
     # Answered without a 100: the server does not want the body. It may still wait for
     # it, so this connection must not carry another request (see `markBodySkipped`).
     parser.markBodySkipped()
     stop(up)
+  elif hungUp:
+    stop(up)        # nobody to send it to: the producer stays untouched, for a replay
   else:
     spawnTask(h1Upload(conn, up, chunked))
   let side = H1Side(conn: conn, up: up, readMs: readMs)
-  while not parser.headersReady and not parser.finished:
+  while not hungUp and not parser.headersReady and not parser.finished:
     let chunk = await recvSome(side)
     if chunk.len == 0: parser.eof(); break
     parser.feed(chunk)
