@@ -1093,14 +1093,18 @@ when compileOption("threads"):
       let e = newException(QuicError, msg)
       navi_h3_close(h)
       raise e
+    var ended = ""
     template pumpWs(waitingFor: string) =
-      ## One cycle, within what the connect has left of the budget.
+      ## One cycle, within what the connect has left of the budget. A connection that ends
+      ## is reported by the next call: the server may have closed it right behind what the
+      ## caller waits for, so that is looked for once more.
+      if ended.len > 0: failWs(ended)
       let leftMs = remainingMs(dial.deadline)
       if leftMs <= 0: failWs("navi: h3 WebSocket handshake timed out")
       if navi_h3_pump(h, cint(leftMs)) != 0:
-        failWs(h3Reason("navi: the HTTP/3 connection failed before " & waitingFor))
-      if navi_h3_draining(h) != 0:
-        failWs("navi: HTTP/3 connection closed before " & waitingFor)
+        ended = h3Reason("navi: the HTTP/3 connection failed before " & waitingFor)
+      elif navi_h3_draining(h) != 0:
+        ended = "navi: HTTP/3 connection closed before " & waitingFor
     # RFC 9220 / RFC 8441 3: an Extended CONNECT may only be sent once the peer's
     # SETTINGS has arrived AND enabled SETTINGS_ENABLE_CONNECT_PROTOCOL. Drive the
     # connection until that SETTINGS lands (a deterministic signal, not an idle guess),
