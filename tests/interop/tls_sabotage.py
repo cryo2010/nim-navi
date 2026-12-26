@@ -72,11 +72,12 @@ SKIPPABLE = {
 }
 
 # --- edits --------------------------------------------------------------------
-# Declarations for the edits that reach into the finished SSL_CTX.
+# Declarations for the edits that reach into the finished SSL_CTX. A name that Apple's
+# LibreSSL lacks would end that client, and the suite with it, before its last cases.
 NEW_CONTEXT = "\n  proc newTlsContext*("
 HOOKS = '''
-  proc sabParam(ctx: SslCtx): pointer {.cdecl, dynlib: DLLSSLName, importc: "SSL_CTX_get0_param".}
-  proc sabFlags(p: pointer, f: culong): cint {.cdecl, dynlib: DLLUtilName, importc: "X509_VERIFY_PARAM_set_flags".}
+  proc sabGetStore(ctx: SslCtx): pointer {.cdecl, dynlib: DLLSSLName, importc: "SSL_CTX_get_cert_store".}
+  proc sabFlags(p: pointer, f: culong): cint {.cdecl, dynlib: DLLUtilName, importc: "X509_STORE_set_flags".}
   proc sabSetErr(c: pointer, e: cint) {.cdecl, dynlib: DLLUtilName, importc: "X509_STORE_CTX_set_error".}
   proc sabGetErr(c: pointer): cint {.cdecl, dynlib: DLLUtilName, importc: "X509_STORE_CTX_get_error".}
   proc sabStore(ctx: SslCtx, s: pointer) {.cdecl, dynlib: DLLSSLName, importc: "SSL_CTX_set_cert_store".}
@@ -161,7 +162,7 @@ MUTATIONS = {
     "no-identity-check": (
         NO_BINDING + NO_NAME_CHECK, IDENTITY | RESUMED_IDENTITY, BACKENDS, TAKEN),
     "no-time-check": (
-        on_context("discard sabFlags(sabParam(result.context), 0x200000)"),
+        on_context("discard sabFlags(sabGetStore(result.context), 0x200000)"),
         TIME | RESUMED_TIME, BACKENDS, TAKEN),
     "untrusted-roots-accepted": (
         on_context("if cfg.wantsVerify: "
