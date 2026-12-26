@@ -319,7 +319,10 @@ when defined(ssl):
     # here would either be swallowed (hiding the cancel) or re-raised before the SSL
     # is freed (leaking it and its BIOs). Shielding the awaits instead means the
     # teardown always finishes and no cancellation is lost.
-    if not t.transport.isNil:
+    # Not with a write still parked: nothing after it can be delivered, and on kqueue the
+    # FIN fails that write's filter, which chronos also reports to a registered reader
+    # that has nothing to read and asserts that it has.
+    if not t.transport.isNil and t.writers == 0:
       try:
         discard await noCancel withTimeout(t.transport.shutdownWait(),
                                            1000.milliseconds)
