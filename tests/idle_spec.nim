@@ -2,7 +2,7 @@
 ## includer imports its client and defines `idleBackend`, `syncClient`, `scenario` and
 ## `nap` (see test_idle.nim), then `include`s this. Not named `t*`, so the runner does
 ## not compile it alone.
-import std/strutils
+import std/[atomics, strutils]
 
 proc idleSpec(name, base: string) =
   proc newApi(): Navi =
@@ -26,6 +26,14 @@ proc idleSpec(name, base: string) =
         if c.len == 0: break
         all.add c
       all
+
+  template settle() =
+    ## Until the origin has sent all that follows its answers, and it has arrived.
+    var naps = 0
+    while answering.load > 0 and naps < 2000:
+      await nap(5)
+      inc naps
+    await nap(50)
 
   suite "idle connections (" & idleBackend & ", " & name & ")":
     test "a quiet connection is reused":
@@ -56,9 +64,9 @@ proc idleSpec(name, base: string) =
       scenario:
         let api = newApi()
         let first = (await api.get("/ticket")).body.split(' ')[0]
-        await nap(150)
+        settle()
         check (await api.get("/ticket")).body == first & " /ticket"
-        await nap(150)
+        settle()
         check api.streamed("/ok") == first & " /ok"
         await api.close()
 
@@ -68,13 +76,13 @@ proc idleSpec(name, base: string) =
           let api = newApi()
           let first = (await api.get(path)).body.split(' ')
           check first[1] == path
-          await nap(150)
+          settle()
           let second = (await api.get(path)).body.split(' ')
           check second[1] == path
           check second[0] != first[0]
-          await nap(150)
+          settle()
           check api.streamed(path).split(' ')[1] == path
-          await nap(150)
+          settle()
           check api.streamed("/ok").split(' ')[1] == "/ok"
           await api.close()
 
@@ -82,7 +90,7 @@ proc idleSpec(name, base: string) =
       scenario:
         let api = newApi()
         check (await api.head("/ok")).body == ""
-        await nap(150)
+        settle()
         let next = await api.get("/ok")
         check next.status == 200
         check next.body.endsWith(" /ok")
@@ -94,10 +102,10 @@ proc idleSpec(name, base: string) =
           let api = newApi()
           for i in 0 ..< 2:
             check (await api.get(path)).body.endsWith(" " & path)
-            await nap(150)
+            settle()
             check (await api.post("/ok", body = "x")).body.endsWith(" /ok")
           check (await api.get(path)).body.endsWith(" " & path)
-          await nap(150)
+          settle()
           check api.streamed("/ok").endsWith(" /ok")
           await api.close()
 

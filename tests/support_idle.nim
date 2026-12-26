@@ -26,11 +26,21 @@ type
   Conn = tuple[fd: SocketHandle, tls: bool, number: int]
   Listener = tuple[fd: SocketHandle, tls: bool]
 
+var
+  answering*: Atomic[int]          ## answers whose "what follows" is not all sent yet
+  inAnswer {.threadvar.}: bool
+
+proc answers(on: bool) =
+  if on != inAnswer: discard answering.fetchAdd(if on: 1 else: -1)
+  inAnswer = on
+
 proc response(body: string): string =
   "HTTP/1.1 200 OK\r\ncontent-length: " & $body.len & "\r\n\r\n" & body
 
 proc serve(c: Socket, arg: Conn) =
+  # `{}`: with the default SafeDisconn, a send to a client that left is tried forever.
   while true:
+    answers false
     var head = ""
     while not head.endsWith("\r\n\r\n"):
       let b = c.recv(1)
@@ -39,18 +49,19 @@ proc serve(c: Socket, arg: Conn) =
     let path = head.split(' ')[1]
     if "content-length: " in head.toLowerAscii:    # one digit is all the tests send
       discard c.recv(parseInt($head.toLowerAscii.split("content-length: ")[1][0]))
+    answers true
     let answer = response($arg.number & " " & path)
     if head.startsWith("HEAD"):
       let stop = answer.find("\r\n\r\n") + 4
-      c.send(answer[0 ..< stop])
+      c.send(answer[0 ..< stop], {})
       sleep(50)
-      c.send(answer[stop .. ^1])
+      c.send(answer[stop .. ^1], {})
       continue
-    c.send(if path == "/twice": answer & response("stray") else: answer)
+    c.send(if path == "/twice": answer & response("stray") else: answer, {})
     if path in ["/late", "/byte", "/ticket"]: sleep(50)
     case path
-    of "/late": c.send(response("stray"))
-    of "/byte": c.send("H")
+    of "/late": c.send(response("stray"), {})
+    of "/byte": c.send("H", {})
     of "/bye":
       when defined(ssl):
         if arg.tls: discard SSL_shutdown(c.sslHandle)
@@ -77,6 +88,7 @@ proc connection(arg: Conn) {.thread.} =
       serve(c, arg)
     except CatchableError: discard
     arg.fd.close()               # not `c.close`, which would say goodbye on /cut
+    answers false
 
 proc accepting(arg: Listener) {.thread.} =
   var number = 0
