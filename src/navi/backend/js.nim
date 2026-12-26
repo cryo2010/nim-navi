@@ -291,20 +291,26 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
     await drainToSink(res, sink, cap)
     result = toResponse(res, "")
 
-proc fetchOpen*(req: Request, timeout = 0): Future[(JsObject, JsObject)] {.async.} =
+proc fetchOpen*(req: Request, timeout = 0,
+                cancel: CancelToken = nil): Future[(JsObject, JsObject)] {.async.} =
   ## Fetch and resolve the response (status + headers), leaving the body unread for
   ## the pull-based streaming handle. Returns `(response, abortController)`; the
   ## controller aborts the still-open body stream when the caller closes the handle
   ## without draining it. Redirects and decoding are the runtime's, as in
-  ## `fetchExchange`. A nonzero `timeout` aborts the fetch after that many ms.
+  ## `fetchExchange`. A nonzero `timeout` aborts the fetch after that many ms, and
+  ## `cancel` aborts it on demand.
   let controller = newAbortController()
   let signal = if timeout > 0: anySignal(signalOf(controller), abortAfter(timeout))
                else: signalOf(controller)
+  let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = controller.abort())
   var res: JsObject
   try:
     res = await fetch(cstring(req.url.absoluteTarget), buildInit(req, signal, true))
   except:  # noqa: bare - a fetch rejection is a native JS error (see fetchExchange).
+    throwIfCancelled(cancel)
     raise fetchRejected()
+  finally:
+    cancel.disarmHook(hook)
   result = (res, controller)
 
 proc headerSnapshot*(res: JsObject): Response = toResponse(res, "")

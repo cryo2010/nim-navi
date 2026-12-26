@@ -462,6 +462,11 @@ task jsSseRetry, "navi/js SSE reconnect-delay runtime test (Node)":
   # must not spin the reconnect loop (#291).
   exec "bash tests/interop/js_sse_retry.sh"
 
+task jsEnd, "navi/js end-of-stream runtime test (Node)":
+  # After an error every read of a streamed body or an event stream raises it, and a
+  # tripped token ends both.
+  exec "bash tests/interop/js_end.sh"
+
 task jsReplay, "navi/js keep-alive race replay + fetch error cause runtime test (Node)":
   # A request whose socket drops before any response is replayed when safe (GET, or a
   # POST with an Idempotency-Key), an unkeyed POST surfaces KeepAliveRaceError, and

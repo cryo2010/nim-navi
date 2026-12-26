@@ -395,8 +395,9 @@ type
     cancel: CancelToken
     hook: int                  ## `abortBody` on `cancel`, until the body is done
     cap: int
-    phase: StreamPhase         ## spOpen -> spDrained (body fully read) or spClosed
-                               ## (body aborted without draining); see StreamPhase
+    phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
+                               ## spClosed (aborted without draining); see StreamPhase
+    failed: ref CatchableError ## the error that ended the body; see `failWith`
     reader: JsObject           ## body ReadableStream reader (lazy, for readChunk)
     readerReady: bool
     seen: int
@@ -444,7 +445,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   throwIfCancelled(cancel)             # a producer may have taken its time
   var rq = buildRequest(client.config, verb, target, headers, resolved, params = params)
   if not client.jar.isNil: applyCookies(client.jar, rq)
-  let (res, controller) = await fetchOpen(rq, client.config.totalMs)
+  let (res, controller) = await fetchOpen(rq, client.config.totalMs, cancel)
   let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
   let handle = StreamResponse(resp: headerSnapshot(res), client: client, res: res,
     controller: controller, cancel: cancel, hook: hook, cap: client.config.maxResponseBytes)
@@ -477,48 +478,66 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
     streamResolved(client, verb, target, headers, params, cancel, toBody(body),
                    hasTrailers)
 
+proc failWith(sr: StreamResponse, e: ref CatchableError) =
+  ## End the body with an error and raise it, as every later read does too: the body is
+  ## incomplete, and an empty chunk would say the opposite.
+  if sr.phase == spOpen:
+    sr.phase = spDrained
+    sr.cancel.disarmHook(sr.hook)
+    abortBody(sr.controller)
+  var seen = e
+  if sr.cancel.cancelled and not (e of RequestCancelledError):
+    seen = newException(RequestCancelledError, "navi: request cancelled")
+  if sr.phase != spClosed: sr.failed = seen
+  raise seen
+
+proc unreadable(sr: StreamResponse): ref CatchableError =
+  ## Why there is nothing more to read.
+  if sr.failed != nil: sr.failed
+  else: newException(IOError, "navi: stream already drained or closed")
+
 proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
   ## Pull the next body chunk as bytes, or an empty seq once the body is fully read.
-  ## Marks the handle drained at end; a cap breach aborts the body and reraises. On
-  ## js the runtime owns connections, so there is no pool return; drop or `close` an
+  ## On js the runtime owns connections, so there is no pool return; drop or `close` an
   ## unfinished handle to free it. Chunks are `seq[byte]` (from a JS Uint8Array), as
   ## with the js sink.
-  if sr.phase != spOpen: return newSeq[byte](0)
-  if not sr.readerReady:
-    sr.reader = bodyReader(sr.res)
-    sr.readerReady = true
-  var bytes = await readOne(sr.reader)
-  if bytes.len == 0:                      # end of body
-    sr.phase = spDrained
-    sr.cancel.disarmHook(sr.hook)
+  ##
+  ## An error ends the body: a cap breach, a reset, a timeout, a cancellation. So an empty
+  ## seq is only ever the real end of it: a read after an error raises that error again. A
+  ## handle that the caller has closed gives an empty one.
+  if sr.phase != spOpen:
+    if sr.failed != nil: raise sr.failed
+    return newSeq[byte](0)
+  try:
+    throwIfCancelled(sr.cancel)
+    if not sr.readerReady:
+      sr.reader = bodyReader(sr.res)
+      sr.readerReady = true
+    var bytes = await readOne(sr.reader)
+    if bytes.len == 0:                      # end of body
+      if sr.phase == spOpen: sr.phase = spDrained
+      sr.cancel.disarmHook(sr.hook)
+      return bytes
+    sr.seen += bytes.len
+    if sr.cap > 0 and sr.seen > sr.cap:
+      raise newException(ResponseTooLargeError,
+        "navi: response exceeded maxResponseBytes")
     return bytes
-  sr.seen += bytes.len
-  if sr.cap > 0 and sr.seen > sr.cap:
-    sr.phase = spDrained
-    abortBody(sr.controller)
-    sr.cancel.disarmHook(sr.hook)
-    raise newException(ResponseTooLargeError,
-      "navi: response exceeded maxResponseBytes")
-  return bytes
+  except CatchableError as e: sr.failWith(e)
 
 proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## Deliver the response body to `sink` as it arrives (size-capped), awaiting it
   ## per chunk so a slow sink paces reads from the stream. Consumes the handle:
-  ## call once. On error the body is left aborted and the error re-raised. Prefer
+  ## call once. On error the body is aborted and the error re-raised. Prefer
   ## the `each` template for the common case.
-  if sr.phase != spOpen:
-    raise newException(IOError, "navi: stream already drained or closed")
-  if sr.cancel.cancelled:
-    await sr.close()
-    throwIfCancelled(sr.cancel)
-  try:
-    await drainToSink(sr.res, sink, sr.cap)
-    sr.phase = spDrained
-  except CatchableError:
-    sr.phase = spDrained
-    raise
-  finally:
-    sr.cancel.disarmHook(sr.hook)
+  if sr.phase != spOpen: raise sr.unreadable
+  while true:
+    let chunk = await sr.readChunk()
+    if chunk.len == 0:
+      if sr.phase == spClosed: raise sr.unreadable      # by the sink
+      break
+    try: await sink(chunk)
+    except CatchableError as e: sr.failWith(e)
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each chunk with `chunk` bound to
@@ -556,6 +575,8 @@ type
     parser: SseParser
     started: bool
     closed: bool
+    failed: ref CatchableError  ## what ended the stream, if it was an error
+    cancel: CancelToken
   SseStream* = ref SseStreamObj
 
 proc openConn(s: SseStream): Future[void] {.async.} =
@@ -564,7 +585,7 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   var req = s.req
   let lid = s.parser.lastEventId()
   if lid.len > 0: req.headers["last-event-id"] = lid
-  let (res, controller) = await fetchOpen(req, 0)   # no total timeout: long-lived
+  let (res, controller) = await fetchOpen(req, 0, s.cancel)   # no total timeout: long-lived
   let snap = headerSnapshot(res)
   if snap.status != 200:
     abortBody(controller)
@@ -614,7 +635,8 @@ proc sse*(client: Navi, target: string, verb = GET,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
-    parser: initSseParser(lastEventId))
+    parser: initSseParser(lastEventId), cancel: cancel)
+  throwIfCancelled(cancel)
   await s.openConn()
   s.started = true
   return s
@@ -651,11 +673,22 @@ proc dropConn(s: SseStream) =
   else: s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
   s.sawEvent = false
 
+proc giveUp(s: SseStream, e: ref CatchableError) =
+  ## The stream is over with an error, which every later `next` raises as well: "none"
+  ## would tell of a stream that ended.
+  s.failed = e
+  s.close()
+
 proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## The next event, or none once the stream ends. Reconnects transparently on a
   ## drop when enabled, resending Last-Event-ID.
-  if s.closed: return none(SseEvent)
+  ##
+  ## An error ends the stream, and every later `next` raises it again: a drop with
+  ## `reconnect` off, an event over `maxSseEventBytes`, and `RequestCancelledError` once
+  ## the stream's `cancel` token is tripped.
   while true:
+    if s.failed != nil: raise s.failed
+    if s.closed: return none(SseEvent)
     let ev = s.parser.next()
     if ev.isSome:
       if s.parser.retryMs() >= 0:
@@ -666,33 +699,45 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       if not s.reconnect: return none(SseEvent)
       await sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
       try:
+        throwIfCancelled(s.cancel)
         await s.openConn()
+      except RequestCancelledError as e:
+        s.giveUp(e)
+        raise e
       except CatchableError:
         if s.closed: return none(SseEvent)
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
         continue
     var chunk = ""
+    let controller = s.controller
+    let hook = s.cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
     try:
+      throwIfCancelled(s.cancel)
       chunk = await readTextChunk(s.reader, s.decoder)
-    except CatchableError:
+    except CatchableError as e:
+      if s.closed: continue                  # by `close`, under the read
+      var why = e
+      if s.cancel.cancelled and not (e of RequestCancelledError):
+        why = newException(RequestCancelledError, "navi: request cancelled")
+      if not s.reconnect or why of RequestCancelledError:
+        s.giveUp(why)
+        raise why
       abortBody(s.controller)
       s.dropConn()
-      if not s.reconnect: raise
       continue
+    finally:
+      s.cancel.disarmHook(hook)
     if chunk.len == 0:
       s.dropConn()
       if not s.reconnect: return none(SseEvent)
       continue
     try:
       s.parser.feed(chunk)
-    except CatchableError:
-      # A maxSseEventBytes breach raises straight out of `next`. Abort the body
-      # first: the parse state is unusable and the caller cannot resume the stream,
-      # so leaving it live just holds the runtime's connection open.
-      if s.haveConn:
-        abortBody(s.controller)
-        s.haveConn = false
-      raise
+    except CatchableError as e:
+      # A maxSseEventBytes breach leaves a parse state that is of no use, so it ends the
+      # stream, and with it the runtime's connection.
+      s.giveUp(e)
+      raise e
 
 template each*(s: SseStream; ev, body: untyped): untyped =
   ## Consume events until the stream ends, binding `ev` to each `SseEvent`. A real
