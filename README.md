@@ -1077,12 +1077,16 @@ front. `trailersAtEnd` is called once, after the producer has reported end of bo
   alive.
 - **Nothing is replayed behind your back.** Once a producer has been asked for its first
   chunk the request is not sent again: not on a stale connection, not for a digest
-  challenge, and a 307/308 is handed to you as it is. A buffered body can be replayed.
+  challenge, and a 307/308 is handed to you as it is. (A server may answer before that:
+  such a redirect is followed, and its target gets the whole body.) A buffered body can be
+  replayed.
 - `timeouts.read` bounds the wait for the server, so on h1 it does not run while the
   producer is the slow one. On h2 it is a bound on the whole connection: leave it off, or
   above the longest pause of your producer. A server that is slow to take the body is not
   silent, but navi sees only what the system tells it, which comes in steps of a megabyte
-  or two: allow for that much at the slowest rate you expect.
+  or two: allow for that much at the slowest rate you expect. For the same reason the
+  timeout runs from the last bytes the *system* took. It may go on taking some for a few
+  seconds after the server has stopped reading, until its buffers are full (Windows does).
 - **A server that answers early and closes** should read on for a moment first (RFC 9112,
   9.6). If it does not, its reset ends the upload. An answer navi has read by then is
   good. One it has not is discarded by Windows, and often lost over TLS elsewhere; the call

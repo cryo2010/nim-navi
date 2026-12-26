@@ -135,10 +135,8 @@ class Origin(QuicConnectionProtocol):
             self.reply(sid, b"body")
             self.h3.send_headers(sid, [(b"x-sum", b"7")], end_stream=True)
             r.answered = True
-        elif r.route == "to":
-            self.answer(sid, r.parts[2],
-                        (b"location", ("/%s/%s" % (r.parts[3], r.name)).encode()))
-            self.reply(sid, b"", end=True)
+        elif r.route == "hop":
+            self.redirect(sid, r)
         elif r.route == "stall":
             self._quic.stalled.add(sid)
             self.answer(sid, "200")
@@ -146,8 +144,13 @@ class Origin(QuicConnectionProtocol):
             asyncio.ensure_future(self.unstall(sid, upload(r.name)))
         elif r.route == "drop":
             self._quic.close()
-        elif r.route not in ("hangup", "hold"):
+        elif r.route not in ("hangup", "hold", "to"):
             self.answer(sid, "200")
+
+    def redirect(self, sid, r):
+        self.answer(sid, r.parts[2],
+                    (b"location", ("/%s/%s" % (r.parts[3], r.name)).encode()))
+        self.reply(sid, b"", end=True)
 
     def last_words(self, sid, route):
         """The routes of last_words.nim. All but /quiet say what they have to say and end
@@ -197,6 +200,8 @@ class Origin(QuicConnectionProtocol):
         upload(r.name).bytes += len(data)
         if r.route == "hangup":
             self._quic.close()
+        elif r.route == "to" and not r.answered:
+            self.redirect(sid, r)
         elif r.route in ("echo", "stall"):
             self.reply(sid, data)
 

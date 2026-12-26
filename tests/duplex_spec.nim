@@ -414,6 +414,21 @@ proc duplexSpec(leg: Leg) =
           check sr.headers.get("location") == "/sink/" & id
           await sr.close()
           check api.outcome(id, " ").startsWith("1 ")
+        block:                               # the same, answered before any of the body
+          # The answer may be in before the producer was asked for anything. The redirect
+          # is then followed, and the target gets the body, once and whole.
+          let id = fresh()
+          var made = 0
+          let sr = await api.stream(POST, "/hop/307/sink/" & id, body = chunks(3, inc made))
+          if sr.status == 307:
+            await sr.close()
+            check api.outcome(id, " ").startsWith("1 ")
+          else:
+            check sr.status == 200
+            check readAll(sr) == $wanted(3).len
+            check made == 3
+            checkpoint "outcome: " & api.outcome(id, "complete")
+            check api.outcome(id, "complete").startsWith("2 complete " & $wanted(3).len & " ")
         block:                               # one that drops it is followed
           let id = fresh()
           let sr = await api.stream(POST, "/to/303/sink/" & id, body = chunks(3))

@@ -29,7 +29,9 @@
 ##   /pings/ID    (h2) 200, then PING frames, reading nothing more.
 ##   /drop/ID     the connection is closed at once, with no answer.
 ##   /expect/ID   (h1) a 417 without reading the body.
-##   /to/STATUS/ROUTE/ID   STATUS at once, with `location: /ROUTE/ID`; like /early.
+##   /to/STATUS/ROUTE/ID   STATUS and `location: /ROUTE/ID` once the first body bytes are
+##                in; like /early.
+##   /hop/STATUS/ROUTE/ID  the same, without waiting for any of the body.
 ##   /outcome/ID  "<attempts> <pending|complete|aborted> <body bytes> <trailers>"
 ##   /release/ID
 import std/[atomics, net, os, strutils, tables, times, locks]
@@ -144,6 +146,9 @@ proc respond(c: Socket, status, body: string, extra = "") =
   c.put("HTTP/1.1 " & status & "\r\ncontent-length: " & $body.len & "\r\n" & extra &
          "\r\n" & body)
 
+proc redirect(c: Socket, parts: seq[string]) =
+  c.respond(parts[2] & " Moved", "", "location: /" & parts[3] & "/" & parts[^1] & "\r\n")
+
 proc serveH1(c: Socket, first: string) =
   var buf = first
   var current = ""                              # the upload being served
@@ -191,8 +196,7 @@ proc serveH1(c: Socket, first: string) =
     of "trailed":
       c.put("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n" &
             "4\r\nbody\r\n0\r\nx-sum: 7\r\n\r\n")
-    of "to": c.respond(parts[2] & " Moved", "",
-                       "location: /" & parts[3] & "/" & id & "\r\n")
+    of "hop": c.redirect(parts)
     of "slam":
       c.respond("413 Content Too Large", "slam", "connection: close\r\n")
       return
@@ -201,9 +205,13 @@ proc serveH1(c: Socket, first: string) =
       c.respond("417 Expectation Failed", "no")
       return
     else: discard
+    var redirected = false
     while true:                                 # the body
       let data = body.take()
       if data.len > 0:
+        if route == "to" and not redirected:
+          redirected = true
+          c.redirect(parts)
         took(id, data.len)
         if route == "hangup": return
         if route in ["echo", "stall"]: c.put(toHex(data.len) & "\r\n" & data & "\r\n")
@@ -241,6 +249,7 @@ type H2Side = object
   window: int              ## the client's stream window
   owed: int                ## request bytes a stalled stream has not granted back
   trailers: seq[(string, string)]
+  parts: seq[string]       ## the path of a redirect still to be answered
   ended: bool              ## the request ended
   finishing: bool          ## end the response once `reply` is out
   closed: bool             ## END_STREAM sent
@@ -261,6 +270,9 @@ proc serveH2(c: Socket, first: string) =
   template answer(sid: uint32, status: string, extra: seq[(string, string)] = @[]) =
     c.put(encodeHeaders(sid, block4(@[(":status", status)] & extra),
                          endStream = false, endHeaders = true))
+  template redirect(sid: uint32, s: var H2Side, parts: seq[string]) =
+    answer(sid, parts[2], @[("location", "/" & parts[3] & "/" & s.id)])
+    s.finishing = true
   proc push(sid: uint32, s: var H2Side) =
     ## Send what the client's windows allow, then the end of the response.
     while s.at < s.reply.len and not s.closed:
@@ -336,9 +348,8 @@ proc serveH2(c: Socket, first: string) =
               case s.route
               of "early": (answer(sid, "200"); s.reply = "early"; s.finishing = true)
               of "trailed": (answer(sid, "200"); s.reply = "body"; s.finishing = true)
-              of "to":
-                answer(sid, parts[2], @[("location", "/" & parts[3] & "/" & s.id)])
-                s.finishing = true
+              of "to": s.parts = parts
+              of "hop": redirect(sid, s, parts)
               of "stall": (answer(sid, "200"); s.reply = "hi")
               of "wedge":
                 c.put(encodeWindowUpdate(0, 1 shl 30) & encodeWindowUpdate(sid, 1 shl 30))
@@ -363,6 +374,9 @@ proc serveH2(c: Socket, first: string) =
             let n = f.payload.len
             took(streams[sid].id, n)
             if streams[sid].route == "hangup" and n > 0: return
+            if streams[sid].parts.len > 0 and n > 0:
+              redirect(sid, streams[sid], streams[sid].parts)
+              streams[sid].parts.setLen(0)
             if n > 0:
               c.put(encodeWindowUpdate(0, n.uint32))
               if streams[sid].route == "stall" and not isReleased(streams[sid].id):
