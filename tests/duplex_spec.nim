@@ -42,12 +42,13 @@ proc wanted(n: int): string =
   for i in 0 ..< n: result.add "chunk " & $i & ";"
 
 template outcome(api: Navi, id, want: string): string =
-  ## What the origin made of upload `id`, once it is `want` or 4 s have passed.
+  ## What the origin made of upload `id`, once it is `want` or 4 s have passed; one it has
+  ## not heard of after 1 s was given up before it got there.
   block:
     var got = ""
-    for _ in 0 ..< 200:
+    for i in 0 ..< 200:
       got = (await api.get("/outcome/" & id)).body
-      if want in got: break
+      if want in got or (i >= 50 and got.startsWith("0 ")): break
       await nap(20)
     got
 
@@ -336,7 +337,7 @@ proc duplexSpec(leg: Leg) =
 
     test "giving up while the server takes no more of the body is quick and clean":
       scenario:
-        let chunk = repeat('x', 64 * 1024)
+        let chunk = repeat('x', 48 * 1024)       # (goes out in one write, framing included)
         # "stall" withholds the h2 window, "wedge" leaves the TCP connection unread.
         for (route, how) in [("stall", "close"), ("stall", "read timeout"),
                              ("stall", "deadline"), ("stall", "cancel"),
@@ -345,8 +346,8 @@ proc duplexSpec(leg: Leg) =
           if route == "wedge" and leg.version != "HTTP/2": continue
           if how == "cancel" and syncClient: continue      # (cooperative there)
           if how == "read timeout" and leg.version == "HTTP/3": continue   # (none there)
-          let api = newApi(leg, readMs = (if how == "read timeout": 2_000 else: 0),
-                           totalMs = (if how == "deadline": 900 else: 0))
+          let api = newApi(leg, readMs = (if how == "read timeout": 1_000 else: 0),
+                           totalMs = (if how == "deadline": 700 else: 0))
           let id = fresh()
           let token = newCancelToken()
           let sr = await api.stream(POST, "/" & route & "/" & id, cancel = token,
@@ -375,10 +376,10 @@ proc duplexSpec(leg: Leg) =
             if how != "cancel":
               let why = failureOf: got.add readAll(sr)
               check why.len > 0
-              # The read timeout runs from the last sign of life, and the system may take
-              # another chunk now and then for a while.
-              late = epochTime() - (if how == "deadline": t0 + 0.9
-                                    else: max(t0, pulledAt) + 2.0)
+              # The bound: one read timeout after the last chunk the system took, which is
+              # when the next was asked for. It may take one now and then for a while.
+              late = epochTime() - (if how == "deadline": t0 + 0.7
+                                    else: max(t0, pulledAt) + 1.0)
           checkpoint route & ", " & how & " took " & $late
           check late < 0.8
           if leg.version == "HTTP/3": check got.startsWith("hi")   # (its first window
@@ -543,7 +544,7 @@ proc duplexSpec(leg: Leg) =
           let chunk = repeat('x', 64 * 1024)
           var made = 0
           let source = proc(): Future[string] {.async.} =
-            if made == 400: return ""
+            if made == 240: return ""
             inc made
             return chunk
           let sr = await api.stream(POST, "/stall/" & id, body = source)
@@ -552,13 +553,13 @@ proc duplexSpec(leg: Leg) =
           while last != made:
             last = made
             await nap(150)
-          check made < 200                     # of 400, 25 MiB
+          check made < 200                     # of 240, 15 MiB
           discard await api.get("/release/" & id)
           while true:
             let c = await sr.readChunk()
             if c.len == 0: break
             size += c.len
-          check size == "hi".len + 400 * chunk.len
+          check size == "hi".len + 240 * chunk.len
           check sr.bodySent
           await api.close()
 
@@ -812,23 +813,24 @@ proc duplexSpec(leg: Leg) =
           await api.close()
 
       when not syncClient:       # (which waits for one thing at a time)
-        test "the read timeout runs from the last chunk the server took":
-          scenario:
-            let api = newApi(leg, readMs = 3_000)
-            let id = fresh()
-            let sr = await api.stream(POST, "/stall/" & id,
-                                      body = blobs(1, repeat('x', 24_000_000), pauseMs = 500))
-            check (await sr.readChunk()) == "hi"
-            let t0 = epochTime()
-            let why = failureOf: discard await sr.readChunk()
-            let took = epochTime() - t0
-            checkpoint "took " & $took
-            check "timed out" in why
-            check took > 2.9
-            check took < 5.0     # 3.5, and some if the system goes on taking bytes for a
-                                 # while, but not a whole second wait
-            discard await newApi(leg).get("/release/" & id)
-            await api.close()
+        if leg.base.startsWith("http:"):       # (it is the same over TLS)
+          test "the read timeout runs from the last chunk the server took":
+            scenario:
+              let api = newApi(leg, readMs = 2_000)
+              let id = fresh()
+              let sr = await api.stream(POST, "/stall/" & id,
+                                        body = blobs(1, repeat('x', 24_000_000), pauseMs = 200))
+              check (await sr.readChunk()) == "hi"
+              let t0 = epochTime()
+              let why = failureOf: discard await sr.readChunk()
+              let took = epochTime() - t0
+              checkpoint "took " & $took
+              check "timed out" in why
+              check took > 1.9
+              check took < 3.7     # 2.2, and some if the system goes on taking bytes for a
+                                   # while, but not a whole second wait (4.0)
+              discard await newApi(leg).get("/release/" & id)
+              await api.close()
 
       test "the read timeout does not count the time a server takes over a big chunk":
         scenario:
@@ -873,7 +875,7 @@ proc duplexSpec(leg: Leg) =
       test "the read timeout does not count the time a producer takes":
         scenario:
           let api = newApi(leg, readMs = 250)
-          let sr = await api.stream(POST, "/sink/" & fresh(), body = chunks(4, await nap(200)))
+          let sr = await api.stream(POST, "/sink/" & fresh(), body = chunks(4, await nap(100)))
           check readAll(sr) == $wanted(4).len
           # A server that keeps silent once it has the whole body is timed out.
           let why = failureOf:

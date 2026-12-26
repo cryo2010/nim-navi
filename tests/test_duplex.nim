@@ -3,6 +3,7 @@
 import unittest
 import std/json
 from std/os import sleep
+from std/times import epochTime
 import navi
 import ./support_duplex
 
@@ -29,6 +30,7 @@ template chunks(n: int): untyped =
 proc blobs(n: int, chunk: string): BodyProducer =
   var left = n
   result = proc(): string {.closure, raises: [CatchableError].} =
+    {.cast(gcsafe).}: pulledAt = epochTime()
     if left > 0:
       dec left
       result = chunk
