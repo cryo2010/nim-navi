@@ -177,32 +177,35 @@ suite "address fallback after a certificate rejection, " & backendName:
   test "the connect timeout should still win over an earlier rejection":
     if not dualHomed(): skip()
     else:
-      for badOnV4 in [true, false]:
-        checkpoint "expired on v4: " & $badOnV4
-        let (v4, v6) =
-          if badOnV4: startPeerPair(pkTls, pkStall, certV4 = "expired")
-          else: startPeerPair(pkStall, pkTls, certV6 = "expired")
-        let e = failure("localhost", v4.port, trusting(), connectMs = 700)
+      # The bad certificate goes on the address dialled first: the other way round the
+      # stall alone uses the time up, and no rejection was there to win over.
+      let (v4, v6) =
+        if firstFamily() == Domain.AF_INET: startPeerPair(pkTls, pkStall, certV4 = "expired")
+        else: startPeerPair(pkStall, pkTls, certV6 = "expired")
+      let (bad, stalled) = if firstFamily() == Domain.AF_INET: (v4, v6) else: (v6, v4)
+      # As below, both have to happen before the deadline for this to test anything.
+      for connectMs in [700, 3000, 15_000]:
+        let e = failure("localhost", bad.port, trusting(), connectMs)
         check e of naviresp.TimeoutError
-        v4.stop()
-        v6.stop()
+        if bad.served > 0 and stalled.accepts > 0: break
+      check bad.served > 0
+      check stalled.accepts > 0
+      v4.stop()
+      v6.stop()
 
   test "a timeout while connecting to a later address should stay a timeout":
     # Unlike above, the deadline passes in the second TCP race, not in a handshake.
-    when defined(windows):
-      skip()                       # no stalled connect there: see startPeerBesideStall
+    if not dualHomed(): skip()
     else:
-      if not dualHomed(): skip()
-      else:
-        let peer = startPeerBesideStall(firstFamily(), "expired")
-        # The certificate has to be refused before the deadline for this to test
-        # anything, so a machine too busy for that gets a longer one.
-        for connectMs in [700, 3000, 15_000]:
-          let e = failure("localhost", peer.port, trusting(), connectMs)
-          check e of naviresp.TimeoutError
-          if peer.served > 0: break
-        check peer.served > 0
-        peer.stop()
+      let peer = startPeerBesideStall(firstFamily(), "expired")
+      # The certificate has to be refused before the deadline for this to test
+      # anything, so a machine too busy for that gets a longer one.
+      for connectMs in [700, 3000, 15_000]:
+        let e = failure("localhost", peer.port, trusting(), connectMs)
+        check e of naviresp.TimeoutError
+        if peer.served > 0: break
+      check peer.served > 0
+      peer.stop()
 
   test "a rejected connect should hand back its sockets":
     when defined(posix):
