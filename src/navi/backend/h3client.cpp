@@ -230,6 +230,11 @@ struct Stream {
   // its producer makes them, while the response is being read.
   std::deque<std::string> tunnel_tx;
   bool tunnel_fin = false;
+  // How a tunnel's sends are paced (navi_h3_tunnel_progress): bytes taken from navi, those
+  // of them written into packets, and where in `out` the next write starts.
+  std::uint64_t tunnel_queued = 0, tunnel_written = 0;
+  std::size_t next_chunk = 0, next_at = 0;
+  bool write_shut = false;   // the peer refuses the rest of what we send
   bool is_upload = false;
   bool fin_sent = false;   // the end of our send side has been written to the wire
 };
@@ -271,6 +276,7 @@ struct H3Conn {
   bool has_abort = false;   // some stream's producer failed; reset it in send_step
   bool draining = false;    // peer closed the connection gracefully (CONNECTION_CLOSE /
                             // draining): a clean end, not a transport error
+  bool goaway = false;      // the peer sent a GOAWAY: no new request may start on it
   int close_tls_alert = -1; // TLS alert to report in the CONNECTION_CLOSE written at
                             // teardown, as crypto_error(alert) instead of NO_ERROR:
                             // set when navi itself fails the connection over TLS
@@ -294,6 +300,7 @@ struct H3Conn {
   // thread. navi_h3_wake writes the write end; navi_h3_pump polls the read end. Made by
   // navi_h3_enable_wake: every other connection does without the two descriptors.
   FdGuard wake_r, wake_w;
+  FdGuard note_r, note_w;   // the other way round, see navi_h3_notify
 
   // Teardown order is deliberate and load-bearing (which is why this is an explicit
   // destructor rather than per-member smart pointers whose order would follow
@@ -457,6 +464,17 @@ int on_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, std::u
   return 0;
 }
 
+#if NGTCP2_VERSION_NUM >= 0x011800
+// STOP_SENDING. A send that waits for room in the window would not find out otherwise.
+int on_recv_stop_sending(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, void *ud,
+                         void *) {
+  auto *c = static_cast<H3Conn *>(ud);
+  if (auto it = c->streams.find(stream_id); it != c->streams.end())
+    it->second.write_shut = true;
+  return 0;
+}
+#endif
+
 int on_recv_header(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
                    nghttp3_rcbuf *name, nghttp3_rcbuf *value, std::uint8_t, void *cud,
                    void *) {
@@ -610,6 +628,12 @@ int on_recv_settings(nghttp3_conn *, const nghttp3_settings *settings, void *cud
   return 0;
 }
 
+// The peer sent a GOAWAY (RFC 9114 5.2). Requests below its id are still answered.
+int on_shutdown(nghttp3_conn *, int64_t, void *cud) {
+  static_cast<H3Conn *>(cud)->goaway = true;
+  return 0;
+}
+
 // Submit the stream's request trailers (once) as a trailing HEADERS section. Parses
 // the "name\nvalue\n..." blob into nghttp3_nv pointing into the stable req_trailers
 // string; nghttp3_conn_submit_trailers copies the data, so it may be freed after.
@@ -715,9 +739,27 @@ int on_body_acked(nghttp3_conn *, std::int64_t stream_id, std::uint64_t datalen,
     std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(left, avail));
     f.acked += take;
     left -= take;
-    if (f.acked == f.data.size()) out.pop_front();
+    if (f.acked == f.data.size()) {
+      out.pop_front();
+      if (it->second.next_chunk > 0) it->second.next_chunk--;   // written before acked
+    }
   }
   return 0;
+}
+
+// Count the payload among the first `n` bytes of `vec`, which ngtcp2 has just taken. The
+// rest is nghttp3's own (frame headers): that is not in the chunks we handed out.
+void count_written(Stream &s, std::span<const nghttp3_vec> vec, std::size_t n) {
+  for (const auto &v : vec) {
+    const std::size_t took = std::min(n, v.len);
+    n -= took;
+    if (took == 0 || s.next_chunk >= s.out.size()) continue;
+    const std::string &d = s.out[s.next_chunk].data;
+    if (reinterpret_cast<const char *>(v.base) != d.data() + s.next_at) continue;
+    s.tunnel_written += took;
+    s.next_at += took;
+    if (s.next_at == d.size()) { s.next_chunk++; s.next_at = 0; }
+  }
 }
 
 // Data reader for a WebSocket-over-h3 tunnel (RFC 9220 Extended CONNECT) and for a
@@ -906,6 +948,12 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
           static_cast<std::size_t>(ndatalen) == offered)
         it->second.fin_sent = true;
     }
+    if (ndatalen > 0) {
+      auto it = c->streams.find(stream_id);
+      if (it != c->streams.end() && it->second.is_tunnel)
+        count_written(it->second, {vec.data(), static_cast<std::size_t>(sveccnt)},
+                      static_cast<std::size_t>(ndatalen));
+    }
     if (wrote == NGTCP2_ERR_WRITE_MORE) {
       nghttp3_conn_add_write_offset(c->h3, stream_id, static_cast<std::size_t>(ndatalen));
       continue;
@@ -919,6 +967,8 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
       continue;
     }
     if (wrote == NGTCP2_ERR_STREAM_SHUT_WR) {
+      if (auto it = c->streams.find(stream_id); it != c->streams.end())
+        it->second.write_shut = true;
       nghttp3_conn_shutdown_stream_write(c->h3, stream_id);
       continue;
     }
@@ -1531,6 +1581,9 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
 // 1 once the peer has gracefully closed the connection (see navi_h3_recv).
 int navi_h3_draining(H3Conn *c) { return c->draining ? 1 : 0; }
 
+// 1 if a new request may start, as far as is known: not closed, and no GOAWAY.
+int navi_h3_accepts(H3Conn *c) { return c->draining || c->goaway ? 0 : 1; }
+
 std::uint64_t navi_h3_timeout_ms(H3Conn *c) {
   ngtcp2_tstamp e = ngtcp2_conn_get_expiry(c->conn);
   if (e == UINT64_MAX) return 1000;
@@ -1634,18 +1687,20 @@ int navi_h3_pump(H3Conn *c, int max_ms) {
   return navi_h3_service(c);
 }
 
-// Give the connection the self-pipe navi_h3_wake needs (nonblocking, close-on-exec).
-// Call it before another thread can see the connection. Best-effort: without the pipe
-// a queued frame just waits for the next QUIC timer.
+// Give the connection the pipes navi_h3_wake and navi_h3_notify need (nonblocking,
+// close-on-exec). Call it before another thread can see the connection. Best-effort:
+// without the pipe a queued frame just waits for the next QUIC timer.
 void navi_h3_enable_wake(H3Conn *c) {
-  int wp[2];
-  if (c->wake_w.fd >= 0 || ::pipe(wp) != 0) return;
-  for (int f : wp) {
-    ::fcntl(f, F_SETFL, ::fcntl(f, F_GETFL, 0) | O_NONBLOCK);
-    ::fcntl(f, F_SETFD, FD_CLOEXEC);
+  for (auto [r, w] : {std::pair{&c->wake_r, &c->wake_w}, std::pair{&c->note_r, &c->note_w}}) {
+    int wp[2];
+    if (w->fd >= 0 || ::pipe(wp) != 0) return;
+    for (int f : wp) {
+      ::fcntl(f, F_SETFL, ::fcntl(f, F_GETFL, 0) | O_NONBLOCK);
+      ::fcntl(f, F_SETFD, FD_CLOEXEC);
+    }
+    r->fd = wp[0];
+    w->fd = wp[1];
   }
-  c->wake_r.fd = wp[0];
-  c->wake_w.fd = wp[1];
 }
 
 // Wake the pump's poll() from another thread so a just-enqueued outbound frame is
@@ -1656,6 +1711,24 @@ void navi_h3_wake(H3Conn *c) {
   const std::uint8_t b = 1;
   ssize_t n = ::write(c->wake_w.fd, &b, 1);
   (void)n;   // a full pipe already means a wake is pending; nothing more to do
+}
+
+// The same in the other direction: the thread that drives the connection tells the other
+// one that something changed (navi_h3_notify), which that one waits for `max_ms` at most.
+// Both use the pipe only.
+void navi_h3_notify(H3Conn *c) {
+  if (c->note_w.fd < 0) return;
+  const std::uint8_t b = 1;
+  ssize_t n = ::write(c->note_w.fd, &b, 1);
+  (void)n;
+}
+
+void navi_h3_await(H3Conn *c, int max_ms) {
+  pollfd p{c->note_r.fd, POLLIN, 0};
+  // Without a pipe (fd -1, which poll ignores) it is a short sleep.
+  if (poll(&p, 1, p.fd < 0 ? std::min(max_ms, 5) : max_ms) <= 0) return;
+  std::array<std::uint8_t, 64> b{};
+  while (::read(p.fd, b.data(), b.size()) > 0) {}
 }
 
 // Create the nghttp3 client session and bind the control + QPACK streams. Called by
@@ -1727,6 +1800,7 @@ int navi_h3_bind(H3Conn *c) {
   cb.end_stream = on_end_stream;
   cb.deferred_consume = on_deferred_consume;
   cb.acked_stream_data = on_body_acked;   // free acked streamed-upload chunks
+  cb.shutdown = on_shutdown;
 #if defined(NGHTTP3_VERSION_NUM) && NGHTTP3_VERSION_NUM >= 0x010e00
   cb.recv_settings2 = on_recv_settings;   // peer SETTINGS: gates Extended CONNECT
 #else
@@ -1904,6 +1978,9 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
     cb.acked_stream_data_offset = on_acked;
     cb.stream_close = on_stream_close;
     cb.stream_reset = on_stream_reset;
+#if NGTCP2_VERSION_NUM >= 0x011800
+    cb.recv_stop_sending = on_recv_stop_sending;
+#endif
     cb.extend_max_stream_data = on_extend_max_stream_data;   // resume a blocked upload
 
     ngtcp2_settings settings;
@@ -2188,13 +2265,28 @@ std::int64_t navi_h3_open_connect(H3Conn *c, const char *path_, const char *req_
 int navi_h3_tunnel_send(H3Conn *c, std::int64_t sid, const char *data, std::size_t len) {
   auto it = c->streams.find(sid);
   if (it == c->streams.end()) return -1;
+  if (len == 0) return 0;
   try {
     it->second.tunnel_tx.emplace_back(data, len);
   } catch (...) {
     return -1;
   }
+  it->second.tunnel_queued += len;
   nghttp3_conn_resume_stream(c->h3, sid);
   return 0;
+}
+
+// The bytes navi_h3_tunnel_send has taken for a tunnel so far, and how many of them have
+// been written, which takes room in the peer's flow-control window. Returns -1 once no
+// more will be: the stream is over, or the peer refuses the rest.
+int navi_h3_tunnel_progress(H3Conn *c, std::int64_t sid, std::uint64_t *queued,
+                            std::uint64_t *written) {
+  *queued = *written = 0;
+  auto it = c->streams.find(sid);
+  if (it == c->streams.end()) return -1;
+  *queued = it->second.tunnel_queued;
+  *written = it->second.tunnel_written;
+  return it->second.done || it->second.write_shut ? -1 : 0;
 }
 
 // Half-close the tunnel send side: the reader flushes EOF once the outbound queue

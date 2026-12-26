@@ -76,7 +76,7 @@ proc boundedWrite*(transport: StreamTransport, data: ref string, stallMs: int,
       if queue.last == sending: queue.last = nil)
     let fd = SocketHandle(transport.fd)
     var limit = startSend(queue, fd, stallMs)
-    let wait = beginWait(queue)
+    let wait = beginWait(queue, data[].len)
     try:
       # `join`, because a cancellation would otherwise reach the pump.
       if stallMs <= 0: await sending.join()

@@ -21,6 +21,15 @@ proc wasRead(qc: QuicConn, sid: int64) =
   qc.unread.excl sid
   if qc.leftover.c != nil and qc.unread.len == 0: qc.freeDriver()
 
+const sendKeys = low(int64) div 2
+  ## `recvReady` keys from here down belong to `tunnelSend`.
+
+proc wakeSenders(qc: QuicConn) =
+  ## Datagrams have gone out: a `tunnelSend` may be done. The end of the reader's cycle
+  ## would be late for that, since the peer has to answer first.
+  for key, fut in qc.recvReady:
+    if key <= sendKeys and not fut.finished: fut.complete()
+
 proc finishWaiters(qc: QuicConn) =
   ## End every wait on a connection that is over.
   for sid, fut in qc.waiters:

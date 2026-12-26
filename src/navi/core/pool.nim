@@ -15,7 +15,8 @@
 ## A connection must also be quiet: open, with nothing waiting to be read. Bytes that
 ## arrive while no request is out are not an answer to the next one, though it would take
 ## them for it. `quiet`, the backend's test, is asked both when a connection is offered
-## and when it is taken out. Bytes that arrive after the second look are beyond it.
+## and when it is taken out. Bytes that arrive after the second look are beyond it. An
+## http/2 connection only has to be usable, see `usableIdle`.
 ##
 ## Not thread-safe: intended for a single-threaded sync program or one async
 ## event loop, matching how a `Navi` client is used.

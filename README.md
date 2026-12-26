@@ -838,9 +838,11 @@ Responses are decoded transparently: clients send `Accept-Encoding: gzip, deflat
 
 ### Keep-alive
 
-Connection reuse is automatic. Each client keeps an idle-connection pool keyed by origin; responses that are self-delimited (content-length or chunked) and not marked `Connection: close` return their connection to the pool. A pooled connection that the server has since closed is transparently retried on a fresh connection.
+Connection reuse is automatic. Each client keeps an idle-connection pool keyed by origin; responses that are self-delimited (content-length or chunked) and not marked `Connection: close` return their connection to the pool. A pooled connection that the server has since closed is not used, and one that it closes just as a request goes out is replaced and the request sent again, if that is safe.
 
 An idle HTTP/1.1 connection has to be quiet: navi looks at it when the response has been read and again right before the next request, and closes it instead if the server has closed it or if anything at all is waiting to be read. HTTP/1.1 has no request ids, so bytes that nobody asked for would otherwise pass for the answer to the next request on that connection. The look cannot be airtight, as such bytes (or the close) may also arrive just after it. Where one connection carries the requests of different users and the origin is not trusted to answer each exactly once, send `Connection: close`, or use HTTP/2, where every frame names its stream.
+
+On an idle HTTP/2 or HTTP/3 connection the server may send frames at any time. The async clients read them as they come. The sync client takes them in before it uses the connection again, without waiting: it answers pings and SETTINGS, and closes the connection if the server closed it or sent a GOAWAY.
 
 Pool sizing is configurable: `maxIdleConnsPerHost` caps idle connections per origin (default 8), `maxIdleConns` caps them globally, and `idleConnTimeout` evicts and closes a connection that has sat idle too long (never handing out a stale one). All default to no limit beyond the per-host cap.
 
@@ -1530,7 +1532,7 @@ let results = api.parallel(@[
 ```
 
 > [!WARNING]
-> `Navi.parallel` collects every response and does not raise on non-2xx.
+> `Navi.parallel` collects every response and does not raise on non-2xx. A request that got no response at all is retried like a single one (see [Retries](#retries)); if it still has none, `parallel` raises its error, and the other responses are lost with it.
 
 ### Happy Eyeballs
 

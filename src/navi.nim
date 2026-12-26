@@ -172,7 +172,7 @@ proc newNavi*(config = initNaviConfig()): Navi =
   cfg.resolvedProxy = buildResolvedProxy(cfg)    # resolve env/proxy/NO_PROXY once (#361)
   result = Navi(config: cfg,
     pool: newPool[PooledConn[Conn]](cfg.idlePerHost, cfg.idleGlobal, cfg.idleTimeoutMs,
-                                    quietIdle[Conn]),
+                                    usableIdle[Conn]),
     jar: newCookieJar())
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
@@ -192,7 +192,7 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
                                                      # the parent's cache
   result = Navi(config: merged,
     pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs,
-                                    quietIdle[Conn]),
+                                    usableIdle[Conn]),
     jar: (if client.jar == nil: nil else: newCookieJar()))
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
@@ -336,7 +336,7 @@ when defined(naviHttp3):
   proc liveH3Conn(client: Navi, origin: string): QuicConn =
     ## The pooled connection for `origin` when it is still usable, else nil (having
     ## closed and dropped the unusable one). "Usable" is `alive` -- the handle is open
-    ## and the peer is not draining -- plus recently used: see `h3MaxIdleSec` for why
+    ## and the peer has not closed it or sent a GOAWAY -- plus recently used: see `h3MaxIdleSec` for why
     ## a long-idle connection is retired rather than probed.
     client.h3conns[].withValue(origin, e):
       if e.conn.alive and epochTime() - e.lastUse < h3MaxIdleSec:

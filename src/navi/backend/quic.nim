@@ -184,6 +184,8 @@ proc navi_h3_recv*(c: pointer, pkt: pointer, len: csize_t): cint {.importc, cdec
   ## 0 ok, 1 the peer closed the connection gracefully, -1 a transport error.
 proc navi_h3_draining*(c: pointer): cint {.importc, cdecl.}
   ## 1 once the peer has gracefully closed the connection (CONNECTION_CLOSE / draining).
+proc navi_h3_accepts(c: pointer): cint {.importc, cdecl.}
+  ## 0 once the peer has closed the connection or sent a GOAWAY
 proc navi_h3_timeout_ms*(c: pointer): uint64 {.importc, cdecl.}
 proc navi_h3_handle_timeout*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_handshake_done*(c: pointer): cint {.importc, cdecl.}
@@ -256,6 +258,9 @@ proc navi_h3_open_connect*(c: pointer, path, reqHeaders, protocol: cstring): int
   {.importc, cdecl.}   ## CONNECT + :protocol stream id (send side left open), or -1
 proc navi_h3_tunnel_send*(c: pointer, sid: int64, data: pointer, len: csize_t): cint
   {.importc, cdecl.}   ## queue outbound DATA + resume the stream (navi pumps after)
+proc navi_h3_tunnel_progress*(c: pointer, sid: int64, queued, written: ptr uint64): cint
+  {.importc, cdecl.}
+  ## bytes of a tunnel queued and written so far; -1 once no more will be written
 proc navi_h3_tunnel_close*(c: pointer, sid: int64): cint {.importc, cdecl.}
   ## half-close the send side (flush EOF once the outbound queue drains)
 proc navi_h3_upload_open*(c: pointer, verb, path, reqHeaders: cstring): int64
@@ -266,6 +271,9 @@ proc navi_h3_upload_pending*(c: pointer, sid: int64): int64
   {.importc, cdecl.}   ## body bytes queued or unacknowledged; -1 = nothing more is wanted
 proc navi_h3_upload_sent*(c: pointer, sid: int64): cint
   {.importc, cdecl.}   ## 1 once the end of the request has been written to the wire
+proc navi_h3_notify(c: pointer) {.importc, cdecl.}
+  ## end a `navi_h3_await` in another thread
+proc navi_h3_await(c: pointer, maxMs: cint) {.importc, cdecl.}
 proc navi_h3_wake*(c: pointer) {.importc, cdecl.}
   ## interrupt navi_h3_pump's poll from another thread (flush a queued send); only
   ## touches the wake pipe, so it is safe off the pump thread
@@ -656,13 +664,14 @@ proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
                connectMs, totalMs, authority)
 
 proc alive*(c: QuicConn): bool =
-  ## Whether the connection is still usable: the handle is open and the peer has not
-  ## started draining (a server CONNECTION_CLOSE / GOAWAY). Cheap and non-blocking,
-  ## so a pool can check it before handing the connection to the next request. It
-  ## cannot see a connection the peer dropped silently -- the sync backend runs no
-  ## background pump, so nothing observes that until the next request drives the
-  ## connection; callers re-open on the resulting `QuicError`.
-  c.handle != nil and navi_h3_draining(c.handle) == 0
+  ## Whether the connection is still usable: the handle is open, and among what has
+  ## arrived since the last request there was no error, CONNECTION_CLOSE or GOAWAY. The
+  ## sync backend runs no background pump, so this takes that in, and answers it; it never
+  ## waits, so a pool can call it before handing the connection to the next request. It
+  ## cannot see a connection the peer dropped silently: callers re-open on the `QuicError`
+  ## that the next request then gets.
+  c.handle != nil and navi_h3_service(c.handle) == 0 and
+    navi_h3_accepts(c.handle) != 0 and navi_h3_flush(c.handle) == 0
 
 type H3Leftover* = object
   ## Frees the driver of a dead connection whose last reader was dropped, not finished.
@@ -671,6 +680,22 @@ type H3Leftover* = object
 proc `=copy`(a: var H3Leftover, b: H3Leftover) {.error.}
 proc `=destroy`(x: H3Leftover) =
   if x.c != nil: navi_h3_close(x.c)
+
+type ControlBacklog* = object
+  ## The pings and pongs of a WebSocket tunnel that no send waited for. `receive` answers
+  ## pings, and has to go on reading while the peer has no room for the pongs, but not
+  ## without end.
+  bytes, last: int64        ## their size, and where in the tunnel the last one ends
+
+proc admits*(b: var ControlBacklog, size: int, goal, written: int64): bool =
+  ## Whether a control frame of `size` bytes that ends at `goal` need not be waited for,
+  ## as at most 64 KiB of them are unwritten, itself included.
+  if written >= b.last: b.bytes = 0
+  b.bytes += size
+  b.last = goal
+  b.bytes <= 64 * 1024
+
+const tunnelClosedErr* = "navi: http/3 WebSocket tunnel closed"
 
 const h3UploadWindow* = 1024 * 1024
   ## Body bytes a duplex upload (`stream()` with a body) keeps in the driver, queued or
@@ -1020,6 +1045,10 @@ when compileOption("threads"):
       readMs: int                    ## per-read stall bound for wsRecv; 0 = block indefinitely
       toApp: Channel[string]         ## inbound frame bytes; "" signals peer-close / error
       toNet: Channel[string]         ## outbound frame bytes queued by the app thread
+      control: ControlBacklog        ## (used by the app thread only)
+      sent: int64                    ## bytes given to `toNet` (used by the app thread only)
+      written: Atomic[int64]         ## how many of them are on the wire
+      over: Atomic[bool]             ## no more will be: the tunnel or the pump has ended
       stop: Atomic[bool]             ## wsClose asks the pump to wind down
       thr: Thread[ptr WsH3PumpObj]
     WsH3Pump* = ptr WsH3PumpObj      ## shared (allocShared), not a GC ref: two threads touch it
@@ -1040,6 +1069,15 @@ when compileOption("threads"):
       let bp = if d.len > 0: cast[pointer](addr d[0]) else: nil
       if navi_h3_tunnel_send(p.conn, p.sid, bp, csize_t(d.len)) != 0: return false
 
+  proc publish(p: ptr WsH3PumpObj, ended = false) =
+    ## Tell a `wsSend` that waits how far its bytes have come.
+    var queued, written: uint64
+    let over = navi_h3_tunnel_progress(p.conn, p.sid, addr queued, addr written) != 0
+    if p.written.load() == written.int64 and not (over or ended): return
+    p.written.store(written.int64)
+    if over or ended: p.over.store(true)       # after `written`, which it makes final
+    navi_h3_notify(p.conn)
+
   proc wsPumpLoop(p: ptr WsH3PumpObj) {.thread.} =
     var buf = newString(64 * 1024)
     var eof: cint
@@ -1053,7 +1091,10 @@ when compileOption("threads"):
         else: eof = 1
     while eof == 0 and not p.stop.load():
       if not p.drainOutbound(): break              # send-side error: stop pumping
-      if navi_h3_pump(p.conn) != 0: break          # one cycle; blocks on timer or a wake
+      if navi_h3_flush(p.conn) != 0: break
+      p.publish()
+      navi_h3_wait(addr p.conn, 1, high(cint))     # for input, a timer or a wake
+      if navi_h3_service(p.conn) != 0: break
       if navi_h3_draining(p.conn) != 0: break      # peer closed the connection (#278)
       deliver(wsInboundHighWater)                  # only while the app keeps up
     # However it ended, the app gets all that arrived before (no more than the stream's
@@ -1066,6 +1107,7 @@ when compileOption("threads"):
     discard p.drainOutbound()
     discard navi_h3_tunnel_close(p.conn, p.sid)
     discard navi_h3_flush(p.conn)
+    p.publish(ended = true)
     p.toApp.send("")                               # unblock a parked wsRecv with eof
 
   proc openWsH3*(host: string, port: int, sni: string, tls: TlsConfig,
@@ -1151,10 +1193,38 @@ when compileOption("threads"):
     hbuf.setLen(int(hlen))
     (p, int(status), parseH3Fields(hbuf))
 
-  proc wsSend*(p: WsH3Pump, data: string) =
-    ## Queue an outbound frame and wake the pump to flush it.
+  proc wsSend*(p: WsH3Pump, data: string, control: bool, totalMs: int) =
+    ## Send a frame and wait until it is written, which takes room in the peer's window: at
+    ## most `totalMs`, and at most `readMs` without the peer taking anything. A `control`
+    ## frame does not wait, within the limit of `ControlBacklog`.
     p.toNet.send(data)
+    p.sent += data.len
     navi_h3_wake(p.conn)
+    if control and p.control.admits(data.len, p.sent, p.written.load()): return
+    let ends = deadlineAfter(totalMs)
+    var stalls = deadlineAfter(p.readMs)
+    var before = p.written.load()
+    while true:
+      let over = p.over.load()                 # ahead of `written`, see `publish`
+      let written = p.written.load()
+      if written >= p.sent: return
+      if over: raise newException(IOError, tunnelClosedErr)
+      if written > before: (before = written; stalls = deadlineAfter(p.readMs))
+      var ms = high(int32).int
+      if p.readMs > 0:
+        ms = min(ms, remainingMs(stalls))
+        if ms <= 0: raise newException(response.TimeoutError, writeTimeoutMsg(p.readMs))
+      if totalMs > 0:
+        ms = min(ms, remainingMs(ends))
+        if ms <= 0:
+          raise newException(response.TimeoutError, "navi: request timed out")
+      navi_h3_await(p.conn, cint(ms))
+
+  proc wsGoodbye*(p: WsH3Pump, ms: int) =
+    ## Give what was sent `ms` to get out, before `wsClose` drops the connection.
+    let ends = deadlineAfter(ms)
+    while not p.over.load() and p.written.load() < p.sent and remainingMs(ends) > 0:
+      navi_h3_await(p.conn, cint(remainingMs(ends)))
 
   proc wsDataWaiting*(p: WsH3Pump, ms: int): bool =
     ## True if an inbound chunk is queued within ~`ms` (coarse poll; for ws keepalive).

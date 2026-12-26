@@ -361,6 +361,23 @@ proc testUploadGivenUp() =
       now api.close()
   echo "an upload was given up in time"
 
+when isSync:
+  proc testIdleEnd() =
+    # Nobody reads an idle connection of the sync client until the next request, which
+    # must not go to one that the server closed or gave up: a POST could not be repeated.
+    for path in ["/0/bye", "/0/goaway"]:
+      let api = client()
+      api.served("/0/ok")
+      let connections = seen("joined")
+      api.served(path)
+      pause(200)
+      doAssert api.post(origin & "/0/ok", body = "x").body == "ok"
+      doAssert seen("joined") == connections + 1, path & ": the connection was used again"
+      api.served("/0/ok")
+      doAssert seen("joined") == connections + 1
+      api.close()
+    echo "an idle connection that was over was not used"
+
 let all = commandLineParams()
 template run(name: untyped) =
   if all.len == 0 or astToStr(name) in all: name()
@@ -369,7 +386,9 @@ run testDropped
 run testDroppedLate
 run testTrippedToken
 run testUploadGivenUp
-when not isSync:
+when isSync:
+  run testIdleEnd
+else:
   run testCloseClient
   run testBystanders
   run testDyingConnection
