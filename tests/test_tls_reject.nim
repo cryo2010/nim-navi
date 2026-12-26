@@ -16,8 +16,9 @@ import ./support_tls
 const backendName = "sync"
 type HandshakeFailure = ValueError
 
-proc dial(host: string, port: int, cfg: TlsConfig, connectMs: int) =
-  be.connect(host, port, true, cfg, ProxyTarget(), connectMs = connectMs).close()
+proc dial(host: string, port: int, cfg: TlsConfig, connectMs: int,
+          proxy = ProxyTarget()) =
+  be.connect(host, port, not proxy.isSet, cfg, proxy, connectMs = connectMs).close()
 
 include ./reject_tls_spec
 

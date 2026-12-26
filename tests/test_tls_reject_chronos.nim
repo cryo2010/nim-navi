@@ -13,12 +13,14 @@ import ./support_tls
 const backendName = "chronos"
 type HandshakeFailure = IOError
 
-proc dial(host: string, port: int, cfg: TlsConfig, connectMs: int) =
-  proc run(host: string, port: int, cfg: TlsConfig, connectMs: int) {.async.} =
-    let conn = await be.connect(host, port, true, cfg, ProxyTarget(),
+proc dial(host: string, port: int, cfg: TlsConfig, connectMs: int,
+          proxy = ProxyTarget()) =
+  proc run(host: string, port: int, cfg: TlsConfig, connectMs: int,
+           proxy: ProxyTarget) {.async.} =
+    let conn = await be.connect(host, port, not proxy.isSet, cfg, proxy,
                                 connectMs = connectMs)
     await be.close(conn)
-  waitFor run(host, port, cfg, connectMs)
+  waitFor run(host, port, cfg, connectMs, proxy)
 
 include ./reject_tls_spec
 

@@ -2,8 +2,8 @@
 ## and which failure it reports when a host has several addresses. Instantiated by
 ## test_tls_reject.nim (sync), test_tls_reject_async.nim and test_tls_reject_chronos.nim:
 ## each imports its own backend, defines `backendName`, the `HandshakeFailure` type that
-## backend raises, and a blocking `dial` that connects and hangs up, then `include`s
-## this. Not named `t*`, so the runner does not compile it alone.
+## backend raises, and a blocking `dial` that connects (with a proxy: for an http target)
+## and hangs up, then `include`s this. Not named `t*`, so the runner does not compile it alone.
 
 proc trusting(ca = "ca"): TlsConfig =
   result = defaultTls()
@@ -12,6 +12,11 @@ proc trusting(ca = "ca"): TlsConfig =
 proc failure(host: string, port: int, cfg: TlsConfig, connectMs = 0): ref CatchableError =
   ## What dialling fails with; nil when it connects.
   try: dial(host, port, cfg, connectMs)
+  except CatchableError as e: result = e
+
+proc proxyFailure(proxy: ProxyTarget, connectMs = 0): ref CatchableError =
+  ## What reaching an http target through `proxy` fails with; nil when it connects.
+  try: dial("target.invalid", 80, trusting(), connectMs, proxy)
   except CatchableError as e: result = e
 
 proc isRejection(e: ref CatchableError, host: string, code: int): bool =
@@ -206,6 +211,31 @@ suite "address fallback after a certificate rejection, " & backendName:
         if peer.served > 0: break
       check peer.served > 0
       peer.stop()
+
+  test "a proxy address that does not answer should not hold up the next one":
+    if not dualHomed(): skip()
+    else:
+      # The address dialled first hangs, and the proxy listens on the other one.
+      let peer = startPeerBesideStall(otherFamily(firstFamily()), "valid")
+      let proxy = ProxyTarget(kind: pkHttp, host: "localhost", port: peer.port)
+      check proxyFailure(proxy, connectMs = 5000).isNil   # nobody else can accept
+      peer.stop()
+
+  test "a proxy address whose handshake fails should give way to the next one":
+    if not dualHomed(): skip()
+    else:
+      var rejections = 0
+      for badOnV4 in [true, false]:
+        checkpoint "expired on v4: " & $badOnV4
+        let (v4, v6) =
+          if badOnV4: startPeerPair(pkTls, pkTls, "expired", "valid")
+          else: startPeerPair(pkTls, pkTls, "valid", "expired")
+        check proxyFailure(ProxyTarget(kind: pkHttp, tls: true, host: "localhost",
+                                       port: v4.port)).isNil
+        rejections += (if badOnV4: v4 else: v6).accepts
+        v4.stop()
+        v6.stop()
+      check rejections >= 1        # one of the two orders met the bad address first
 
   test "a rejected connect should hand back its sockets":
     when defined(posix):
