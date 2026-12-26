@@ -129,7 +129,9 @@ LibreSSL, and any other library without those functions, navi runs that part of 
 verification itself, inside the handshake: the name or address, and OpenSSL's security
 level 2 for the chain (no MD5 or SHA-1 signature, no RSA key under 2048 or elliptic
 curve under 224 bits). A wrong server is therefore refused before a client certificate
-is shown to it. `tls_conformance.sh` runs its whole list on that library on macOS. If
+is shown to it. The configured roots are tried before the certificates the server sent, as
+OpenSSL does, so an old root that also signed a new one counts only for a client that does
+not trust the new one. `tls_conformance.sh` runs its whole list on that library on macOS. If
 the library lacks even what this check needs, building the TLS context fails.
 
 **Residual risk:** that LibreSSL is old (2.5.5) and unmaintained, and speaks at most TLS

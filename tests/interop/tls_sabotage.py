@@ -46,14 +46,16 @@ TIME = {"expired", "not-yet-valid", "expired-intermediate",
 STORE_REJECT = {"store-reject", "store-env-file", "store-env-dir"}
 UNTRUSTED = {"self-signed", "untrusted-root", "untrusted-root-omitted",
              "missing-intermediate", "store-untrusted-root", "store-replaced"} | STORE_REJECT
-WEAK_DIGEST = {"weak-digest", "sha1-digest", "sha1-intermediate"}
+WEAK_DIGEST = {"weak-digest", "sha1-digest", "sha1-intermediate", "cross-sha1"}
+CROSS_SIGNED = {"cross-sha1-both", "cross-weak-key-both"}
+WEAK_KEY = {"weak-key", "weak-ca-key", "cross-weak-key"}   # checked on LibreSSL only
 EVERY_DEFECT = IDENTITY | TIME | UNTRUSTED | {
     "non-ca-issuer", "client-eku", "bad-signature"} | WEAK_DIGEST
 # Cases a good certificate passes only because a CA was loaded.
 NEEDS_CA = {"valid", "mtls", "valid-ip6", "wrong-name-control", "wrong-ip-control",
             "untrusted-root-control", "self-signed-control", "proxy-valid",
             "socks5-valid", "wss-valid", "unbounded-valid", "unix-valid", "unix-pin-mismatch",
-            "store-accept"}
+            "store-accept", "cross-sha1-new", "cross-weak-key-new"} | CROSS_SIGNED
 # How the client must have failed the expected cases, where the case alone does not
 # tell: it took the bad certificate, or it refused it only in `verifyPeer`.
 TAKEN = "ACCEPTED"
@@ -247,17 +249,22 @@ MUTATIONS = {
     # What navi checks itself where the library does not (`installChainCheck`).
     "libressl-no-check-of-its-own": (
         [(CTX, "    if cfg.wantsVerify: installChainCheck(result.context)\n", "")],
-        IDENTITY | WEAK_DIGEST | {"weak-key", "weak-ca-key"}, (LIBRESSL,), None),
+        IDENTITY | WEAK_DIGEST | WEAK_KEY, (LIBRESSL,), None),
     "libressl-weak-signatures-accepted": (
         [(CTX, "      if i < n - 1 and not strongSignature(certDer(cert)):",
           "      if false:")], WEAK_DIGEST, (LIBRESSL,), TAKEN),
     "libressl-weak-keys-accepted": (
         [(CTX, "      if not strong:\n", "      if false:\n")],
-        {"weak-key", "weak-ca-key"}, (LIBRESSL,), TAKEN),
+        WEAK_KEY, (LIBRESSL,), TAKEN),
     "libressl-only-the-leaf-is-checked": (
         [(CTX, "    for i in 0 ..< n:\n      let cert = chainCheck",
           "    for i in 0 ..< 1:\n      let cert = chainCheck")],
-        {"sha1-intermediate", "weak-ca-key"}, (LIBRESSL,), TAKEN),
+        {"sha1-intermediate", "weak-ca-key", "cross-sha1", "cross-weak-key"}, (LIBRESSL,),
+        TAKEN),
+    "libressl-the-chain-the-server-sent-first": (
+        [(CTX, "const X509_V_FLAG_TRUSTED_FIRST = 0x8000.culong",
+          "const X509_V_FLAG_TRUSTED_FIRST = 0.culong")],
+        CROSS_SIGNED, (LIBRESSL,), None),
 }
 
 

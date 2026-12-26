@@ -41,7 +41,7 @@ CASES = (
     "valid expired not-yet-valid wrong-name wrong-ip self-signed untrusted-root "
     "untrusted-root-omitted missing-intermediate expired-intermediate non-ca-issuer "
     "client-eku bad-signature weak-digest sha1-digest sha1-intermediate weak-key "
-    "weak-ca-key mtls mtls-wrong-name tls11"
+    "weak-ca-key cross-sha1 cross-weak-key mtls mtls-wrong-name tls11"
 ).split()
 IP6_CASES = ("valid-ip6", "wrong-ip6")
 UNIX_CASES = ("valid", "wrong-name", "expired")
@@ -412,7 +412,7 @@ def ip6_listener():
 
 def make_context(pki, case):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    if case.startswith(("weak-", "sha1-", "tls11")):
+    if case.startswith(("weak-", "sha1-", "cross-", "tls11")):
         ctx.set_ciphers("DEFAULT:@SECLEVEL=0")   # or OpenSSL will not serve these
     if case == "tls11":
         with warnings.catch_warnings():

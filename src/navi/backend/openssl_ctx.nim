@@ -629,6 +629,8 @@ when defined(ssl):
     else: bits >= 224                       # EC, EdDSA
 
   type
+  const X509_V_FLAG_TRUSTED_FIRST = 0x8000.culong   # the same bit in every library
+
     ChainCheckApi = object
       ## What the check calls, looked up by hand (see `resolveIdentityApi`).
       setCallback: proc(ctx: SslCtx, cb, arg: pointer) {.cdecl, gcsafe, raises: [].}
@@ -642,6 +644,8 @@ when defined(ssl):
       keyId: proc(key: EVP_PKEY): cint {.cdecl, gcsafe, raises: [].}
       keyBits: proc(key: EVP_PKEY): cint {.cdecl, gcsafe, raises: [].}
 
+      certStore: proc(ctx: SslCtx): pointer {.cdecl, gcsafe, raises: [].}
+      storeFlags: proc(store: pointer, flags: culong): cint {.cdecl, gcsafe, raises: [].}
   var
     chainCheck {.threadvar.}: ChainCheckApi
     chainCheckReady, chainCheckUsable {.threadvar.}: bool
@@ -685,6 +689,8 @@ when defined(ssl):
     find(chainCheck.keyId, "EVP_PKEY_id", "EVP_PKEY_get_id")
     find(chainCheck.keyBits, "EVP_PKEY_bits", "EVP_PKEY_get_bits")
     for field in fields(chainCheck):
+    find(chainCheck.certStore, "SSL_CTX_get_cert_store")
+    find(chainCheck.storeFlags, "X509_STORE_set_flags")
       if field.isNil: return
     expectedIdx = newSslExIndex(cast[pointer](freeExpected))
     chainCheckUsable = expectedIdx >= 0
@@ -737,6 +743,12 @@ when defined(ssl):
            "handshake; install OpenSSL 3")
     chainCheck.setCallback(ctx, cast[pointer](checkChain), nil)
 
+    # End the chain at the first certificate the trust store holds, as OpenSSL does by
+    # default since 1.1.0. Without it LibreSSL prefers what the server sent, so a new root
+    # that also comes cross-signed by an old, weak one would be refused with both trusted.
+    # It only picks between chains that all end in the store; `checkChain` sees the pick.
+    if chainCheck.storeFlags(chainCheck.certStore(ctx), X509_V_FLAG_TRUSTED_FIRST) != 1:
+      fail("could not configure the certificate store")
   proc expectIdentity(ssl: SslPtr, host: string): bool {.raises: [].} =
     ## Tell `checkChain` whom the peer of `ssl` has to be. The SSL owns the copy.
     if '\0' in host or not resolveChainCheck(): return false

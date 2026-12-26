@@ -123,8 +123,8 @@ sign() { # issuer name extensions from to [extra openssl-ca arguments]
     -keyfile "$issuer.key" -in "$name.csr" -out "$name.crt" \
     -extensions "$ext" -startdate "$from" -enddate "$to" "$@"
 }
-root() { # name: a self-signed trust anchor
-  request "$1"
+root() { # name [bits]: a self-signed trust anchor
+  request "$@"
   quiet "$ossl" ca -batch -notext -config pki.cnf -selfsign -keyfile "$1.key" \
     -in "$1.csr" -out "$1.crt" -extensions root -startdate "$ca_from" -enddate "$ca_to"
 }
@@ -164,6 +164,23 @@ leaf sha1-intermediate sha1-int leaf "$now_from" "$now_to"
 leaf weak-ca-key weak-key-int leaf "$now_from" "$now_to"
 request weak-key 1024
 sign int weak-key leaf "$now_from" "$now_to"
+
+# A root that replaces an old, weak one comes twice: self-signed, and signed by the old
+# root for whoever only knows that one. The servers send the second.
+root new-root
+root old-root
+root weak-old-root 1024
+cross() { # case old-root [extra openssl-ca arguments]
+  local name="$1" old="$2"
+  shift 2
+  cp new-root.csr "$name-root.csr"
+  sign "$old" "$name-root" intermediate "$ca_from" "$ca_to" "$@"
+  leaf "$name" new-root leaf "$now_from" "$now_to"
+  cat "$name.crt" "$name-root.crt" > "$name.pem"
+  cat new-root.crt "$old.crt" > "$name-both.crt"
+}
+cross cross-sha1 old-root -md sha1
+cross cross-weak-key weak-old-root
 
 request self-signed
 quiet "$ossl" ca -batch -notext -config pki.cnf -selfsign -keyfile self-signed.key \
@@ -243,4 +260,16 @@ verify "66" weak-key "${chain[@]}" -verify_ip 127.0.0.1 -auth_level 2
 verify ""   weak-key "${chain[@]}" -verify_ip 127.0.0.1
 verify "67" weak-ca-key -CAfile ca.crt -untrusted weak-key-int.crt -verify_ip 127.0.0.1 -auth_level 2
 verify ""   weak-ca-key -CAfile ca.crt -untrusted weak-key-int.crt -verify_ip 127.0.0.1
+for name in cross-sha1 cross-weak-key; do
+  verify "" "$name" -CAfile new-root.crt -untrusted "$name-root.crt" -verify_ip 127.0.0.1 \
+    -auth_level 2
+  verify "" "$name" -CAfile "$name-both.crt" -untrusted "$name-root.crt" \
+    -verify_ip 127.0.0.1 -auth_level 2
+done
+old=(-CAfile old-root.crt -untrusted cross-sha1-root.crt -verify_ip 127.0.0.1)
+verify "68" cross-sha1 "${old[@]}"
+verify ""   cross-sha1 "${old[@]}" -auth_level 0
+old=(-CAfile weak-old-root.crt -untrusted cross-weak-key-root.crt -verify_ip 127.0.0.1)
+verify "67" cross-weak-key "${old[@]}" -auth_level 2
+verify ""   cross-weak-key "${old[@]}"
 echo "pki: $("$ossl" version | tr -d '\r'), all certificates have their one intended defect"

@@ -343,6 +343,13 @@ proc runResumed(s: Suite): Future[void] {.async.} =
     for name in pathCases: await s.checkResumed(route, bad(name))
   await s.checkResumed(routes[0], bad("wrong-ip"))
 
+proc checkCrossRejected(s: Suite, name, oldRoot: string, code: int): Future[void] {.async.} =
+  ## To whoever trusts only the old root, the weak signature or key counts.
+  let b = known(Bad(name: name, host: bareIp, code: code, alert: "bad_certificate"))
+  let target = s.url(name, bareIp)
+  await s.checkServed(name & "-control", name, s.config(verify = false, ca = oldRoot), target)
+  await s.checkRejected(name, name, b, s.config(ca = oldRoot), target)
+
 proc runCases(s: Suite): Future[void] {.async.} =
   # A chain through an intermediate, by address and by name. SNI goes out for a
   # name and never for an address (RFC 6066 3).
@@ -379,6 +386,13 @@ proc runCases(s: Suite): Future[void] {.async.} =
   else:
     await s.checkServed("self-signed-control", "self-signed",
                         s.config(ca = "self-signed.crt"), s.url("self-signed", bareIp))
+
+  # A new root that the server sends cross-signed by an old, weak one. Whoever trusts the
+  # new root needs nothing from the old one, trusted as well or not.
+  for name in ["cross-sha1", "cross-weak-key"]:
+    for (trusts, ca) in [("both", name & "-both.crt"), ("new", "new-root.crt")]:
+      await s.checkServed(name & "-" & trusts, name, s.config(ca = ca), s.url(name, bareIp))
+  await s.checkCrossRejected("cross-sha1", "old-root.crt", 68)
 
   # A client certificate goes to the server it is meant for. A server with the wrong
   # name is refused before it sees one: the record would then say "ok" and cert=true.
@@ -522,6 +536,7 @@ proc runWeak(s: Suite): Future[void] {.async.} =
     let target = s.url(b.name, b.host)
     await s.checkServed(b.name & "-control", b.name, s.config(verify = false), target)
     await s.checkRejected(b.name, b.name, known(b), s.config(), target)
+  await s.checkCrossRejected("cross-weak-key", "weak-old-root.crt", 67)
   # The old LibreSSL still offers TLS 1.0 and 1.1. std/net's cipher list, which holds
   # nothing those can use, is what keeps them from being agreed on.
   let outcome = await attempt(s.config(), s.url("tls11", bareIp))

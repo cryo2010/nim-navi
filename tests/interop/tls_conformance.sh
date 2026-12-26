@@ -174,12 +174,12 @@ run_client() { # backend mode expected-checks command...
 work_native="$(navi_path "$work")"
 client() { navi_bin "$work/bin/$1/client"; }
 
-cases_checks=182
+cases_checks=189
 [ -z "$navi_on_windows" ] || cases_checks=$((cases_checks - 17))   # no Unix sockets
 [ -n "$has_ip6" ] || cases_checks=$((cases_checks - 5))
 reject_checks=3
 accept_checks=8
-weak_checks=8   # LibreSSL only: see runWeak in tls_conformance.nim
+weak_checks=11   # LibreSSL only: see runWeak in tls_conformance.nim
 
 echo "== certificate defects, trust from caFile =="
 for b in "${backends[@]}"; do
