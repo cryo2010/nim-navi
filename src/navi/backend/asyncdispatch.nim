@@ -10,7 +10,8 @@
 ## async: the per-connection cost drops to roughly the sync backend's.
 
 import std/[asyncdispatch, nativesockets, strutils, monotimes, times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./tunnel, ./timing, ./fairness
+import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./tunnel, ./timing, ./fairness,
+  ./readiness
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 when defined(ssl):
@@ -852,6 +853,17 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
       c.parked.fut = readFut
     return (true, "")
   return (false, await readFut)
+
+proc quiet*(c: Conn): bool {.raises: [].} =
+  ## Whether an idle connection is open with nothing waiting to be read, so that the
+  ## next response on it can only be the answer to the next request (see `Pool`).
+  if not c.state.isNil and c.state[] != csOpen: return false
+  if not c.parked.isNil and not c.parked.fut.isNil: return false
+  let waiting = readableNow(c.fd.SocketHandle)
+  when defined(ssl):
+    if not c.ssl.isNil:
+      return if waiting: c.ssl.tlsQuiet() else: not c.ssl.tlsHolding()
+  not waiting
 
 proc discardParked(c: Conn) =
   ## Retire a parked read on teardown. Nobody will await it, and an asyncdispatch

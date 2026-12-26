@@ -39,12 +39,10 @@ suite "http/1.1 keep-alive race":
     # idempotent, so the ambiguous race is safe to replay: it lands on a fresh connection.
     var port = 0
     var accepts = 0
-    var closed1 = false
-    startReusedDrop(reusedThread, port, addr closed1, addr accepts)
+    startReusedDrop(reusedThread, port, addr accepts)
     let api = newNavi()
     let key = "http://127.0.0.1:" & $port
     check (api.get(key & "/")).status == 200   # connection 1, then pooled
-    waitFlag(addr closed1)                      # server closed the pooled connection
     let r = api.put(key & "/submit", body = "data")
     check r.status == 200
     check r.body == "replayed:data"             # served on the fresh connection

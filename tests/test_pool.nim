@@ -72,3 +72,16 @@ suite "pool idle-timeout eviction":
     var seen: seq[int]
     for c in p.drain(): seen.add c
     check 1 in seen and 2 in seen
+
+  test "a connection that is not quiet is neither pooled nor handed out":
+    var noisy {.global, threadvar.}: seq[int]
+    proc quiet(c: int): bool {.nimcall, gcsafe, raises: [].} = c notin noisy
+    let p = newPool[int](quiet = quiet)
+    noisy = @[1]
+    check not p.pushIdle("a", 1)
+    check p.pushIdle("a", 2)
+    check p.pushIdle("a", 3)
+    noisy = @[3]
+    check p.popIdle("a") == (true, 2)
+    check p.reapExpired() == @[3]         # handed back for closing
+    check not p.popIdle("a")[0]

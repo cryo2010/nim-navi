@@ -70,20 +70,18 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
 
   test "an idempotent request is replayed on a fresh connection when the pooled one was closed before any response":
-    # The classic keep-alive race: a pooled connection the server closed while idle is
-    # reused and dropped before any response. An idempotent method (PUT) is safe to
+    # The classic keep-alive race: a pooled connection is closed by the server just
+    # as it is reused, before any response. An idempotent method (PUT) is safe to
     # replay, so it is re-sent on a fresh connection (matching Go net/http).
     var port = 0
     var accepts = 0
-    var closed1 = false
     var th: Thread[StaleCtx]
-    startStalePooled(th, port, addr closed1, addr accepts)
+    startStalePooled(th, port, addr accepts)
 
     let api = newNavi()
     let key = "http://127.0.0.1:" & $port
     check (waitFor api.get(key & "/")).status == 200   # conn 1, then pooled
     check api.pool.idleCount(key) == 1
-    waitFlag(addr closed1)                              # server closed the pooled conn
 
     let r = waitFor api.put(key & "/submit", body = "data")
     check r.status == 200
@@ -132,14 +130,12 @@ suite "asyncdispatch entry end to end":
     # NOT replayed. Previously the streaming pooled path replayed any rewindable body.
     var port = 0
     var accepts = 0
-    var closed1 = false
     var th: Thread[StaleCtx]
-    startStaleNoRetry(th, port, addr closed1, addr accepts)
+    startStaleNoRetry(th, port, addr accepts)
 
     let api = newNavi()
     let key = "http://127.0.0.1:" & $port
     check (waitFor api.get(key & "/")).status == 200    # conn 1, then pooled
-    waitFlag(addr closed1)                              # server closed the pooled conn
     expect naviresp.KeepAliveRaceError:
       discard waitFor api.stream(POST, key & "/submit")
     joinThread(th)

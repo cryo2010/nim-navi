@@ -25,7 +25,8 @@
 ##   /lazy/ID     (h1) "early" at once, then like /sink at some 7 MB/s.
 ##   /hold/ID     nothing: the body is read, and never answered.
 ##   /hangup/ID   the connection is closed once the first body bytes are in.
-##   /last/ID     (h1) like /early, then the connection is closed without notice.
+##   /last/ID     (h1) like /early, then the connection is closed as the head of the next
+##                request arrives, without an answer.
 ##   /wedge/ID    (h2) 200 and "hi" at once and all the window there is, but nothing more
 ##                is read from the connection until `/release/ID`, which ends it.
 ##   /pings/ID    (h2) 200, then PING frames, reading nothing more.
@@ -199,6 +200,11 @@ proc serveH1(c: Socket, first: string) =
       raise newException(IOError, "cut")
     of "last":
       c.respond("200 OK", "last")
+      buf = body.buf
+      while "\r\n\r\n" notin buf:
+        let got = c.more(20_000)
+        if got.data.len == 0: break
+        buf.add got.data
       return
     of "trailed":
       c.put("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n" &

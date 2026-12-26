@@ -125,7 +125,7 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int):
   let chunked = up.producer != nil or up.bodyStream != nil or req.trailers.len > 0 or
                 up.trailersAtEnd != nil
   let gated = req.expectContinueMs > 0 and req.sendsExpectContinue()
-  var parser = initH1Parser(true, req.verb == HEAD)
+  var parser = initH1Parser(true, req.verb == HEAD, req.headers.asksToClose)
   let head = serializeHead(req, chunked, gated)      # (a refusal is not a failed send)
   try:
     await sendAll(conn, head)
@@ -319,6 +319,7 @@ proc openStreamConn(client: Navi, req: Request, producer: AsyncBodyProducer,
   for dead in reapExpired(client.pool):    # close idle connections past idleConnTimeout
     await close(dead.transport)            # (the buffered path reaps too; issue #313)
   var (found, pc) = popIdle(client.pool, origin)
+  client.closeEvicted()
   if found:
     # A pooled connection adopts the CURRENT config's read timeout, not the one it was
     # opened with (issue #360, which fixed only the buffered path). It matters here

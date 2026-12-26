@@ -12,6 +12,11 @@
 ##     evicted. Eviction is lazy: `popIdle` skips expired entries and `reapExpired`
 ##     hands them back so the backend (which owns closing) can close them.
 ##
+## A connection must also be quiet: open, with nothing waiting to be read. Bytes that
+## arrive while no request is out are not an answer to the next one, though it would take
+## them for it. `quiet`, the backend's test, is asked both when a connection is offered
+## and when it is taken out. Bytes that arrive after the second look are beyond it.
+##
 ## Not thread-safe: intended for a single-threaded sync program or one async
 ## event loop, matching how a `Navi` client is used.
 
@@ -19,17 +24,20 @@ import std/[tables, monotimes, times]
 
 type
   Entry[C] = tuple[conn: C, since: MonoTime]
+  QuietTest*[C] = proc(conn: C): bool {.nimcall, gcsafe, raises: [].}
   Pool*[C] = ref object
     idle: Table[string, seq[Entry[C]]]
     expired: seq[C]              ## entries evicted by popIdle, awaiting close
     maxIdlePerHost: int
     maxIdle: int                 ## global idle cap; 0 = unlimited
     idleTimeoutMs: int           ## max idle lifetime; 0 = no timeout
+    quiet: QuietTest[C]          ## nil = every connection passes
 
-proc newPool*[C](maxIdlePerHost = 8, maxIdle = 0, idleTimeoutMs = 0): Pool[C] =
+proc newPool*[C](maxIdlePerHost = 8, maxIdle = 0, idleTimeoutMs = 0,
+                 quiet: QuietTest[C] = nil): Pool[C] =
   Pool[C](idle: initTable[string, seq[Entry[C]]](),
           maxIdlePerHost: maxIdlePerHost, maxIdle: maxIdle,
-          idleTimeoutMs: idleTimeoutMs)
+          idleTimeoutMs: idleTimeoutMs, quiet: quiet)
 
 proc totalIdle[C](pool: Pool[C]): int =
   for conns in pool.idle.values: result += conns.len
@@ -42,33 +50,38 @@ proc expiredAt[C](pool: Pool[C], e: Entry[C], now: MonoTime): bool =
   pool.idleTimeoutMs > 0 and
     (now - e.since).inMilliseconds >= pool.idleTimeoutMs
 
+proc isQuiet[C](pool: Pool[C], conn: C): bool =
+  pool.quiet == nil or pool.quiet(conn)
+
 proc popIdle*[C](pool: Pool[C], key: string): (bool, C) =
   ## Take a live idle connection for `key`, if one is available. Connections that
-  ## have outlived `idleTimeoutMs` are skipped and moved to the reap list (drain it
-  ## with `reapExpired` and close them); this never hands out a stale connection.
+  ## have outlived `idleTimeoutMs` or are no longer quiet are skipped and moved to the
+  ## reap list (drain it with `reapExpired` and close them).
   if not pool.idle.hasKey(key): return
   let now = getMonoTime()
   while pool.idle[key].len > 0:
     let e = pool.idle[key].pop()
-    if pool.expiredAt(e, now):
-      pool.expired.add(e.conn)          # too old: evict, let the caller close it
+    if pool.expiredAt(e, now) or not pool.isQuiet(e.conn):
+      pool.expired.add(e.conn)          # evict, let the caller close it
     else:
       return (true, e.conn)
 
 proc pushIdle*[C](pool: Pool[C], key: string, conn: C): bool =
   ## Offer a connection back to the pool. Returns false when the per-host or global
-  ## idle cap is reached, signalling the caller to close `conn` instead.
+  ## idle cap is reached or `conn` is not quiet, signalling the caller to close it
+  ## instead.
   if not pool.idle.hasKey(key):
     pool.idle[key] = @[]
   if pool.idle[key].len >= pool.maxIdlePerHost:
     return false
   if pool.maxIdle > 0 and pool.totalIdle >= pool.maxIdle:
     return false
+  if not pool.isQuiet(conn): return false
   pool.idle[key].add((conn, getMonoTime()))
   true
 
 proc reapExpired*[C](pool: Pool[C]): seq[C] =
-  ## Return and clear connections evicted by `popIdle` (idle-timeout expiry) so the
+  ## Return and clear connections evicted by `popIdle` so the
   ## backend can close them. Also sweeps any currently-expired idle entries, so a
   ## caller can reap proactively without a preceding `popIdle`.
   if pool.idleTimeoutMs > 0:

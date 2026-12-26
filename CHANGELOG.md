@@ -8,6 +8,13 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- **An idle HTTP/1.1 connection is reused only if it is quiet.** Bytes that a server sends
+  beyond a response (a second response, a body in answer to a `HEAD`) could be taken for
+  the answer to the next request on the connection. Such a connection is now closed. So
+  is one that the server closed while it was idle, which means fewer re-sent requests, and
+  fewer errors with `retry.noReplay`. A request with `Connection: close` also ends the
+  connection if the server does not. See the README on what this cannot cover
+  (vortex #432).
 - **The HTTP cache middleware respects repeated headers.** A `Vary` on a request header
   with several values looked at the first only, and could serve the answer to another
   request; a 304 with a repeated header kept only its last value (vortex #432).

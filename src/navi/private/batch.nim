@@ -22,6 +22,8 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
   let alpn = if client.config.wantsH2 and url0.isTls: @["h2", "http/1.1"] else: @[]
 
   var (found, pc) = popIdle(client.pool, origin)
+  for dead in reapExpired(client.pool):    # what popIdle found too old or not quiet
+    try: dead.transport.close() except CatchableError: discard
   var transport: Conn
   var h2: H2Conn
   if found:
@@ -90,7 +92,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
   else:
     for k in 0 ..< members.len:
       transport.sendAll(serializeRequest(items[members[k]].req))
-      var parser = initH1Parser()
+      var parser = initH1Parser(closing = items[members[k]].req.headers.asksToClose)
       while not parser.finished:
         let chunk = transport.recvSome()
         if chunk.len == 0:
@@ -107,7 +109,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
       let keep = parser.keepAliveAfter()
       if k == members.len - 1:
         if not (keep and pushIdle(client.pool, origin, pc)): transport.close()
-      elif not keep:
+      elif not (keep and transport.quiet()):
         transport.close()
         transport = connect(url0.host, url0.port, url0.isTls, client.config.tls,
                             resolveProxy(client.config, url0), alpn,

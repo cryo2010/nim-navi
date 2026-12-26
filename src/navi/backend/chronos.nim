@@ -11,7 +11,7 @@ import std/[strutils, base64]
 import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
-import ./tls_store, ./tunnel, ./timing, ./fairness
+import ./tls_store, ./tunnel, ./timing, ./fairness, ./chronos_idle
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 
@@ -478,6 +478,14 @@ proc startRead(c: Conn): Future[string] =
     if not c.tls.isNil:
       return c.tls.readSome()
   plaintextRead(c)
+
+proc quiet*(c: Conn): bool {.raises: [].} =
+  ## Whether an idle connection is open with nothing waiting to be read, so that the
+  ## next response on it can only be the answer to the next request (see `Pool`).
+  if not c.parked.isNil and not c.parked.fut.isNil: return false
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.quiet()
+  c.transport.waiting() == inNothing
 
 proc recvSome*(c: Conn): Future[string] {.async.} =
   ## One chunk; "" means the peer closed. Bounded by `readMs` (the per-read stall

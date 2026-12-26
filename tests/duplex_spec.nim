@@ -858,11 +858,10 @@ proc duplexSpec(leg: Leg) =
               check api.outcome(id, "0 ").startsWith("0 ")
           await api.close()
 
-      test "an Expect on a connection the server had closed is sent on a new one":
+      test "an Expect on a connection that the server closes is sent on a new one":
         scenario:
           let api = newApi(leg)
           check (await api.get("/last/" & fresh())).body == "last"
-          await nap(100)
           api.config.expectContinueMs = 500
           let id = fresh()
           var made = 0

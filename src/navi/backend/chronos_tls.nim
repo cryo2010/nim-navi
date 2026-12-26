@@ -14,8 +14,10 @@
 
 when defined(ssl):
   import pkg/chronos, pkg/chronos/transports/stream
+  when not defined(windows):
+    from pkg/chronos/osdefs import SocketHandle, recv
   import std/openssl
-  import ./openssl_ctx
+  import ./openssl_ctx, ./chronos_idle
 
   export openssl_ctx
 
@@ -289,6 +291,29 @@ when defined(ssl):
       else:
         t.uncleanEof = true
         return ""                            # SYSCALL/unexpected EOF: EOF for the parser
+
+  proc quiet*(t: ChronosTls): bool {.raises: [].} =
+    ## Whether the connection is open with no application data waiting. Ciphertext that
+    ## has arrived is processed first, as it may be a session ticket. What only a turn
+    ## of the event loop could deliver is not waited for and counts as data.
+    if t.sslp.isNil or t.uncleanEof or t.writers > 0: return false
+    while true:
+      if not t.sslp.tlsQuiet(): return false
+      var n = 0
+      case t.transport.waiting()
+      of inNothing: return true
+      of inFlight, inEnd: return false
+      of inBuffer:
+        let fut = t.transport.readOnce(addr t.inBuf[0], t.inBuf.len)
+        if not fut.completed: return false
+        try: n = fut.read
+        except CatchableError: return false
+      of inSocket:
+        # Not on Windows: there chronos keeps a read posted, which gets the bytes.
+        when not defined(windows):
+          n = recv(SocketHandle(t.transport.fd), addr t.inBuf[0], t.inBuf.len, cint(0)).int
+      if n <= 0: return false
+      discard bioWrite(t.rbio, cast[cstring](addr t.inBuf[0]), n.cint)
 
   proc close*(t: ChronosTls) {.async.} =
     ## Close the transport, then free the SSL (which frees its BIOs). Idempotent.

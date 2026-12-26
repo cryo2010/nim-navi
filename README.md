@@ -621,7 +621,7 @@ api.config.retry.statuses = @[429, 503]           # response statuses that trigg
 api.config.retry.maxDelay = 30_000                # cap the wait between attempts (ms)
 ```
 
-`limit` does not cover one case. A pooled connection may turn out to be closed only when a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it. This holds for `request()` and `stream()` on every protocol. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
+`limit` does not cover one case. A pooled connection that the server closed while it was idle is not used, but one may still be closed at the moment a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it. This holds for `request()` and `stream()` on every protocol. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
 
 ```nim
 let api = newNavi()
@@ -832,6 +832,8 @@ Responses are decoded transparently: clients send `Accept-Encoding: gzip, deflat
 ### Keep-alive
 
 Connection reuse is automatic. Each client keeps an idle-connection pool keyed by origin; responses that are self-delimited (content-length or chunked) and not marked `Connection: close` return their connection to the pool. A pooled connection that the server has since closed is transparently retried on a fresh connection.
+
+An idle HTTP/1.1 connection has to be quiet: navi looks at it when the response has been read and again right before the next request, and closes it instead if the server has closed it or if anything at all is waiting to be read. HTTP/1.1 has no request ids, so bytes that nobody asked for would otherwise pass for the answer to the next request on that connection. The look cannot be airtight, as such bytes (or the close) may also arrive just after it. Where one connection carries the requests of different users and the origin is not trusted to answer each exactly once, send `Connection: close`, or use HTTP/2, where every frame names its stream.
 
 Pool sizing is configurable: `maxIdleConnsPerHost` caps idle connections per origin (default 8), `maxIdleConns` caps them globally, and `idleConnTimeout` evicts and closes a connection that has sat idle too long (never handing out a stale one). All default to no limit beyond the per-host cap.
 

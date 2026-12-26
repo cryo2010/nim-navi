@@ -479,7 +479,8 @@ type KeepAliveCtx* = object
 proc serveKeepAlive(ctx: KeepAliveCtx) {.thread.} =
   ## Accept exactly one connection and answer `requests` keep-alive responses
   ## on it. If the client reuses its pooled connection, every request lands
-  ## here and `accepts` stays 1.
+  ## here and `accepts` stays 1. The connection then stays open until the client
+  ## closes it, for a few seconds at most.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
   server.bindAddr(Port(0), "127.0.0.1")     # ephemeral: no cross-iteration collision
@@ -500,6 +501,8 @@ proc serveKeepAlive(ctx: KeepAliveCtx) {.thread.} =
     client.send("HTTP/1.1 200 OK\r\n" &
                 "Content-Length: " & $body.len & "\r\n" &
                 "Connection: keep-alive\r\n\r\n" & body)
+  try: discard client.recv(1, timeout = 3000)
+  except CatchableError: discard
   client.close()
   server.close()
 
@@ -867,12 +870,21 @@ proc startTruncatedChunked*(th: var Thread[ServerCtx], port: int) =
 type StaleCtx* = object
   portOut: ptr int
   ready: ptr bool
-  closed1: ptr bool     ## set once the first (pooled) connection has been closed
+  closed1: ptr bool     ## set once the first connection has been closed
   accepts: ptr int
 
+proc hangUpOnNextRequest(c: Socket) =
+  ## Take the next request on a connection and close it instead of answering. A client
+  ## notices a connection that was closed while it was idle and does not use it, so this
+  ## is what it sees of one closed at the moment it sends.
+  let head = c.recvUntil("\r\n\r\n")
+  let cl = headerValue(head, "content-length")
+  if cl.len > 0: discard c.recv(parseInt(cl))
+  c.close()
+
 proc serveStalePooled(ctx: StaleCtx) {.thread.} =
-  ## Answer one keep-alive request, then close the connection so the client's pooled
-  ## copy goes stale. Then accept the client's retry on a second connection and
+  ## Answer one keep-alive request, then close the connection as the client's next one
+  ## arrives. Then accept the client's retry on a second connection and
   ## answer it, echoing the request body so the test can confirm the replay.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
@@ -880,14 +892,12 @@ proc serveStalePooled(ctx: StaleCtx) {.thread.} =
   server.listen()
   ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
-  # conn 1: a keep-alive response, then a silent close (no `Connection: close`, so
-  # the client pools it as reusable).
+  # conn 1: a keep-alive response, so the client pools it.
   var c1 = acceptClient(server)
   discard c1.recvUntil("\r\n\r\n")
   c1.send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nabc")
-  c1.close()
   ctx.accepts[] = 1
-  ctx.closed1[] = true
+  c1.hangUpOnNextRequest()
   # conn 2: the client's retry lands here. Read its head + Content-Length body and
   # echo the body back, so the test proves the (non-idempotent) request was replayed.
   var c2 = acceptClient(server)
@@ -906,13 +916,12 @@ proc serveStalePooled(ctx: StaleCtx) {.thread.} =
   c2.close()
   server.close()
 
-proc startStalePooled*(th: var Thread[StaleCtx], port: var int, closed1: ptr bool,
-                       accepts: ptr int) =
-  ## Serve one keep-alive request then close it (stale pool), and answer the retry
+proc startStalePooled*(th: var Thread[StaleCtx], port: var int, accepts: ptr int) =
+  ## Serve one keep-alive request, hang up on the next one, and answer its retry
   ## on a fresh connection. Binds an ephemeral port, reported via `port`.
   var ready = false
   createThread(th, serveStalePooled,
-    StaleCtx(portOut: addr port, ready: addr ready, closed1: closed1, accepts: accepts))
+    StaleCtx(portOut: addr port, ready: addr ready, accepts: accepts))
   while not ready: sleep(1)
 
 proc serveFreshDrop(ctx: StaleCtx) {.thread.} =
@@ -992,8 +1001,8 @@ proc startDropOnce*(th: var Thread[StaleCtx], port: var int, accepts: ptr int) =
   while not ready: sleep(1)
 
 proc serveStaleNoRetry(ctx: StaleCtx) {.thread.} =
-  ## Serve ONE keep-alive request (so the connection is pooled), then close it and STOP
-  ## listening. For asserting a reused-connection request is NOT replayed: a correct
+  ## Serve ONE keep-alive request (so the connection is pooled), hang up on the next and
+  ## STOP listening. For asserting a reused-connection request is NOT replayed: a correct
   ## client that declines to replay sees the raised race error; a wrongful replay fails
   ## to connect (the listener is gone) rather than hanging the test on a second accept.
   var server = newSocket()
@@ -1005,17 +1014,15 @@ proc serveStaleNoRetry(ctx: StaleCtx) {.thread.} =
   var c = acceptClient(server)
   discard c.recvUntil("\r\n\r\n")
   c.send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nabc")
-  c.close()                              # pooled, then closed while idle
   ctx.accepts[] = 1
-  ctx.closed1[] = true
-  server.close()                         # no second accept: a replay would be refused
+  server.close()
+  c.hangUpOnNextRequest()                # no second accept: a replay would be refused
 
-proc startStaleNoRetry*(th: var Thread[StaleCtx], port: var int, closed1: ptr bool,
-                        accepts: ptr int) =
-  ## Serve one keep-alive request then close + stop listening. Binds an ephemeral port.
+proc startStaleNoRetry*(th: var Thread[StaleCtx], port: var int, accepts: ptr int) =
+  ## Serve one keep-alive request, hang up on the next and stop listening. Binds an ephemeral port.
   var ready = false
   createThread(th, serveStaleNoRetry,
-    StaleCtx(portOut: addr port, ready: addr ready, closed1: closed1, accepts: accepts))
+    StaleCtx(portOut: addr port, ready: addr ready, accepts: accepts))
   while not ready: sleep(1)
 
 proc startKeepAlive*(th: var Thread[KeepAliveCtx], port: var int, requests: int,
