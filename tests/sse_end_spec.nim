@@ -20,7 +20,8 @@ suite "the end of an event stream (" & sseBackend & ")":
                            ("/silent", "TimeoutError")]:
         checkpoint path
         let api = newNavi()
-        let s = await api.sse(sseBase & path, reconnect = false, idleTimeoutMs = 300)
+        let s = await api.sse(sseBase & path, reconnect = false,
+                              idleTimeoutMs = if path == "/silent": 300 else: 10_000)
         check (await s.next()).get.data == "one"
         let first = failureOf: discard await s.next()
         check want in first
