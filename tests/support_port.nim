@@ -2,9 +2,10 @@
 ## that starts the peer waits for it, so any number of suites can run at once.
 import std/[net, nativesockets, os, atomics]
 when defined(windows):
+  from std/winlean import shutdown
   const SO_RCVBUF = 0x1002      # not in std/winlean
 else:
-  from std/posix import SO_RCVBUF
+  from std/posix import SO_RCVBUF, shutdown
 
 var published: Atomic[int]     # peers are started one at a time, from the test's thread
 
@@ -25,3 +26,16 @@ proc awaitPort*(): int =
     result = published.exchange(0)
     if result != 0: return
     sleep(1)
+
+proc hangUp*(fd: SocketHandle, patienceMs = 10_000) =
+  ## End a connection like a server that means the client to get all it was sent: say
+  ## nothing more, and read what still comes until the client has left as well. A plain
+  ## close with something unread, or that arrives later (an answer to our SETTINGS), is
+  ## a reset, and that takes with it whatever the client has not read yet.
+  discard shutdown(fd, 1)                     # SHUT_WR, SD_SEND
+  var buf: array[4096, char]
+  while true:
+    var fds = @[fd]
+    if selectRead(fds, patienceMs) <= 0: break
+    if recv(fd, addr buf[0], buf.len.cint, 0) <= 0: break
+  fd.close()

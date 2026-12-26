@@ -19,10 +19,11 @@
 ##   /reset       RST_STREAM(CANCEL)
 ##   /short       an answer with less body than its content-length says
 ##   /silent      no answer
-##   /slow        an answer after 300 ms
+##   /slow        an answer after 600 ms
 ##   /two/ID      answered twice per connection; then a GOAWAY leaves out the rest
 import std/[atomics, nativesockets, net, openssl, os, strutils]
 import navi/proto/h2/[frame, hpack]
+import ./support_port
 when defined(posix): from std/posix import signal, SIGPIPE, SIG_IGN
 else: from std/winlean import accept
 
@@ -103,7 +104,7 @@ proc serve(c: Socket, arg: Conn) =
       of "reset": c.put(encodeRstStream(sid, errCancel))
       of "short": answer(1000)
       of "slow":
-        sleep(300)
+        sleep(600)
         answer()
       of "silent": discard
       of "two":
@@ -157,7 +158,7 @@ proc connection(arg: Conn) {.thread.} =
       ctx.wrapConnectedSocket(c, handshakeAsServer)
       serve(c, arg)
     except CatchableError: discard
-    arg.fd.close()               # not `c.close`, which would say goodbye on /cut
+    arg.fd.hangUp()              # not `c.close`, which would say goodbye on /cut
 
 proc accepting(listener: SocketHandle) {.thread.} =
   while true:
