@@ -18,13 +18,18 @@ on:
     - cron: "30 6 * * *"     # 06:30 UTC nightly (after live at 06:00)
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   rotation:
     runs-on: ubuntu-latest
     name: chaos rotation (all protos x all backends)
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The h3 image is a superset (ngtcp2/nghttp3/OpenSSL 3.5 + Caddy) and serves
       # h1/h2 too, so NAVI_PROTO=all builds and runs from it. run.sh iterates the
@@ -43,7 +48,9 @@ jobs:
     name: chaos self-test has teeth (fd leak expects FAILURES)
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The fd self-test leaks a real, never-closed file descriptor every
       # interaction, so the FD leak assertion must fire (CHAOS-FAIL(fd), exit 1).

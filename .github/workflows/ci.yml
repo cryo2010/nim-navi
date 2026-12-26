@@ -1,5 +1,10 @@
 name: CI
 
+# `packages` on setup-nim: checksums is navi's one required Nim dependency (Digest auth),
+# named because raw `nim` does not resolve navi.nimble's `requires`; chronos is for the
+# navi/chronos entry; checkmate runs the unit suite and, unlike `nimble test`, propagates
+# a proper exit code (nim-lang/nimble#1802), and is the `import checkmate` time-travel API
+# that tt_mw_timing needs. Versions: tests/packaging/nimble_deps.sh.
 on:
   push:
     branches: [main]
@@ -11,6 +16,9 @@ on:
       - '**.md'
       - '.claude/**'
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -20,27 +28,17 @@ jobs:
         mm: [orc, arc]
     name: tests (--mm:${{ matrix.mm }})
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      # Only needed for the navi/chronos entry and its test.
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
-
-      # navi's only required Nim dependency (MD5 for Digest auth).
-      - name: Install checksums
-        run: nimble install -y checksums
+        with:
+          packages: checksums chronos checkmate
 
       # Runtime libs for the br/zstd decompression tests (loaded via dynlib).
       - name: Install brotli/zstd
         run: sudo apt-get update && sudo apt-get install -y libbrotli1 libzstd1
-
-      # checkmate runs the unit suite and, unlike `nimble test`, propagates a
-      # proper exit code (nim-lang/nimble#1802). It also provides the `import
-      # checkmate` time-travel API that tt_mw_timing needs.
-      - name: Install checkmate
-        run: nimble install -y "https://github.com/cryo2010/nim-checkmate"
 
       # --loop-in-process re-runs each file's tests 20x in one process to surface
       # flakiness (shared state, port reuse); --bail stops at the first failure.
@@ -69,9 +67,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     name: tests (${{ matrix.runner }}, Homebrew OpenSSL 3)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
+        with:
+          packages: checksums chronos checkmate
 
       # openssl@3 is keg-only, so nothing puts it on dyld's search path: the
       # rpaths navi records are the only way std/openssl's by-name load finds it
@@ -79,16 +81,6 @@ jobs:
       # libngtcp2/libnghttp3 the -d:naviHttp3 consumers.
       - name: Install system libraries
         run: brew install ${{ matrix.brew }}
-
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
-
-      - name: Install checksums
-        run: nimble install -y checksums
-
-      - name: Install checkmate
-        if: matrix.suite
-        run: nimble install -y "https://github.com/cryo2010/nim-checkmate"
 
       - name: Run tests
         if: matrix.suite
@@ -131,7 +123,9 @@ jobs:
           - { image: "alpine:3.22", flags: "" }
     name: distro smoke (${{ matrix.image }})
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build and run consumers in a stock image
         run: docker run --rm -v "$PWD:/navi:ro" "${{ matrix.image }}" sh /navi/tests/packaging/distro_smoke.sh ${{ matrix.flags }}
 
@@ -143,19 +137,13 @@ jobs:
         mm: [orc, arc]
     name: compile entries (--mm:${{ matrix.mm }}, -d:ssl)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      # Only needed for the navi/chronos entry.
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
-
-      # This job runs raw `nim check`, so navi's `requires` (checksums, for
-      # Digest auth's MD5) aren't auto-resolved the way a nimble task resolves
-      # them; install it explicitly.
-      - name: Install checksums
-        run: nimble install -y checksums
+        with:
+          packages: checksums chronos
 
       # Compiles each backend entry with -d:ssl, exercising the OpenSSL/ALPN path
       # that the (plain-TCP) test suite never builds, under both memory managers.
@@ -186,7 +174,9 @@ jobs:
     runs-on: ubuntu-latest
     name: compile navi/js (nim js)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
 
@@ -197,11 +187,11 @@ jobs:
 
       # Node 22+ has a global WebSocket; run the navi/js WebSocket client under it
       # against a native echo server (the only runtime test of the js backend).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Install checksums
-        run: nimble install -y checksums   # the native echo server pulls in proto/ws
+        run: sh tests/packaging/nimble_deps.sh checksums   # the native echo server pulls in proto/ws
 
       # navi/asyncdispatch and navi/chronos fall back to navi/js under `nim js`,
       # so a library written on either must compile for the browser/Node too
@@ -281,19 +271,13 @@ jobs:
     runs-on: ubuntu-latest
     name: packaging (build against the installed package)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      # navi `requires` checksums; every other navi-compiling job installs it up
-      # front rather than leaving it to a transitive resolve, so a registry
-      # hiccup fails the same way everywhere instead of reddening only this job.
-      - name: Install checksums
-        run: nimble install -y checksums
-
-      # So the navi/chronos consumer is compiled rather than skipped.
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
+        with:
+          packages: checksums chronos
 
       # --expect-openssl3: ubuntu-latest ships OpenSSL 3, and each consumer must
       # bind it by name with no LD_LIBRARY_PATH.
@@ -304,17 +288,13 @@ jobs:
     runs-on: ubuntu-latest
     name: sanitizers (asan + ubsan)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      # Only needed for the navi/chronos entry and its test.
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
-
-      # navi's only required Nim dependency (MD5 for Digest auth).
-      - name: Install checksums
-        run: nimble install -y checksums
+        with:
+          packages: checksums chronos checkmate
 
       # Rebuilds and runs the whole suite under AddressSanitizer + UBSan. Catches
       # heap overflows, use-after-free, and undefined behavior in the sans-io
@@ -323,9 +303,6 @@ jobs:
       # and it is not what this job is looking for.
       - name: Install brotli/zstd
         run: sudo apt-get update && sudo apt-get install -y libbrotli1 libzstd1
-
-      - name: Install checkmate
-        run: nimble install -y "https://github.com/cryo2010/nim-checkmate"
 
       # -d:useMalloc routes Nim allocations through malloc so ASan sees them; -g +
       # frame pointers give symbolized reports. checkmate space-splits --nimflags,
@@ -344,29 +321,23 @@ jobs:
     runs-on: ubuntu-latest
     name: nghttpd interop (http/2)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
+        with:
+          packages: checksums chronos
 
       # The WebSocket-over-h2 Extended CONNECT interop uses a Node h2 TLS server.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-
-      # navi's only required Nim dependency (MD5 for Digest auth); the interop
-      # tests build navi via raw `nim` inside tests/interop/run.sh.
-      - name: Install checksums
-        run: nimble install -y checksums
 
       # nghttpd (the nghttp2 reference server) validates navi's HPACK encoder,
       # ALPN, real h2 framing, multiplexing, and receive-side flow control.
       - name: Install nghttpd
         run: sudo apt-get update && sudo apt-get install -y nghttp2-server
-
-      # The chronos legs of the interop suite (h2 mux, mTLS, TLS version pinning,
-      # Happy Eyeballs) need the chronos package; chronos now runs OpenSSL.
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
 
       # Scripts run directly (not `nimble interop`/`nimble mtls`): nimble does not
       # propagate a task's exit code (nim-lang/nimble#1802). Both use `set -e`.
@@ -489,18 +460,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      # Exact versions, dependencies first so that chronos finds them satisfied: the
-      # same list as tests/interop/http3/Dockerfile. Bump them together.
-      - name: Install checksums and chronos
-        run: >-
-          nimble install -y checksums@0.2.2 unittest2@0.3.1 results@0.5.1 stew@0.7.0
-          bearssl@0.2.15 httputils@0.6.0 chronos@4.6.0
+        with:
+          packages: checksums chronos
 
       # Run directly (not `nimble tlsConformance`): nimble does not propagate a
       # task's exit code (nim-lang/nimble#1802).
@@ -518,18 +484,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      # Exact versions, dependencies first so that chronos finds them satisfied: the
-      # same list as tests/interop/http3/Dockerfile. Bump them together.
-      - name: Install checksums and chronos
-        run: >-
-          nimble install -y checksums@0.2.2 unittest2@0.3.1 results@0.5.1 stew@0.7.0
-          bearssl@0.2.15 httputils@0.6.0 chronos@4.6.0
+        with:
+          packages: checksums chronos
 
       # CONNECT proxies that split the 200, pad it past one read, or answer 407:
       # navi must reach a verified TLS origin through the first two and report the
@@ -568,12 +529,13 @@ jobs:
         dir: [upload, download]
     name: file streaming (${{ matrix.proto }} ${{ matrix.dir }})
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      - name: Install checksums
-        run: nimble install -y checksums
+        with:
+          packages: checksums
 
       # http/2 uses nghttpd; http/1.1 uses a local Nim server. Installing nghttpd
       # for both keeps the step uniform.
@@ -589,16 +551,13 @@ jobs:
     runs-on: ubuntu-latest
     name: multi-server interop (nginx/caddy/h2o)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      - name: Install checksums
-        run: nimble install -y checksums
-
-      # Only needed for the navi/chronos entry (the h1+TLS leg of the suite).
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
+        with:
+          packages: checksums chronos
 
       # nghttpd covers the nghttp2 reference; this runs navi's h2 client against
       # three unrelated stacks (nginx, Caddy/Go net/http2, h2o) plus the h1+TLS
@@ -611,21 +570,17 @@ jobs:
     runs-on: ubuntu-latest
     name: httpbin interop (behind Caddy)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      # checksums provides the MD5 used by digest auth (exercised by this suite).
-      - name: Install checksums
-        run: nimble install -y checksums
-
-      # Only needed for the navi/chronos leg (the h1+TLS backend).
-      - name: Install chronos
-        run: nimble install -y "chronos@>= 4.0.0"
+        with:
+          packages: checksums chronos
 
       # Node runs the navi/js leg (global fetch); libbrotlidec lets the native
       # brotli-decompression check run for real (it skips cleanly without it).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Install brotli runtime
@@ -642,7 +597,9 @@ jobs:
     runs-on: ubuntu-latest
     name: SSE reconnect interop
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Fully Dockerized: a FastAPI SSE server plus a navi/asyncdispatch client
       # compiled inside the image, so no Nim toolchain is needed on the runner
@@ -666,13 +623,13 @@ jobs:
         mm: [orc, arc]
     name: leak check (--mm:${{ matrix.mm }})
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
-
-      # navi's only required Nim dependency (MD5 for Digest auth).
-      - name: Install checksums
-        run: nimble install -y checksums
+        with:
+          packages: checksums
 
       # Exercises every verb + request 100,000x (800k requests) against an
       # in-process keep-alive server and asserts the Nim heap stays flat. Run
@@ -690,7 +647,9 @@ jobs:
         mm: [orc, arc]
     name: valgrind leak check (TLS client, --mm:${{ matrix.mm }})
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Runs navi's HTTPS request loop under Valgrind memcheck (via the Docker
       # image, so the run matches local `nimble valgrind`) and fails on any
@@ -707,7 +666,9 @@ jobs:
     runs-on: ubuntu-latest
     name: leak check (codec FFI, LeakSanitizer)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nim
 
@@ -738,12 +699,14 @@ jobs:
     runs-on: ubuntu-latest
     name: leak matrix (build image)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build the leak-check image and save it as an artifact
         run: |
           docker build -f tests/leakcheck/Dockerfile -t navi-leakcheck .
           docker save navi-leakcheck | gzip > /tmp/navi-leakcheck.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: navi-leakcheck-image
           path: /tmp/navi-leakcheck.tar.gz
@@ -888,7 +851,7 @@ jobs:
             run: js wss
     name: ${{ matrix.name }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: navi-leakcheck-image
           path: /tmp
@@ -912,7 +875,9 @@ jobs:
         target: [hpack, h1, frame, huffman, h2conn]
     name: replay ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-nim
       - run: bash tests/fuzz/run.sh ${{ matrix.target }} replay
 
@@ -925,7 +890,9 @@ jobs:
         target: [hpack, h1, frame, huffman, h2conn]
     name: fuzz ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-nim
       - name: Install clang (libFuzzer runtime)
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -933,7 +900,7 @@ jobs:
         run: bash tests/fuzz/run.sh ${{ matrix.target }} 120
       - name: Upload any crash
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-${{ matrix.target }}-crash
           path: |
@@ -954,7 +921,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build the HTTP/3 toolchain image
         run: docker build -f tests/interop/http3/Dockerfile -t navi-h3 .
 

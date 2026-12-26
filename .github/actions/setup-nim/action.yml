@@ -4,9 +4,15 @@ description: >-
   GitHub, verified by SHA-256. It downloads nothing from nim-lang.org, whose outages
   used to fail every job here (#481), and takes no token.
 
-# To bump Nim: find the nim-lang/nightlies release whose tag ends in the commit of the
-# new vX.Y.Z tag of nim-lang/Nim, then update the tag, the version and the digests
-# here and in tests/packaging/distro_smoke.sh.
+inputs:
+  packages:
+    description: >-
+      Nim packages to install with tests/packaging/nimble_deps.sh, which pins their
+      commits. Space-separated; a package brings its dependencies.
+    required: false
+    default: ""
+
+# To bump Nim, everywhere its version is written: python3 tests/packaging/pins.py bump nim
 runs:
   using: composite
   steps:
@@ -72,9 +78,15 @@ runs:
           printf '%s\n' "$HOME/.nimble/bin" "$bin" >> "$GITHUB_PATH"
         fi
 
-        # Packages then come from their own repositories, with no index from another site.
-        cd "$GITHUB_WORKSPACE"
-        sh tests/packaging/nimble_seed.sh
-
         "$bin/nim" -v
         "$bin/nimble" -v
+
+    # Also with no packages: it leaves nimble an index that needs no other site.
+    - name: Install Nim packages
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        read -ra packages <<< "$PACKAGES"
+        sh tests/packaging/nimble_deps.sh ${packages[@]+"${packages[@]}"}

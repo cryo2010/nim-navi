@@ -126,9 +126,11 @@ installed_navi() {
   [ "${#found[@]}" -eq 1 ]
 }
 
-sh "$root/tests/packaging/nimble_seed.sh" "$nb"
+# navi's own dependency first, at its pinned commit. --offline then keeps nimble from
+# replacing it with a newer release.
+sh "$root/tests/packaging/nimble_deps.sh" --dir "$nb" checksums
 if [ -n "$nimbin" ]; then
-  ( cd "$stage" && nimble install -y --useSystemNim --nim:"$nimbin" --nimbleDir:"$nb" ) || true
+  ( cd "$stage" && nimble install -y --offline --useSystemNim --nim:"$nimbin" --nimbleDir:"$nb" ) || true
 fi
 if installed_navi; then
   echo "   installed with the system Nim at $nimbin (no toolchain download)"
@@ -136,7 +138,7 @@ else
   [ -z "$nimbin" ] || echo "   --useSystemNim did not take; retrying without it"
   rm -rf "$nb"
   mkdir -p "$nb"
-  sh "$root/tests/packaging/nimble_seed.sh" "$nb"
+  sh "$root/tests/packaging/nimble_deps.sh" --dir "$nb"
   ( cd "$stage" && nimble install -y --nimbleDir:"$nb" )
 fi
 

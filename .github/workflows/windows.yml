@@ -24,6 +24,9 @@ on:
       - '**.md'
       - '.claude/**'
 
+permissions:
+  contents: read
+
 jobs:
   # The suite is plain-TCP, so this is what catches the socket-layer branches
   # (winlean connect/setsockopt signatures, the IPv6 accept path in
@@ -36,16 +39,14 @@ jobs:
         mm: [orc, arc]
     name: "windows: tests (--mm:${{ matrix.mm }})"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
         with:
-          chronos: "true"
-      # checkmate runs the unit suite and propagates a proper exit code (unlike
-      # `nimble test`, nim-lang/nimble#1802). Discovery and excludes live in
-      # .checkmate.toml; the memory manager is matrixed via --nimflags.
-      - name: Install checkmate
-        shell: bash
-        run: nimble install -y "https://github.com/cryo2010/nim-checkmate"
+          packages: checksums chronos checkmate
+      # Discovery and excludes live in .checkmate.toml; the memory manager is matrixed
+      # via --nimflags.
       - name: Run tests
         shell: bash
         run: checkmate --nimflags:"--mm:${{ matrix.mm }}"
@@ -60,10 +61,12 @@ jobs:
         mm: [orc, arc]
     name: "windows: compile entries (--mm:${{ matrix.mm }}, -d:ssl)"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
         with:
-          chronos: "true"
+          packages: checksums chronos
           runtime-libs: "false"
       - name: Compile entry modules
         shell: bash
@@ -80,7 +83,9 @@ jobs:
     runs-on: windows-latest
     name: "windows: streaming examples (end to end)"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
       - name: Streaming upload round trip
         shell: bash
@@ -97,7 +102,9 @@ jobs:
         mm: [orc, arc]
     name: "windows: leak check (--mm:${{ matrix.mm }})"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
       - name: Memory growth over every verb
         shell: bash
@@ -115,10 +122,12 @@ jobs:
         backend: [sync, asyncdispatch, chronos]
     name: "windows: wss echo (${{ matrix.backend }})"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
         with:
-          chronos: "true"
+          packages: checksums chronos
       - name: wss echo round trip
         shell: bash
         run: bash examples/websocket/wss_demo.sh ${{ matrix.backend }}
@@ -131,10 +140,12 @@ jobs:
     runs-on: windows-latest
     name: "windows: TLS interop (private CA, mTLS, pinning)"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
         with:
-          chronos: "true"
+          packages: checksums chronos
       - name: Private-CA verification (sync)
         shell: bash
         run: bash tests/interop/ca_verify.sh
@@ -168,12 +179,12 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
         with:
-          chronos: "true"
+          packages: checksums chronos
       - name: Run the certificate-verification suite
         shell: bash
         run: bash tests/interop/tls_conformance.sh
@@ -190,7 +201,9 @@ jobs:
         dir: [upload, download]
     name: "windows: file streaming (http1 ${{ matrix.dir }})"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
       - name: Stream a 3 MiB file
         shell: bash
@@ -200,9 +213,11 @@ jobs:
     runs-on: windows-latest
     name: "windows: navi/js runtime (Node)"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-navi-windows
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: WebSocket client against a native server
