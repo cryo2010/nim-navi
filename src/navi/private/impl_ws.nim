@@ -27,6 +27,7 @@ type
         h3sid: int64
   WebSocket* = ref object
     tr: WsTransport
+    guard: StreamGuard        ## closes the transport if the WebSocket is dropped
     dec: WsDecoder
     asmb: WsAssembler
     open: bool                ## the WS protocol is open (not yet closed/closing)
@@ -59,6 +60,7 @@ proc abort(ws: WebSocket) {.async.} =
   ws.open = false
   if ws.closed: return
   ws.closed = true
+  disarm(ws.guard)
   try:
     case ws.tr.kind
     of wkH1: await ws.tr.conn.close()
@@ -117,6 +119,7 @@ proc closeRaw(ws: WebSocket): Future[void] {.async.} =
   ## dedicated mux/QUIC connection (which would leak or double-free).
   if ws.closed: return
   ws.closed = true
+  disarm(ws.guard)
   case ws.tr.kind
   of wkH1: await ws.tr.conn.close()
   of wkH2:
@@ -126,6 +129,22 @@ proc closeRaw(ws: WebSocket): Future[void] {.async.} =
     when defined(naviHttp3):
       await ws.tr.qc.tunnelClose(ws.tr.h3sid)
       await ws.tr.qc.closeConn()
+
+proc orphanGuard(client: Navi, mux: H2Mux): StreamGuard =
+  ## The guard for the dedicated h2 connection of a WebSocket (h1: `connGuard`).
+  newStreamGuard(proc() {.gcsafe, raises: [].} =
+    runSoon(proc() {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        try: client.trackOrphan(closeOrphanMux(mux))
+        except Exception: discard))
+
+when defined(naviHttp3):
+  proc orphanGuard(client: Navi, qc: QuicConn): StreamGuard =
+    newStreamGuard(proc() {.gcsafe, raises: [].} =
+      runSoon(proc() {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          try: client.trackOrphan(closeOrphanQuic(qc))
+          except Exception: discard))
 
 proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
                    maxMessageBytes, keepAlive: int,
@@ -157,6 +176,7 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
       raise newException(IOError, "navi: websocket upgrade rejected: " &
         buf[0 ..< headEnd].splitLines[0])
     result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
+                       guard: connGuard(conn),
                        sendMs: client.config.totalMs,
                        maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     throwIfCancelled(abort)       # given up just now: nobody would close it
@@ -200,6 +220,7 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
       raise newException(IOError,
         "navi: WebSocket over h2 rejected with :status " & $status)
     result = WebSocket(tr: WsTransport(kind: wkH2, mux: mux, sid: sid), open: true,
+                       guard: client.orphanGuard(mux),
                        sendMs: client.config.totalMs,
                        maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     throwIfCancelled(abort)       # given up just now: nobody would close it
@@ -232,6 +253,7 @@ when defined(naviHttp3):
         raise newException(IOError,
           "navi: WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, qc: qc, h3sid: sid), open: true,
+                         guard: client.orphanGuard(qc),
                          sendMs: client.config.totalMs,
                          maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
       throwIfCancelled(abort)       # given up just now: nobody would close it

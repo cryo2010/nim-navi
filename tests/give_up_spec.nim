@@ -292,7 +292,7 @@ suite "giving up, " & backendName:
   test "a connect should leave nothing behind that only a cycle collector frees":
     # `--mm:arc` has none, so whatever is in a cycle stays for good.
     let listener = listenAnywhere()
-    let port = listener.getLocalAddr()[1].int
+    let port = awaitPort()                     # so that the next peer's is not this one
     let api = newNavi(config())
     let token = newCancelToken()
     proc connects(n: int) =
@@ -313,3 +313,98 @@ suite "giving up, " & backendName:
     check grown < 200 * 200                    # one environment takes more
     listener.close()
     waitFor api.close()
+
+template bothDue(opening: untyped) =
+  ## Keep the event loop from noticing the answer (sent after 60 ms) before the timer
+  ## (100 ms) is due as well, as a busy application does.
+  pause(30)
+  os.sleep(150)
+  check within(opening, 3000)
+
+suite "answers that come with the timeout, " & backendName:
+  test "a connection that was given up should not serve the next request":
+    for perAttempt in [false, true]:
+      for reused in [false, true]:
+        checkpoint "per attempt " & $perAttempt & ", reused " & $reused
+        let peer = startLate()
+        let api = newNavi(config())
+        if reused: discard waitFor api.get(peer.url("/0/ok"))
+        if perAttempt: api.config.timeouts.attempt = 100
+        else: api.config.timeouts.total = 100
+        let first = api.get(peer.url("/60/ok"))
+        bothDue(first)
+        discard failure(first)                 # either is right: the answer or the timeout
+        pause(20)
+        api.config.timeouts = config().timeouts
+        # Not a method that may be sent again.
+        check failure(api.post(peer.url("/0/ok"), body = "x")) == nil
+        waitFor api.close()
+        check waitUntil(not peer.connected)
+        peer.stop()
+
+  test "what was opened should be the caller's or closed":
+    for i in 1 .. 5:
+      for kind in ["part", "ws"]:
+        checkpoint kind
+        let peer = startLate()
+        let api = newNavi(config(total = 100))
+        if kind == "part":
+          let opening = api.stream(GET, peer.url("/60/part"))
+          bothDue(opening)
+          if failure(opening) == nil: waitFor opening.read.close()
+        else:
+          let opening = api.websocket(peer.url("/60/ws", "ws"))
+          bothDue(opening)
+          if failure(opening) == nil: waitFor opening.read.close()
+        check waitUntil(not peer.connected)
+        waitFor api.close()
+        peer.stop()
+
+type Loop = ref object
+  me: Loop
+  stream: StreamResponse
+  socket: WebSocket
+
+suite "handles that nobody closes, " & backendName:
+  test "drain on a token that was tripped already should hang up":
+    let peer = startLate()
+    let api = newNavi(config())
+    let token = newCancelToken()
+    let stream = waitFor api.stream(GET, peer.url("/0/part"), cancel = token)
+    token.cancel()
+    check failure(stream.readAll(new(string), drained = true)) of RequestCancelledError
+    check waitUntil(not peer.connected)
+    waitFor api.close()
+    peer.stop()
+
+  test "one that is dropped should hang up":
+    let peer = startLate()
+    let api = newNavi(config())
+    proc lose(kind: string) =
+      if kind == "ws": discard waitFor api.websocket(peer.url("/0/ws", "ws"))
+      else: discard waitFor api.stream(GET, peer.url("/0/part"))
+    for kind in ["part", "ws"]:
+      checkpoint kind
+      lose(kind)
+      check waitUntil(not peer.connected)
+    waitFor api.close()
+    peer.stop()
+
+  when defined(gcOrc):
+    test "one that the cycle collector finds should hang up":
+      # It frees a cycle in any order, so what a destructor refers to may be gone.
+      let peer = startLate()
+      let api = newNavi(config())
+      proc lose(kind: string) =
+        let l = Loop()
+        l.me = l
+        if kind == "ws": l.socket = waitFor api.websocket(peer.url("/0/ws", "ws"))
+        else: l.stream = waitFor api.stream(GET, peer.url("/0/part"))
+      for kind in ["part", "ws", "part", "ws"]:
+        checkpoint kind
+        lose(kind)
+        check peer.connected
+        GC_fullCollect()
+        check waitUntil(not peer.connected)
+      waitFor api.close()
+      peer.stop()

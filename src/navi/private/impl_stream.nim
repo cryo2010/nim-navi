@@ -64,6 +64,32 @@ proc headers*(sr: StreamResponse): Headers = sr.resp.headers
 proc ok*(sr: StreamResponse): bool = sr.resp.ok
   ## Whether the status is 2xx (checked by the caller; the pull API never throws).
 
+# The guards that dispose of a handle's transport if it is dropped without drain/close.
+# A proc for each, so that the closure captures what it is given and not the handle. The
+# work is left to the event loop (`runSoon`): the garbage collector may be what drops the
+# handle, and it cannot have a mux or a selector change under it.
+
+proc connGuard(conn: Conn): StreamGuard =
+  newStreamGuard(proc() {.gcsafe, raises: [].} =
+    runSoon(proc() {.gcsafe, raises: [].} =
+      try: conn.closeSync()
+      except Exception: discard))
+
+proc muxGuard(mux: H2Mux, sid: uint32): StreamGuard =
+  newStreamGuard(proc() {.gcsafe, raises: [].} =
+    runSoon(proc() {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        try: mux.dropStream(sid)
+        except Exception: discard))
+
+when defined(naviHttp3):
+  proc quicGuard(qc: QuicConn, sid: int64): StreamGuard =
+    newStreamGuard(proc() {.gcsafe, raises: [].} =
+      runSoon(proc() {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          try: qc.freeStream(sid)
+          except Exception: discard))
+
 proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.} =
   ## Send one request and read its headers, returning a handle with the body
   ## pending: multiplexed over a shared h2 connection when available/negotiable,
@@ -100,7 +126,7 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
             defer: req.abort.disarmHook(hook)
             try:
               let (status, hdrs) = await qc.awaitHeaders(sid)
-              return StreamResponse(kind: skH3, qc: qc, h3sid: sid,
+              return StreamResponse(kind: skH3, qc: qc, h3sid: sid, guard: quicGuard(qc, sid),
                 resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
                 client: client, key: origin, decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
             except CatchableError:                 # header wait failed or was cancelled
@@ -136,7 +162,7 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
       try:
         let sid = await mux.sendAndReadHeaders(h2HeaderList(req), req.body,
           req.bodyStream, h2TrailerList(req), false, nil, cap, req.abort)
-        return StreamResponse(kind: skH2, mux: mux, sid: sid,
+        return StreamResponse(kind: skH2, mux: mux, sid: sid, guard: muxGuard(mux, sid),
           resp: toResponse(mux.respSnapshot(sid)), client: client, key: origin,
           decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
       except CatchableError as e:
@@ -163,6 +189,7 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
     try:
       let parser = h1SendAndReadHeaders(pc.transport, req, true)
       return StreamResponse(kind: skH1, transport: pc.transport, parser: parser,
+        guard: connGuard(pc.transport),
         resp: parser.toResponse(), client: client, key: origin,
         decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
     except CatchableError as e:
@@ -182,7 +209,7 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
   if mux != nil:
     let sid = await mux.sendAndReadHeaders(h2HeaderList(req), req.body,
       req.bodyStream, h2TrailerList(req), false, nil, cap, req.abort)
-    return StreamResponse(kind: skH2, mux: mux, sid: sid,
+    return StreamResponse(kind: skH2, mux: mux, sid: sid, guard: muxGuard(mux, sid),
       resp: toResponse(mux.respSnapshot(sid)), client: client, key: origin,
       decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
   else:
@@ -191,6 +218,7 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
     try:
       let parser = h1SendAndReadHeaders(conn, req, true)
       return StreamResponse(kind: skH1, transport: conn, parser: parser,
+        guard: connGuard(conn),
         resp: parser.toResponse(), client: client, key: origin,
         decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
     except CatchableError:
@@ -224,32 +252,6 @@ proc streamOpen(client: Navi, verb: HttpVerb, target: string,
       client.recordAltSvc(rreq, handle.resp)        # too; the cache is the caller's, so
                                                     # an SSE stream's own response teaches
                                                     # the client (#466)
-    # Arm the leak-guard for the synchronous fallback teardown if the handle is
-    # dropped without drain/close. Captures only the connection essentials (never
-    # `handle`, which would cycle): the h1 transport, or the mux + stream id.
-    case handle.kind
-    of skH1:
-      let t = handle.transport
-      handle.guard = newStreamGuard(proc() {.gcsafe, raises: [].} =
-        {.cast(gcsafe).}:
-          try: t.closeSync()
-          except Exception: discard)     # best-effort finalizer: never propagate
-    of skH2:
-      let mux = handle.mux
-      let sid = handle.sid
-      handle.guard = newStreamGuard(proc() {.gcsafe, raises: [].} =
-        {.cast(gcsafe).}:
-          try: (if mux != nil: mux.dropStream(sid))
-          except Exception: discard)
-    of skH3:
-      when defined(naviHttp3):
-        let qc = handle.qc
-        let sid = handle.h3sid
-        handle.guard = newStreamGuard(proc() {.gcsafe, raises: [].} =
-          {.cast(gcsafe).}:
-            try: (if qc != nil: qc.freeStream(sid))
-            except Exception: discard)
-      else: discard
     storeCookies(client.jar, rreq.url, handle.resp)
     # Origin check keeps digest credentials from being answered to a cross-origin
     # redirect target (redirectRequest strips Authorization on a cross-origin hop,
@@ -349,8 +351,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
       if result.len == 0:                 # end of body: we own the teardown now
         sr.phase = spDrained
         disarm(sr.guard)
-        if not (sr.parser.keepAliveAfter() and
-                pushIdle(sr.client.pool, sr.key, PooledConn[Conn](transport: sr.transport))):
+        if not sr.client.poolIdle(sr.key, sr.transport, sr.parser.keepAliveAfter()):
           await close(sr.transport)
     except CatchableError:
       if sr.phase == spOpen: sr.phase = spDrained
@@ -406,18 +407,7 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
     return await readChunkRaw(sr)
   let budget = if sr.bounded: sr.remainingMs() else: 0
   if sr.bounded and budget <= 0 or sr.cancel.cancelled:
-    # Budget already spent before this read: tear down as a timed-out read would
-    # (readChunkRaw's own except arm does this on a guard-raised timeout), then raise.
-    if sr.phase == spOpen: sr.phase = spDrained
-    case sr.kind
-    of skH1:
-      disarm(sr.guard); await close(sr.transport)
-    of skH2:
-      disarm(sr.guard); await sr.mux.abandon(sr.sid)
-    of skH3:
-      when defined(naviHttp3):
-        disarm(sr.guard); sr.qc.freeStream(sr.h3sid)
-      else: discard
+    await sr.close()              # as a read that timed out or was cancelled would
     throwIfCancelled(sr.cancel)
     raise newException(TimeoutError, "navi: request timed out")
   let read = readChunkRaw(sr)
@@ -437,7 +427,9 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## On error the connection is closed/reset and the error re-raised. Prefer `each`.
   if sr.phase != spOpen:
     raise newException(IOError, "navi: stream already drained or closed")
-  throwIfCancelled(sr.cancel)
+  if sr.cancel.cancelled:
+    await sr.close()
+    throwIfCancelled(sr.cancel)
   disarm(sr.guard)                      # from here `drain` owns the teardown
   # Bound the whole body drain by what remains of the total deadline (sync parity):
   # guard the draining future by the remaining budget, and by the stream's token.
@@ -477,7 +469,7 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
       else: discard await drainH1()
       sr.phase = spDrained
       abort.disarmHook(hook)          # before the connection can serve anyone else
-      if not (keep and pushIdle(sr.client.pool, sr.key, PooledConn[Conn](transport: sr.transport))):
+      if not sr.client.poolIdle(sr.key, sr.transport, keep):
         await close(sr.transport)
     except CatchableError:
       if sr.phase == spOpen: sr.phase = spDrained

@@ -81,8 +81,10 @@ type
     jar*: CookieJar
     owner: Navi                ## non-nil only on a `sharedView`: the client this
                                ## handle borrows its connections from. A view owns
-                               ## nothing, so neither `close` nor `=destroy` may tear
-                               ## anything down through it (#466).
+                               ## nothing, so neither `close` nor the guard below may
+                               ## tear anything down through it (#466).
+    idleGuard: StreamGuard     ## closes what is pooled if the client is dropped; nil on
+                               ## a `sharedView` (see `armIdleGuard`)
     when defined(naviHttp3):
       altSvc: AltSvcCache      ## per-origin h3 discovery cache (HTTP/3 builds)
       h3conns: TableRef[string, H3Cached]
@@ -117,29 +119,23 @@ when defined(naviHttp3):
       except CatchableError: discard
     conns.clear()
 
-proc `=destroy`(o: var NaviObj) =
+proc armIdleGuard(client: Navi) =
   ## Leak-guard: a client collected without an explicit `close` still gets its idle
-  ## pooled connections closed here (each holds an ~85 KB OpenSSL context, so they
-  ## add up under connection churn). Best-effort and synchronous, so it does not
-  ## touch the shared TLS session store (freeing that belongs to the deterministic
-  ## `close`, and doing it here could double-free). No-op after `close`, which has
-  ## already drained the pool. `close` remains the recommended shutdown. Declared
-  ## before `newNavi` so it binds before NaviObj is first constructed.
-  # A `sharedView` (#466) borrows the owner's pool and h3 connections: closing them
-  # here would dispose connections the OWNER is still using, so a view only drops its
-  # references.
-  if o.owner == nil:
-    if o.pool != nil: closeIdle(o.pool)
-    when defined(naviHttp3): closeH3Conns(o.h3conns)   # nil-tolerant
-  # A custom `=destroy` suppresses the compiler's field destruction, so destroy the
-  # managed fields explicitly or they leak. Keep in sync with NaviObj's fields.
-  `=destroy`(o.config)
-  `=destroy`(o.pool)
-  `=destroy`(o.jar)
-  `=destroy`(o.owner)
+  ## pooled connections closed (each holds an ~85 KB OpenSSL context, so they add up
+  ## under connection churn). Best-effort and synchronous, so it does not touch the
+  ## shared TLS session store (freeing that belongs to the deterministic `close`, and
+  ## doing it here could double-free). No-op after `close`, which has already drained
+  ## the pool. `close` remains the recommended shutdown. Not for a `sharedView`, which
+  ## borrows the owner's connections (#466).
+  let pool = client.pool
   when defined(naviHttp3):
-    `=destroy`(o.altSvc)
-    `=destroy`(o.h3conns)
+    let h3conns = client.h3conns
+  client.idleGuard = newStreamGuard(proc() {.gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      try:
+        closeIdle(pool)
+        when defined(naviHttp3): closeH3Conns(h3conns)
+      except Exception: discard)
 
 proc initNaviConfig*(): NaviConfig =
   ## The only way to build a config: `NaviConfig` requires every field. Sets the
@@ -176,6 +172,7 @@ proc newNavi*(config = initNaviConfig()): Navi =
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
     result.h3conns = newTable[string, H3Cached]()
+  result.armIdleGuard()
 
 proc extend*(client: Navi, config: NaviConfig): Navi =
   ## Derive a new client, layering `config` over this client's (middleware is
@@ -194,6 +191,7 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
     result.h3conns = newTable[string, H3Cached]()
+  result.armIdleGuard()
 
 proc sharedView(client: Navi, config: NaviConfig): Navi =
   ## A CONFIG-CARRYING VIEW of `client`: a second `Navi` handle that overrides the
@@ -213,8 +211,9 @@ proc sharedView(client: Navi, config: NaviConfig): Navi =
   ##
   ## A view owns nothing, so it must never be `close`d: `close` would drain the owner's
   ## pool and free its TLS stores. `owner` records the relationship, both as the marker
-  ## `=destroy` checks and so that a value which has to be the OWNER's (the response
-  ## size cap bound into a shared connection, see `sharedConnCap`) can still be read.
+  ## that it arms no `idleGuard` and so that a value which has to be the OWNER's (the
+  ## response size cap bound into a shared connection, see `sharedConnCap`) can still be
+  ## read.
   ##
   ## Unlike the async clients, this backend shares the owner's h2 connections too: a
   ## sync h2 connection lives in the pool and is checked out EXCLUSIVELY for one

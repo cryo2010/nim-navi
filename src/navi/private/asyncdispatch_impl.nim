@@ -146,6 +146,11 @@ proc settlesWithin(fut: Future[void]; ms: int): Future[bool] =
   ## Whether `fut` finishes within `ms`. It is left running if not.
   withinMs(fut, ms)
 
+proc runSoon(work: proc() {.gcsafe, raises: [].}) {.gcsafe, raises: [].} =
+  ## Have the event loop run `work`.
+  try: callSoon(proc() {.gcsafe.} = work())
+  except Exception: discard
+
 template dropTask(fut: Future[void]) =
   ## Leave a task behind that will end by itself, its connection being gone.
   retireFailure(fut)

@@ -1,0 +1,77 @@
+## Handles and clients that nobody closes, on the sync client. The async twin is
+## give_up_spec.nim.
+import unittest
+import std/os
+import navi
+import navi/core/cancel
+import ./support_late
+
+proc config(): NaviConfig =
+  result = initNaviConfig()
+  result.timeouts = default(typeof(result.timeouts))
+  result.retry.limit = 0
+
+template waitUntil(cond: untyped): bool =
+  block:
+    var ok = false
+    for _ in 1 .. 1000:
+      ok = cond
+      if ok: break
+      sleep(5)
+    ok
+
+type
+  Kind = enum kStream, kWebSocket, kClient
+  Loop = ref object
+    me: Loop
+    stream: StreamResponse
+    socket: WebSocket
+
+proc open(l: Loop, peer: LatePeer, kind: Kind) =
+  let api = newNavi(config())
+  case kind
+  of kStream: l.stream = api.stream(GET, peer.url("/0/part"))
+  of kWebSocket: l.socket = api.websocket(peer.url("/0/ws", "ws"))
+  of kClient:
+    # A middleware that refers to its client puts it in a cycle.
+    if l.me != nil:
+      api.config.middleware.add NaviMiddleware(proc(ctx: NaviContext) =
+        doAssert api != nil
+        ctx.next())
+    discard api.get(peer.url("/0/ok"))           # leaves a pooled connection
+
+suite "handles that nobody closes, sync":
+  test "drain on a token that was tripped already should hang up":
+    let peer = startLate()
+    let api = newNavi(config())
+    let token = newCancelToken()
+    let stream = api.stream(GET, peer.url("/0/part"), cancel = token)
+    check waitUntil peer.connected
+    token.cancel()
+    expect RequestCancelledError: stream.drain(proc(data: string) = discard)
+    check waitUntil(not peer.connected)
+    api.close()
+    peer.stop()
+
+  test "one that is dropped should hang up":
+    let peer = startLate()
+    proc lose(kind: Kind) = Loop().open(peer, kind)
+    for kind in Kind:
+      checkpoint $kind
+      lose(kind)
+      check waitUntil(not peer.connected)
+    peer.stop()
+
+  when defined(gcOrc):
+    test "one that the cycle collector finds should hang up":
+      let peer = startLate()
+      proc lose(kind: Kind) =
+        let l = Loop()
+        l.me = l
+        l.open(peer, kind)
+      for kind in Kind:
+        checkpoint $kind
+        lose(kind)
+        GC_fullCollect()
+        check waitUntil(not peer.connected)
+      peer.stop()

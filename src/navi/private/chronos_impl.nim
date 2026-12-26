@@ -54,7 +54,8 @@ proc guard[T](totalMs: int; fut: Future[T]; cancel: CancelToken;
               abort: CancelToken = nil): Future[T] {.async.} =
   ## Bound the whole operation by `timeout` and `cancel`. On either, the in-flight
   ## request is cancelled via chronos structured cancellation (its cleanup closes
-  ## the socket) and TimeoutError / RequestCancelledError is raised.
+  ## the socket) and TimeoutError / RequestCancelledError is raised. So is it if the
+  ## caller is cancelled.
   ## Shared scaffolding (hook arming + expiry error) lives in guard_common; the
   ## race/cancelAndWait CORE below is chronos-specific and must not be unified.
   let ms = totalMs
@@ -69,11 +70,17 @@ proc guard[T](totalMs: int; fut: Future[T]; cancel: CancelToken;
     # future is structurally cancelled (cancelAndWait runs its cleanup).
     var cands = @[FutureBase(fut), FutureBase(cancelFut)]
     if timer != nil: cands.add(FutureBase(timer))
-    discard await race(cands)
+    try: discard await race(cands)
+    except CancelledError as e:        # by the caller; `race` does not pass it on
+      await noCancel fut.cancelAndWait()
+      if not fut.completed: raise e
     if fut.finished:
       if fut.failed: throwIfCancelled(cancel)   # a cancel wins over a failure then
       return await fut
     await fut.cancelAndWait()
+    # A task whose last wait had just ended finishes with its result all the same. That
+    # may be an open connection (a stream, a WebSocket), which only the caller can close.
+    if fut.completed: return await fut
     raiseGuardExpiry(ms, cancel)
   finally:
     cancel.disarmHook(hook)
@@ -92,6 +99,10 @@ template giveUp(task: Future[void]; stop: CancelToken) =
 proc settlesWithin(fut: Future[void]; ms: int): Future[bool] {.async.} =
   ## Whether `fut` finishes within `ms`. It is left running if not.
   return await withTimeout(fut.join(), ms.milliseconds)
+
+proc runSoon(work: proc() {.gcsafe, raises: [].}) {.gcsafe, raises: [].} =
+  ## Have the event loop run `work`.
+  callSoon(proc(udata: pointer) {.gcsafe, raises: [].} = work())
 
 template dropTask(fut: Future[void]) =
   if not fut.finished: fut.cancelSoon()

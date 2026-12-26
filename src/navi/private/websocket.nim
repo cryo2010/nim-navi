@@ -41,11 +41,12 @@ type
       else: discard
   WebSocketObj = object
     tr: WsTransport
+    guard: StreamGuard        ## closes `tr` if the WebSocket is dropped
     dec: WsDecoder
     asmb: WsAssembler
     open: bool                ## the WS protocol is open (not yet closed/closing)
     closed: bool              ## the transport has been torn down (closeRaw ran); keeps
-                              ## teardown idempotent and lets =destroy skip a done pump
+                              ## teardown idempotent
     maxMessageBytes: int      ## cap on a reassembled message; 0 = unlimited
     keepAlive: int            ## ms between keepalive pings while receiving; 0 = off
     pingOutstanding: bool      ## a keepalive ping is awaiting any inbound byte
@@ -127,9 +128,15 @@ proc h3Recv(ws: WebSocket): string =
 proc h3DataWaiting(ws: WebSocket, ms: int): bool =
   when wsH3Available: wsDataWaiting(ws.tr.pump, ms)
   else: false
-proc h3Close(ws: WebSocket) =
-  when wsH3Available: wsClose(ws.tr.pump)
+proc h3Close(tr: WsTransport) =
+  when wsH3Available: wsClose(tr.pump)
   else: discard
+
+proc closeTransport(tr: WsTransport) =
+  case tr.kind
+  of wkH1: tr.conn.close()
+  of wkH2: h2Close(tr.h2c)
+  of wkH3: h3Close(tr)
 
 proc abort(ws: WebSocket) =
   ## Drop the transport with no goodbye: part of a frame may be out, so nothing that
@@ -137,11 +144,12 @@ proc abort(ws: WebSocket) =
   ws.open = false
   if ws.closed: return
   ws.closed = true
+  disarm(ws.guard)
   try:
     case ws.tr.kind
     of wkH1: ws.tr.conn.close()
     of wkH2: ws.tr.h2c.sock.close()
-    of wkH3: h3Close(ws)
+    of wkH3: h3Close(ws.tr)
   except CatchableError: discard
 
 proc sendRaw(ws: WebSocket, data: string) =
@@ -181,29 +189,17 @@ proc closeRaw(ws: WebSocket) =
   ## joinThread / free.
   if ws.closed: return
   ws.closed = true
-  case ws.tr.kind
-  of wkH1: ws.tr.conn.close()
-  of wkH2: h2Close(ws.tr.h2c)
-  of wkH3: h3Close(ws)
+  disarm(ws.guard)
+  closeTransport(ws.tr)
 
-proc `=destroy`(o: var WebSocketObj) =
+proc transportGuard(tr: WsTransport): StreamGuard =
   ## Backstop: a WebSocket dropped without close() still releases its transport. For
   ## h3 that means joining the pump thread and freeing the connection + shared state
-  ## (a raw pointer the GC will not reclaim); h2 half-closes its stream and shuts the
-  ## dedicated socket; h1's Conn frees its own fd via `=destroy` of the field below.
-  ## Best-effort and idempotent (skips a transport already torn down by closeRaw).
-  if o.tr.kind == wkH2 and not o.closed:
-    o.closed = true
-    try: h2Close(o.tr.h2c)
-    except CatchableError: discard
-  when wsH3Available:
-    if o.tr.kind == wkH3 and not o.closed:
-      o.closed = true
-      try: wsClose(o.tr.pump)
-      except CatchableError: discard
-  `=destroy`(o.tr)          # h1: destructs the Conn value, closing its fd
-  `=destroy`(o.dec)
-  `=destroy`(o.asmb)
+  ## (a raw pointer the GC will not reclaim).
+  newStreamGuard(proc() {.gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      try: closeTransport(tr)
+      except Exception: discard)
 
 proc websocketH1(client: Navi, u: Url, headers: Headers,
                  maxMessageBytes, keepAlive: int): WebSocket =
@@ -244,6 +240,7 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
                      maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   if buf.len > headEnd:                 # server frames already buffered
     result.dec.feed(buf[headEnd .. ^1])
+  result.guard = transportGuard(result.tr)
   handshakeOk = true
 
 proc websocketH2(client: Navi, u: Url, headers: Headers,
@@ -321,6 +318,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   result = WebSocket(tr: WsTransport(kind: wkH2, h2c: w), open: true,
                      sendMs: client.config.totalMs,
                      maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+  result.guard = transportGuard(result.tr)
   handshakeOk = true
 
 when defined(naviHttp3):
@@ -351,6 +349,7 @@ when defined(naviHttp3):
           "navi: WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, pump: pump), open: true,
                          maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+      result.guard = transportGuard(result.tr)
 
 proc websocket*(client: Navi, url: string, headers = initHeaders(),
                 maxMessageBytes = 0, keepAlive = 0): WebSocket =
