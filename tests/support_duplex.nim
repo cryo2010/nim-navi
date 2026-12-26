@@ -417,7 +417,9 @@ proc connection(arg: Descriptor) {.thread.} =
     # What the client has sent and nobody read would turn the close into a reset, which
     # may discard a response the client has not read yet.
     try:
-      if not arg.tls and not abrupt:
+      if not abrupt:
+        when defined(ssl):
+          if arg.tls: discard SSL_shutdown(c.sslHandle)      # says goodbye, reads on
         discard shutdown(c.getFd(), cint(1))
         while c.more(200).data.len > 0: discard
     except CatchableError: discard
