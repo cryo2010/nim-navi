@@ -15,6 +15,7 @@ import navi/proto/ws
 import navi/backend/[chronos, h2mux_chronos]
 from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
   maxBudgetMs
+from navi/backend/lifetime import isClosed
 from navi/backend/unsent import ReadLimit, waitMs
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
 from std/monotimes import getMonoTime, MonoTime, `+`, `-`, `<`  # stream whole-exchange

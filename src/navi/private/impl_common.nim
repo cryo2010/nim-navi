@@ -402,13 +402,14 @@ proc clearTlsSecrets*(client: Navi) =
   ## per connection straight from these fields and keys its context cache on their
   ## values (#454), so wiping them would break mTLS over h3 on the next
   ## connection instead of at a point you could see. Drop `H3` from
-  ## `config.http` if you want the wipe, or keep the material.
+  ## `config.http` if you want the wipe, or keep the material. A closed client has no
+  ## next connection, so there the wipe always goes through.
   if client.config.tls.password.len == 0 and
      client.config.tls.keyPem.len == 0 and
      client.config.tls.certPem.len == 0:
     return                                   # nothing in memory to clear
   when defined(naviHttp3):
-    if client.config.wantsH3:
+    if client.config.wantsH3 and not client.config.tls.contextStore.isClosed:
       raise newException(ValueError,
         "navi: clearTlsSecrets cannot wipe the credential while HTTP/3 is " &
         "enabled -- the h3 driver rebuilds its TLS context from " &
