@@ -120,7 +120,9 @@ proc runCancelled(net: Net): Future[void] {.maybeAsync.} =
   ## frame it was in goes out whole, so the other streams never notice.
   when isAsync:
     let url = "https://127.0.0.1:" & $(base + 2 + ord(slow)) & "/up"
-    for read in [0, readMs]:
+    # What the proxy still holds when the last write is done has to drain within the read
+    # limit too, and only the proxy sees that go.
+    for read in [0, if net == proxied: 5 * readMs else: readMs]:
       let api = client(net, true, read, 0)
       discard await api.get(url)
       let before = accepts(2 + ord(slow))
