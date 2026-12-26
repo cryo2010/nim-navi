@@ -17,6 +17,7 @@ import ./api
 when defined(ssl):
   import std/[net, openssl, nativesockets, tables, strutils, base64, dynlib]
   import ./happyeyeballs   # markCertRejection
+  import ./lifetime
   import ./ossl_rpath   # where std/openssl's by-name load finds OpenSSL 3 (macOS)
   import checksums/sha2
   # Re-export the context type + destructor so backends can own the socket and
@@ -628,9 +629,9 @@ when defined(ssl):
     of 6, 19, 912, 116, 28: bits >= 2048    # RSA (three spellings), DSA, DH
     else: bits >= 224                       # EC, EdDSA
 
-  type
   const X509_V_FLAG_TRUSTED_FIRST = 0x8000.culong   # the same bit in every library
 
+  type
     ChainCheckApi = object
       ## What the check calls, looked up by hand (see `resolveIdentityApi`).
       setCallback: proc(ctx: SslCtx, cb, arg: pointer) {.cdecl, gcsafe, raises: [].}
@@ -643,9 +644,9 @@ when defined(ssl):
       skValue: proc(st: PSTACK, i: cint): PX509 {.cdecl, gcsafe, raises: [].}
       keyId: proc(key: EVP_PKEY): cint {.cdecl, gcsafe, raises: [].}
       keyBits: proc(key: EVP_PKEY): cint {.cdecl, gcsafe, raises: [].}
-
       certStore: proc(ctx: SslCtx): pointer {.cdecl, gcsafe, raises: [].}
       storeFlags: proc(store: pointer, flags: culong): cint {.cdecl, gcsafe, raises: [].}
+
   var
     chainCheck {.threadvar.}: ChainCheckApi
     chainCheckReady, chainCheckUsable {.threadvar.}: bool
@@ -688,9 +689,9 @@ when defined(ssl):
     find(chainCheck.skValue, "OPENSSL_sk_value", "sk_value")
     find(chainCheck.keyId, "EVP_PKEY_id", "EVP_PKEY_get_id")
     find(chainCheck.keyBits, "EVP_PKEY_bits", "EVP_PKEY_get_bits")
-    for field in fields(chainCheck):
     find(chainCheck.certStore, "SSL_CTX_get_cert_store")
     find(chainCheck.storeFlags, "X509_STORE_set_flags")
+    for field in fields(chainCheck):
       if field.isNil: return
     expectedIdx = newSslExIndex(cast[pointer](freeExpected))
     chainCheckUsable = expectedIdx >= 0
@@ -742,13 +743,13 @@ when defined(ssl):
       fail("the loaded TLS library cannot check the server's name during the " &
            "handshake; install OpenSSL 3")
     chainCheck.setCallback(ctx, cast[pointer](checkChain), nil)
-
     # End the chain at the first certificate the trust store holds, as OpenSSL does by
     # default since 1.1.0. Without it LibreSSL prefers what the server sent, so a new root
     # that also comes cross-signed by an old, weak one would be refused with both trusted.
     # It only picks between chains that all end in the store; `checkChain` sees the pick.
     if chainCheck.storeFlags(chainCheck.certStore(ctx), X509_V_FLAG_TRUSTED_FIRST) != 1:
       fail("could not configure the certificate store")
+
   proc expectIdentity(ssl: SslPtr, host: string): bool {.raises: [].} =
     ## Tell `checkChain` whom the peer of `ssl` has to be. The SSL owns the copy.
     if '\0' in host or not resolveChainCheck(): return false
@@ -1124,10 +1125,12 @@ when defined(ssl):
   # connection.
 
   type
-    TlsContextStore* = ref object of RootObj
+    TlsContextStore* = ref object of ClientLifetime
       ## Per-client cache of shared TLS contexts, keyed by the ALPN offered (a
       ## client dials at most a couple of ALPN shapes: h2+http/1.1, or none), plus
-      ## one for the hop to an https:// proxy. Held through `TlsConfig.contextStore`; freed with `close`.
+      ## one for the hop to an https:// proxy. Held through `TlsConfig.contextStore`;
+      ## freed with `close`, after which it hands out none. Only an SSL keeps a context
+      ## alive, so fetch one and make the SSL from it with no `await` in between.
       contexts: Table[string, SslContext]
 
   proc newTlsContextStore*(): TlsContextStore =
@@ -1140,9 +1143,10 @@ when defined(ssl):
     if store.isNil: 0 else: store.contexts.len
 
   proc close*(store: TlsContextStore) =
-    ## Free every shared context. Call when the client is closed, after its pooled
-    ## connections have been closed (so no live SSL still references a context).
+    ## Free every shared context, for good. Call when the client is closed. An SSL that
+    ## is still live, such as an open WebSocket's, holds a reference of its own.
     if store.isNil: return
+    closeLifetime(store)
     for ctx in store.contexts.values: ctx.destroyContext()
     store.contexts.clear()
 
@@ -1159,8 +1163,10 @@ when defined(ssl):
     ## true only when there is no store (a bare `TlsConfig`, e.g. in the interop
     ## tests): then the caller owns the context and must destroy it on close. With a
     ## store the context lives until the client is closed.
+    ## A closed store raises: whatever it built now, nothing would free.
     if store.isNil:
       return (buildContext(cfg, alpn), true)
+    requireOpen(store)
     let s = cast[TlsContextStore](store)
     let key = alpn.join("\x00")
     var ctx = s.contexts.getOrDefault(key, nil)
@@ -1176,6 +1182,7 @@ when defined(ssl):
     ## ALPN offer means http/1.1, the only thing navi speaks to a proxy.
     let hop = proxyTlsConfig(cfg)
     if hop.contextStore.isNil: return (buildContext(hop, []), true)
+    requireOpen(hop.contextStore)
     let s = cast[TlsContextStore](hop.contextStore)
     const key = "proxy"          # never an ALPN key: "proxy" is not a protocol navi offers
     result = (s.contexts.getOrDefault(key, nil), false)

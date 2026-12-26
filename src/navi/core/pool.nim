@@ -25,6 +25,7 @@ type
     maxIdlePerHost: int
     maxIdle: int                 ## global idle cap; 0 = unlimited
     idleTimeoutMs: int           ## max idle lifetime; 0 = no timeout
+    closed: bool                 ## drained for good: takes nothing back
 
 proc newPool*[C](maxIdlePerHost = 8, maxIdle = 0, idleTimeoutMs = 0): Pool[C] =
   Pool[C](idle: initTable[string, seq[Entry[C]]](),
@@ -57,7 +58,9 @@ proc popIdle*[C](pool: Pool[C], key: string): (bool, C) =
 
 proc pushIdle*[C](pool: Pool[C], key: string, conn: C): bool =
   ## Offer a connection back to the pool. Returns false when the per-host or global
-  ## idle cap is reached, signalling the caller to close `conn` instead.
+  ## idle cap is reached, or once the pool was drained (a request that outlived the
+  ## client's close), signalling the caller to close `conn` instead.
+  if pool.closed: return false
   if not pool.idle.hasKey(key):
     pool.idle[key] = @[]
   if pool.idle[key].len >= pool.maxIdlePerHost:
@@ -87,9 +90,13 @@ proc reapExpired*[C](pool: Pool[C]): seq[C] =
 iterator drain*[C](pool: Pool[C]): C =
   ## Yield every idle connection and empty the pool, for client shutdown. The
   ## caller closes each one; the backend (not this pure pool) owns closing. Any
-  ## not-yet-reaped expired connections are yielded too, so none leak on close.
-  for conns in pool.idle.values:
-    for e in conns: yield e.conn
+  ## not-yet-reaped expired connections are yielded too, so none leak on close. The
+  ## pool takes no connection after this: nobody would close it.
+  pool.closed = true
+  # Emptied before the first yield: an async caller awaits each close, and a request
+  # running meanwhile must not find the connections still here.
+  var conns = move pool.expired
+  for entries in pool.idle.values:
+    for e in entries: conns.add e.conn
   pool.idle.clear()
-  for c in pool.expired: yield c
-  pool.expired = @[]
+  for c in conns: yield c

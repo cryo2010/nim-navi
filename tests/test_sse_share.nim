@@ -127,10 +127,9 @@ suite "sync SSE shares the caller's client (#466)":
     check requests == 2
     api.close()                          # reaps the connection the stream pooled
     check accepts == 1
-    # #441: the client still works after close, it just opens fresh connections.
-    let res = api.get(base & "/plain")
-    check res.status == 200
-    check accepts == 2
-    api.close()
+    # The pooled one is gone, and a closed client opens no other.
+    expect ClientClosedError: discard api.get(base & "/plain")
+    check accepts == 1
+    check requests == 2
     drainSseKeepAlive(port, 4, addr accepts)
     joinThread(th)

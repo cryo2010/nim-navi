@@ -72,3 +72,22 @@ suite "pool idle-timeout eviction":
     var seen: seq[int]
     for c in p.drain(): seen.add c
     check 1 in seen and 2 in seen
+
+  test "a drained pool should take nothing back":
+    let p = newPool[int]()
+    for c in p.drain(): discard c
+    check not p.pushIdle("a", 1)          # the caller closes it instead
+    check p.idleCount("a") == 0
+
+  test "drain should have emptied the pool before the first connection is yielded":
+    # An async close awaits between them, and a request may run meanwhile.
+    let p = newPool[int]()
+    check p.pushIdle("a", 1)
+    check p.pushIdle("a", 2)
+    check p.pushIdle("b", 3)
+    var seen = 0
+    for c in p.drain():
+      inc seen
+      check not p.popIdle("a")[0] and not p.popIdle("b")[0]
+      check not p.pushIdle("c", 4)
+    check seen == 3

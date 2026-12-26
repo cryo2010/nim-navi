@@ -289,7 +289,8 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
         if s.idleTimeoutMs > 0 and not await withTimeout(openFut, msOf(s.idleTimeoutMs)):
           raise newException(IOError, "navi: SSE reconnect timed out")
         await openFut
-      except CatchableError:
+      except CatchableError as e:
+        if e of ClientClosedError: s.closed = true   # it can never connect again
         if s.closed: return none(SseEvent)
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
         continue

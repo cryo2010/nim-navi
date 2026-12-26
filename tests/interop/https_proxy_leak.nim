@@ -58,8 +58,25 @@ template runAll() =
     await ws.close()
     await api.close()
   when backend != "sync":
+    proc pause(ms: int): Future[void] =
+      sleepAsync(when backend == "chronos": ms.milliseconds else: ms)
+    # The client closed half way through a connect, which must not use the TLS context
+    # that goes with it, nor build another.
+    for server in ["STALL_TLS", "STALL_CONNECT", "STALL_INNER"]:
+      var cfg = initNaviConfig()
+      cfg.proxy = "https://us%20er:p%40ss%3Aw%2Frd@localhost:" & port(server)
+      cfg.tls.caFile = getEnv("NAVI_HP_PKI") / "ca.crt"
+      let api = newNavi(cfg)
+      let ws = api.websocket("wss://127.0.0.1:" & port("ORIGIN") & "/ws")
+      await pause(1500)
+      doAssert not ws.finished, server
+      await api.close()
+      var closed = false
+      try: discard await ws
+      except ClientClosedError: closed = true
+      doAssert closed, server
     # An abandoned connect settles in the background; let it.
-    await sleepAsync(when backend == "chronos": 500.milliseconds else: 500)
+    await pause(500)
   echo "ok: ", backend
 
 when defined(useChronos) or defined(useAsync):

@@ -10,7 +10,7 @@
 ## async: the per-connection cost drops to roughly the sync backend's.
 
 import std/[asyncdispatch, deques, nativesockets, strutils, monotimes, times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./tunnel, ./timing, ./fairness, ./unsent
+import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./unsent
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 when defined(ssl):
@@ -22,6 +22,7 @@ when defined(posix):
     {.importc: "connect", header: "<sys/socket.h>".}
 
 export api, asyncdispatch, tls_store
+export lifetime.closeLifetime
 
 type
   BodySink* = proc(data: string): Future[void] {.closure.}
@@ -499,14 +500,15 @@ proc unixConnect(path: string): Future[AsyncFD] {.async.} =
           "navi: could not connect to Unix socket " & path & " (errno " & $err & ")")
     return fd
 
-proc happyConnect*(ips: seq[string], port: int):
+proc happyConnect*(ips: seq[string], port: int, stop: proc(): bool = nil):
     Future[tuple[fd: AsyncFD, idx: int]] {.async.} =
   ## Happy Eyeballs (RFC 8305): start non-blocking connects to `ips` (already
   ## interleaved by family) staggered by ~250ms, and return the (fd, index) of the
   ## first to complete, so a slow or blackholed address does not stall the others.
   ## Losing attempts are closed. The overall bound is applied by the caller
   ## (`withinMs` on `establish`). asyncdispatch has no cancellation, so a loser's
-  ## connect future drains in the background once its fd is closed.
+  ## connect future drains in the background once its fd is closed. Once `stop` answers
+  ## true no further address is dialled and the race fails.
   if ips.len == 0:
     raise newException(IOError, "navi: no address to connect to")
   var
@@ -540,6 +542,8 @@ proc happyConnect*(ips: seq[string], port: int):
 
   try:
     while true:
+      if stop != nil and stop():
+        raise newException(IOError, "navi: the connect was given up")
       # Start the next attempt: the first at once; the rest when nothing is in
       # flight or the stagger window has elapsed.
       if nextIdx < ips.len and
@@ -598,8 +602,10 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   ## http/1.1) is known before any request. `connectMs` bounds establishment (TCP
   ## + TLS); `readMs` is stored for per-read timeouts. `totalMs` is enforced by the
   ## async entry's `guard`, so it is accepted for signature parity with the other
-  ## backends but unused here. TLS requires `-d:ssl`.
+  ## backends but unused here. TLS requires `-d:ssl`. Raises `ClientClosedError` if the
+  ## client that `cfg` belongs to is closed, before or during the connect.
   discard totalMs
+  requireOpen(cfg.contextStore)
   inc openedConnections
   var conn: Conn
   conn.fd = invalidFd
@@ -609,9 +615,10 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`
   when defined(ssl):
     if tls or proxy.tls: conn.uncleanEof = new(bool)   # see closedCleanly
-  # Set by the connectMs path below when it gives up on `establish` and raises
-  # TimeoutError. asyncdispatch cannot cancel, so this cell is the only way to tell
-  # the still-running `establish` that its result has no owner any more (issue #443).
+  # Set by the path below that gives up on `establish`, for a connectMs that is up or a
+  # client that was closed, and raises. asyncdispatch cannot cancel, so this cell is the
+  # only way to tell the still-running `establish` that its result has no owner any more
+  # (issue #443).
   # A `ref` rather than a plain local so the value is shared no matter how the async
   # transform captures the two closures, and an explicit flag rather than
   # `conn.fd`/`conn.state` because the deadline can fire while `happyConnect` is still
@@ -620,8 +627,9 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
 
   proc abandonedNow(): bool =
     ## Whether the caller has already stopped waiting for this connect. The flag
-    ## covers the timeout, and `conn.state` covers a teardown that flipped the shared
-    ## state off csOpen (`shutdownConn` on the timeout path does both). `establish`
+    ## covers the timeout and the client's close, and `conn.state` covers a teardown
+    ## that flipped the shared state off csOpen (`shutdownConn` on the timeout path does
+    ## both). `establish`
     ## checks this wherever it would otherwise start NEW work -- another
     ## Happy-Eyeballs race, another TLS handshake -- so an abandoned connect cannot
     ## keep hitting the origin behind the caller's back.
@@ -699,7 +707,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       var fd: AsyncFD
       var idx: int
       try:
-        (fd, idx) = await happyConnect(pool, dialPort)
+        (fd, idx) = await happyConnect(pool, dialPort, abandonedNow)
       except CatchableError as e:
         # Nothing connected. An address that did answer and then failed says more
         # than the ones that never did.
@@ -787,7 +795,18 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   # chaos FD assertion catches. Reclaim the conn when the abandoned establish
   # settles; a failed establish already closed its own fd, so closeSync then no-ops.
   let estFut = establish()
-  if connectMs > 0 and not await withinMs(estFut, connectMs):
+  # Closing the client is one more way for the wait to end, handled like the timeout.
+  var closing: Future[void] = nil
+  if not cfg.contextStore.isNil: closing = newFuture[void]("navi.connect.closing")
+  let hook = onClose(cfg.contextStore, proc() {.gcsafe, raises: [].} =
+    {.cast(raises: []).}:
+      # At once, because `establish` may run before we do.
+      abandoned[] = true
+      shutdownConn(conn)
+      if not closing.finished: closing.complete())
+  defer: forget(cfg.contextStore, hook)
+  if (connectMs > 0 or closing != nil) and
+     not await withinMs(estFut, connectMs, closing):
     # The establish future is abandoned here (asyncdispatch has no cancellation). It
     # is typically parked in the TLS handshake against a peer too busy to answer -- an
     # h2 headerbomb flood can starve even loopback handshakes past connectMs -- and if
@@ -814,7 +833,11 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
         # once however establish ended.
         if estFut.failed: discard estFut.error
         closeSync(conn))
+    if cfg.contextStore.isClosed: raise closedError()
     raise newException(response.TimeoutError, connectTimeoutMsg(connectMs))
+  if cfg.contextStore.isClosed:       # while `establish` was finishing: too late to use
+    if estFut.failed: discard estFut.error else: closeSync(conn)
+    raise closedError()
   await estFut
   return conn
 

@@ -251,19 +251,20 @@ proc sharedConnCap(client: Navi): int =
 
 proc close*(client: Navi) =
   ## Close all idle pooled connections, freeing their TLS contexts and cached
-  ## sessions. Optional but recommended when done with a client: a later request
-  ## just opens fresh connections. Without it, pooled connections are reclaimed
-  ## only at process exit (and their OpenSSL contexts leak until then).
+  ## sessions. Optional but recommended when done with a client, and final: a later
+  ## request that needs a TCP or TLS connection raises `ClientClosedError`. Without it,
+  ## pooled connections are reclaimed only at process exit (and their OpenSSL contexts
+  ## leak until then).
   ##
-  ## The TLS session cache is closed for good, so requests made on the client
-  ## after this do full handshakes rather than resuming (issue #441: a connection
+  ## The TLS session cache is closed for good too (issue #441: a connection
   ## that was checked out rather than pooled -- a live WebSocket, or an SSE stream --
   ## outlives `close` and could otherwise still insert a late TLS 1.3 ticket into a
-  ## table nothing will free again). Build a new client, or `extend` this one, to get
-  ## resumption back. A live SSE stream now runs on this client's connections (#466),
+  ## table nothing will free again). Build a new client, or `extend` this one, to go
+  ## on. A live SSE stream now runs on this client's connections (#466),
   ## so close the client when you are done with its streams, not while one is running:
   ## an idle pooled connection a finished stream left behind is reaped here, and an h3
   ## connection a running one shares would be closed under it.
+  closeLifetime(client.config.tls.contextStore)
   closeIdle(client.pool)
   when defined(naviHttp3): closeH3Conns(client.h3conns)
   closeTlsStore(client.config.tls.sessionCache)

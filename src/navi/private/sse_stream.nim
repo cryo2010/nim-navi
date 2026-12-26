@@ -242,7 +242,8 @@ proc next*(s: SseStream): Option[SseEvent] =
       sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
       try:
         s.openConn()
-      except CatchableError:
+      except CatchableError as e:
+        if e of ClientClosedError: s.closed = true   # it can never connect again
         if s.closed: return none(SseEvent)
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
         continue

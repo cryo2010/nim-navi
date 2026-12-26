@@ -5,9 +5,10 @@
 ## `newNavi` and frees them in `close`. Their construction depends only on
 ## `openssl_ctx` and `TlsConfig`, nothing backend-specific, so the sync,
 ## asyncdispatch, and chronos backends `import` and re-export this instead of each
-## carrying an identical copy. Everything is a no-op on a non-`-d:ssl` build.
+## carrying an identical copy. On a non-`-d:ssl` build the context store is only the
+## client's `ClientLifetime`, and the rest is a no-op.
 
-import ./api
+import ./api, ./lifetime
 when defined(ssl):
   import ./openssl_ctx
 
@@ -33,17 +34,19 @@ proc prebuildTlsContexts*(cfg: TlsConfig) =
   ## the config (issue #438). A no-op without a context store, and on a
   ## non-`-d:ssl` build.
   when defined(ssl):
+    if cfg.contextStore.isClosed: return     # nothing will connect any more
     prebuildContexts(cfg.contextStore, cfg)
   else:
     discard cfg
 
 proc newTlsCtxStore*(cfg: TlsConfig): RootRef =
   ## The per-client shared TLS-context store (empty until the first TLS connect),
-  ## or nil on a non-`-d:ssl` build. The entry puts it on `config.tls.contextStore`.
+  ## or on a non-`-d:ssl` build just the client's `ClientLifetime`. The entry puts it on
+  ## `config.tls.contextStore`.
   when defined(ssl):
     result = newTlsContextStore()
   else:
-    discard cfg
+    result = ClientLifetime()
 
 proc closeTlsCtxStore*(store: RootRef) =
   ## Free the shared contexts held by a `newTlsCtxStore`. Entries call this in
@@ -51,7 +54,7 @@ proc closeTlsCtxStore*(store: RootRef) =
   when defined(ssl):
     if not store.isNil: close(cast[TlsContextStore](store))
   else:
-    discard store
+    closeLifetime(store)
 
 when defined(ssl):
   proc resumeSlot*(cfg: TlsConfig, origin: string): SessionSlot =

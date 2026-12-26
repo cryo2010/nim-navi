@@ -58,6 +58,10 @@ type
     ## bounds only the body, so without this cap such a peer would grow the parse
     ## buffer until the process ran out of memory.
 
+  ClientClosedError* = object of IOError
+    ## Raised for a request that needs a new connection on a client that has been
+    ## closed, and for one that was still connecting when it was. Never retried.
+
   UnprocessedError* = object of CatchableError
     ## Raised when the peer signalled (HTTP/2 REFUSED_STREAM or a GOAWAY above the
     ## stream id) that the request was not processed. Safe to retry regardless of

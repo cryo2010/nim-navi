@@ -11,7 +11,7 @@ import std/[strutils, base64]
 import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
-import ./tls_store, ./tunnel, ./timing, ./fairness, ./chronos_write, ./unsent
+import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./unsent
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 
@@ -23,6 +23,7 @@ when defined(ssl):
   import ./openssl_ctx, ./chronos_tls
 
 export api, chronos, tls_store
+export lifetime.closeLifetime
 
 type
   BodySink* = proc(data: string): Future[void] {.closure.}
@@ -68,8 +69,6 @@ type
     writer: AsyncStreamWriter  ## plaintext only; nil for TLS
     when defined(ssl):
       tls: ChronosTls          ## OpenSSL pump; nil if plaintext
-      ctx: SslContext          ## the (usually shared) context this connection used
-      ownsCtx: bool            ## true only for an unshared ctx `close` must destroy
     protocol*: string    ## negotiated ALPN protocol ("h2" / "http/1.1" / "")
     readMs: int          ## per-read stall timeout in ms; 0 blocks indefinitely
     writeLock: AsyncLock ## plaintext only: a write that is watched for a stall goes in
@@ -231,6 +230,8 @@ proc happyConnect*(addrs: seq[TransportAddress]):
   if lastErr != nil: raise lastErr
   raise newException(IOError, "navi: could not connect")
 
+proc close*(c: Conn): Future[void] {.async.}    # `connect` disposes with it
+
 proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               proxy: ProxyTarget, alpn: seq[string] = @[],
               connectMs = 0, readMs = 0, totalMs = 0): Future[Conn] {.async.} =
@@ -238,8 +239,10 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   ## stored for per-read timeouts. `totalMs` is enforced by the chronos entry's
   ## guard (structured cancellation), so it is unused here. `alpn` (e.g.
   ## @["h2","http/1.1"]) is offered on the TLS handshake; the negotiated protocol
-  ## lands in `Conn.protocol`. TLS requires `-d:ssl`.
+  ## lands in `Conn.protocol`. TLS requires `-d:ssl`. Raises `ClientClosedError` if the
+  ## client that `cfg` belongs to is closed, before or during the connect.
   discard totalMs
+  requireOpen(cfg.contextStore)
   var conn: Conn
   conn.readMs = readMs
   conn.writeLock = newAsyncLock()
@@ -254,19 +257,17 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       conn.transport = transport
       if tls:
         when defined(ssl):
-          let (ctx, owned) = obtainCtx(cfg, alpn)
-          var ok = false
           try:
             let slot = resumeSlot(cfg, host & ":" & $port)
-            let tlsc = newChronosTls(transport, ctx, host, cfg.wantsVerify, slot)
+            let (ctx, owned) = obtainCtx(cfg, alpn)
+            let tlsc =
+              try: newChronosTls(transport, ctx, host, cfg.wantsVerify, slot)
+              finally: (if owned: destroyCtx(ctx))    # the SSL holds its own reference
             conn.tls = tlsc
             await tlsc.handshake()
             verifyPeer(tlsc.sslPtr, host, cfg.wantsVerify, slot)
             postHandshakeVerify(tlsc.sslPtr, host, cfg, slot)
             conn.protocol = negotiatedProtocol(tlsc.sslPtr)
-            conn.ctx = ctx
-            conn.ownsCtx = owned
-            ok = true
           except CatchableError:
             # The same teardown the TCP branch runs, and it must run on a cancel too.
             # Without it a failed handshake or a failed chain/hostname/pin check
@@ -280,8 +281,6 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             else:
               (try: await noCancel transport.closeWait() except CatchableError: discard)
             raise
-          finally:
-            if owned and not ok and not ctx.isNil: destroyCtx(ctx)
         else:
           raise newException(ValueError,
             "navi: the chronos backend requires -d:ssl for https")
@@ -320,12 +319,15 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
           pool.delete(idx); lastErr.keepFailure(e)
       raise lastErr
     else:
-      # Build the shared TLS context once (reused across address attempts); free it
-      # only if we own it (a bare TlsConfig) and never handed it to a live conn.
-      var ctx: SslContext
-      var owned = false
-      if tls: (ctx, owned) = obtainCtx(cfg, alpn)
-      var keepCtx = false
+      # Build the target's context before anything is dialled, so that bad TLS material
+      # fails at once. One built for a bare TlsConfig is ours: it serves every address
+      # and goes at the end, as an SSL holds a reference of its own. A shared one is
+      # NOT kept: the client can be closed, and the context freed, during any `await`
+      # below, so it is asked for again where the SSL is made.
+      var ownCtx: SslContext
+      if tls:
+        let (ctx, owned) = obtainCtx(cfg, alpn)
+        if owned: ownCtx = ctx
       try:
         var lastErr: ref CatchableError
         # Happy-Eyeballs TCP race, then proxy/TLS on the winner; on a handshake
@@ -368,6 +370,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               await proxyConnect(conn, host, port, proxy.user, proxy.pass)
             if tls:
               let slot = resumeSlot(cfg, host & ":" & $port)
+              let ctx = if ownCtx.isNil: obtainCtx(cfg, alpn).ctx else: ownCtx
               if conn.tls.isNil:
                 conn.tls = newChronosTls(transport, ctx, host, cfg.wantsVerify, slot)
               else:
@@ -380,9 +383,6 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               verifyPeer(tlsc.sslPtr, host, cfg.wantsVerify, slot)
               postHandshakeVerify(tlsc.sslPtr, host, cfg, slot)  # SPKI pin + callback
               conn.protocol = negotiatedProtocol(tlsc.sslPtr)
-              conn.ctx = ctx
-              conn.ownsCtx = owned
-              keepCtx = owned          # the conn owns it now; don't free below
             elif not proxy.tls:        # else the proxy's session carries the request
               conn.reader = newAsyncStreamReader(transport)
               conn.writer = newAsyncStreamWriter(transport)
@@ -410,8 +410,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             pool.delete(idx); lastErr.keepFailure(e)
         raise lastErr
       finally:
-        if tls and owned and not keepCtx and not ctx.isNil:
-          destroyCtx(ctx)
+        if not ownCtx.isNil: destroyCtx(ownCtx)
 
   # Keep the establish future and await it after the timeout check (the same shape
   # as the asyncdispatch backend). chronos's `withTimeout` completes `false` ONLY on
@@ -422,13 +421,24 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   # pin -- reach the caller instead of `connect` returning a half-built Conn that
   # fails later with a generic "send on a closed connection".
   let est = establish()
-  if connectMs > 0 and not await withTimeout(est, connectMs.milliseconds):
-    # `withTimeout` cancelled `est` and waited for it to settle before completing
-    # false, so establish's own teardown has already run; cancelAndWait is the
-    # belt-and-braces no-op that also covers a cancel still in flight.
-    await noCancel est.cancelAndWait()
-    raise newException(response.TimeoutError, connectTimeoutMsg(connectMs))
-  await est
+  # Closing the client cancels `est`, whose teardown then runs as for any other cancel.
+  let hook = onClose(cfg.contextStore, proc() = est.cancelSoon())
+  try:
+    if connectMs > 0 and not await withTimeout(est, connectMs.milliseconds):
+      # `withTimeout` cancelled `est` and waited for it to settle before completing
+      # false, so establish's own teardown has already run; cancelAndWait is the
+      # belt-and-braces no-op that also covers a cancel still in flight.
+      await noCancel est.cancelAndWait()
+      raise newException(response.TimeoutError, connectTimeoutMsg(connectMs))
+    await est
+  except CancelledError as e:
+    if cfg.contextStore.isClosed: raise closedError()
+    raise e
+  finally:
+    forget(cfg.contextStore, hook)
+  if cfg.contextStore.isClosed:       # while `est` was finishing: it is too late to use
+    await noCancel conn.close()
+    raise closedError()
   return conn
 
 template yieldSlice() =
@@ -608,7 +618,6 @@ proc close*(c: Conn): Future[void] {.async.} =
   when defined(ssl):
     if not c.tls.isNil:
       await c.tls.close()   # frees the SSL (and its BIOs) and the transport
-      if c.ownsCtx and not c.ctx.isNil: destroyCtx(c.ctx)
       return
   if not c.writer.isNil: await c.writer.closeWait()
   if c.waits.isNil or c.waits.queued == 0:   # see `ChronosTls.close`
@@ -624,7 +633,6 @@ proc closeSync*(c: Conn) =
   when defined(ssl):
     if not c.tls.isNil:
       c.tls.closeSync()
-      if c.ownsCtx and not c.ctx.isNil: destroyCtx(c.ctx)
       return
   if not c.writer.isNil: c.writer.close()
   if not c.reader.isNil: c.reader.close()

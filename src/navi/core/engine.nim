@@ -1097,6 +1097,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         # surface it straight away. Mirrors the buffered path, where enforceMaxResponse
         # raises after the loop and is never retried.
         if gate != nil and (e of ResponseTooLargeError): raise
+        if e of ClientClosedError: raise      # no later attempt can connect either
         # An idempotent verb retries via the policy (`isRetryableVerb`); a non-idempotent
         # one only when `replayableAnyMethod` holds -- a proven-unprocessed error, or an
         # Idempotency-Key-vouched keep-alive race (see retry.nim). This mirrors Go

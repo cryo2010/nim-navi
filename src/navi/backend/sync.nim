@@ -8,7 +8,7 @@
 ## `await`-shaped body compiles to straight-line blocking code.
 
 import std/[os, strutils, nativesockets, monotimes, times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./tunnel, ./timing, ./unsent
+import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./unsent
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 when defined(ssl):
@@ -17,6 +17,7 @@ when defined(posix):
   from std/posix import Sockaddr_un, TSa_Family
 
 export api, tls_store
+export lifetime.closeLifetime
 
 type
   BodySink* = proc(data: string) {.closure, raises: [CatchableError].}
@@ -313,8 +314,8 @@ proc sockReadExactly(s: TunnelSock, n: int): string =
       if r < 0 and lastIoTimedOut(): s.budgetExpired()
       raise newException(IOError, "navi: SOCKS5 proxy closed the connection")
     off += r
-
   buf
+
 proc sockReadSome(s: TunnelSock, max: int): string =
   ## One read of up to `max` bytes; returns "" at EOF. The CONNECT driver loops
   ## on this until the reply head is terminated, so a short read is expected -- and
@@ -598,6 +599,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   ## spoken to over TLS. `connectMs` bounds TCP
   ## connect + TLS handshake; `readMs` is the per-read stall limit; `totalMs` is
   ## the overall (per-attempt) deadline. TLS requires `-d:ssl`.
+  requireOpen(cfg.contextStore)
   # A total deadline also caps establishment when no explicit connect limit is set.
   let establishMs = establishMs(connectMs, totalMs)
   # ONE wall-clock budget for the whole phase -- TCP connect, the proxy handshake

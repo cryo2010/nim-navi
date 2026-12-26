@@ -136,7 +136,7 @@ suite "SSE shares the caller's client (" & sseBackendName & ", #466)":
     var cfg = SseKeepAliveSrv(accepts: addr accepts, requests: addr requests,
                               maxConns: 4, events: sseBody)
     startSseKeepAlive(th, port, cfg)
-    proc run(): Future[(int, int, int)] {.async.} =
+    proc run(): Future[(int, int, bool)] {.async.} =
       let api = newNavi()
       let base = "http://127.0.0.1:" & $port
       let first = await api.get(base & "/plain")  # the client pools a connection here
@@ -147,16 +147,16 @@ suite "SSE shares the caller's client (" & sseBackendName & ", #466)":
       await s.close()
       let afterStream = accepts          # the stream ran on the pooled connection
       await api.close()                  # reaps the connection the stream pooled
-      # #441: the client still works after close, it just opens fresh connections.
-      let res = await api.get(base & "/plain")
-      await api.close()
-      return (first.status, afterStream, res.status)
-    let (firstStatus, afterStream, status) = waitFor run()
+      # The pooled one is gone, and a closed client opens no other.
+      var refused = false
+      try: discard await api.get(base & "/plain")
+      except ClientClosedError: refused = true
+      return (first.status, afterStream, refused)
+    let (firstStatus, afterStream, refused) = waitFor run()
     check firstStatus == 200
     check afterStream == 1
-    waitSseRequests(addr requests, 3)
-    check requests == 3
-    check status == 200
-    check accepts == 2
+    check refused
+    check requests == 2
+    check accepts == 1
     drainSseKeepAlive(port, 4, addr accepts)
     joinThread(th)

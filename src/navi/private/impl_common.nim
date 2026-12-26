@@ -244,8 +244,7 @@ proc close*(client: Navi): Future[void] {.async.} =
   ## contexts. Any in-flight request on a shared connection fails with IOError.
   ## Optional but recommended when done with the client.
   ##
-  ## The TLS session cache is closed for good, so a request made on the client
-  ## after this does a full handshake rather than resuming. That is deliberate: a
+  ## The TLS session cache is closed for good. That is deliberate: a
   ## connection checked out rather than pooled (a live WebSocket, or an SSE stream on
   ## http/1.1) stays up across `close` and could otherwise still hand a late TLS 1.3
   ## ticket to a table nothing will ever free again (issue #441). The h2 connection
@@ -253,6 +252,12 @@ proc close*(client: Navi): Future[void] {.async.} =
   ## too, and an SSE stream riding it is an in-flight request on it like any other, so
   ## closing the client ends that stream (#466): close the client when you are done
   ## with its streams, not while one is running.
+  ##
+  ## The client is closed for good: whatever still needs a new TCP or TLS connection
+  ## fails with `ClientClosedError`, and so does a connect that is under way, at once and
+  ## without sending anything more. A connection already handed out (an open WebSocket, a
+  ## request in progress on http/1.1) carries on until it is done.
+  closeLifetime(client.config.tls.contextStore)    # first: nothing below waits for a peer
   for pc in client.pool.drain():
     await close(pc.transport)
   # Teardown of the shared-connection tables runs as a STABILIZING loop, not a single
