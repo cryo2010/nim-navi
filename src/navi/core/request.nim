@@ -58,6 +58,14 @@ type
     methods*: set[HttpVerb]         ## verbs eligible for retry (idempotent by default)
     statuses*: seq[int]             ## response statuses that trigger a retry
     maxDelay*: int                  ## upper bound on the wait between attempts, ms
+    noReplay*: bool                 ## never re-send a request because its connection
+                                    ## broke before an answer. By default an idempotent
+                                    ## or keyed request that meets a stale pooled
+                                    ## connection goes out once more on a fresh one,
+                                    ## outside `limit` and unseen by the caller. With
+                                    ## `limit = 0` and this set, a request is sent at
+                                    ## most once and the error is raised (redirects and
+                                    ## a digest challenge are still answered)
 
   Timeouts* = object
     ## Per-phase deadlines in milliseconds; 0 (default) disables that phase's
@@ -167,6 +175,7 @@ type
                                 ## `buildRequest`, so the h1 send path sees it whichever
                                 ## body arm is in play (buffered, `bodyStream`, or an
                                 ## async producer). 0 (default) = no `Expect` gate.
+    noReplay*: bool             ## copied from `RetryPolicy.noReplay` by `buildRequest`
     deadlineMs*: int            ## per-attempt connect/total budget override, in ms; 0
                                 ## means "use config.timeouts.total". The sync and batch
                                 ## retry loops set this to the REMAINING whole-request
@@ -464,6 +473,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   result.body = resolved.content
   result.bodyStream = resolved.stream
   result.expectContinueMs = opts.expectContinueMs
+  result.noReplay = opts.retry.noReplay
   if resolved.stream != nil:
     result.hasStreamedBody = true   # a sync producer is non-replayable (see isReplayable)
   if resolved.contentType.len > 0 and not result.headers.contains("content-type"):

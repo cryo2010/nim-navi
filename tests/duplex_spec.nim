@@ -473,6 +473,27 @@ proc duplexSpec(leg: Leg) =
         check api.outcome(id, "0 ").startsWith("0 ")
         await api.close()
 
+    test "retry.noReplay sends a request once, and the caller gets the error":
+      scenario:
+        for (streamed, noReplay) in [(false, true), (true, true), (false, false), (true, false)]:
+          # What answers a repeat of an h3 request is another server, which does not count.
+          if leg.version == "HTTP/3" and not noReplay: continue
+          let api = newApi(leg)
+          api.config.retry.limit = 0
+          api.config.retry.noReplay = noReplay
+          check (await api.get("/early/" & fresh())).body == "early"   # pools a connection
+          let id = fresh()
+          let why = failureOf:
+            if streamed:
+              let sr = await api.stream(GET, "/drop/" & id)
+              discard readAll(sr)
+            else: discard await api.get("/drop/" & id)
+          checkpoint "streamed " & $streamed & ", noReplay " & $noReplay & ": " & why
+          check why.len > 0
+          let sent = if noReplay: "1 " else: "2 "
+          check api.outcome(id, sent).startsWith(sent)
+          await api.close()
+
     when not syncClient:
       test "one token cancels every exchange it was given to":
         scenario:

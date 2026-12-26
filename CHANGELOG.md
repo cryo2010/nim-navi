@@ -122,6 +122,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   self-hosted `TLS conformance` suite replaces them (#481).
 
 ### Added
+- **`retry.noReplay`** turns off the one re-send that `retry.limit` does not cover: that
+  of an idempotent or keyed request whose pooled connection turned out to be closed. The
+  error is raised instead, for `request()` and `stream()` on every protocol. The default
+  is unchanged.
 - **`TLS conformance`, a self-hosted certificate-verification suite**
   (`tests/interop/tls_conformance.sh`, `nimble tlsConformance`), as CI jobs on Linux
   and Windows and a step of the macOS one. It covers what badssl.com did and more

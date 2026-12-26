@@ -299,6 +299,7 @@ let api = newNavi(config)
 | `retry.limit` | `int` | `2` | Retry attempts; `0` disables. |
 | `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms. |
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs eligible for retry. |
+| `retry.noReplay` | `bool` | `false` | Never re-send a request whose connection broke before an answer; the error is raised instead. See [Retries](#retries). |
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Response statuses that trigger a retry. |
 | `throwHttpErrors` | `bool` | `true` | Raise `HttpError` on a non-2xx response. |
 | `unixSocket` | `string` | `""` | Dial this Unix socket path instead of TCP (POSIX; native clients); the URL host is used only for the Host header and TLS SNI. Bypasses proxies. |
@@ -619,6 +620,16 @@ api.config.retry.methods = {GET, HEAD}            # verbs eligible for retry
 api.config.retry.statuses = @[429, 503]           # response statuses that trigger one
 api.config.retry.maxDelay = 30_000                # cap the wait between attempts (ms)
 ```
+
+`limit` does not cover one case. A pooled connection may turn out to be closed only when a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it. This holds for `request()` and `stream()` on every protocol. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
+
+```nim
+let api = newNavi()
+api.config.retry.limit = 0
+api.config.retry.noReplay = true   # each request is sent at most once, or raises
+```
+
+Redirects and digest challenges are still answered with a new request, and a request that finds no HTTP/3 connection still goes to HTTP/2 or HTTP/1.1, since nothing has been sent then.
 
 ### Timeouts
 
