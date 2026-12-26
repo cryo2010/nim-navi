@@ -559,6 +559,7 @@ suite "websocket message copy path (#411)":
 
 # End-to-end: navi's sync WebSocket client against the shared in-process servers
 # in support.nim (built from the same sans-io core; server frames unmasked).
+import std/os   # sleep
 import navi
 import navi/core/response   # navi's TimeoutError (qualified; std/net has one too)
 
@@ -1032,6 +1033,28 @@ suite "websocket streamed-write guards":
     joinThread(th)
 
 suite "websocket keepalive":
+  test "what arrived before the server went is received, though its pings cannot be answered":
+    var th: Thread[WsSrv]
+    var port: int
+    startWsLastWords(th, port)
+    let api = newNavi()
+    let ws = api.websocket("ws://127.0.0.1:" & $port & "/chat")
+    check (ws.receive()).data == "one"
+    for _ in 0 ..< 2:                  # the server is gone: from here on a write fails
+      try: ws.send("anyone?")
+      except CatchableError: discard
+      sleep(60)
+    var rest: seq[string]
+    while true:
+      let m = ws.receive()
+      if m.kind == wmClose:
+        check m.closeCode == closeGoingAway
+        break
+      rest.add m.data
+    check rest == @["two", "three"]
+    ws.close()
+    joinThread(th)
+
   test "receive should raise TimeoutError when keepalive gets no response":
     var th: Thread[WsSrv]
     var port: int

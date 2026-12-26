@@ -51,6 +51,14 @@ proc sendRaw(ws: WebSocket, data: string): Future[void] =
     when defined(naviHttp3): ws.tr.qc.tunnelSend(ws.tr.h3sid, data)
     else: raise newException(ValueError, "navi: h3 WebSocket without -d:naviHttp3")
 
+proc sendControl(ws: WebSocket, opcode: Opcode, payload: string): Future[void] {.async.} =
+  ## Send a ping or pong. A failure is left to the read side: the peer may have gone, and
+  ## the frames that arrived before that must still reach the caller.
+  try: await ws.sendRaw(encodeFrame(opcode, payload))
+  except CatchableError as e:
+    when declared(CancelledError):       # (chronos)
+      if e of CancelledError: raise
+
 proc recvRaw(ws: WebSocket): Future[string] =
   ## Read the next inbound chunk ("" on EOF / peer half-close).
   case ws.tr.kind
@@ -274,7 +282,7 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
       raise
     case o.reply
     of wrPong:
-      await ws.sendRaw(encodeFrame(opPong, o.replyPayload))
+      await ws.sendControl(opPong, o.replyPayload)
     of wrCloseEcho:
       if ws.open:
         try: await ws.sendRaw(encodeFrame(opClose, o.replyPayload))
@@ -356,7 +364,7 @@ proc readDataFrame(ws: WebSocket): Future[tuple[f: Frame, eof: bool]] {.async.} 
       await ws.failClose(closeProtocolError)
       raise newException(ValueError, "navi: masked WebSocket frame received from server")
     case f.opcode
-    of opPing: await ws.sendRaw(encodeFrame(opPong, f.payload)); continue
+    of opPing: await ws.sendControl(opPong, f.payload); continue
     of opPong: continue
     else: return (f, false)
 

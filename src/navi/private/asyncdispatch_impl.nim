@@ -151,5 +151,5 @@ proc kaRecv(ws: WebSocket): Future[string] {.async.} =
       ws.pendingRecv = nil
       try: await ws.closeRaw() except CatchableError: discard
       raise newException(TimeoutError, "navi: websocket keepalive timed out")
-    await ws.sendRaw(encodeFrame(opPing, ""))
+    await ws.sendControl(opPing, "")
     ws.pingOutstanding = true

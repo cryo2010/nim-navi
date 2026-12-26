@@ -298,6 +298,18 @@ proc serveWsHeaderFlood(ctx: WsSrv) {.thread.} =
           c.send(junk, flags = {})
       except CatchableError: discard          # the client tore us down: expected
 
+proc serveWsLastWords(ctx: WsSrv) {.thread.} =
+  ## Handshake, then everything at once: three messages with pings in between and a
+  ## close, on a connection that is gone by the time the client gets to the pings.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      var all = ""
+      for m in ["one", "two", "three"]:
+        all.add encodeFrame(opText, m, masked = false)
+        all.add encodeFrame(opPing, "?", masked = false)
+      all.add encodeFrame(opClose, closePayload(closeGoingAway), masked = false)
+      c.send(all)
+
 proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var int) =
   ## Launch a WS server on an ephemeral port, write it to `port` (a mutable `var`),
   ## and block until it is listening.
@@ -310,6 +322,7 @@ proc startWsSilent*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsS
 proc startWsStall*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStall, port)
 proc startWsPingCounter*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsPingCounter, port)
 proc startWsStreamEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStreamEcho, port)
+proc startWsLastWords*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLastWords, port)
 proc startWsHeaderFlood*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsHeaderFlood, port)
 
 proc startWsCodelessClose*(th: var Thread[WsSrv], port: var int, echoBody: var string) =
