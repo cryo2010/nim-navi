@@ -898,9 +898,8 @@ proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
   ## `sslWrite` writes straight to the fd and only parks on WANT_WRITE, so an upload
   ## whose send buffer keeps draining never returns to the loop on its own; with `fair`
   ## (the default) the call yields once the write is done if the thread's slice is
-  ## spent (#462). The write is issued first,
-  ## synchronously, so concurrent un-awaited `sendAll` calls on one Conn start
-  ## writing in call order: a WebSocket's automatic pong or Close reply cannot
+  ## spent (#462). The write is issued first, synchronously, so concurrent un-awaited
+  ## `sendAll` calls on one Conn start writing in call order: a WebSocket's automatic pong or Close reply cannot
   ## overtake a frame the user sent before it. The h2 mux passes `fair = false` and
   ## runs the yield itself before it records a stream as on the wire.
   let gate = c.gate

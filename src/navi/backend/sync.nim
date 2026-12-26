@@ -712,8 +712,9 @@ proc waitReadable(c: Conn, ms: int): bool =
   ## True when the socket has data ready within `ms`. Checks OpenSSL's decrypted
   ## buffer first: `poll` sees the raw fd, so bytes SSL already drained off it
   ## and buffered would otherwise be missed (on either layer: the proxy's may hold
-  ## records of the target's that the target's has not asked for yet). A hangup or error reads as ready so
-  ## the recv that follows surfaces the real error instead of a stray timeout.
+  ## records of the target's that the target's has not asked for yet). A hangup or
+  ## error reads as ready, so the recv that follows surfaces the real error instead of
+  ## a stray timeout.
   when defined(ssl):
     if not c.ssl.isNil and SSL_pending(c.ssl) > 0:
       return true

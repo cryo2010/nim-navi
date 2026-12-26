@@ -26,9 +26,9 @@ proc queue(transport: StreamTransport, data: ref string, off, n: int,
 
 proc boundedWrite*(transport: StreamTransport, data: ref string, stallMs: int,
                    waits: ref SendWaits) {.async.} =
-  ## Write all of `data`, which must not change afterwards. When `stallMs` is set and the peer takes nothing for that
-  ## long, close the transport, since part of a record or frame may be out, and raise
-  ## navi's TimeoutError. If the caller is cancelled, what is left still goes out in the
+  ## Write all of `data`, which must not change afterwards. When `stallMs` is set and the
+  ## peer takes nothing for that long, close the transport, since part of a record or
+  ## frame may be out, and raise navi's TimeoutError. If the caller is cancelled, what is left still goes out in the
   ## background: an h2 connection has other streams on it, which a torn frame would
   ## end. The caller keeps other writers out, as `data` may go in pieces.
   var off = 0
