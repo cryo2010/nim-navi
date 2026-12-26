@@ -62,7 +62,7 @@ proc newWebSocket(client: Navi, tr: WsTransport, guard: StreamGuard, headers: He
                   maxMessageBytes, keepAlive: int): WebSocket =
   WebSocket(link: WsLink(tr: tr, sendMs: client.config.totalMs, open: true),
             guard: guard, headers: headers, maxMessageBytes: maxMessageBytes,
-            keepAlive: keepAlive)
+            keepAlive: min(keepAlive, maxBudgetMs))
 
 proc writeFrame(tr: WsTransport, data: string): Future[bool] {.async.} =
   ## The write of one frame. The result only gives `guard` a value to carry.

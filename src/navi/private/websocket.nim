@@ -258,7 +258,7 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
   rearm(conn, client.config.readMs)     # `total` was for the open (see `sendRaw`)
   result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
                      sendMs: client.config.totalMs, headers: answer.headers,
-                     maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                     maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
   if buf.len > headEnd:                 # server frames already buffered
     result.dec.feed(buf[headEnd .. ^1])
   result.guard = transportGuard(result.tr)
@@ -344,7 +344,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   result = WebSocket(tr: WsTransport(kind: wkH2, h2c: w), open: true,
                      sendMs: client.config.totalMs,
                      headers: initHeaders(answer.headers),
-                     maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                     maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
   result.guard = transportGuard(result.tr)
   handshakeOk = true
 
@@ -376,7 +376,7 @@ when defined(naviHttp3):
           "WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, pump: pump), open: true,
                          headers: initHeaders(fields),
-                         maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                         maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
       result.guard = transportGuard(result.tr)
 
 proc websocket*(client: Navi, url: string, headers = initHeaders(),

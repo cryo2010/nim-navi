@@ -357,7 +357,7 @@ proc happyConnect(ips: seq[string], port: int,
     began = false
     lastErr = "no address"
     timedOut = false
-  let start = getMonoTime()
+  let deadline = deadlineAfter(connectMs)
 
   proc begin() =
     let ip = ips[nextIdx]
@@ -385,7 +385,7 @@ proc happyConnect(ips: seq[string], port: int,
     if inflight.len == 0: break          # nothing pending and nothing left to start
     var waitMs = heAttemptDelayMs
     if connectMs > 0:
-      let remaining = remainingMs(start + initDuration(milliseconds = connectMs))
+      let remaining = remainingMs(deadline)
       if remaining <= 0: timedOut = true; break
       waitMs = min(waitMs, remaining)
     pfds.setLen(inflight.len)            # reused across rounds: no per-round alloc

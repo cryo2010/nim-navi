@@ -13,7 +13,8 @@ import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[asyncdispatch, h2mux]
-from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg
+from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
+  maxBudgetMs
 from navi/backend/unsent import ReadLimit, waitMs
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
 from std/monotimes import getMonoTime, MonoTime, `+`, `-`, `<`  # stream whole-exchange

@@ -300,3 +300,9 @@ suite "recordFrom scheme gate":
     var c: AltSvcCache = nil
     c.recordFrom(parseUrl("https://api.example/"), "h3=\":443\"; ma=3600")
     check c.h3Endpoint("https", "api.example", 443).isNone
+
+  test "a lifetime too long to compute with should just be long":
+    let c = newAltSvcCache()
+    for age in [$high(int), "99999999999999999999", "9999999999999"]:
+      c.recordFrom(parseUrl("https://api.example/"), "h3=\":443\"; ma=" & age)
+      check c.h3Endpoint("https", "api.example", 443).isSome
