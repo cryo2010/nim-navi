@@ -68,8 +68,8 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
   ## Send one request and read its headers, returning a handle with the body
   ## pending: multiplexed over a shared h2 connection when available/negotiable,
   ## otherwise a pooled http/1.1 connection. Mirrors `transport`, but stops at the
-  ## response headers. Does not throw on non-2xx.
-  let origin = originKey(req.url)
+  ## response headers. Does not throw on non-2xx. `applyProxy` must have run on `req`.
+  let origin = connKey(client.config, req.url)   # the bare origin whenever h3 is allowed
   let wantH2 = client.config.wantsH2 and req.url.isTls
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
@@ -85,7 +85,7 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
     # the wire) only falls back when the request is replayable and idempotent --
     # otherwise a submitted-then-reset POST would be silently re-sent over h2/h1.
     if client.config.wantsH3 and req.url.isTls and req.bodyStream == nil and
-       client.config.tls.h3TlsUsable:
+       client.config.tls.h3TlsUsable and client.config.allowsH3(req.url):
       let ep = client.altSvc.h3Endpoint("https", req.url.host, req.url.port)
       if ep.isSome:
         try:
@@ -171,17 +171,15 @@ proc openStreamConn(client: Navi, req: Request): Future[StreamResponse] {.async.
       # no outer retry loop, so this in-place fall-through is the only replay.
       if not (isReplayable(req) and replayableAfterError(req, e)): raise
 
-  var rq = req
-  rq.absoluteForm = usesAbsoluteForm(resolveProxy(client.config, rq.url), rq.url.isTls)
-  let (conn, mux) = await client.openFreshConn(rq, origin, wantH2)
+  let (conn, mux) = await client.openFreshConn(req, origin, wantH2)
   if mux != nil:
-    let sid = await mux.sendAndReadHeaders(h2HeaderList(rq), rq.body,
-      rq.bodyStream, h2TrailerList(rq), false, nil, cap)
+    let sid = await mux.sendAndReadHeaders(h2HeaderList(req), req.body,
+      req.bodyStream, h2TrailerList(req), false, nil, cap)
     return StreamResponse(kind: skH2, mux: mux, sid: sid,
       resp: toResponse(mux.respSnapshot(sid)), client: client, key: origin,
       decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
   else:
-    let parser = h1SendAndReadHeaders(conn, rq, true)
+    let parser = h1SendAndReadHeaders(conn, req, true)
     return StreamResponse(kind: skH1, transport: conn, parser: parser,
       resp: parser.toResponse(), client: client, key: origin,
       decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
@@ -202,6 +200,7 @@ proc streamOpen(client: Navi, verb: HttpVerb, target: string,
   while true:
     throwIfCancelled(cancel)
     applyCookies(client.jar, rreq)
+    rreq.applyProxy(resolveProxy(client.config, rreq.url))
     let handle = await openStreamConn(client, rreq)
     handle.cancel = cancel
     when defined(naviHttp3):                       # learn h3 from a streamed response

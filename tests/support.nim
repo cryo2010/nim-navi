@@ -1267,6 +1267,7 @@ type TrickleCtx* = object
   socks*: bool      ## drive a SOCKS5 handshake instead of an HTTP CONNECT
   reply*: string    ## the handshake reply, dribbled out one byte at a time
   gapMs*: int       ## pause between those bytes
+  seen*: ptr string ## when set, gets the CONNECT head the client sent
 
 proc trickleRecv(client: Socket, n: int): string =
   ## Exactly `n` bytes, or raise. Every wait is bounded so a client that says
@@ -1304,6 +1305,7 @@ proc serveTrickle(ctx: TrickleCtx) {.thread.} =
           if c.len == 0: break
           req.add c
           if req.len >= 4 and req[^4 .. ^1] == "\r\n\r\n": break
+        if ctx.seen != nil: ctx.seen[] = req
       # `flags = {}` (not SafeDisconn): a swallowed disconnect spins this loop on
       # Windows and `joinThread` then never returns. The client is expected to give
       # up on its own budget well before the last byte; its close fails the send and
@@ -1319,13 +1321,14 @@ proc serveTrickle(ctx: TrickleCtx) {.thread.} =
   server.close()
 
 proc startTrickleProxy*(th: var Thread[TrickleCtx], port: var int, reply: string,
-                        gapMs: int, socks = false) =
+                        gapMs: int, socks = false, seen: ptr string = nil) =
   ## Serve one connection on an ephemeral port (written to `port`) as a proxy whose
-  ## handshake reply arrives at one byte per `gapMs` ms.
+  ## handshake reply arrives at one byte per `gapMs` ms. `seen` receives the CONNECT
+  ## head; read it after `joinThread`.
   var ready = false
   createThread(th, serveTrickle,
     TrickleCtx(portOut: addr port, ready: addr ready, socks: socks,
-               reply: reply, gapMs: gapMs))
+               reply: reply, gapMs: gapMs, seen: seen))
   waitFlag(addr ready)
 
 # --- fixed-size payload servers for the memory-retention tests ----------------

@@ -81,7 +81,7 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
                    maxMessageBytes, keepAlive: int): Future[WebSocket] {.async.} =
   ## WebSocket over an HTTP/1.1 Upgrade (RFC 6455): the universal transport.
   let conn = await connect(u.host, u.port, u.isTls, client.config.tls,
-                           resolveProxy(client.config, u), @[],
+                           tunnelProxy(client.config, u), @[],
                            client.config.connectMs, client.config.readMs)
   let key = genKey()
   # Close the connection on any handshake failure (its close is async, so this
@@ -116,7 +116,7 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
   ## connection (ALPN "h2"), opens a CONNECT stream with `:protocol=websocket`,
   ## and tunnels frames as DATA. Sec-WebSocket-Key/Accept are not used over h2.
   let conn = await connect(u.host, u.port, u.isTls, client.config.tls,
-                           resolveProxy(client.config, u), @["h2", "http/1.1"],
+                           tunnelProxy(client.config, u), @["h2", "http/1.1"],
                            client.config.connectMs, client.config.readMs)
   if conn.protocol != "h2":
     let got = if conn.protocol.len > 0: conn.protocol else: "http/1.1"
@@ -151,6 +151,11 @@ when defined(naviHttp3):
     ## WebSocket over HTTP/3 Extended CONNECT (RFC 9220). Dials a dedicated h3
     ## (QUIC) connection to the origin and opens a CONNECT `:protocol=websocket`
     ## stream, tunnelling frames as DATA. Sec-WebSocket-Key/Accept are not used.
+    if not client.config.allowsH3(u):
+      # QUIC cannot go through the proxy, and going around it is not navi's call (#483).
+      raise newException(ProtocolError,
+        "navi: a WebSocket over h3 cannot use the configured proxy or Unix socket; " &
+        "allow H1 or H2 in config.http")
     # WS frames stream via read_body, so no buffered body cap.
     let qc = await openQuicConn(u.host, u.port, u.host, client.config.tls, 0'u64,
                                 client.config.connectMs, client.config.totalMs)

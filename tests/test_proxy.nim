@@ -5,9 +5,10 @@
 ## precedence, the http/https env-var fallback, NO_PROXY exclusions, the
 ## unixSocket bypass, socks scheme handling, and that a distinct proxy string
 ## resolves to a distinct cache (the .extend contract).
-import unittest, std/[os, monotimes, times]
+import unittest, std/[os, monotimes, times, strutils, sequtils, base64]
 import navi
-import navi/core/[proxy, request, url]
+import navi/core/[proxy, request, url, headers, h2glue, altsvc]
+import navi/proto/[h1, ws]
 import navi/core/response  # for the `response.TimeoutError` qualifier
 import navi/backend/api
 import ./support
@@ -148,3 +149,268 @@ suite "sync establishment through a proxy is bounded by one wall clock (#452)":
     check raised == "timeout"
     check elapsed < 1500
     joinThread(th)
+
+suite "proxy URL parsing (#483)":
+  setup:
+    clearProxyEnv()
+  teardown:
+    clearProxyEnv()
+    delEnv("REQUEST_METHOD")
+
+  proc target(proxy: string): ProxyTarget =
+    resolved(proxy = proxy).resolveProxy(parseUrl("https://example.test/"))
+
+  proc refusal(proxy: string): string =
+    ## The message `proxy` is refused with at construction, or "" if it is accepted.
+    try: discard resolved(proxy = proxy)
+    except ValueError as e: return e.msg
+
+  test "an https:// proxy is spoken to over TLS, on port 443 by default":
+    when defined(ssl):
+      let t = target("https://proxy.test")
+      check t.kind == pkHttp
+      check t.tls
+      check t.host == "proxy.test"
+      check t.port == 443
+      check target("HTTPS://proxy.test:8443").tls
+      check target("HTTPS://proxy.test:8443").port == 8443
+    else:
+      check "-d:ssl" in refusal("https://proxy.test")
+    check not target("http://proxy.test").tls
+    check target("http://proxy.test").port == 80
+    check not target("socks5://proxy.test").tls
+
+  test "an unknown scheme is refused instead of read as a cleartext proxy":
+    for url in ["htps://proxy.test:3128", "socks4://proxy.test", "ftp://proxy.test",
+                "://proxy.test", "quic://proxy.test"]:
+      check "unsupported proxy URL scheme" in refusal(url)
+
+  test "host:port without a scheme is an http proxy, not silently no proxy":
+    let t = target("proxy.test:3128")
+    check t.isSet and t.kind == pkHttp and not t.tls
+    check t.host == "proxy.test"
+    check t.port == 3128
+    check target("us%20er:pw@proxy.test:3128/").user == "us er"
+    check target("127.0.0.1").host == "127.0.0.1"
+
+  test "a proxy setting that names no usable host or port is refused":
+    for url in ["http://", "http://:3128", "http:///path", "   ", "http://user@",
+                "http://proxy.test:0", "http://proxy.test:65536", "http://proxy.test:-1",
+                "http://proxy.test:99999999999999999999", "http://::1:3128",
+                "http://[::1", "http://[::1]3128", "http://pro xy.test",
+                "http://proxy.test\r\nx:1", "proxy.test/path", "http:proxy.test:3128"]:
+      checkpoint url
+      check refusal(url).len > 0
+
+  test "an IPv6 proxy address loses its brackets for dialling":
+    let t = target("http://[::1]:3128")
+    check t.host == "::1"
+    check t.port == 3128
+    check target("http://[2001:db8::1]").port == 80
+
+  test "credentials are percent-decoded, '+' stays, and the last '@' ends them":
+    let t = target("http://us%20er:p%40ss%3Aw%2Frd+x@proxy.test")
+    check t.user == "us er"
+    check t.pass == "p@ss:w/rd+x"
+    check target("http://a@b:c@proxy.test").user == "a@b"
+    check target("http://a@b:c@proxy.test").host == "proxy.test"
+    let bare = target("http://user@proxy.test")
+    check bare.user == "user" and bare.pass == ""
+    check target("http://:onlypass@proxy.test").pass == "onlypass"
+
+  test "a user name with a colon cannot be sent as Basic credentials":
+    check "colon" in refusal("http://a%3Ab:c@proxy.test")
+    check refusal("socks5://a%3Ab:c@proxy.test") == ""    # RFC 1929 has no such limit
+
+  test "no error quotes the credentials":
+    for url in ["http://user:hun/ter2@proxy.test", "http://user:hunter2@proxy.test:x",
+                "user:hunter2://proxy.test", "http://user:hunter2@", "hunter2 ://x",
+                "http://us%3Aer:hunter2@proxy.test", "ftp://user:hunter2@proxy.test"]:
+      let msg = refusal(url)
+      checkpoint url & " -> " & msg
+      check msg.len > 0
+      check "hunter2" notin msg and "ter2" notin msg
+
+  test "a bad environment variable is named, and an empty one means no proxy":
+    putEnv("https_proxy", "nope://proxy.test")
+    check "https_proxy" in refusal("")
+    putEnv("https_proxy", "")
+    putEnv("ALL_PROXY", "http://all.proxy")
+    check not target("").isSet
+
+  test "HTTP_PROXY is ignored in a CGI process (httpoxy)":
+    putEnv("REQUEST_METHOD", "GET")
+    putEnv("HTTP_PROXY", "http://attacker.test")
+    let plain = parseUrl("http://example.test/")
+    check not resolved().resolveProxy(plain).isSet
+    when not defined(windows):               # there the two names are one variable
+      putEnv("http_proxy", "http://ours.test")
+      check resolved().resolveProxy(plain).host == "ours.test"
+    delEnv("REQUEST_METHOD")
+    putEnv("HTTP_PROXY", "http://ours.test")
+    check resolved().resolveProxy(plain).host == "ours.test"
+
+suite "proxy credentials on the wire (#483)":
+  setup:
+    clearProxyEnv()
+  teardown:
+    clearProxyEnv()
+
+  proc routed(proxy, url: string, headers = initHeaders()): Request =
+    let cfg = resolved(proxy = proxy)
+    result = Request(verb: GET, url: parseUrl(url), headers: headers)
+    result.applyProxy(cfg.resolveProxy(result.url))
+
+  proc fieldsNamed(rq: Request, name: string): seq[string] =
+    for line in serializeHead(rq).split("\r\n"):
+      if line.toLowerAscii.startsWith(name & ":"): result.add line
+
+  proc withAuth(): Headers =
+    result = initHeaders()
+    result["Proxy-Authorization"] = "Bearer mine"
+
+  test "an http target through an http proxy carries Basic credentials":
+    let rq = routed("http://us%20er:p%40ss@proxy.test", "http://x.test/a")
+    check serializeHead(rq).startsWith("GET http://x.test/a HTTP/1.1\r\n")
+    check rq.fieldsNamed("proxy-authorization") ==
+      @["Proxy-Authorization: Basic " & encode("us er:p@ss")]
+
+  test "an empty password and an empty user name are still sent":
+    check routed("http://user@p.test", "http://x.test/").fieldsNamed(
+      "proxy-authorization") == @["Proxy-Authorization: Basic " & encode("user:")]
+    check routed("http://:pw@p.test", "http://x.test/").fieldsNamed(
+      "proxy-authorization") == @["Proxy-Authorization: Basic " & encode(":pw")]
+    check routed("http://p.test", "http://x.test/").fieldsNamed(
+      "proxy-authorization").len == 0
+
+  test "the caller's own field wins, and there is only one":
+    check routed("http://u:p@p.test", "http://x.test/", withAuth()).fieldsNamed(
+      "proxy-authorization") == @["Proxy-Authorization: Bearer mine"]
+
+  test "nothing is sent where the origin would read it":
+    # Inside a CONNECT or SOCKS5 tunnel, and with no proxy at all.
+    for (proxy, url) in [("http://u:p@p.test", "https://x.test/"),
+                         ("socks5://u:p@p.test", "http://x.test/"),
+                         ("socks5://u:p@p.test", "https://x.test/"),
+                         ("", "http://x.test/")]:
+      checkpoint proxy & " " & url
+      let rq = routed(proxy, url, withAuth())
+      check rq.fieldsNamed("proxy-authorization").len == 0
+      check serializeHead(rq).startsWith("GET / HTTP/1.1\r\n")
+
+  test "a request moved to another route loses the previous route's credentials":
+    # What a redirect from a proxied host to a NO_PROXY one does.
+    putEnv("NO_PROXY", "direct.test")
+    let cfg = resolved(proxy = "http://u:p@p.test")
+    var rq = Request(verb: GET, url: parseUrl("http://x.test/"), headers: initHeaders())
+    rq.applyProxy(cfg.resolveProxy(rq.url))
+    check rq.fieldsNamed("proxy-authorization").len == 1
+    rq.url = parseUrl("http://direct.test/")
+    rq.applyProxy(cfg.resolveProxy(rq.url))
+    check rq.fieldsNamed("proxy-authorization").len == 0
+    check rq.proxyAuth == ""
+
+  test "h2, h3 and the WebSocket handshakes drop a caller-set Proxy-Authorization":
+    let rq = Request(verb: GET, url: parseUrl("https://x.test/"), headers: withAuth())
+    for (k, _) in h2HeaderList(rq): check k != "proxy-authorization"
+    for (k, _) in h2ConnectHeaderList(rq.url, "websocket", withAuth()):
+      check k != "proxy-authorization"
+    check "proxy-authorization" in h3SkipHeaders
+    for (k, _) in wsExtraFields(withAuth()): check k != "proxy-authorization"
+    check "bearer mine" notin
+      upgradeRequest(parseUrl("ws://x.test/"), "key", withAuth()).toLowerAscii
+
+  test "it is refused as a trailer field":
+    check "proxy-authorization" in forbiddenTrailerNames
+
+  test "IPv6 authorities keep their brackets on h2 and in a WebSocket handshake":
+    let url = parseUrl("https://[::1]:8443/")
+    var authority = ""
+    for (k, v) in h2HeaderList(Request(verb: GET, url: url, headers: initHeaders())):
+      if k == ":authority": authority = v
+    check authority == "[::1]:8443"
+    check "Host: [::1]:8443\r\n" in upgradeRequest(url, "key", initHeaders())
+
+suite "proxy routing decisions (#483)":
+  setup:
+    clearProxyEnv()
+  teardown:
+    clearProxyEnv()
+
+  let secure = parseUrl("https://example.test/")
+  let plain = parseUrl("http://example.test/")
+
+  test "connections are pooled per route":
+    # A pooled connection must never serve a request meant for another proxy,
+    # another proxy scheme or other proxy credentials.
+    let routes = ["", "http://p.test:3128", "http://q.test:3128", "http://p.test:3129",
+                  "http://u:p@p.test:3128", "http://u:q@p.test:3128",
+                  "socks5://p.test:3128"]
+    var keys: seq[string]
+    for r in routes: keys.add resolved(proxy = r).connKey(secure)
+    when defined(ssl): keys.add resolved(proxy = "https://p.test:3128").connKey(secure)
+    check deduplicate(keys).len == keys.len
+    check keys[0] == originKey(secure)       # a direct one keeps the plain origin key
+    check resolved(proxy = "http://P.test:3128").connKey(secure) == keys[1]
+
+  test "the pool key never holds the password":
+    let key = resolved(proxy = "http://user:hunter2@p.test").connKey(secure)
+    check "hunter2" notin key and "user" notin key
+
+  test "http/3 is off for a target that has a proxy or a Unix socket":
+    putEnv("NO_PROXY", "direct.test")
+    check resolved().allowsH3(secure)
+    let cfg = resolved(proxy = "http://p.test")
+    check not cfg.allowsH3(secure)
+    check cfg.allowsH3(parseUrl("https://direct.test/"))
+    check not resolved(unixSocket = "/tmp/navi.sock").allowsH3(secure)
+
+  test "a WebSocket gets a tunnel for ws:// as well as wss://":
+    let cfg = resolved(proxy = "http://p.test")
+    check cfg.tunnelProxy(plain).usesConnect(isTls = false)
+    check not cfg.tunnelProxy(plain).usesAbsoluteForm(isTls = false)
+    check cfg.resolveProxy(plain).usesAbsoluteForm(isTls = false)
+    check not cfg.resolveProxy(plain).usesConnect(isTls = false)
+    check not resolved().tunnelProxy(plain).usesConnect(isTls = false)
+    let socks = resolved(proxy = "socks5://p.test")
+    check not socks.tunnelProxy(plain).usesConnect(isTls = false)
+
+  test "the policy for the proxy hop leaves the target's settings out":
+    var cfg = TlsConfig(caFile: "ca.pem", caBundle: "PEM", insecureSkipVerify: true,
+                        pinnedKeys: @["pin"], certFile: "me.pem", keyFile: "me.key",
+                        password: "secret", pkcs12File: "me.p12", minVersion: tls13)
+    cfg.verifyCallback = proc(leafDer: string): bool = false
+    let hop = proxyTlsConfig(cfg)
+    check hop == TlsConfig(caFile: "ca.pem", caBundle: "PEM", minVersion: tls13)
+
+suite "CONNECT request and reply (#483)":
+  test "an IPv6 target is bracketed in the CONNECT request":
+    var port = 0
+    var head = ""
+    var th: Thread[TrickleCtx]
+    startTrickleProxy(th, port, "HTTP/1.1 403 \x1b[31mno\r\n\r\n", 0, seen = addr head)
+    var cfg = initNaviConfig()
+    cfg.proxy = "http://127.0.0.1:" & $port
+    cfg.retry.limit = 0
+    let api = newNavi(cfg)
+    defer: api.close()
+    var msg = ""
+    try: discard api.get("https://[::1]:8443/")
+    except CatchableError as e: msg = e.msg
+    joinThread(th)
+    check head.startsWith("CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n")
+    check "proxy CONNECT failed: HTTP/1.1 403 ?[31mno" in msg   # no terminal escape
+
+  test "ws:// through an http proxy asks for a tunnel":
+    var port = 0
+    var head = ""
+    var th: Thread[TrickleCtx]
+    startTrickleProxy(th, port, "HTTP/1.1 407 no\r\n\r\n", 0, seen = addr head)
+    var cfg = initNaviConfig()
+    cfg.proxy = "http://u:p@127.0.0.1:" & $port
+    let api = newNavi(cfg)
+    defer: api.close()
+    expect CatchableError: discard api.websocket("ws://ws.test/chat")
+    joinThread(th)
+    check head.startsWith("CONNECT ws.test:80 HTTP/1.1\r\n")
+    check "Proxy-Authorization: Basic " & encode("u:p") in head

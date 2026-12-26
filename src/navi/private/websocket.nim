@@ -186,7 +186,7 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
                  maxMessageBytes, keepAlive: int): WebSocket =
   ## WebSocket over an HTTP/1.1 Upgrade (RFC 6455): the universal transport.
   let conn = connect(u.host, u.port, u.isTls, client.config.tls,
-                     resolveProxy(client.config, u), @[],
+                     tunnelProxy(client.config, u), @[],
                      client.config.connectMs, client.config.readMs, client.config.totalMs)
   # Close the connection unless the handshake completes -- a send/recv error mid
   # handshake would otherwise leak the socket (and its SSL_CTX for wss).
@@ -230,7 +230,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   ## connection is dedicated to this WebSocket (not pooled), so the single blocking
   ## socket drives one full-duplex stream without contending with other requests.
   let conn = connect(u.host, u.port, u.isTls, client.config.tls,
-                     resolveProxy(client.config, u), @["h2", "http/1.1"],
+                     tunnelProxy(client.config, u), @["h2", "http/1.1"],
                      client.config.connectMs, client.config.readMs, client.config.totalMs)
   var handshakeOk = false
   defer:
@@ -303,6 +303,11 @@ when defined(naviHttp3):
     ## by a background pump thread so QUIC's timers stay alive between the blocking
     ## send/receive calls; the sync API is unchanged. Needs `--threads:on` (the
     ## default on navi's supported Nim), else it raises so the caller isn't surprised.
+    if not client.config.allowsH3(u):
+      # QUIC cannot go through the proxy, and going around it is not navi's call (#483).
+      raise newException(ProtocolError,
+        "navi: a WebSocket over h3 cannot use the configured proxy or Unix socket; " &
+        "allow H1 or H2 in config.http")
     when not compileOption("threads"):
       raise newException(ProtocolError,
         "navi: sync WebSocket over h3 needs a --threads:on build (its connection is " &

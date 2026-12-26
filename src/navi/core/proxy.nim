@@ -12,25 +12,99 @@
 ## consistent with navi's contract. An extended client with a different `proxy`
 ## string gets its own cache: `newNavi`/`extend` rebuild it after `mergeBase`.
 
-import std/[os, strutils]
-import ./url, ./request
+import std/[os, strutils, base64, hashes]
+from std/uri import decodeUrl
+import ./url, ./request, ./headers
 import ../backend/api
 
-proc parseTarget(raw: string): ProxyTarget =
+proc bad(source, why: string) {.noreturn.} =
+  ## Refuse a proxy setting. `why` must never quote the URL: it may hold a password,
+  ## and a malformed one can hold it anywhere (`http://user:pa/ss@host` parses to the
+  ## host `user` with the port `pa`).
+  raise newException(ValueError, "navi: " & source & ": " & why)
+
+proc parsePort(source, s: string, default: int): int =
+  if s.len == 0: return default
+  for c in s:
+    if c notin Digits: bad(source, "the proxy URL has an invalid port")
+  result = if s.len > 5: 0 else: parseInt(s)
+  if result < 1 or result > 65535:
+    bad(source, "the proxy URL has a port out of range")
+
+proc parseTarget(raw, source: string): ProxyTarget =
   ## Parse a proxy URL into a dial target. Empty `raw` -> a direct target.
-  ## Raises `ValueError` on a malformed/out-of-range port (surfaced at client
-  ## construction now, rather than deferred to the first request).
+  ##
+  ## Raises `ValueError`, naming `source` (the option or environment variable), for
+  ## anything that is not clearly a proxy navi supports, so a typo surfaces when the
+  ## client is built instead of sending requests direct or in cleartext. `host:port`
+  ## without a scheme means `http://`, as in curl.
+  ##
+  ## Not `parseUrl`: std/uri reads `proxy:8080` as the scheme `proxy` with no host
+  ## (which used to mean "no proxy at all"), and splits the userinfo at the first `@`.
   if raw.len == 0: return direct()
-  let u = parseUrl(raw)
-  let scheme = u.raw.scheme.toLowerAscii
-  let socks = scheme == "socks5" or scheme == "socks5h" or scheme == "socks"
-  let port =
-    if u.raw.port.len > 0: u.port   # validated + range-checked, clear error on garbage
-    elif socks: 1080
-    else: 80
-  ProxyTarget(kind: if socks: pkSocks5 else: pkHttp,
-              host: u.host, port: port,
-              user: u.raw.username, pass: u.raw.password)
+  let s = raw.strip()
+  if hasCtlChars(s): bad(source, "the proxy URL contains CR, LF, or NUL")
+  let sep = s.find("://")
+  let scheme = if sep >= 0: s[0 ..< sep].toLowerAscii else: "http"
+  case scheme
+  of "http", "https", "socks5", "socks5h", "socks": discard
+  else:
+    # Quoted only when it can be nothing but a scheme (see `bad`).
+    let quoted = if scheme.len > 0 and scheme.allCharsInSet(Letters + Digits + {'+', '-', '.'}):
+                   " '" & scheme & "'" else: ""
+    bad(source, "unsupported proxy URL scheme" & quoted &
+        " (use http, https, socks5 or socks5h)")
+  let rest = if sep >= 0: s[sep + 3 .. ^1] else: s
+  let stop = rest.find({'/', '?', '#'})
+  let authority = if stop >= 0: rest[0 ..< stop] else: rest
+  let tail = if stop >= 0: rest[stop .. ^1] else: ""
+  if '@' in tail:
+    bad(source, "the proxy URL has an '@' after its host; percent-encode '/', '?' and " &
+        "'#' in the user name and password")
+  if sep < 0 and tail.len > 0 and tail != "/":
+    bad(source, "the proxy URL is not of the form scheme://host:port")
+
+  # The last '@' ends the userinfo, so an unencoded one in the password still works.
+  let at = authority.rfind('@')
+  let userinfo = if at >= 0: authority[0 ..< at] else: ""
+  let hostport = authority[at + 1 .. ^1]
+  let colon = userinfo.find(':')
+  let user = decodeUrl(if colon >= 0: userinfo[0 ..< colon] else: userinfo,
+                       decodePlus = false)
+  let pass = if colon >= 0: decodeUrl(userinfo[colon + 1 .. ^1], decodePlus = false)
+             else: ""
+
+  var host, port: string
+  if hostport.startsWith("["):
+    let close = hostport.find(']')
+    if close < 0: bad(source, "the proxy URL has an unterminated IPv6 address")
+    host = hostport[1 ..< close]
+    port = hostport[close + 1 .. ^1]
+    if port.len > 0:
+      if port[0] != ':': bad(source, "the proxy URL has an invalid port")
+      port = port[1 .. ^1]
+  else:
+    let c = hostport.rfind(':')
+    host = if c >= 0: hostport[0 ..< c] else: hostport
+    port = if c >= 0: hostport[c + 1 .. ^1] else: ""
+    if ':' in host: bad(source, "an IPv6 proxy address needs brackets")
+  if host.len == 0: bad(source, "the proxy URL has no host")
+  if host.find(Whitespace) >= 0: bad(source, "the proxy URL has a space in its host")
+
+  let socks = scheme.startsWith("socks")
+  if not socks and ':' in user:
+    # RFC 7617 2: the proxy would read "a:b" + "c" as the user "a".
+    bad(source, "the proxy user name must not contain a colon")
+  when not defined(ssl):
+    if scheme == "https":
+      bad(source, "an https:// proxy requires compiling with -d:ssl")
+  result = ProxyTarget(
+    kind: if socks: pkSocks5 else: pkHttp, tls: scheme == "https", host: host,
+    port: parsePort(source, port,
+                    if socks: 1080 elif scheme == "https": 443 else: 80),
+    user: user, pass: pass)
+  result.id = (if socks: "socks5" else: scheme) & "://" & host.toLowerAscii & ":" &
+              $result.port & "#" & toHex(hash((user, pass)))
 
 proc prepareNoProxy(): seq[string] =
   ## The NO_PROXY entries, normalized once (trimmed, leading dots stripped,
@@ -48,6 +122,20 @@ proc excludedBy(entries: seq[string], host: string): bool =
     if entry == "*": return true
     if h == entry or h.endsWith("." & entry): return true
 
+proc envTarget(names: varargs[string]): ProxyTarget =
+  ## The proxy named by the first of `names` that is set. Set but empty means "no
+  ## proxy", which is how one is switched off for a single command.
+  for name in names:
+    if not existsEnv(name): continue
+    # A CGI server turns a request's `Proxy:` header into HTTP_PROXY, so there the
+    # variable is the remote client's to choose ("httpoxy", CVE-2016-5385). Windows
+    # variables are case-insensitive, so the lowercase name reads the same one.
+    if existsEnv("REQUEST_METHOD") and
+       (name == "HTTP_PROXY" or (defined(windows) and name == "http_proxy")):
+      continue
+    return parseTarget(getEnv(name).strip(), "environment variable " & name)
+  direct()
+
 proc buildResolvedProxy*(opts: NaviConfigBase): ResolvedProxy =
   ## Resolve the proxy configuration once, at client construction. Reads the env
   ## vars, parses the effective proxy URL, and prepares the NO_PROXY list up front
@@ -62,14 +150,12 @@ proc buildResolvedProxy*(opts: NaviConfigBase): ResolvedProxy =
     return
   result.noProxy = prepareNoProxy()
   if opts.proxy.len > 0:
-    let t = parseTarget(opts.proxy)
+    let t = parseTarget(opts.proxy, "config.proxy")
     result.httpTarget = t
     result.httpsTarget = t
   else:
-    result.httpTarget = parseTarget(getEnv("http_proxy", getEnv("HTTP_PROXY",
-                          getEnv("all_proxy", getEnv("ALL_PROXY")))))
-    result.httpsTarget = parseTarget(getEnv("https_proxy", getEnv("HTTPS_PROXY",
-                          getEnv("all_proxy", getEnv("ALL_PROXY")))))
+    result.httpTarget = envTarget("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")
+    result.httpsTarget = envTarget("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
 
 proc resolveFor(r: ResolvedProxy, url: Url): ProxyTarget =
   ## Resolve against an already-built cache: a cheap per-target NO_PROXY match.
@@ -89,3 +175,35 @@ proc resolveProxy*(opts: NaviConfigBase, url: Url): ProxyTarget =
     # hand in a test) still resolves correctly, just without the cache.
     return buildResolvedProxy(opts).resolveFor(url)
   r.resolveFor(url)
+
+proc connKey*(url: Url, proxy: ProxyTarget): string =
+  ## The key a connection for `url` is pooled under: the origin, plus the proxy it is
+  ## dialled through, so a connection is only ever reused on the same route.
+  result = originKey(url)
+  if proxy.isSet and proxy.kind != pkUnix: result.add(" via " & proxy.id)
+
+proc connKey*(opts: NaviConfigBase, url: Url): string =
+  connKey(url, resolveProxy(opts, url))
+
+proc applyProxy*(rq: var Request, proxy: ProxyTarget) =
+  ## Set how `rq` is written for the route it takes: absolute form plus the proxy's
+  ## credentials when an HTTP proxy reads the request itself, origin form without them
+  ## everywhere else. Called on the engine's own copy for every dispatch, so a redirect
+  ## or a retry never inherits another route's credentials.
+  rq.absoluteForm = usesAbsoluteForm(proxy, rq.url.isTls)
+  rq.proxyAuth =
+    if rq.absoluteForm and (proxy.user.len > 0 or proxy.pass.len > 0):
+      "Basic " & base64.encode(proxy.user & ":" & proxy.pass)
+    else: ""
+
+proc tunnelProxy*(opts: NaviConfigBase, url: Url): ProxyTarget =
+  ## `resolveProxy` for a connection that must reach the target end to end whatever
+  ## the scheme (a WebSocket): an HTTP proxy is asked for a tunnel for `ws://` too.
+  result = resolveProxy(opts, url)
+  result.alwaysTunnel = true
+
+proc allowsH3*(opts: NaviConfigBase, url: Url): bool =
+  ## Whether HTTP/3 may be used for `url`. QUIC is UDP straight to the origin, so with
+  ## a proxy (or a Unix socket) configured for it, h3 would go around it and reveal the
+  ## client to the target and the network.
+  not resolveProxy(opts, url).isSet

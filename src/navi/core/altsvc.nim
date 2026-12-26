@@ -214,7 +214,7 @@ proc clear*(c: AltSvcCache) =
   if c != nil: c.entries.clear()
 
 const h3SkipHeaders* = ["host", "connection", "keep-alive", "proxy-connection",
-                        "transfer-encoding", "upgrade", "content-length"]
+                        "proxy-authorization", "transfer-encoding", "upgrade", "content-length"]
   ## Request fields that must not cross to HTTP/3: pseudo-header sources and
   ## connection-specific fields (RFC 9114). accept-encoding IS forwarded, so the
   ## response is compressed on the wire; the policy layer's decodeBody decompresses

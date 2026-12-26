@@ -59,9 +59,17 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false): stri
     if not ((req.url.isTls and p == 443) or (not req.url.isTls and p == 80)):
       hostLine.add(":" & $p)
     result.add("Host: " & hostLine & "\r\n")
+  var callerProxyAuth = false
   for (k, v) in req.headers.pairs:
     if chunked and cmpIgnoreCase(k, "content-length") == 0: continue
+    if cmpIgnoreCase(k, "proxy-authorization") == 0:
+      # Credentials for a proxy. Without absolute form the reader is the origin
+      # (direct, or inside a CONNECT or SOCKS5 tunnel), which must not see them (#483).
+      if not req.absoluteForm: continue
+      callerProxyAuth = true
     result.add(k & ": " & v & "\r\n")
+  if req.absoluteForm and req.proxyAuth.len > 0 and not callerProxyAuth:
+    result.add("Proxy-Authorization: " & req.proxyAuth & "\r\n")
   if chunked:
     if not req.headers.contains("transfer-encoding"):
       result.add("Transfer-Encoding: chunked\r\n")

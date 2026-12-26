@@ -18,7 +18,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
   ## reused http/1.1 connections.
   result.setLen(members.len)
   let url0 = items[members[0]].req.url
-  let origin = originKey(url0)
+  let origin = connKey(client.config, url0)
   let alpn = if client.config.wantsH2 and url0.isTls: @["h2", "http/1.1"] else: @[]
 
   var (found, pc) = popIdle(client.pool, origin)
@@ -150,6 +150,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
     let remaining = effectiveAttemptMs(deadline.attemptBudgetMs, client.config.attemptMs)
     for pi in 0 ..< pending.len:
       applyCookies(client.jar, pending[pi].req)
+      pending[pi].req.applyProxy(resolveProxy(client.config, pending[pi].req.url))
       pending[pi].req.deadlineMs = remaining
 
     var groups: OrderedTable[string, seq[int]]

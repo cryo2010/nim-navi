@@ -843,10 +843,10 @@ template poolTransport*(client, req, sink: typed; asyncStream: typed = nil;
   block:
     var rq = req
     let proxy = resolveProxy(client.config, rq.url)
-    rq.absoluteForm = usesAbsoluteForm(proxy, rq.url.isTls)
+    rq.applyProxy(proxy)
     let alpn = if client.config.wantsH2 and rq.url.isTls:
                  @["h2", "http/1.1"] else: @[]
-    let key = originKey(rq.url)
+    let key = connKey(rq.url, proxy)
     var resp: Response
     var served = false
 

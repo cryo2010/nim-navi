@@ -61,9 +61,9 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
   ## retried once on a fresh one. Does not throw on non-2xx.
   var rq = req0
   let proxy = resolveProxy(client.config, rq.url)
-  rq.absoluteForm = usesAbsoluteForm(proxy, rq.url.isTls)
+  rq.applyProxy(proxy)
   let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
-  let key = originKey(rq.url)
+  let key = connKey(rq.url, proxy)
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
 
@@ -80,7 +80,7 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
     # but the verb still may be non-idempotent (a streamed POST response), so the
     # gate matters: otherwise a submitted-then-reset POST is silently re-sent.
     if client.config.wantsH3 and rq.url.isTls and client.altSvc != nil and
-       client.config.tls.h3TlsUsable:
+       client.config.tls.h3TlsUsable and not proxy.isSet:   # see `allowsH3`
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
       if ep.isSome:
         try:

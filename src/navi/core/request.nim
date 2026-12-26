@@ -157,6 +157,10 @@ type
                                 ## is treated as non-replayable too. Set by the request
                                 ## builder / async `requestResolved`.
     absoluteForm*: bool         ## use absolute-URI on the request line (http proxy)
+    proxyAuth*: string          ## the proxy's own `Proxy-Authorization` value. Written
+                                ## only together with `absoluteForm`, i.e. when the
+                                ## proxy is what reads the request; set by the engine
+                                ## per dispatch (`applyProxy`), never by the caller.
     expectContinueMs*: int      ## copied from `NaviConfigBase.expectContinueMs` by
                                 ## `buildRequest`, so the h1 send path sees it whichever
                                 ## body arm is in play (buffered, `bodyStream`, or an

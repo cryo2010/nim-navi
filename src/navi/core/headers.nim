@@ -136,7 +136,7 @@ proc merge*(base: Headers, overrides: Headers): Headers =
     result[k] = v
 
 const forbiddenTrailerNames* = ["connection", "content-length", "host", "keep-alive",
-                                "proxy-connection", "te", "trailer",
+                                "proxy-authorization", "proxy-connection", "te", "trailer",
                                 "transfer-encoding", "upgrade"]
   ## Field names that must never appear in a trailer section: framing and routing
   ## fields, and `Trailer` itself (RFC 9110 6.5.1). A trailer is processed after the

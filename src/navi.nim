@@ -438,7 +438,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
     # Any verb may use h3, whether its body is buffered or streamed (bodyStream is
     # pulled over the h3 request stream, just like h2). The h3 body is buffered here;
     # the gated sink is fed by the performRequest fallback, not this leg.
-    if client.config.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable:
+    if client.config.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
+       client.config.allowsH3(req.url):
       let ep = client.altSvc.h3Endpoint("https", req.url.host, req.url.port)
       if ep.isSome:
         try: return h3Transport(client, req, ep.get)
