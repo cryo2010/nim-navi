@@ -1,0 +1,89 @@
+## Shared spec: how an event stream ends, on every native client. Instantiated by
+## test_sse_end.nim, test_sse_end_async.nim and test_sse_end_chronos.nim, which import
+## their client and define `sseBackend` and the shims `scenario` and, on chronos, `nap`.
+import std/[strutils, times]
+
+let sseBase = startSseServer()
+
+template failureOf(body: untyped): string =
+  ## Name and first line of the message of what `body` raises, "" when nothing.
+  block:
+    var got = ""
+    try: body
+    except CatchableError as e: got = $e.name & ": " & e.msg.split('\n')[0]
+    got
+
+suite "the end of an event stream (" & sseBackend & ")":
+  test "after an error every next raises it, and none tells of an end":
+    scenario:
+      for (path, want) in [("/cut", "IOError"), ("/huge", "ValueError"),
+                           ("/silent", "TimeoutError")]:
+        checkpoint path
+        let api = newNavi()
+        let s = await api.sse(sseBase & path, reconnect = false, idleTimeoutMs = 300)
+        check (await s.next()).get.data == "one"
+        let first = failureOf: discard await s.next()
+        check want in first
+        for _ in 1 .. 2:
+          let again = failureOf: discard await s.next()
+          check again == first
+        await s.close()
+        await api.close()
+
+  test "a tripped token ends the stream for good, reconnecting or not":
+    scenario:
+      for reconnect in [false, true]:
+        for path in ["/silent", "/cut"]:
+          checkpoint path & " " & $reconnect
+          let api = newNavi()
+          let token = newCancelToken()
+          let s = await api.sse(sseBase & path, reconnect = reconnect, cancel = token,
+                                retryMs = 1, minRetryMs = 1, idleTimeoutMs = 5000)
+          check (await s.next()).get.data == "one"
+          token.cancel()
+          let t0 = epochTime()
+          for _ in 1 .. 2:
+            let why = failureOf: discard await s.next()
+            check "RequestCancelledError" in why
+          check epochTime() - t0 < 2
+          await s.close()
+          await api.close()
+
+  test "a stream that the server ends, or the caller closes, has no next event":
+    scenario:
+      let api = newNavi()
+      let s = await api.sse(sseBase & "/paced", reconnect = false)
+      var got: seq[string]
+      while true:
+        let ev = await s.next()
+        if ev.isNone: break
+        got.add ev.get.data
+      check got == @["one", "0", "1", "2", "3"]
+      check (await s.next()).isNone
+      let shut = await api.sse(sseBase & "/silent", reconnect = false)
+      await shut.close()
+      check (await shut.next()).isNone
+      await api.close()
+
+  when sseBackend == "chronos":
+    test "a next that is cancelled takes no event with it":
+      scenario:
+        for idle in [0, 5000]:
+          let api = newNavi()
+          let s = await api.sse(sseBase & "/paced", reconnect = false, idleTimeoutMs = idle)
+          var got: seq[string]
+          var cancelled = 0
+          while true:
+            let pending = s.next()
+            await nap(20)
+            if not pending.finished:
+              await pending.cancelAndWait()
+            if not pending.completed:
+              inc cancelled
+              continue
+            let ev = pending.value
+            if ev.isNone: break
+            got.add ev.get.data
+          check cancelled > 10
+          check got == @["one", "0", "1", "2", "3"]
+          await api.close()
