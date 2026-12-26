@@ -17,6 +17,14 @@ proc establishMs*(connectMs, fallbackMs: int, defaultMs = 0): int =
   elif fallbackMs > 0: fallbackMs
   else: defaultMs
 
+const maxBudgetMs* = high(int32).int
+  ## The longest budget worth telling apart from "no limit": about 24 days.
+
+proc deadlineAfter*(ms: int): MonoTime =
+  ## The moment `ms` from now, clamped to 0 .. `maxBudgetMs`: a configured timeout near
+  ## `high(int)` would otherwise overflow the clock arithmetic, which is a Defect.
+  getMonoTime() + initDuration(milliseconds = clamp(ms, 0, maxBudgetMs))
+
 proc remainingMs*(deadline: MonoTime): int =
   ## Milliseconds left until `deadline` (may be <= 0 once it has lapsed).
   (deadline - getMonoTime()).inMilliseconds.int
