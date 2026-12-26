@@ -13,6 +13,7 @@
 ##   /raw/ID      (h1) the same, but delimited by the end of the connection.
 ##   /sink/ID     200 with the body length, once the whole body is in.
 ##   /early/ID    a complete 200 ("early") at once. The body is read but not needed.
+##   /trailed/ID  a complete 200 ("body") at once, with the trailer `x-sum: 7`.
 ##   /slam/ID     (h1) a complete 413 at once, then the connection is closed unread.
 ##   /stall/ID    200 and "hi" at once; the body is not read (h2: gets no window) until
 ##                `/release/ID`, and then treated like /echo.
@@ -169,6 +170,9 @@ proc serveH1(c: Socket, first: string) =
         while not isReleased(id) and waited < 20_000: (sleep(10); waited += 10)
     of "raw": c.put("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
     of "early": c.respond("200 OK", "early")
+    of "trailed":
+      c.put("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n" &
+            "4\r\nbody\r\n0\r\nx-sum: 7\r\n\r\n")
     of "to": c.respond(parts[2] & " Moved", "",
                        "location: /" & parts[3] & "/" & id & "\r\n")
     of "slam":
@@ -252,6 +256,7 @@ proc serveH2(c: Socket, first: string) =
       var tail: seq[(string, string)]
       if s.route in ["echo", "stall"]:
         for (k, v) in s.trailers: tail.add ("x-echo-" & k, v)
+      elif s.route == "trailed": tail.add ("x-sum", "7")
       if tail.len > 0: c.put(encodeHeaders(sid, block4(tail), true, true))
       else: c.put(encodeData(sid, "", true))
   proc requestEnded(s: var H2Side) =
@@ -309,6 +314,7 @@ proc serveH2(c: Socket, first: string) =
               streams[sid] = s                  # on record, should an answer fail
               case s.route
               of "early": (answer(sid, "200"); s.reply = "early"; s.finishing = true)
+              of "trailed": (answer(sid, "200"); s.reply = "body"; s.finishing = true)
               of "to":
                 answer(sid, parts[2], @[("location", "/" & parts[3] & "/" & s.id)])
                 s.finishing = true

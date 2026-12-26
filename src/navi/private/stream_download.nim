@@ -68,6 +68,10 @@ proc httpVersion*(sr: StreamResponse): string = sr.resp.httpVersion
 proc headers*(sr: StreamResponse): Headers = sr.resp.headers
 proc ok*(sr: StreamResponse): bool = sr.resp.ok
   ## Whether the status is 2xx (checked by the caller; the pull API never throws).
+proc trailers*(sr: StreamResponse): Headers = sr.resp.trailers
+  ## The trailer fields that followed the body: empty until the body has been read to its
+  ## end, and after an error or an early `close`. Kept apart from `headers`, and passed on
+  ## as received, so a trailer named like a header has no effect on the response.
 proc bodySent*(sr: StreamResponse): bool =
   ## Whether the whole request body, trailers included, was handed to the transport.
   ## False while the upload is still running, and it stays false when the upload was cut
@@ -252,6 +256,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
     applyCookies(client.jar, rreq)
     let handle = openStream(client, rreq, trailersAtEnd, cancel, deadline, bounded)
     handle.cancel = cancel
+    handle.resp.trailers = initHeaders()   # they may be in already; see `trailers`
     when defined(naviHttp3):
       # Learn h3 from a streamed response too, so a later stream (or SSE stream, which
       # shares this cache) can be opened on h3 straight away.
@@ -365,8 +370,10 @@ proc readChunk*(sr: StreamResponse): string =
   of skH2:
     try:
       result =
-        if sr.duplex != nil: h2ReadChunk(sr.duplex, sr.h2pc.h2, sr.sid, sr.capped)
-        else: h2ReadChunk(sr.h2pc.transport, sr.h2pc.h2, sr.sid, sr.capped)
+        if sr.duplex != nil: h2ReadChunk(sr.duplex, sr.h2pc.h2, sr.sid, sr.capped,
+                                         sr.resp.trailers)
+        else: h2ReadChunk(sr.h2pc.transport, sr.h2pc.h2, sr.sid, sr.capped,
+                         sr.resp.trailers)
       if result.len == 0:                       # end of stream
         let idle = sr.duplex == nil or sr.duplex.finish()
         sr.noteSent()
@@ -385,6 +392,7 @@ proc readChunk*(sr: StreamResponse): string =
         if sr.duplex != nil: h1ReadChunk(sr.duplex, sr.parser, sr.capped)
         else: h1ReadChunk(sr.pc.transport, sr.parser, sr.capped)
       if result.len == 0:                       # end of body
+        sr.resp.trailers = sr.parser.trailers
         if sr.duplex != nil: discard sr.duplex.finish()
         sr.noteSent()
         sr.phase = spDrained
@@ -411,6 +419,7 @@ proc readChunk*(sr: StreamResponse): string =
             let wasReset = sr.qc.streamWasReset(sr.h3sid)
             let tooLarge = sr.qc.streamTooLarge(sr.h3sid)         # before the guard frees it
             let lengthBad = sr.qc.streamLengthMismatch(sr.h3sid)  # before the guard frees it
+            let trailers = sr.qc.streamTrailers(sr.h3sid)         # before the guard frees it
             closeNow(sr.guard)
             if tooLarge:
               raise newException(ResponseTooLargeError,
@@ -419,6 +428,7 @@ proc readChunk*(sr: StreamResponse): string =
             if lengthBad: raise newException(IOError, h3BodyLengthErr)
             if not sr.capped.streamComplete:       # compressed stream cut short mid-decode
               raise newException(IOError, truncatedBodyErr)
+            sr.resp.trailers = initHeaders(trailers)
             return ""
           let decoded = sr.capped.feed(raw,
             if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
