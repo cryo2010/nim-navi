@@ -9,7 +9,8 @@
 ## (WANT_READ / WANT_WRITE). That is the same lean loop as the sync backend, made
 ## async: the per-connection cost drops to roughly the sync backend's.
 
-import std/[asyncdispatch, deques, nativesockets, oserrors, strutils, monotimes, times, base64]
+import std/[asyncdispatch, deques, nativesockets, oserrors, strutils, tables, monotimes,
+            times, base64]
 import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./unsent
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
@@ -170,6 +171,7 @@ proc withinMs*[T](fut: Future[T]; ms: int;
 # every fresh (unpooled) connection.
 when defined(windows):
   import std/winlean
+  from std/net import isDisconnectionError
   proc setNoDelay(fd: SocketHandle) =
     setSockOptInt(fd, nativesockets.IPPROTO_TCP.int, winlean.TCP_NODELAY.int, 1)
 else:
@@ -255,26 +257,50 @@ var openedConnections* {.threadvar.}: int
 when defined(windows):
   # Shutting a socket down ends every wait on it at once on POSIX. Windows does not
   # promise that: an overlapped send stays pending, and a readiness event stays silent,
-  # until the peer does something, which may be never. So the waits are listed here for
-  # `shutdownFd` to end. An entry lives from the start of a wait to its end.
-  var parkedWaits {.threadvar.}: seq[tuple[fd: AsyncFD, woken: Future[void]]]
+  # until the peer does something, which may be never. So the waits are listed here, by
+  # socket, for `wakeParked` to end. An entry lives from the start of a wait to its end.
+  #
+  # Readiness itself is not taken from std's `addRead` and `addWrite`. Both end by
+  # striking the socket's number off the dispatcher, whoever has that number by then, and
+  # both select an event for the socket, which has room for one: a write would take the
+  # notifications of the read parked beside it. Nothing below touches a socket once
+  # `wakeParked` has run for it.
+  type
+    EventPost = object
+      ## What the thread pool needs to report a signalled event to the dispatcher.
+      port, waiter: Handle
+      fd: AsyncFD
+      packet: pointer
+    NetworkEvents = object
+      ## WSANETWORKEVENTS
+      events: int32
+      errors: array[10, int32]
+  proc wsaEnumNetworkEvents(s: SocketHandle, event: Handle, found: ptr NetworkEvents): cint
+    {.stdcall, importc: "WSAEnumNetworkEvents", dynlib: "ws2_32.dll".}
 
-  proc park(fd: AsyncFD, woken: Future[void]) = parkedWaits.add (fd, woken)
+  var
+    parkedWaits {.threadvar.}: Table[int, seq[Future[void]]]
+    writeWaits {.threadvar.}: Table[int, tuple[ready: Future[void], event: Handle]]
 
-  proc unpark(woken: Future[void]) =
-    for i in 0 ..< parkedWaits.len:
-      if parkedWaits[i].woken == woken:
-        parkedWaits.del(i)
-        return
+  proc park(fd: AsyncFD, woken: Future[void]) =
+    parkedWaits.mgetOrPut(fd.int, @[]).add woken
+
+  proc unpark(fd: AsyncFD, woken: Future[void]) =
+    parkedWaits.withValue(fd.int, waits):
+      let i = waits[].find(woken)
+      if i >= 0: waits[].del(i)
+      if waits[].len == 0: parkedWaits.del(fd.int)
 
   proc wakeParked(fd: AsyncFD) =
+    ## End every wait on `fd`, which must still be open.
+    var write: tuple[ready: Future[void], event: Handle]
+    if writeWaits.pop(fd.int, write):
+      discard wsaEventSelect(fd.SocketHandle, 0, 0)
+      discard setEvent(write.event)              # so that the pool lets go of it
     var woken: seq[Future[void]]
-    for i in countdown(parkedWaits.high, 0):
-      if parkedWaits[i].fd == fd:
-        woken.add parkedWaits[i].woken
-        parkedWaits.del(i)
-    for fut in woken:
-      if not fut.finished: fut.complete()
+    if parkedWaits.pop(fd.int, woken):
+      for fut in woken:
+        if not fut.finished: fut.complete()
 
   proc wakeable(fd: AsyncFD, io: Future[void]): Future[void] =
     ## `io`, or its end by `wakeParked`; `io` itself may still be pending then.
@@ -282,11 +308,14 @@ when defined(windows):
     let fut = newFuture[void]("navi.wakeable")
     park(fd, fut)
     io.addCallback(proc() {.gcsafe.} =
-      unpark(fut)
       if io.failed:
         let e = io.error                       # observed, whoever still waits
-        if not fut.finished: fut.fail(e)
-      elif not fut.finished: fut.complete())
+        if not fut.finished:
+          unpark(fd, fut)
+          fut.fail(e)
+      elif not fut.finished:
+        unpark(fd, fut)
+        fut.complete())
     fut
 
   proc wakeable(fd: AsyncFD, io: Future[string]): Future[string] =
@@ -298,30 +327,117 @@ when defined(windows):
     woken.addCallback(proc() {.gcsafe.} =
       if not fut.finished: fut.complete(""))
     io.addCallback(proc() {.gcsafe.} =
-      unpark(woken)
+      if not woken.finished: unpark(fd, woken)
       if io.failed:
         let e = io.error
         if not fut.finished: fut.fail(e)
       elif not fut.finished: fut.complete(io.read))
     fut
+
+  proc waitRead(fd: AsyncFD): owned(Future[void]) =
+    ## Complete once `fd` is readable: a receive of no bytes ends when there is
+    ## something to receive, and takes none of it. The socket's end and its errors count,
+    ## for the read that follows to report.
+    let fut = newFuture[void]("navi.waitRead")
+    var ol = newCustom()
+    ol.data = CompletionData(fd: fd,
+      cb: proc(_: AsyncFD, _: DWORD, _: OSErrorCode) {.gcsafe.} =
+        if not fut.finished:
+          unpark(fd, fut)
+          fut.complete())
+    var nothing: char
+    var buf = TWSABuf(len: 0, buf: cast[cstring](addr nothing))
+    var received, flags: DWORD
+    let started = WSARecv(fd.SocketHandle, addr buf, 1, addr received, addr flags,
+                          cast[POVERLAPPED](ol), nil) == 0
+    let err = if started: OSErrorCode(ERROR_IO_PENDING) else: osLastError()
+    if err.int32 == ERROR_IO_PENDING:
+      # Also when it is done already: its packet comes all the same, and the dispatcher
+      # takes one a turn, so going on without it would let them pile up.
+      park(fd, fut)
+    else:
+      GC_unref(ol)
+      if {SocketFlag.SafeDisconn}.isDisconnectionError(err) or
+         err.int32 == WSAETIMEDOUT: fut.complete()
+      else: fut.fail(newOSError(err))
+    fut
+
+  {.push stackTrace: off.}
+  proc postEvent(param: pointer, timedOut: int32) {.stdcall.} =
+    ## On a thread of the pool.
+    let post = cast[ptr EventPost](param)
+    discard postQueuedCompletionStatus(post.port, 0, cast[ULONG_PTR](post.fd), post.packet)
+  {.pop.}
+
+  proc waitWrite(fd: AsyncFD): owned(Future[void]) =
+    ## Complete once `fd` is writable, for a write that the socket has just refused.
+    ## Winsock can only tell through an event. A socket has one, so everyone who waits
+    ## for the same socket gets the same future.
+    writeWaits.withValue(fd.int, waiting): return waiting.ready
+    let fut = newFuture[void]("navi.waitWrite")
+    let event = wsaCreateEvent()
+    if event == 0: raiseOSError(osLastError())
+    let post = cast[ptr EventPost](allocShared0(sizeof(EventPost)))
+    var ol = newCustom()
+    ol.data = CompletionData(fd: fd,
+      cb: proc(_: AsyncFD, _: DWORD, _: OSErrorCode) {.gcsafe.} =
+        # Comes exactly once, for `event` is waited for once and always signalled: by
+        # the socket or by `wakeParked`.
+        discard unregisterWait(post.waiter)
+        deallocShared(post)
+        if not fut.finished:
+          writeWaits.del(fd.int)
+          # Marks the events as seen. Otherwise the end of what the peer sends (FD_CLOSE),
+          # which makes no room, would end every later wait at once.
+          var found: NetworkEvents
+          discard wsaEnumNetworkEvents(fd.SocketHandle, event, addr found)
+          discard wsaEventSelect(fd.SocketHandle, 0, 0)
+          unpark(fd, fut)
+          fut.complete()
+        discard wsaCloseEvent(event))
+    post.port = getGlobalDispatcher().getIoHandler()
+    post.fd = fd
+    post.packet = cast[pointer](ol)
+    # The event stays signalled, so nothing is missed between these two.
+    var err: OSErrorCode
+    if wsaEventSelect(fd.SocketHandle, event, FD_WRITE or FD_CLOSE) != 0:
+      err = osLastError()
+    elif not registerWaitForSingleObject(addr post.waiter, event, postEvent, post,
+        INFINITE, WT_EXECUTEINWAITTHREAD or WT_EXECUTEONLYONCE):
+      err = osLastError()
+      discard wsaEventSelect(fd.SocketHandle, 0, 0)
+    if err.int32 != 0:
+      GC_unref(ol)
+      deallocShared(post)
+      discard wsaCloseEvent(event)
+      raiseOSError(err)
+    writeWaits[fd.int] = (fut, event)
+    park(fd, fut)
+    fut
 else:
   template wakeable[T](fd: AsyncFD, io: Future[T]): Future[T] = io
 
-proc waitRead(fd: AsyncFD): owned(Future[void]) =
-  ## Complete once `fd` is readable. One-shot: the callback returns true so the
-  ## dispatcher drops it after firing.
-  let fut = newFuture[void]("navi.waitRead")
-  addRead(fd, proc(f: AsyncFD): bool =
-    if not fut.finished: fut.complete()
-    true)
-  wakeable(fd, fut)
+  proc waitRead(fd: AsyncFD): owned(Future[void]) =
+    ## Complete once `fd` is readable. One-shot: the callback returns true so the
+    ## dispatcher drops it after firing.
+    let fut = newFuture[void]("navi.waitRead")
+    addRead(fd, proc(f: AsyncFD): bool =
+      if not fut.finished: fut.complete()
+      true)
+    fut
 
-proc waitWrite(fd: AsyncFD): owned(Future[void]) =
-  let fut = newFuture[void]("navi.waitWrite")
-  addWrite(fd, proc(f: AsyncFD): bool =
-    if not fut.finished: fut.complete()
-    true)
-  wakeable(fd, fut)
+  proc waitWrite(fd: AsyncFD): owned(Future[void]) =
+    let fut = newFuture[void]("navi.waitWrite")
+    addWrite(fd, proc(f: AsyncFD): bool =
+      if not fut.finished: fut.complete()
+      true)
+    fut
+
+proc closeFd(fd: AsyncFD) =
+  ## Close a connection's socket. Nothing may wait for it any more after that: its number
+  ## goes to the next socket this process opens.
+  when defined(windows): wakeParked(fd)
+  closeSocket(fd)
 
 proc shutdownFd(c: Conn) =
   ## The raw SHUT_RDWR, with no state check: `close` flags `csClosed` before it
@@ -510,7 +626,7 @@ when defined(ssl):
 proc sockWrite(c: Conn, s: string): Future[void] =
   when defined(ssl):
     if not c.ssl.isNil: return sslWrite(c, s)
-  send(c.fd, s)
+  wakeable(c.fd, send(c.fd, s))
 
 proc sockReadExactly(c: Conn, n: int): Future[string] {.async.} =
   ## Read exactly `n` bytes or raise; SOCKS5 replies are fixed-size frames.
@@ -726,7 +842,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       if conn.ownsCtx and not conn.ctx.isNil: conn.ctx.destroyContext()
       conn.ctx = nil
       conn.ownsCtx = false
-    if fd != invalidFd: closeSocket(fd)
+    if fd != invalidFd: closeFd(fd)
     conn.fd = invalidFd
 
   proc establish() {.async.} =
@@ -1130,7 +1246,7 @@ proc freeConn(c: Conn) =
     if not c.ssl.isNil:
       discard SSL_shutdown(c.ssl)
       SSL_free(c.ssl)      # shuts down and frees the proxy's session (`hop`) as well
-  if c.fd != invalidFd: closeSocket(c.fd)
+  if c.fd != invalidFd: closeFd(c.fd)
   when defined(ssl):
     # A shared ctx is freed with the client's context store, not here; only an
     # unshared one (bare TlsConfig, e.g. interop tests) is destroyed per connection.
