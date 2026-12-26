@@ -309,7 +309,6 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
     result = client.newWebSocket(WsTransport(kind: wkH1, conn: conn),
                                  connGuard(conn, nil), answer.headers,
                                  maxMessageBytes, keepAlive)
-    throwIfCancelled(abort)       # given up just now: nobody would close it
     if buf.len > headEnd:
       result.dec.feed(buf[headEnd .. ^1])
   except CatchableError:
@@ -354,7 +353,6 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
     result = client.newWebSocket(WsTransport(kind: wkH2, mux: mux, stream: stream),
                                  client.orphanGuard(mux), initHeaders(answer.headers),
                                  maxMessageBytes, keepAlive)
-    throwIfCancelled(abort)       # given up just now: nobody would close it
   except CatchableError:
     await mux.close()
     raise
@@ -386,7 +384,6 @@ when defined(naviHttp3):
       result = client.newWebSocket(WsTransport(kind: wkH3, qc: qc, h3sid: sid),
                                    client.orphanGuard(qc), initHeaders(fields),
                                    maxMessageBytes, keepAlive)
-      throwIfCancelled(abort)       # given up just now: nobody would close it
     except CatchableError:
       await qc.closeConn()
       raise

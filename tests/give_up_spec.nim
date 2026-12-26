@@ -333,8 +333,9 @@ suite "answers that come with the timeout, " & backendName:
         else: api.config.timeouts.total = 100
         let first = api.get(peer.url("/60/ok"))
         bothDue(first)
-        discard failure(first)                 # either is right: the answer or the timeout
+        let given = failure(first) != nil      # either is right: the answer or the timeout
         pause(20)
+        if not reused: check api.cookies.len == ord(not given)
         api.config.timeouts = config().timeouts
         # Not a method that may be sent again.
         check failure(api.post(peer.url("/0/ok"), body = "x")) == nil
@@ -351,7 +352,10 @@ suite "answers that come with the timeout, " & backendName:
         if kind == "part":
           let opening = api.stream(GET, peer.url("/60/part"))
           bothDue(opening)
-          if failure(opening) == nil: waitFor opening.read.close()
+          let given = failure(opening) != nil
+          if not given: waitFor opening.read.close()
+          check waitUntil(not peer.connected)
+          check api.cookies.len == ord(not given)
         else:
           let opening = api.websocket(peer.url("/60/ws", "ws"))
           bothDue(opening)
