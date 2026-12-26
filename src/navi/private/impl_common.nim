@@ -325,13 +325,13 @@ proc close*(client: Navi): Future[void] {.async.} =
       for f in pendingConns:
         try:
           let qc = await f
-          if qc != nil: await qc.closeConn()
+          if qc != nil: await qc.closeConn(clientClosed = true)
         except CatchableError: discard
       var connList: seq[QuicConn]
       for qc in client.h3conns.values: connList.add qc
       client.h3conns.clear()
       for qc in connList:
-        await qc.closeConn()
+        await qc.closeConn(clientClosed = true)
     # Reap every displaced/evicted shared connection whose teardown was detached off
     # the request path (trackOrphan): a QuicError-evicted h3 conn or a race-displaced
     # h2 mux. Under asyncdispatch these detached futures are NOT reliably driven to
@@ -869,23 +869,10 @@ when defined(naviHttp3):
       result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
       result.trailers = initHeaders(r.trailers)
     except QuicError:
-      if client.h3conns.getOrDefault(origin, nil) == qc:
-        client.h3conns.del(origin)       # drop a dead connection
-        # A QuicError can be stream-scoped (e.g. the server RESET_STREAMed one
-        # response) with the connection object still alive: its background reader
-        # keeps the UDP fd registered until closeConn. Evicting such a conn from the
-        # table without closing it orphans that fd + reader where neither the next
-        # request nor client.close can ever reach them -- under a hostile server
-        # (stress chaos: truncate/garbage/vanish) evictions are constant and the
-        # process accretes one leaked fd per eviction. Close it off the request path,
-        # exactly like closeOrphanMux for displaced h2 muxes; a conn whose reader
-        # already died self-cleaned (closeConn no-ops), so this only acts on the
-        # live-orphan case. Retain the future via trackOrphan so close() awaits it:
-        # under asyncdispatch a detached (asyncSpawn) close is NOT reliably driven to
-        # completion by background draining before the process samples its fds, so a
-        # hostile server that forces constant evictions leaked one UDP socket +
-        # wake-pipe pair per eviction (the CHAOS-FAIL(fd) the h3 chaos surfaced).
-        client.trackOrphan(closeOrphanQuic(qc))
+      # A connection that lives on stays for the others: its server reset this one stream,
+      # or takes no more streams for now. A dead one has already cleaned up after itself.
+      if not qc.alive and client.h3conns.getOrDefault(origin, nil) == qc:
+        client.h3conns.del(origin)
       raise
 
 proc transport(client: Navi, req: Request, sink: BodySink,

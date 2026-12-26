@@ -47,6 +47,7 @@ type
                                       ## from a body read): the next park pokes the reader
     scratch: string                   ## reusable body-read buffer (see quic_common)
     alive*: bool
+    clientClosed: bool                ## closed because its client was (see `closeConn`)
     readerDone: Future[void]
   QuicConn = QuicConnChronos          ## the name the shared quic_common fragment uses
 

@@ -2094,6 +2094,7 @@ std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
     }
     // nghttp3 copies the header data during submit, so nva may be freed after.
     if (nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(), drp, nullptr) != 0) {
+      ngtcp2_conn_shutdown_stream(c->conn, 0, sid, 0);   // gives its place back
       c->streams.erase(sid);
       return -1;
     }

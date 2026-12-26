@@ -11,6 +11,11 @@
 ## Not a standalone module: it references symbols the includer defines/imports, so
 ## do not `nim check` it directly.
 
+proc lost(qc: QuicConn, E: typedesc, msg: string): ref CatchableError =
+  ## What a request ends with whose connection is gone: `E`, by which the caller decides
+  ## whether it may be sent again, unless the client is closed.
+  if qc.clientClosed: closedError() else: newException(E, msg)
+
 proc requestOnConn*(qc: QuicConn, verb, path: string,
                     headers: seq[(string, string)], body: string,
                     producer: proc(): string {.closure, raises: [CatchableError].} = nil,
@@ -30,8 +35,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   ##
   ## `abort` (`Request.abort`) ends the wait and frees the stream.
   throwIfCancelled(abort)
-  if not qc.alive:
-    raise newException(QuicError, "navi HTTP/3 connection is closed")
+  if not qc.alive: raise qc.lost(QuicError, "navi HTTP/3 connection is closed")
   let reqHdr = encodeH3Fields(headers)
   let reqTrl = encodeH3Fields(trailers)
   var b = body
@@ -78,6 +82,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   except QuicSubmittedError:
     raise
   except QuicError as e:
+    if qc.clientClosed: raise closedError()
     raise newException(QuicSubmittedError, e.msg, e)
 
   if navi_h3_stream_reset(qc.c, sid) != 0:
@@ -167,8 +172,7 @@ proc awaitHeaders*(qc: QuicConn, sid: int64):
   var hbuf = newString(16 * 1024)
   var ready: cint
   while true:
-    if not qc.alive:
-      raise newException(QuicSubmittedError, "navi HTTP/3 connection closed")
+    if not qc.alive: raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
     var hlen: csize_t
     if navi_h3_response_headers(qc.c, sid, addr status, cast[ptr char](addr hbuf[0]),
                                 csize_t(hbuf.len), addr hlen, addr ready) != 0:
@@ -208,8 +212,7 @@ proc readStreamBody*(qc: QuicConn, sid: int64): Future[string] {.async.} =
   if qc.scratch.len < readCap: qc.scratch = newString(readCap)
   var eof: cint
   while true:
-    if not qc.alive:
-      raise newException(QuicSubmittedError, "navi HTTP/3 connection closed")
+    if not qc.alive: raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
     let n = navi_h3_read_body(qc.c, sid, cast[ptr char](addr qc.scratch[0]),
                               csize_t(readCap), addr eof)
     if n < 0: raise newException(QuicSubmittedError, "navi HTTP/3 stream gone")
@@ -329,9 +332,11 @@ proc tunnelClose*(qc: QuicConn, sid: int64) {.async.} =
     wake(qc)
   qc.freeStream(sid)
 
-proc closeConn*(qc: QuicConn): Future[void] {.async.} =
-  ## Stop the reader and free the connection. Idempotent.
+proc closeConn*(qc: QuicConn, clientClosed = false): Future[void] {.async.} =
+  ## Stop the reader and free the connection. Idempotent. With `clientClosed` the requests
+  ## on it end with `ClientClosedError`.
   if qc.c != nil and qc.alive:
+    qc.clientClosed = clientClosed
     qc.alive = false
     wake(qc)                      # let the reader observe `not alive` and exit
     await qc.readerDone

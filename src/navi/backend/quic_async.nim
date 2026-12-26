@@ -41,6 +41,7 @@ type
                                       ## (this backend must never poke -- see below)
     scratch: string                   ## reusable body-read buffer (see quic_common)
     alive*: bool
+    clientClosed: bool                ## closed because its client was (see `closeConn`)
     abandoned: bool                   ## another address won: end this handshake
     readerDone: Future[void]
   QuicConn = QuicConnAsync            ## the name the shared quic_common fragment uses
