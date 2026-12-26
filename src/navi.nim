@@ -81,7 +81,7 @@ type
       ## connections are opened, so change those by building a new client (or
       ## `extend`), not in place.
     pool*: Pool[PooledConn[Conn]]
-    jar*: CookieJar
+    jar*: CookieJar      ## nil: cookies are neither kept nor sent
     owner: Navi                ## non-nil only on a `sharedView`: the client this
                                ## handle borrows its connections from. A view owns
                                ## nothing, so neither `close` nor `=destroy` may tear
@@ -193,7 +193,7 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
                                                      # the parent's cache
   result = Navi(config: merged,
     pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs),
-    jar: newCookieJar())
+    jar: (if client.jar == nil: nil else: newCookieJar()))
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
     result.h3conns = newTable[string, H3Cached]()

@@ -142,6 +142,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   self-hosted `TLS conformance` suite replaces them (#481).
 
 ### Added
+- **`api.jar = nil` turns cookies off** on the native clients, for one that acts for
+  several users, such as a proxy. It crashed before (vortex #432).
 - **`retry.noReplay`** turns off the one re-send that `retry.limit` does not cover: that
   of an idempotent or keyed request whose pooled connection turned out to be closed. The
   error is raised instead, for `request()` and `stream()` on every protocol. The default

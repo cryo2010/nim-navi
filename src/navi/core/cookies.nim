@@ -46,10 +46,10 @@ iterator items*(jar: CookieJar): StoredCookie =
   ## order. Enumeration does NOT prune expired cookies: it reflects the stored
   ## state as-is, and `StoredCookie.expires` lets the caller detect staleness (a
   ## request via `applyCookies` still drops expired cookies before replaying).
-  for c in jar.cookies:
-    yield toStored(c)
+  if jar != nil:
+    for c in jar.cookies: yield toStored(c)
 
-proc len*(jar: CookieJar): int = jar.cookies.len
+proc len*(jar: CookieJar): int = (if jar == nil: 0 else: jar.cookies.len)
   ## The number of cookies currently stored (including any expired-but-not-yet-
   ## pruned entries; see `items`).
 
@@ -57,6 +57,7 @@ proc `$`*(jar: CookieJar): string =
   ## A human-readable dump, one cookie per line, for quick debugging. Each line is
   ## `name=value; Domain=...; Path=...` plus `Secure` / `HostOnly` flags and the
   ## expiry (`Expires=...` or `session`). Not a wire format.
+  if jar == nil: return
   for c in jar.cookies:
     if result.len > 0: result.add '\n'
     result.add c.name & "=" & c.value & "; Domain=" & c.domain & "; Path=" & c.path
@@ -168,6 +169,8 @@ proc matchesHost(c: Cookie, host: string): bool =
   else: domainMatches(host, c.domain)
 
 proc storeCookies*(jar: CookieJar, url: Url, resp: Response) =
+  ## Keep the cookies `resp` sets. A nil jar keeps none.
+  if jar == nil: return
   for (name, value) in resp.headers.pairs:
     if cmpIgnoreCase(name, "set-cookie") != 0: continue
     let (c, verdict) = parseSetCookie(value, url.host, url.path, url.isTls)
@@ -181,7 +184,8 @@ proc storeCookies*(jar: CookieJar, url: Url, resp: Response) =
       jar.cookies.add c
 
 proc applyCookies*(jar: CookieJar, req: var Request) =
-  if req.headers.contains("cookie"): return # caller set cookies explicitly
+  ## Add the cookies stored for `req`. A nil jar has none.
+  if jar == nil or req.headers.contains("cookie"): return # caller set cookies explicitly
   let now = getTime()
   jar.cookies.keepItIf(it.live(now))   # drop cookies whose expiry has passed
   var matched: seq[Cookie]

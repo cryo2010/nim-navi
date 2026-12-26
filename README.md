@@ -720,6 +720,10 @@ for c in api.cookies:
 echo api.jar
 ```
 
+A client that acts for several users, as a proxy does, must not mix up their cookies. Set
+`api.jar = nil` and it neither keeps nor sends any of its own; a `Cookie` header you pass
+is sent as ever. (Native clients only.)
+
 > [!NOTE]
 > `__Host-` and `__Secure-` name-prefixed cookies are enforced per RFC 6265bis (rejected unless Secure over https, and for `__Host-` also host-only with `Path=/`).
 
