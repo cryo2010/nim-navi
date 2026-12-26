@@ -21,6 +21,7 @@
 ##   /hold/ID     nothing: the body is read, and never answered.
 ##   /hangup/ID   the connection is closed once the first body bytes are in.
 ##   /last/ID     (h1) like /early, then the connection is closed without notice.
+##   /pings/ID    (h2) 200, then PING frames, reading nothing more.
 ##   /drop/ID     the connection is closed at once, with no answer.
 ##   /expect/ID   (h1) a 417 without reading the body.
 ##   /to/STATUS/ROUTE/ID   STATUS at once, with `location: /ROUTE/ID`; like /early.
@@ -325,6 +326,11 @@ proc serveH2(c: Socket, first: string) =
                 answer(sid, parts[2], @[("location", "/" & parts[3] & "/" & s.id)])
                 s.finishing = true
               of "stall": (answer(sid, "200"); s.reply = "hi")
+              of "pings":
+                answer(sid, "200")
+                let pings = repeat(encodePing("12345678"), 1000)
+                for _ in 0 ..< 4_000: c.put(pings)
+                return
               of "drop": return
               of "hangup", "hold": discard
               else: answer(sid, "200")

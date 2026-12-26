@@ -31,10 +31,14 @@ type
     sid: uint32
     wire: string         ## bytes to write, from `off`
     off: int
+    control: int         ## bytes of h2 control frames queued since `wire` was last empty
     broken: bool         ## a write failed. What the server sent before it closed is
                          ## still worth reading, so only the write side is given up.
 
 const uploadSliceSize = 64 * 1024   ## write size for a buffered body
+const maxQueuedControl = 1024 * 1024
+  ## Most control-frame bytes to hold for a peer that does not read them. Our own frames
+  ## come nowhere near it; the answers to a flood of PING or SETTINGS would, without end.
 
 proc newUpload(req: Request, trailersAtEnd: TrailerProducer,
                cancel: CancelToken): UploadBody =
@@ -102,12 +106,19 @@ proc flushSome(d: Duplex): bool =
   if not d.pending:
     d.wire.setLen(0)
     d.off = 0
+    d.control = 0
   n > 0
 
 proc sendAll(d: Duplex, data: string) =
   ## Queue control frames, and body the peer's flow control has released. Written by the
   ## next `recvSome`, since writing them here could wait on a peer that waits on us.
-  if not d.broken: d.wire.add data
+  if d.broken: return
+  d.wire.add data
+  d.control += data.len
+  for (_, n) in dataFrameLens(data): d.control -= 9 + n
+  if d.control > maxQueuedControl:
+    raise newException(IOError,
+      "navi: http/2 peer sends control frames without reading the answers")
 
 proc recvSome(d: Duplex): string =
   ## The next bytes of the response, sending the request body meanwhile.

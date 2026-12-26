@@ -16,6 +16,7 @@ import navi/core/[engine, pool, session, decompress, redirect, retry, proxy, h2g
 import navi/core/[cookies, digest, cancel, url, sinkgate]
 import navi/proto/h1
 import navi/proto/h2/conn
+from navi/proto/h2/frame import dataFrameLens
 import navi/proto/ws
 import navi/backend/sync
 from std/monotimes import getMonoTime, MonoTime, `+`, `-`

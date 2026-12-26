@@ -589,6 +589,16 @@ proc duplexSpec(leg: Leg) =
           check done == 12
           await api.close()
 
+    if leg.version == "HTTP/2" and syncClient:       # (the others stop reading instead)
+      test "the answers to a flood of PINGs are not hoarded":
+        scenario:
+          let api = newApi(leg)
+          let why = failureOf:
+            let sr = await api.stream(POST, "/pings/" & fresh(), body = chunks(3))
+            discard readAll(sr)
+          check "control frames" in why
+          await api.close()
+
     if leg.version == "HTTP/1.1":
       test "a server that answers and hangs up is heard":
         scenario:
