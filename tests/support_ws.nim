@@ -6,6 +6,11 @@
 ## does not treat it as a suite.
 
 import std/[net, strutils, os]
+from std/nativesockets import setSockOptInt
+when defined(posix): from std/posix import SO_RCVBUF, SOL_SOCKET
+else:
+  from std/winlean import SOL_SOCKET
+  const SO_RCVBUF = 0x1002           # winlean lacks it
 import navi/proto/ws   # sans-io WS core (handshake + frame codec)
 import navi/core/headers   # maxHeaderListBytes: the head cap the flood server passes
 
@@ -25,12 +30,15 @@ type WsSrv* = object
   portOut: ptr int
   sawEof: ptr bool     ## optional: set to whether the client tore the transport down
   echoBody: ptr string ## optional: set to the body of the client's close echo
+  rcvBuf: int          ## the receive buffer of the connection; 0 for the default
   closeBody: ptr string  ## optional: the payload of the close frame the client sent back
 
 proc wsBind(ctx: WsSrv): Socket =
   ## Ephemeral loopback listener; report the bound port, then mark ready.
   result = newSocket(buffered = false)
   result.setSockOpt(OptReuseAddr, true)
+  if ctx.rcvBuf > 0:
+    setSockOptInt(result.getFd, SOL_SOCKET.int, SO_RCVBUF.int, ctx.rcvBuf)
   result.bindAddr(Port(0), "127.0.0.1")
   result.listen()
   ctx.portOut[] = result.getLocalAddr()[1].int
@@ -348,17 +356,73 @@ proc serveWsProtocol(ctx: WsSrv) {.thread.} =
           ctx.closeBody[].add b
       except CatchableError: discard
 
-proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var int) =
+proc serveWsHalves(ctx: WsSrv) {.thread.} =
+  ## Handshake, then the texts "0" .. "149", each in two pieces a moment apart, and a close.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      try:
+        for i in 0 ..< 150:
+          let f = encodeFrame(opText, $i, masked = false)
+          c.send(f[0 .. 0], flags = {})
+          sleep(3)
+          c.send(f[1 .. ^1], flags = {})
+          sleep(3)
+        c.send(encodeFrame(opClose, closePayload(closeNormal), masked = false), flags = {})
+        discard c.recv(4096)
+      except CatchableError: discard
+
+proc serveWsDeaf(ctx: WsSrv) {.thread.} =
+  ## Handshake, read the client's first bytes and then nothing more, but go on talking:
+  ## a ping and a text. Once the client has gone away the text is no longer awaited.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      try:
+        discard c.recv(1)
+        for i in 0 ..< 3:
+          c.send(encodeFrame(opPing, $i, masked = false), flags = {})
+          c.send(encodeFrame(opText, $i, masked = false), flags = {})
+        for _ in 1 .. 200:
+          sleep(50)
+          c.send(encodeFrame(opPong, "", masked = false), flags = {})
+      except CatchableError: discard
+
+proc serveWsSlow(ctx: WsSrv) {.thread.} =
+  ## Handshake, read one message at 1 to 2 MB/s, and answer its length only then. Pings
+  ## that come with it are not answered.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      try:
+        var dec: WsDecoder
+        var f: Frame
+        while true:
+          if dec.next(f):
+            if f.opcode == opText: break
+            continue
+          let chunk = c.recv(4096)
+          if chunk.len == 0: break
+          dec.feed(chunk)
+          sleep(1 + chunk.len div 2000)
+        c.send(encodeFrame(opText, $f.payload.len, masked = false), flags = {})
+        discard c.recv(4096)
+      except CatchableError: discard
+
+proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var int,
+             rcvBuf = 0) =
   ## Launch a WS server on an ephemeral port, write it to `port` (a mutable `var`),
   ## and block until it is listening.
   var ready = false
-  createThread(th, run, WsSrv(ready: addr ready, portOut: addr port))
+  createThread(th, run, WsSrv(ready: addr ready, portOut: addr port, rcvBuf: rcvBuf))
   while not ready: sleep(1)
 
 proc startWsEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsEcho, port)
 proc startWsSilent*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsSilent, port)
 proc startWsStall*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStall, port)
 proc startWsLate*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLate, port)
+proc startWsHalves*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsHalves, port)
+proc startWsDeaf*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsDeaf, port)
+proc startWsSlow*(th: var Thread[WsSrv], port: var int) =
+  # The small buffer because what the server's system has taken counts as taken.
+  startWs(th, serveWsSlow, port, rcvBuf = 8192)
 proc startWsPingCounter*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsPingCounter, port)
 proc startWsStreamEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStreamEcho, port)
 proc startWsLastWords*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLastWords, port)

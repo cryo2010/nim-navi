@@ -1373,3 +1373,71 @@ suite "sync websocket handshake response (vortex #432)":
       got = $e.status & " " & e.headers.get("x-reason")
     joinThread(th)
     check got == "403 no protocol"
+
+suite "the end of a sync WebSocket":
+  proc open(port: int, read = 0, keepAlive = 0): WebSocket =
+    var cfg = initNaviConfig()
+    cfg.timeouts.read = read
+    newNavi(cfg).websocket("ws://127.0.0.1:" & $port & "/", keepAlive = keepAlive)
+
+  template errorOf(body: untyped): string =
+    var msg = ""
+    try: discard body
+    except CatchableError as e: msg = e.msg
+    msg
+
+  test "an error should be raised by every later receive":
+    for (cmd, streamed) in [("masked", false), ("datamid", true), ("splitbad", true)]:
+      checkpoint cmd
+      var th: Thread[WsSrv]
+      var port: int
+      var sawEof = false
+      startWsMisbehave(th, port, sawEof)
+      let ws = open(port)
+      ws.send(cmd)
+      var got: seq[string]
+      if streamed:
+        let r = ws.stream()
+        check r.readChunk().len > 0
+        for _ in 0 ..< 3: got.add errorOf(r.readChunk())
+      for _ in 0 ..< 2: got.add errorOf(ws.receive())
+      ws.close()
+      joinThread(th)
+      check got[0].len > 0
+      for msg in got: check msg == got[0]
+
+  test "after a close there is nothing more to receive":
+    var th: Thread[WsSrv]
+    var port: int
+    startWsEcho(th, port)
+    let ws = open(port)
+    ws.send("bye")
+    check ws.receive().kind == wmClose
+    check errorOf(ws.receive()) == "navi: receive on a closed WebSocket"
+    joinThread(th)
+
+  test "the read timeout should lose nothing":
+    var th: Thread[WsSrv]
+    var port: int
+    startWsLate(th, port)
+    let ws = open(port, read = wsLateMs div 3)
+    var timeouts = 0
+    while true:
+      try:
+        check ws.receive().data == "late"
+        break
+      except response.TimeoutError: inc timeouts
+    check timeouts in 1 .. 3
+    ws.abort()
+    joinThread(th)
+
+  test "the keepalive should leave a long send alone while the peer takes it":
+    # `send` returns once the system has the end of it, which the peer has not.
+    var th: Thread[WsSrv]
+    var port: int
+    startWsSlow(th, port)
+    let ws = open(port, keepAlive = 700)
+    ws.send(newString(4_000_000))
+    check ws.receive().data == "4000000"
+    ws.close()
+    joinThread(th)

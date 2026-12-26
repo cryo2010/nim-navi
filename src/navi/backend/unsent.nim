@@ -86,6 +86,15 @@ proc uploading*(p: var Progress, waits: ref SendWaits, fd: SocketHandle): bool
   if not p.progressed(waits, fd) or p.left < 0: return false
   p.taken - before.taken < before.left or before.left > chatter or p.left > chatter
 
+proc busyPeer*(last: var int, waits: ref SendWaits, fd: SocketHandle,
+               writing: bool): bool {.raises: [].} =
+  ## Whether the peer has taken anything since the look that left `last`, with more still
+  ## on its way to it. For the keepalives: a ping is behind that, so it cannot have been
+  ## answered yet. A peer that hangs but still acknowledges the ping itself is not busy.
+  let now = look(waits, fd)
+  result = now.taken > last and (writing or now.left > 0)
+  last = now.taken
+
 proc backlog*(p: Progress): bool {.inline.} = p.left > chatter
 
 proc fromNow(ms: int): MonoTime {.raises: [].} =

@@ -13,7 +13,8 @@ import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[asyncdispatch, h2mux]
-from navi/backend/timing import deadlineAfter
+from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg
+from navi/backend/unsent import ReadLimit, waitMs
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
 from std/monotimes import getMonoTime, MonoTime, `+`, `-`, `<`  # stream whole-exchange
 from std/times import Duration, initDuration, inMilliseconds  # deadline (sync parity)
@@ -166,36 +167,12 @@ template dropTask(fut: Future[void]) =
   ## Leave a task behind that will end by itself, its connection being gone.
   retireFailure(fut)
 
-include navi/private/impl_common
+proc arrives(reading: Future[string]; ms: int): Future[bool] =
+  ## Whether the read a WebSocket keeps brings something within `ms`. `withTimeout` and
+  ## not the backend's `withinMs` (issue #468): the same read is waited for again and
+  ## again, and `withTimeout` leaves one callback on it however often that is, where an
+  ## appending race would leave one each time. There is one lost timer per wait, which
+  ## holds no request state.
+  withTimeout(reading, ms)
 
-# kaRecv: per-backend (forward-declared in the shared body). asyncdispatch has no
-# cancellation, so a single in-flight read is parked in `pendingRecv` and raced
-# against a timeout via withTimeout, kept across timeouts so it is never orphaned.
-# This one keeps `withTimeout` rather than the backend's `withinMs` (issue #468):
-# the SAME parked read is re-raced once per keepalive interval, and withTimeout's
-# replacing `callback=` leaves exactly one callback on it however long it is parked
-# (and clears it on a timeout), where an appending race would leave one spent
-# callback per interval. The timer it loses is a keepalive interval long, bounded by
-# one per parked read rather than one per request, and holds no request state.
-proc kaRecv(ws: WebSocket): Future[string] {.async.} =
-  ## One read chunk. With keepalive off, a plain read. With it on, a single
-  ## outstanding read is kept in `pendingRecv` (so a timed-out read is never
-  ## orphaned to steal the next bytes): on an idle interval send a ping, and on a
-  ## second idle interval with a ping still unanswered, declare the peer dead.
-  if ws.keepAlive <= 0: return await ws.recvRaw()
-  while true:
-    if ws.pendingRecv == nil: ws.pendingRecv = ws.recvRaw()
-    if await withTimeout(ws.pendingRecv, ws.keepAlive):
-      let chunk = ws.pendingRecv.read()     # completed (re-raises a read error)
-      ws.pendingRecv = nil
-      ws.pingOutstanding = false            # any inbound byte proves liveness
-      return chunk
-    if ws.pingOutstanding:                   # pinged last interval, still nothing back
-      ws.open = false
-      # Drop the parked read with the transport it was reading from: kept, it would
-      # be awaited again by the next receive() and never complete.
-      ws.pendingRecv = nil
-      try: await ws.closeRaw() except CatchableError: discard
-      raise newException(TimeoutError, "navi: websocket keepalive timed out")
-    await ws.sendControl(opPing, "")
-    ws.pingOutstanding = true
+include navi/private/impl_common

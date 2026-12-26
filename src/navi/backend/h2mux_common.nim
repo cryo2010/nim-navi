@@ -510,7 +510,9 @@ proc keepAlive(mux: H2Mux) {.async.} =
   ## whole interval with no inbound frame, PING it; if the next interval is still
   ## silent, treat the connection as dead and tear it down so its streams fail over.
   ## Any inbound frame -- not only a PING ACK -- counts as liveness (the reader sets
-  ## `sawFrameSinceTick`), so this tracks a live transport, not a responsive app.
+  ## `sawFrameSinceTick`), so this tracks a live transport, not a responsive app. So does a
+  ## peer that is taking an upload: the PING is queued behind that.
+  var taken = mux.transport.takenBytes
   try:
     while mux.alive:
       let interval = mux.keepAliveMs   # read live: config may change it between ticks (#360)
@@ -519,6 +521,7 @@ proc keepAlive(mux: H2Mux) {.async.} =
       if interval <= 0: break
       await firstOf(interval, mux.readerDone)
       if not mux.alive or mux.readerDone.finished: break
+      let busy = mux.transport.peerBusy(taken)
       if mux.sawFrameSinceTick:
         mux.sawFrameSinceTick = false
         mux.pingOutstanding = false          # a frame arrived this interval: alive
@@ -528,6 +531,7 @@ proc keepAlive(mux: H2Mux) {.async.} =
         # (openConnect parks on settingsSeen with zero active streams), so keep probing
         # while settingsSeen is unfinished: a peer that completes ALPN=h2 then goes dark
         # before its SETTINGS would otherwise never be torn down (issue #265).
+      elif busy: discard
       elif mux.pingOutstanding:               # pinged last interval, still silent: dead
         mux.alive = false
         be.shutdownConn(mux.transport)        # wake the reader; it fails streams + closes
@@ -606,6 +610,8 @@ proc retire*(mux: H2Mux) =
 
 proc takenBytes*(mux: H2Mux): int = mux.transport.takenBytes
   ## What the peer has taken of everything sent on the connection.
+
+proc peerBusy*(mux: H2Mux, last: var int): bool = mux.transport.peerBusy(last)
 
 # --- requests -----------------------------------------------------------
 

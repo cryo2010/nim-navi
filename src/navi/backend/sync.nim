@@ -983,6 +983,10 @@ proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
        (c.bounded and remainingMs(c.deadline) <= 0): raise   # the whole-request deadline
     result = (true, "")
 
+proc peerBusy*(c: Conn, last: var int): bool =
+  ## See `busyPeer`. Nothing is being written while this is asked.
+  busyPeer(last, nil, c.fd, false)
+
 proc close*(c: Conn) =
   when defined(ssl):
     if not c.ssl.isNil:

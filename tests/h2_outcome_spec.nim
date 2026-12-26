@@ -1,13 +1,14 @@
 ## Shared spec: what the h2 mux says became of a request, and the order in which bytes go
 ## out. Instantiated by test_h2_outcome.nim (asyncdispatch) and test_h2_outcome_chronos.nim,
-## which import their backend as `be` and its mux, and define `backendName` and `pause(ms)`.
+## which import their backend as `be` and its mux, and define `backendName`, `pause(ms)` and `socket(conn)`.
 ## The peer (support_h2blocked) stops reading, so that the client's write is stuck.
 
 const bigBody = 24 shl 20            # more than the peer's first window
 
-proc connectMux(port: int): Future[H2Mux] {.async.} =
+proc connectMux(port: int, keepAliveMs = 0): Future[H2Mux] {.async.} =
   let conn = await be.connect("127.0.0.1", port, false, TlsConfig(), ProxyTarget())
-  return await newH2Mux(conn)
+  smallSendBuffer(conn.socket)
+  return await newH2Mux(conn, keepAliveMs = keepAliveMs)
 
 proc hdrs(verb: string): seq[(string, string)] =
   @[(":method", verb), (":scheme", "http"), (":authority", "127.0.0.1"), (":path", "/")]
@@ -19,14 +20,6 @@ template outcome(asked: untyped): string =
     try: res = asked
     except CatchableError as e: res = $e.name
     res
-
-template untilStuck() =
-  ## Until the write is stuck: the kernel takes some of it even if the peer does not read.
-  for _ in 1 .. 1000:
-    if blocked.load: break
-    await pause(5)
-  doAssert blocked.load
-  await pause(300)
 
 suite "h2 outcome of a request, " & backendName:
   test "a response that comes before the body is out should be returned":
@@ -49,7 +42,7 @@ suite "h2 outcome of a request, " & backendName:
                                     bodyStream = producer)
           return $r.status & " " & r.body
         let asking = ask()
-        untilStuck()
+        untilStuck mux
         result[1] = asking.finished          # it does not wait for the stuck write
         resume()
         result[0] = outcome(await asking)
@@ -66,12 +59,45 @@ suite "h2 outcome of a request, " & backendName:
       proc ask(): Future[string] {.async.} =
         return $(await mux.request(hdrs("POST"), newString(bigBody))).status
       let asking = ask()
-      untilStuck()
+      untilStuck mux
       resume()
       result = outcome(await asking)
       await mux.close()
     check (waitFor run()) == "KeepAliveRaceError"   # not `UnprocessedError`
     joinThread(th)
+
+  test "the keepalive should leave an upload alone while the peer takes it":
+    # The PING, and then its answer, come behind what the kernel has buffered. The interval
+    # is longer than the peer's kernel takes nothing for: macOS does it in large steps.
+    var th: Thread[BlockedPeer]
+    let port = startBlocked(th, beSlow)
+    proc run(): Future[string] {.async.} =
+      let mux = await connectMux(port, keepAliveMs = 700)
+      proc ask(): Future[string] {.async.} =
+        return $(await mux.request(hdrs("POST"), newString(4_000_000))).status
+      result = outcome(await ask())
+      await mux.close()
+    check (waitFor run()) == "200"
+    joinThread(th)
+
+  test "the keepalive should notice a peer that says nothing, in the middle of an upload":
+    for reads in [false, true]:              # (if it still reads, only the PING is left)
+      checkpoint "reads: " & $reads
+      var th: Thread[BlockedPeer]
+      let port = startBlocked(th, if reads: beSilent else: beReset)
+      proc run(): Future[(string, bool)] {.async.} =
+        let mux = await connectMux(port, keepAliveMs = 300)
+        proc ask(): Future[string] {.async.} =
+          return $(await mux.request(hdrs("POST"), newString(bigBody))).status
+        let asking = ask()
+        if reads: resume()
+        let t0 = getMonoTime()
+        let got = outcome(await asking)
+        result = (got, (getMonoTime() - t0).inMilliseconds < 8000)
+        resume()
+        await mux.close()
+      check (waitFor run()) == ("KeepAliveRaceError", true)
+      joinThread(th)
 
   test "an error of the producer should keep its type":
     var th: Thread[BlockedPeer]
@@ -91,6 +117,7 @@ suite "h2 outcome of a request, " & backendName:
 
 proc connectTunnel(port: int): Future[H2Mux] {.async.} =
   let conn = await be.connect("127.0.0.1", port, false, TlsConfig(), ProxyTarget())
+  smallSendBuffer(conn.socket)
   return await newH2TunnelMux(conn)
 
 suite "h2 tunnel sends, " & backendName:
@@ -101,7 +128,7 @@ suite "h2 tunnel sends, " & backendName:
       let mux = await connectTunnel(port)
       let tunnel = await mux.openConnect(hdrs("CONNECT"))
       let first = mux.tunnelSend(tunnel, repeat('a', bigBody))
-      untilStuck()
+      untilStuck mux
       let second = mux.tunnelSend(tunnel, repeat('b', 1000))
       let third = mux.tunnelSend(tunnel, repeat('c', 1000))
       await pause(50)
@@ -128,7 +155,7 @@ suite "h2 tunnel sends, " & backendName:
         await mux.tunnelSend(tunnel, data)
         return "sent"
       let first = send(repeat('a', bigBody))
-      untilStuck()
+      untilStuck mux
       let second = send("b")
       await pause(50)
       resume()

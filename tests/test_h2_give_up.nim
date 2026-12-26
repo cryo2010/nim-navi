@@ -2,6 +2,7 @@
 import unittest
 import std/[atomics, importutils, monotimes, strutils, times]
 import std/asyncdispatch
+from std/nativesockets import SocketHandle
 import navi/backend/asyncdispatch as be
 import navi/backend/h2mux {.all.}
 import navi/backend/fairness       # naviFairSliceUs
@@ -13,6 +14,8 @@ import ./support_h2peer, ./support_h2blocked
 const
   backendName = "asyncdispatch"
   byCancel = false
+privateAccess(be.Conn)
+proc socket(conn: be.Conn): SocketHandle = SocketHandle(conn.fd)
 proc pause(ms: int): Future[void] = sleepAsync(ms)
 
 privateAccess(H2Mux)

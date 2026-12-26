@@ -1189,6 +1189,10 @@ proc takenBytes*(c: Conn): int =
   ## What the peer has taken of everything sent so far.
   look(c.gate.waits, c.fd.SocketHandle).taken
 
+proc peerBusy*(c: Conn, last: var int): bool =
+  ## See `busyPeer`. `last` starts as `takenBytes`.
+  busyPeer(last, c.gate.waits, c.fd.SocketHandle, c.gate.busy)
+
 proc recvSome*(c: Conn): Future[string] {.async.} =
   ## One chunk of up to `naviReadBufSize` bytes; "" means the peer closed. Bounded by
   ## `readMs` (the per-read stall timeout) when set; on expiry the pending read is
@@ -1212,6 +1216,22 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
         raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
   result = await readFut
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
+
+proc recvKept*(c: Conn): Future[string] {.async.} =
+  ## `recvSome` without its limit, for a caller that keeps the read over several waits and
+  ## puts the limit on those (`readLimit`, `readExpired`).
+  yieldSlice()
+  let readFut = c.startRead()
+  let parks = not readFut.finished
+  result = await readFut
+  if parks: sliceRestart()
+
+proc readLimit*(c: Conn): ReadLimit = unsent.startRead(c.gate.waits, c.fd.SocketHandle, c.readMs)
+
+proc readExpired*(c: Conn, limit: var ReadLimit): bool =
+  limit.expired(c.gate.waits, c.fd.SocketHandle)
+
+proc readMs*(c: Conn): int = c.readMs
 
 proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] {.async.} =
   ## A bounded read that leaves the connection usable when it expires: waits at most

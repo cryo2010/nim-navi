@@ -599,6 +599,22 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
   result = await readFut
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
 
+proc recvKept*(c: Conn): Future[string] {.async.} =
+  ## `recvSome` without its limit, for a caller that keeps the read over several waits and
+  ## puts the limit on those (`readLimit`, `readExpired`).
+  yieldSlice()
+  let readFut = c.startRead()
+  let parks = not readFut.finished
+  result = await readFut
+  if parks: sliceRestart()
+
+proc readLimit*(c: Conn): ReadLimit = unsent.startRead(c.waits, SocketHandle(c.transport.fd), c.readMs)
+
+proc readExpired*(c: Conn, limit: var ReadLimit): bool =
+  limit.expired(c.waits, SocketHandle(c.transport.fd))
+
+proc readMs*(c: Conn): int = c.readMs
+
 proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] {.async.} =
   ## A bounded read that leaves the connection usable when it expires: waits at most
   ## `ms` for a chunk, otherwise reports `timedOut` with the read PARKED rather than
@@ -672,6 +688,12 @@ proc takenBytes*(c: Conn): int =
   when defined(ssl):
     if not c.tls.isNil: return c.tls.takenBytes
   look(c.waits, SocketHandle(c.transport.fd)).taken
+
+proc peerBusy*(c: Conn, last: var int): bool =
+  ## See `busyPeer`. `last` starts as `takenBytes`.
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.peerBusy(last)
+  busyPeer(last, c.waits, SocketHandle(c.transport.fd), c.waits.queued > 0)
 
 proc shutdownConn*(c: Conn) =
   ## Initiate transport close without awaiting, to unblock a reader parked on a
