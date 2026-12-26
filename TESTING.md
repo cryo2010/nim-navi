@@ -259,8 +259,9 @@ end-to-end suites drive).
 |------|----------|
 | `test_send_stall.nim` | The sync client against a peer that stops reading: an upload and a WebSocket send end within `timeouts.read` / `.total`, and `total` does not limit how long a WebSocket lives. Plain sockets and threads only, so it runs on every platform |
 | `test_chronos_cancel_write.nim` | Cancelling on chronos: `timeouts.total` and a `CancelToken` end an idempotent request on a pooled connection instead of having it replayed, and a cancelled write still goes out whole, from memory that has not been freed |
-| `test_give_up_async.nim`, `test_give_up_chronos.nim` | Requests that are given up, by a timeout or a token (`give_up_spec.nim`): an upload, a streaming upload, a stream, an SSE or a WebSocket open hangs up and sends nothing more, a body read and an event stream end, `ws.close` does not wait for a stuck send, and requests that share a connect do not fail with the one that was cancelled. Also a silent WebSocket peer that is still being sent to, a reset connection, a connect that leaves a reference cycle behind (`--mm:arc` never frees one), and (Linux) a peer that is slow to take an upload |
-| `test_h2_give_up.nim`, `test_h2_give_up_chronos.nim` | An h2 stream whose request is given up is reset at once and gives back its slot; one that has not been written yet never is (`h2_give_up_spec.nim`) |
+| `test_give_up_async.nim`, `test_give_up_chronos.nim` | Requests that are given up, by a timeout or a token (`give_up_spec.nim`): an upload, a streaming upload, a stream, an SSE or a WebSocket open hangs up and sends nothing more, a body read and an event stream end, `ws.close` does not wait for a stuck send, and requests that share a connect do not fail with the one that was cancelled. Also a silent WebSocket peer that is still being sent to, a reset connection, a connect that leaves a reference cycle behind (`--mm:arc` never frees one), and (Linux) a peer that is slow to take an upload. An answer that comes together with the timeout (`support_late`) leaves neither a closed connection in the pool nor an open one behind, and a handle that is dropped, also in a reference cycle, hangs up |
+| `test_give_up.nim` | The same for the sync client's dropped streams, WebSockets and clients, and `drain` on a cancelled token |
+| `test_h2_give_up.nim`, `test_h2_give_up_chronos.nim` | An h2 stream whose request is given up is reset at once and gives back its slot; one that has not been written yet never is (`h2_give_up_spec.nim`). Behind a write that the peer does not take (`support_h2blocked`), a request that is given up sends nothing at all, and one that is not is reported as never sent when the connection dies |
 | `test_unsent.nim` | The progress check behind `timeouts.read` (`backend/unsent`): a level backlog is not a stall if data was accepted, small sends do not extend a read, a backlog the peer works through does; and the length of one TLS write fits a C int |
 | `test_ws_async.nim` | Async WebSocket client (navi/asyncdispatch) against an in-process echo server built from the same sans-io core |
 | `test_ws_chronos.nim` | chronos WebSocket client (navi/chronos) against the same in-process echo server |
@@ -495,8 +496,7 @@ Where each is exercised:
   sends WINDOW_UPDATE) still completes (the chunk is a future the test completes
   once the HEADERS write is done, and a callback behind the mux's continuation
   cancels it on the yield, so no step depends on a write completing in place); control: a request cancelled after its
-  HEADERS went out is still RST. `test_h2_conn` covers `refundUnsent` at the sans-io
-  level.
+  HEADERS went out is still RST.
 
 `navi/js` **buffers** a streamed request body (`body = producer`) (drains the producer, then sends one body):
 `fetch` cannot reliably stream a request body. See the client matrix in the

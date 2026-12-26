@@ -39,6 +39,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   freed the shared `SSL_CTX` that a connect still waiting for the TCP connection or the
   proxy was about to build its session from. See "Changed" for what such a connect does
   now.
+- **orc: dropping a `StreamResponse`, `SseStream`, `WebSocket` or sync client without
+  closing it can no longer crash.** When it was part of a reference cycle, the cycle
+  collector had freed what its destructor used. On all three native clients it now closes
+  the connection in every case; a dropped WebSocket used to leave it open for good.
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
@@ -83,6 +87,26 @@ onward (pre-1.0, minor versions may include breaking changes).
   chronos, cancelling or timing out one of several requests that waited for the same h2
   or h3 connection failed all of them. The connect now goes on while anyone waits for it, and
   is given up with the last one.
+- **asyncdispatch, chronos: giving up an h2 request no longer harms the others on its
+  connection.** One given up while it was waiting to be written could still send part of
+  its body, or a reset, on a stream it had never opened, which ends the connection for
+  everyone, or take part of the send window with it. Nothing is framed now before it is
+  its turn to be written.
+- **asyncdispatch, chronos: h2 requests that were waiting when their connection failed are
+  sent again** on a new one, as nothing of them had been sent. They failed with a
+  `RequestCancelledError` that nobody had asked for.
+- **asyncdispatch, chronos: opening another h2 connection to an origin no longer cuts off
+  requests on the one it replaces.** That one closes when they are done.
+- **asyncdispatch: a connection that was closed by a timeout is not pooled again.** When
+  the response arrived at the same moment, the next request got the closed connection.
+- **asyncdispatch: a request given up while it waits for the server's stream limit lets go
+  of its body at once**, not when another request ends.
+- **chronos: a `stream()`, `sse()` or `websocket()` that opens just as its timeout or token
+  fires is returned** instead of being lost with its connection open.
+- **chronos: cancelling the future of a request that has a timeout or a token ends the
+  request.** It went on in the background.
+- **`drain` on a stream whose token was cancelled before closes the stream** when it raises,
+  on every client.
 - **A peer that takes data slowly but steadily is not mistaken for a stalled one** by
   `timeouts.read` on asyncdispatch and chronos, and on all three native clients the wait
   for the response starts when the peer has taken the upload, not when it was handed to
@@ -203,6 +227,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   more. An SSE stream ends instead of reconnecting. Connections already handed out, such
   as an open WebSocket or a request in progress on http/1.1, carry on. HTTP/3 connects are
   not covered.
+- **asyncdispatch, chronos: `close` ends h2 requests in progress with
+  `ClientClosedError`**, still an `IOError`.
+- **`CancelToken`'s `armHook` and `disarmHook` are no longer exported.** They were an
+  internal matter of the clients and never documented. `newCancelToken`, `cancel` and
+  `cancelled` are unchanged.
+- **`ResolvedProxy.noProxy` is a `seq[NoProxyEntry]`**, parsed once, instead of a
+  `seq[string]`.
 - **`NO_PROXY` understands ports, IPv6 addresses and CIDR blocks**, as curl and Go do:
   `host:port`, `::1`, `[::1]:8080`, `10.0.0.0/8`, `fd00::/8`. They used to match nothing,
   so those targets went through the proxy. Entries may also be separated by blanks, and
