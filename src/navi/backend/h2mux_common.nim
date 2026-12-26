@@ -70,11 +70,10 @@ type
                                             ## a single slot would strand one (issue #263)
     sinkStreams: HashSet[uint32]       ## streams owned by a drainDownload coroutine
                                        ## (their body goes to a sink, not `waiters`)
-    trailerCapture: HashSet[uint32]    ## sink streams whose trailers the buffered
-                                       ## `request()` gated path wants kept: the
+    trailerCapture: HashSet[uint32]    ## sink streams whose trailers are wanted: the
                                        ## streaming drain otherwise drops them, so
                                        ## `endStream`'s clean-end branch stores this
-                                       ## sid's trailers here for a later `takeTrailers`
+                                       ## sid's trailers in `capturedTrailers`
     capturedTrailers: Table[uint32, seq[(string, string)]]  ## trailers stored for registered
                                        ## sids (see `captureTrailers`/`takeTrailers`);
                                        ## empty for unregistered or early-stopped streams
@@ -249,6 +248,7 @@ proc detachSink(mux: H2Mux, sid: uint32) =
   ## bookkeeping and drop the stream via `takeResponse` -- no RST, since it is
   ## already dead or the peer has gone away -- and release its concurrency slot.
   mux.sinkStreams.excl sid
+  mux.trailerCapture.excl sid
   mux.sentStreams.excl sid
   mux.wireStreams.excl sid
   mux.recvq.del(sid)
@@ -358,6 +358,7 @@ proc reapStream(mux: H2Mux, sid: uint32) {.gcsafe, raises: [].} =
     let onWire = sid in mux.wireStreams
     mux.waiters.del(sid)
     mux.sinkStreams.excl sid
+    mux.trailerCapture.excl sid
     mux.sentStreams.excl sid
     mux.wireStreams.excl sid
     mux.recvq.del(sid)
@@ -754,10 +755,9 @@ proc respSnapshot*(mux: H2Mux, sid: uint32): H2Response =
 
 proc captureTrailers*(mux: H2Mux, sid: uint32) =
   ## Register `sid` so `endStream`'s clean-end branch stashes its trailers (which the
-  ## streaming drain otherwise drops) for a later `takeTrailers`. For the buffered
-  ## `request()` gated-sink path, which surfaces the final response's trailers on a
-  ## full drain. The pull-based `stream()` handle never registers, so the capture
-  ## table cannot grow for it.
+  ## streaming drain otherwise drops) for a later `takeTrailers`. The registration ends
+  ## with the stream; captured trailers stay until taken, so whoever registers takes them
+  ## however the read ends.
   mux.trailerCapture.incl sid
 
 proc takeTrailers*(mux: H2Mux, sid: uint32): seq[(string, string)] =
@@ -938,6 +938,7 @@ proc dropStream*(mux: H2Mux, sid: uint32) =
   if sid notin mux.sinkStreams: return
   let onWire = sid in mux.wireStreams
   mux.sinkStreams.excl sid
+  mux.trailerCapture.excl sid
   mux.sentStreams.excl sid
   mux.wireStreams.excl sid
   mux.recvq.del(sid)
@@ -958,6 +959,7 @@ proc abandon*(mux: H2Mux, sid: uint32): Future[void] {.async.} =
   if sid notin mux.sinkStreams: return
   let onWire = sid in mux.wireStreams
   mux.sinkStreams.excl sid
+  mux.trailerCapture.excl sid
   mux.sentStreams.excl sid
   mux.wireStreams.excl sid
   mux.recvq.del(sid)

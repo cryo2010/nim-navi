@@ -121,6 +121,11 @@ class Origin(QuicConnectionProtocol):
         if r.route == "early":
             self.answer(sid, "200")
             self.reply(sid, b"early", end=True)
+        elif r.route == "trailed":
+            self.answer(sid, "200")
+            self.reply(sid, b"body")
+            self.h3.send_headers(sid, [(b"x-sum", b"7")], end_stream=True)
+            r.answered = True
         elif r.route == "to":
             self.answer(sid, r.parts[2],
                         (b"location", ("/%s/%s" % (r.parts[3], r.name)).encode()))

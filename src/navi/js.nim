@@ -414,6 +414,8 @@ proc headers*(sr: StreamResponse): Headers = sr.resp.headers
 proc ok*(sr: StreamResponse): bool = sr.resp.ok
   ## Whether the status is 2xx (checked by the caller; the pull API never throws).
 
+proc trailers*(sr: StreamResponse): Headers = initHeaders()
+  ## Always empty here: `fetch` does not expose response trailers.
 proc bodySent*(sr: StreamResponse): bool = true
   ## Whether the whole request body was sent. Always true here: the body is buffered and
   ## goes out with the request, so there is no upload left to be cut short.

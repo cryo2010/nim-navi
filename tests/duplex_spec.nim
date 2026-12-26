@@ -190,6 +190,46 @@ proc duplexSpec(leg: Leg) =
         check "x-late=2;" in got
         await api.close()
 
+    test "the response's trailers are there once its body has ended":
+      scenario:
+        let api = newApi(leg)
+        template open(): untyped =
+          await api.stream(POST, "/echo/" & fresh(), body = chunks(3),
+                           trailers = initHeaders({"x-sum": "42"}))
+        block:                               # pulled
+          let sr = open()
+          check sr.trailers.len == 0
+          var got = await sr.readChunk()
+          check sr.trailers.len == 0
+          while true:
+            let c = await sr.readChunk()
+            if c.len == 0: break
+            got.add c
+          check got == wanted(3)
+          check sr.trailers.get("x-echo-x-sum") == "42"
+          check not sr.headers.contains("x-echo-x-sum")
+          check (await sr.readChunk()) == ""   # and stay
+          check sr.trailers.len == 1
+        block:                               # pushed
+          let sr = open()
+          check drained(sr) == wanted(3)
+          check sr.trailers.get("x-echo-x-sum") == "42"
+        block:                               # a download that may arrive in one piece
+          let sr = await api.stream(GET, "/trailed/" & fresh())
+          check sr.trailers.len == 0
+          check readAll(sr) == "body"
+          check sr.trailers.get("x-sum") == "7"
+        block:                               # none sent
+          let sr = await api.stream(GET, "/early/" & fresh())
+          check readAll(sr) == "early"
+          check sr.trailers.len == 0
+        block:                               # not read to the end
+          let sr = open()
+          discard await sr.readChunk()
+          await sr.close()
+          check sr.trailers.len == 0
+        await api.close()
+
     test "late trailers cannot smuggle a header, and fail the request":
       scenario:
         let api = newApi(leg)

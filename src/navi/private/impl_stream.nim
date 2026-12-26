@@ -69,6 +69,10 @@ proc httpVersion*(sr: StreamResponse): string = sr.resp.httpVersion
 proc headers*(sr: StreamResponse): Headers = sr.resp.headers
 proc ok*(sr: StreamResponse): bool = sr.resp.ok
   ## Whether the status is 2xx (checked by the caller; the pull API never throws).
+proc trailers*(sr: StreamResponse): Headers = sr.resp.trailers
+  ## The trailer fields that followed the body: empty until the body has been read to its
+  ## end, and after an error or an early `close`. Kept apart from `headers`, and passed on
+  ## as received, so a trailer named like a header has no effect on the response.
 proc bodySent*(sr: StreamResponse): bool =
   ## Whether the whole request body, trailers included, was handed to the transport.
   ## False while the upload is still running, and it stays false when the upload was cut
@@ -181,6 +185,7 @@ proc openH2(client: Navi, mux: H2Mux, req: Request, up: StreamUpload, op: Stream
   if op.aborted:
     op.kill()
     op.checkAborted()
+  mux.captureTrailers(sid)               # for `trailers`, once the body has ended
   if up != nil: spawnTask(h2Upload(mux, sid, up))
   try:
     await mux.awaitRespHeaders(sid)
@@ -396,6 +401,7 @@ proc streamOpen(client: Navi, req: Request, asyncStream: AsyncBodyProducer,
     let handle = await openStreamConn(client, rreq, producer, trailersAtEnd, op,
                                       cancel, deadline, bounded)
     handle.cancel = cancel
+    handle.resp.trailers = initHeaders()   # they may be in already; see `trailers`
     let up = handle.up
     when defined(naviHttp3):                       # learn h3 from a streamed response
       client.recordAltSvc(rreq, handle.resp)        # too; the cache is the caller's, so
@@ -565,11 +571,13 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
       if result.len == 0:                 # stream ended; readChunk dropped it
         sr.phase = spDrained
         disarm(sr.guard)
+        sr.resp.trailers = initHeaders(sr.mux.takeTrailers(sr.sid))
         discard await sr.settle()
     except CatchableError as e:
       if sr.phase == spOpen: sr.phase = spDrained
       stop(sr.up)
       disarm(sr.guard)                    # readChunk dropped the stream; mux stays up
+      discard sr.mux.takeTrailers(sr.sid)
       raiseUpload(sr.up, e)
   of skH1:
     try:
@@ -583,6 +591,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
                                          PooledConn[Conn](transport: sr.transport))):
           await close(sr.transport)
         sr.checkUpload()
+        sr.resp.trailers = sr.parser.trailers
     except CatchableError as e:
       if sr.phase == spOpen: sr.phase = spDrained
       stop(sr.up)
@@ -604,6 +613,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
             let wasReset = sr.qc.streamWasReset(sr.h3sid)
             let tooLarge = sr.qc.streamTooLarge(sr.h3sid)          # before freeStream
             let lengthBad = sr.qc.streamLengthMismatch(sr.h3sid)  # before freeStream
+            let trailers = sr.qc.streamTrailers(sr.h3sid)         # before freeStream
             sr.qc.freeStream(sr.h3sid)
             if tooLarge:
               raise newException(ResponseTooLargeError,
@@ -612,6 +622,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
             if lengthBad: raise newException(IOError, h3BodyLengthErr)
             if not sr.capped.streamComplete:   # compressed stream cut short mid-decode
               raise newException(IOError, truncatedBodyErr)
+            sr.resp.trailers = initHeaders(trailers)
             return ""
           let decoded = sr.capped.feed(raw,
             if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
@@ -682,12 +693,14 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
       if guarded: discard await guard(budget, drainH2(), sr.uploadCancel)
       else: discard await drainH2()
       sr.phase = spDrained                 # drainDownload freed the stream
+      sr.resp.trailers = initHeaders(sr.mux.takeTrailers(sr.sid))
       discard await sr.settle()
     except CatchableError as e:
       sr.phase = spDrained
       stop(sr.up)
       await sr.mux.abandon(sr.sid)         # a no-op unless the guard gave up on a drain
                                            # asyncdispatch cannot cancel
+      discard sr.mux.takeTrailers(sr.sid)
       raiseUpload(sr.up, e)
   of skH1:
     try:
@@ -702,6 +715,7 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
                                          PooledConn[Conn](transport: sr.transport))):
         await close(sr.transport)
       sr.checkUpload()
+      sr.resp.trailers = sr.parser.trailers
     except CatchableError as e:
       if sr.phase == spOpen: sr.phase = spDrained
       stop(sr.up)

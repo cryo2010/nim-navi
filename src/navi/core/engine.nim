@@ -488,12 +488,13 @@ template raiseH2Terminal*(t: H2Terminal) =
   if not t.decoderComplete:
     raise newException(IOError, truncatedBodyErr)
 
-template h2ReadChunk*(transport, h2, sid, capped: typed): string =
+template h2ReadChunk*(transport, h2, sid, capped, trailersOut: typed): string =
   ## Pull the next decoded body chunk of an h2 stream over `transport` (the sync
   ## single-connection h2 path), or "" at end of stream, having dropped the stream.
   ## Sends any control frames the feed produces. Raises on reset / oversized /
   ## unprocessed / connection error, like the old drain loop. Persistent decode +
-  ## cap state lives in `capped` (a `var CappedDecoder` field on the handle).
+  ## cap state lives in `capped` (a `var CappedDecoder` field on the handle). At a clean
+  ## end the trailer fields go into `trailersOut` (a `var Headers`).
   mixin await, sendAll, recvSome
   block:
     var res = ""
@@ -512,13 +513,14 @@ template h2ReadChunk*(transport, h2, sid, capped: typed): string =
         let connErr = h2.connError
         let responseBegan = h2.responseBegan(sid)     # capture before takeResponse
         let lengthBad = h2.streamLengthMismatch(sid)  # capture before takeResponse
-        discard h2.takeResponse(sid)
+        let ended = h2.takeResponse(sid)
         # Reached only from the body-read path (headers were in), so END_STREAM was seen
         # (done=true) and a response began: the race branch never fires here.
         raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: tooLarge,
           unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
           noResponse: false, done: true,
           lengthBad: lengthBad, decoderComplete: capped.streamComplete))
+        trailersOut = initHeaders(ended.trailers)
         break                                 # clean end: res ""
       let chunk = await recvSome(transport)
       if chunk.len == 0:                       # transport EOF before END_STREAM:

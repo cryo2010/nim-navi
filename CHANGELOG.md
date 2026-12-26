@@ -119,6 +119,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   whose outages failed every job (#481).
 - **The nightly live-server check also runs on Windows**, and fails when no site
   answered or when a public certificate is rejected (#481).
+- **`StreamResponse.trailers`** (cryo2010/nim-vortex#432): the trailer fields of a streamed
+  response, available once its body has been read to the end, over h1, h2 and h3. Empty on
+  `navi/js`, where `fetch` does not expose them.
 - **`stream()` takes a request body, in full duplex** (cryo2010/nim-vortex#432):
   `api.stream.post(url, body = producer)` returns when the response headers arrive, and the
   upload goes on while the response is read, over h1, h2 and h3 on all three native

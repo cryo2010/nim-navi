@@ -883,6 +883,10 @@ cannot escape it: to stop early, don't call `each` and `close` the handle, or ra
 from the body (which closes the connection and propagates). For an explicit sink
 instead of the loop, use `res.drain(sink)`.
 
+`res.trailers` holds the trailer fields that followed the body, over h1, h2 and h3. They
+come last on the wire, so it is empty until the body has been read to its end (and always
+on `navi/js`, where `fetch` does not expose them).
+
 A handle you open but do not fully drain holds its connection, so `close` it if you
 decide not to read the body. The native handles also close on destruction as a
 backstop; on `navi/js` (no deterministic destructors) call `close` explicitly.
@@ -1039,6 +1043,7 @@ proc forward(inbound: Inbound) {.async.} =
   await inbound.reply(res.status, res.headers)
   res.each(chunk):
     await inbound.write(chunk)
+  await inbound.finish(res.trailers)
   if not res.bodySent: log "the origin answered without taking the whole body"
 ```
 

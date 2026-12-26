@@ -24,6 +24,11 @@ template chunks(n: int, body: untyped): untyped =
       return "chunk " & $i & ";"
 template chunks(n: int): untyped =
   chunks(n): discard
+template drained(sr: StreamResponse): string =
+  block:
+    var all = ""
+    await sr.drain(proc(c: string) {.async.} = all.add c)
+    all
 
 include ./duplex_spec
 runLegs()
