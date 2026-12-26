@@ -47,7 +47,7 @@ template coalesceChunk(conn, pending, chunk: typed) =
   ## Expanded inside `sendRequest`, itself expanded in an `{.async.}` proc on the
   ## async backends and in a plain proc on the sync one (where `await` is the
   ## identity template), so the `await`s below are correct in both.
-  mixin await, sendAll
+  mixin await, sendBody
   if chunk.len >= h1CoalesceSize:
     # Already fills a write on its own: frame it directly instead of copying it
     # through the buffer. Anything still buffered is packed into the SAME write, so
@@ -56,10 +56,10 @@ template coalesceChunk(conn, pending, chunk: typed) =
     framed.addChunk(pending)             # a no-op when nothing is buffered
     framed.addChunk(chunk)
     pending.setLen(0)
-    await sendAll(conn, framed)
+    await sendBody(conn, framed)
   else:
     if pending.len + chunk.len > h1CoalesceSize:
-      await sendAll(conn, encodeChunk(pending))
+      await sendBody(conn, encodeChunk(pending))
       pending.setLen(0)
     pending.add(chunk)
 
@@ -127,7 +127,7 @@ template h1SendHead(conn, req: typed; asyncStream: typed = nil;
     await sendAll(conn, head)
 
 template h1SendBody(conn, req: typed; asyncStream: typed = nil;
-                    packSmallBody: typed = false) =
+                    packSmallBody: typed = false; producing: untyped) =
   ## Write the request body, framed as `h1SendHead` advertised, and nothing else. A
   ## bodyless request writes nothing, and so does a buffered one whose body the head
   ## write already packed (same `packSmallBody`, same `h1PacksBody` verdict).
@@ -137,7 +137,10 @@ template h1SendBody(conn, req: typed; asyncStream: typed = nil;
   ## streaming download into the upload). It outranks the sync `bodyStream`. On the
   ## sync backend the awaited branch is dropped at compile time (`await` of a
   ## Future-returning proc does not compile there), so the sync send stays identical.
-  mixin await, sendAll
+  ##
+  ## `producing` (a `var bool`) is true while the caller's producer runs, so that its
+  ## error is not taken for one of the connection.
+  mixin await, sendAll, sendBody
   when compiles(await asyncStream()):
     let asyncBody = not asyncStream.isNil
   else:
@@ -153,7 +156,16 @@ template h1SendBody(conn, req: typed; asyncStream: typed = nil;
         var chunk: string
         {.cast(gcsafe).}:
           {.cast(raises: [CatchableError]).}:
-            chunk = await asyncStream()
+            producing = true
+            let pull = asyncStream()
+            if not pull.finished and pending.len > 0:
+              # It takes a while over the next chunk: let the server have this one.
+              producing = false
+              await sendBody(conn, encodeChunk(pending))
+              pending.setLen(0)
+              producing = true
+            chunk = await pull
+            producing = false
         if chunk.len == 0: break
         coalesceChunk(conn, pending, chunk)
       # Producer EOF: the terminator (plus any trailers) rides along with whatever is
@@ -161,40 +173,63 @@ template h1SendBody(conn, req: typed; asyncStream: typed = nil;
       var tail = newStringOfCap(pending.len + 64)
       tail.addChunk(pending)
       tail.add(finalChunk(req))
-      await sendAll(conn, tail)
+      await sendBody(conn, tail)
   elif req.bodyStream != nil:
     var pending = newStringOfCap(h1CoalesceSize)   # see coalesceChunk above
     while true:
       # single-threaded client; the producer need not be gcsafe (see h1.emitBody)
       var chunk: string
       {.cast(gcsafe).}:
+        producing = true
         chunk = req.bodyStream()
+        producing = false
       if chunk.len == 0: break
       coalesceChunk(conn, pending, chunk)
     var tail = newStringOfCap(pending.len + 64)
     tail.addChunk(pending)
     tail.add(finalChunk(req))
-    await sendAll(conn, tail)
+    await sendBody(conn, tail)
   elif req.trailers.len > 0:
     var framed = newStringOfCap(req.body.len + 64)
     framed.addChunk(req.body)
     framed.add(finalChunk(req))
-    await sendAll(conn, framed)
+    await sendBody(conn, framed)
   elif req.body.len > 0:
     # Buffered body. The head write already took it when `h1PacksBody` said so (the
     # small-body pack, #244); otherwise it is a large body, written on its own and
     # never copied.
     if not h1PacksBody(req, asyncStream, packSmallBody):
-      await sendAll(conn, req.body)
+      await sendBody(conn, req.body)
 
-template sendRequest(conn, req: typed; asyncStream: typed = nil) =
+template sendRequest(conn, req: typed; asyncStream: typed; producing: untyped) =
   ## Write the whole request: the head, then the body, framed as chunked transfer-
   ## encoding when a producer is set or trailers are attached. The two phases are
   ## separate templates so the `Expect: 100-continue` gate can interpose a bounded
   ## read between them; with no gate they run back to back exactly as before, and
   ## `packSmallBody` keeps a small buffered body in the same write as the head (#244).
   h1SendHead(conn, req, asyncStream, expectContinue = false, packSmallBody = true)
-  h1SendBody(conn, req, asyncStream, packSmallBody = true)
+  h1SendBody(conn, req, asyncStream, true, producing)
+
+template h1Salvage(sendErr, transport, parser, producing: typed) =
+  ## The request could not be sent in full. A server may answer early and close, say a
+  ## 507 in the middle of an upload, and what it said beats the failed write: read on for
+  ## a final response. Without one the caller goes on to classify `sendErr`.
+  mixin await, recvSome
+  var salvage = not producing and not (sendErr of TimeoutError) and
+                not (sendErr of RequestCancelledError)
+  when declared(CancelledError):
+    if sendErr of CancelledError: salvage = false
+  if salvage:
+    try:
+      while not parser.headersReady and not parser.finished:
+        let chunk = await recvSome(transport)
+        if chunk.len == 0: break
+        parser.feed(chunk)
+    except CatchableError as e:
+      when declared(CancelledError):
+        if e of CancelledError: raise
+      if e of TimeoutError or e of RequestCancelledError: raise
+    if parser.headersReady: parser.markBodySkipped()   # retires the connection
 
 template h1ClassifySend(sendErr, hasProducer: typed) =
   ## WRITE-TIME classification of an h1 send that failed BEFORE any response, shared
@@ -276,12 +311,14 @@ template h1SendAndReadHeaders*(transport, req, streaming: typed;
     # positional args: `streaming` is a template param, so a named `streaming =`
     # would be hygienically renamed and not match initH1Parser's parameter.
     var parser = initH1Parser(streaming, noBody)
+    var producing = false
     try:
       if expectGateMs > 0: h1SendHead(transport, req, asyncStream, true)
-      else: sendRequest(transport, req, asyncStream)
+      else: sendRequest(transport, req, asyncStream, producing)
     except CatchableError as sendErr:
-      h1ClassifySend(sendErr, hasProducer)
-    if expectGateMs > 0:
+      h1Salvage(sendErr, transport, parser, producing)
+      if not parser.headersReady: h1ClassifySend(sendErr, hasProducer)
+    if expectGateMs > 0 and not parser.headersReady:
       let peerClosed = h1AwaitExpect(transport, parser, expectGateMs)
       if parser.headersReady:
         # A FINAL status arrived instead of the 100 (413 Payload Too Large, 401, 417
@@ -303,12 +340,14 @@ template h1SendAndReadHeaders*(transport, req, streaming: typed;
         # timeout, with the body already going out) is just another interim to the parser
         # -- `finishHeaders` discards it and keeps reading for the final status.
         try:
-          h1SendBody(transport, req, asyncStream)
+          h1SendBody(transport, req, asyncStream, false, producing)
         except CatchableError as sendErr:
           # The peer already began replying (the 100), so a failure now is not the
           # ambiguous "written but no response" race: keep the transport error as is.
-          if parser.responseBegan: raise
-          h1ClassifySend(sendErr, hasProducer)
+          h1Salvage(sendErr, transport, parser, producing)
+          if not parser.headersReady:
+            if parser.responseBegan: raise
+            h1ClassifySend(sendErr, hasProducer)
     while not parser.headersReady and not parser.finished:
       let chunk = await recvSome(transport)
       if chunk.len == 0: parser.eof(); break

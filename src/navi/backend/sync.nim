@@ -671,6 +671,9 @@ proc sendAll*(c: Conn, data: string) =
       return
   sendRaw(c.fd, data)
 
+proc sendBody*(c: Conn, data: string) = sendAll(c, data)
+  ## `sendAll` that is sure to fail if the peer is gone (see the asyncdispatch twin).
+
 proc waitReadable(c: Conn, ms: int): bool =
   ## True when the socket has data ready within `ms`. Checks OpenSSL's decrypted
   ## buffer first: `poll` sees the raw fd, so bytes SSL already drained off it

@@ -596,6 +596,37 @@ proc duplexSpec(leg: Leg) =
           check done == 12
           await api.close()
 
+      if leg.version != "HTTP/3":           # (which collects an async body first)
+        test "request() sends what it has while the producer takes its time":
+          scenario:
+            let api = newApi(leg)
+            let other = newApi(leg)
+            let id = fresh()
+            var seen = false
+            let body = chunks(3):
+              if i == 2:
+                for _ in 0 ..< 150:
+                  seen = other.outcome(id, "pending") == "1 pending " & $wanted(2).len & " "
+                  if seen: break
+                  await nap(20)
+            check (await api.request(POST, "/sink/" & id, body = body)).body == $wanted(3).len
+            check seen
+            await other.close()
+            await api.close()
+
+      if leg.version == "HTTP/2":
+        test "request() does not wait for its producer once the server is gone":
+          scenario:
+            let api = newApi(leg)
+            let t0 = epochTime()
+            let body = chunks(2):
+              if i == 1: await nap(5_000)
+            let why = failureOf:
+              discard await api.request(POST, "/hangup/" & fresh(), body = body)
+            check why.len > 0
+            check epochTime() - t0 < 3
+            await api.close()
+
     if leg.version == "HTTP/2" and syncClient:       # (the others stop reading instead)
       test "the answers to a flood of PINGs are not hoarded":
         scenario:
@@ -637,6 +668,22 @@ proc duplexSpec(leg: Leg) =
           check not sr.bodySent
           check made < 30
           await api.close()
+
+      when not defined(windows):    # (where a reset takes even an answer that is in)
+        test "request() returns the answer of a server that would not read the body":
+          scenario:
+            let api = newApi(leg)
+            let blob = repeat('x', 65_536)
+            template answer(what: untyped): string =
+              block:
+                var got = ""
+                try: discard await api.request(POST, "/cut/" & fresh(), body = what)
+                except HttpError as e: got = $e.response.status & " " & e.response.body
+                except CatchableError as e: got = $e.name & ": " & e.msg
+                got
+            check answer(blobs(300, blob)) == "413 cut"
+            check answer(repeat(blob, 300)) == "413 cut"
+            await api.close()
 
       when not syncClient:       # (which has written the last bytes when it reads the end)
         test "a last write still going out when the response ends counts as sent":

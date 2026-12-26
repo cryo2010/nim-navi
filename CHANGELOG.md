@@ -8,6 +8,15 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- **`request()` returns the answer to an upload the server refused half way** (http/1.1).
+  A server that sends, say, a 507 and closes while the body is going out made the request
+  fail with a write error; the answer is now read first, as `stream()` does, and an async
+  producer is not asked for more. On Windows the reset may discard the answer.
+- **`request()` sends what an async producer has made while it works on the next chunk**
+  (http/1.1). Small chunks are still collected into one write if they come at once, but no
+  longer held back over a pause.
+- **An h2 upload whose producer is waiting returns as soon as the server has answered,
+  reset the stream or closed the connection**, instead of after the next chunk.
 - **A resolved address can no longer be another thread's (macOS, and Linux on musl).** The
   IPv4 addresses to connect to went through a static buffer that every thread of the
   process shares there. If another thread formatted an address at that moment, which any
