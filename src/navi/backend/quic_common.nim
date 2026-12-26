@@ -376,10 +376,13 @@ proc tunnelRecv*(qc: QuicConn, sid: int64): Future[string] =
   qc.readStreamBody(sid)
 
 proc tunnelClose*(qc: QuicConn, sid: int64) {.async.} =
-  ## Half-close the send side, then drop the stream.
+  ## Half-close the send side, then drop the stream. What `tunnelSend` queued goes out
+  ## first: the caller closes the connection right after this, and the reader, which
+  ## would have sent it, ends without another cycle. A WebSocket's close frame was
+  ## lost that way.
   if qc.alive and qc.c != nil:
     discard navi_h3_tunnel_close(qc.c, sid)
-    wake(qc)
+    discard navi_h3_flush(qc.c)
   qc.freeStream(sid)
 
 proc closeConn*(qc: QuicConn): Future[void] {.async.} =

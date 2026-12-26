@@ -13,5 +13,5 @@ let msg = ws.receive()
 doAssert msg.kind == wmText, "expected text, got " & $msg.kind
 doAssert msg.data == "hello over h3 sync", "echo mismatch: [" & msg.data & "]"
 echo "H3_WS_SYNC_OK payload=", msg.data
-ws.close()
+ws.close(4321, "done")
 api.close()

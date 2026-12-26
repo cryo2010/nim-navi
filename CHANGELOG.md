@@ -35,6 +35,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   process shares there. If another thread formatted an address at that moment, which any
   `accept` does, the sync and asyncdispatch clients failed with "nodename nor servname
   provided" or connected to the wrong address.
+- **`ws.close` over HTTP/3 sends its close frame** on the asyncdispatch and chronos
+  clients. The connection was closed before the frame was on the wire, so the server
+  saw an abnormal end (1006) instead of the code and reason.
 - **A request header given several times is sent several times.** `initHeaders({"x":
   "1", "x": "2"})` passed to a request reached the server as `x: 2` only, on every
   backend and protocol.

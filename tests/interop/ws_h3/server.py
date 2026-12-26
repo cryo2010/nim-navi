@@ -111,6 +111,8 @@ class WsH3Protocol(QuicConnectionProtocol):
             self._bufs[e.stream_id] += e.data
             frames, self._bufs[e.stream_id] = parse_frames(self._bufs[e.stream_id])
             for opcode, payload in frames:
+                if opcode == 8:
+                    print("WS_H3_CLOSE", int.from_bytes(payload[:2], "big"), flush=True)
                 self._http.send_data(e.stream_id, encode_frame(opcode, payload), end_stream=False)
             self.transmit()
 

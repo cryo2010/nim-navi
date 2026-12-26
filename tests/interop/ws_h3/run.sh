@@ -49,6 +49,10 @@ for backend in client client_chronos client_sync; do
     -o:"$tmp/$backend" "$here/$backend.nim"
   echo "[$backend]"; WS_PORT="$port" "$tmp/$backend"
 done
+sleep 0.5
+[ "$(grep -c 'WS_H3_CLOSE 4321' "$tmp/srv.out")" = 3 ] || {
+  echo "a client's close frame did not reach the server"; cat "$tmp/srv.out"; exit 1; }
+echo "WS_H3_CLOSE_OK"
 
 for backend in client_noconnect client_noconnect_chronos client_noconnect_sync; do
   nim c --hints:off --threads:on -d:ssl -d:naviHttp3 --path:"$root/src" \
