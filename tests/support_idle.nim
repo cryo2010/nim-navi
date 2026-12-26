@@ -18,6 +18,7 @@
 ##
 ## A HEAD is answered with the head and, wrongly and 50 ms later, the body.
 import std/[atomics, nativesockets, net, os, strutils]
+import ./support_port
 when defined(ssl):
   import std/openssl
   proc SSL_new_session_ticket(ssl: SslPtr): cint
@@ -101,7 +102,7 @@ proc connection(arg: Conn) {.thread.} =
           ctx.wrapConnectedSocket(c, handshakeAsServer)
       serve(c, arg)
     except CatchableError: discard
-    arg.fd.close()               # not `c.close`, which would say goodbye on /cut
+    arg.fd.hangUp()              # not `c.close`, which would say goodbye on /cut
     answers false
 
 when defined(ssl):
@@ -137,21 +138,21 @@ when defined(ssl):
             discard proxyIdle.fetchAdd(1)
             continue
           proxyIdle.store(0)
-          if arg.fd in fds or SSL_pending(c.sslHandle) > 0:
-            let n = SSL_read(c.sslHandle, addr buf[0], buf.len)
-            if n <= 0: break
-            up.send(buf[0 ..< n], {})
-          if up.getFd in fds:
+          if up.getFd in fds:        # first: the origin may be gone when we write to it
             sleep(20)
             let n = nativesockets.recv(up.getFd, addr buf[0], buf.len.cint, 0)
             if n <= 0: break
             c.send(buf[0 ..< n], {})
             proxyIdle.store(0)
+          if arg.fd in fds or SSL_pending(c.sslHandle) > 0:
+            let n = SSL_read(c.sslHandle, addr buf[0], buf.len)
+            if n <= 0: break
+            up.send(buf[0 ..< n], {})
       except CatchableError: discard
       finally:
         discard proxied.fetchAdd(-1)
         up.close()
-        arg.fd.close()
+        arg.fd.hangUp()
 
 proc accepting(arg: Listener) {.thread.} =
   var number = 0
