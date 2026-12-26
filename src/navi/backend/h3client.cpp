@@ -2227,6 +2227,7 @@ std::int64_t navi_h3_upload_open(H3Conn *c, const char *method, const char *path
     nghttp3_data_reader dr{};
     dr.read_data = read_tunnel;
     if (nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(), &dr, nullptr) != 0) {
+      ngtcp2_conn_shutdown_stream(c->conn, 0, sid, 0);   // as in navi_h3_submit
       c->streams.erase(sid);
       return -1;
     }
