@@ -36,8 +36,10 @@ class Upload:
         self.attempts += 1
         self.state, self.bytes, self.trailers = "pending", 0, ""
 
-    def finish(self, state, trailers=""):
-        if self.state == "pending":
+    def finish(self, state, attempt, trailers=""):
+        # A redirect re-uses the name: the end of the first request may be seen late, when
+        # the second is already under way.
+        if self.state == "pending" and attempt == self.attempts:
             self.state, self.trailers = state, trailers
 
 
@@ -74,6 +76,7 @@ class Request:
         self.parts, self.route, self.name = parts, parts[1], parts[-1]
         self.trailers = []
         self.answered = False   # the response has ended
+        self.attempt = 0        # which request of this name it is
 
 
 class Origin(QuicConnectionProtocol):
@@ -88,10 +91,11 @@ class Origin(QuicConnectionProtocol):
             self.h3 = H3Connection(self._quic)
         if isinstance(event, ConnectionTerminated):
             for r in self.requests.values():
-                upload(r.name).finish("aborted")
+                upload(r.name).finish("aborted", r.attempt)
             return
         if isinstance(event, StreamReset) and event.stream_id in self.requests:
-            upload(self.requests.pop(event.stream_id).name).finish("aborted")
+            r = self.requests.pop(event.stream_id)
+            upload(r.name).finish("aborted", r.attempt)
         for e in self.h3.handle_event(event):
             if isinstance(e, HeadersReceived):
                 if e.stream_id in self.requests:
@@ -118,6 +122,7 @@ class Origin(QuicConnectionProtocol):
             self.reply(sid, control(r.route, r.name), end=True)
             return
         upload(r.name).begin()
+        r.attempt = upload(r.name).attempts
         if r.route == "early":
             self.answer(sid, "200")
             self.reply(sid, b"early", end=True)
@@ -161,7 +166,7 @@ class Origin(QuicConnectionProtocol):
         if r is None or r.route in ("outcome", "release", "drop"):
             return
         fields = "".join("%s=%s;" % (k.decode(), v.decode()) for k, v in r.trailers)
-        upload(r.name).finish("complete", fields)
+        upload(r.name).finish("complete", r.attempt, fields)
         if r.answered or r.route == "hold":
             return
         if r.route in ("echo", "stall") and r.trailers:

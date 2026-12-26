@@ -14,7 +14,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`request()` returns the answer to an upload the server refused half way** (http/1.1).
   A server that sends, say, a 507 and closes while the body is going out made the request
   fail with a write error; the answer is now read first, as `stream()` does, and an async
-  producer is not asked for more. On Windows the reset may discard the answer.
+  producer is not asked for more. A server that closes with some of the body unread
+  resets the connection, and over TLS or on Windows that may still take the answer with
+  it; `stream()` reads while it sends and is the safer choice there.
 - **`request()` sends what an async producer has made while it works on the next chunk**
   (http/1.1). Small chunks are still collected into one write if they come at once, but no
   longer held back over a pause.

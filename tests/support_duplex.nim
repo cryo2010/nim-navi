@@ -17,10 +17,10 @@
 ##   /slam/ID     (h1) a complete 413 at once, then the connection is closed unread.
 ##   /stall/ID    200 and "hi" at once; the body is not read (h2: gets no window) until
 ##                `/release/ID`, and then treated like /echo.
-##   /slow/ID     (h1) like /sink, reading some 3 MB/s.
+##   /slow/ID     (h1) like /sink, reading some 3 MB/s for two seconds, then all the rest.
 ##   /cut/ID      (h1) a complete 413 at once, then the connection is closed for good:
 ##                more of the body is answered with a reset.
-##   /lazy/ID     (h1) "early" at once, then like /slow.
+##   /lazy/ID     (h1) "early" at once, then like /sink at some 3 MB/s.
 ##   /hold/ID     nothing: the body is read, and never answered.
 ##   /hangup/ID   the connection is closed once the first body bytes are in.
 ##   /last/ID     (h1) like /early, then the connection is closed without notice.
@@ -32,7 +32,7 @@
 ##   /to/STATUS/ROUTE/ID   STATUS at once, with `location: /ROUTE/ID`; like /early.
 ##   /outcome/ID  "<attempts> <pending|complete|aborted> <body bytes> <trailers>"
 ##   /release/ID
-import std/[atomics, net, os, strutils, tables, locks]
+import std/[atomics, net, os, strutils, tables, times, locks]
 from std/nativesockets import SocketHandle, accept, osInvalidSocket, selectRead
 when defined(ssl): import std/openssl
 when defined(posix): from std/posix import shutdown
@@ -169,6 +169,7 @@ proc serveH1(c: Socket, first: string) =
       continue
     begin(id)
     current = id
+    let began = epochTime()
     case route
     of "echo", "stall":
       c.put("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntrailer: x-echo\r\n\r\n")
@@ -210,7 +211,7 @@ proc serveH1(c: Socket, first: string) =
       if got.data.len == 0:
         return
       body.buf.add got.data
-      if route in ["slow", "lazy"]: sleep(5)
+      if route == "lazy" or (route == "slow" and epochTime() - began < 2): sleep(5)
     finish(id, "complete", fields(body.trailers))
     case route
     of "echo", "stall":

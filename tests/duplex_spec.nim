@@ -381,12 +381,16 @@ proc duplexSpec(leg: Leg) =
           if leg.version == "HTTP/3": check got.startsWith("hi")   # (its first window
           else: check got == "hi"                                  # is echoed)
           check not sr.bodySent
-          await api.close()                    # (with the write still blocked on h2)
+          # On h3 the abort is checked while the connection lives, which re-sends it: the
+          # datagram that closes a connection is sent once, and a busy server may drop it.
+          let onH3 = leg.version == "HTTP/3"
+          if not onH3: await api.close()       # (with the write still blocked on h2)
           await nap(50)
           let other = newApi(leg)
           discard await other.get("/release/" & id)
           check other.cutShort(id)
           await other.close()
+          if onH3: await api.close()
 
     test "a produced body is never sent twice":
       scenario:
@@ -448,10 +452,14 @@ proc duplexSpec(leg: Leg) =
           await nap(400)
           let before = openFds()
           for _ in 0 ..< 4: round()
-          for _ in 0 ..< 150:                  # the origin's half closes in its own time
-            if openFds() <= before: break
+          # The origin accepts and closes its half in its own time, so the count may go up
+          # again for a moment. A descriptor that leaked would keep it up.
+          var settled = false
+          for _ in 0 ..< 150:
+            settled = openFds() <= before
+            if settled: break
             await nap(20)
-          check openFds() <= before
+          check settled
           await api.close()
 
     test "a CR/LF in a header is refused before anything is sent":
@@ -692,7 +700,9 @@ proc duplexSpec(leg: Leg) =
           check made < 30
           await api.close()
 
-      when not defined(windows):    # (where a reset takes even an answer that is in)
+      # Not promised where the reset may take an unread answer with it: on Windows, and
+      # over TLS (about every other time there).
+      if not (defined(windows) or leg.base.startsWith("https")):
         test "request() returns the answer of a server that would not read the body":
           scenario:
             let api = newApi(leg)
@@ -753,8 +763,8 @@ proc duplexSpec(leg: Leg) =
         scenario:
           let api = newApi(leg, readMs = 1_000)
           let sr = await api.stream(POST, "/slow/" & fresh(),
-                                    body = blobs(1, repeat('x', 10_000_000)))
-          check readAll(sr) == "10000000"
+                                    body = blobs(1, repeat('x', 24_000_000)))
+          check readAll(sr) == "24000000"
           await api.close()
 
       test "a Transfer-Encoding that hides the chunked framing is refused":
