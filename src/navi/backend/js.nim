@@ -151,6 +151,8 @@ proc buildInit(req: Request, signal: JsObject, hasSignal: bool): JsObject =
   result["method"] = cstring($req.verb)
   let h = newHeaders()
   for (name, value) in req.headers.pairs:
+    # Meant for a proxy, which `fetch` hides: the origin would receive it (#483).
+    if cmpIgnoreCase(name, "proxy-authorization") == 0: continue
     append(h, cstring(name), cstring(value))
   result["headers"] = h
   if req.body.len > 0:

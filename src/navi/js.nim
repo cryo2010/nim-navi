@@ -72,7 +72,8 @@ type
       ## The client's live configuration. Mutate it to reconfigure between
       ## requests, e.g. `client.config.headers["authorization"] = "Bearer " & tok`;
       ## the change applies from the next request on. (The runtime owns
-      ## connections, so `tls`/`http`/`proxy` are handled by `fetch`.)
+      ## connections, so `tls` and `http` are handled by `fetch`, and a `proxy` is
+      ## refused by `newNavi`.)
     jar: CookieJar          ## kept off-browser; nil in a browser (its store owns cookies)
 
 proc initNaviConfig*(): NaviConfig =
@@ -94,10 +95,16 @@ proc initNaviConfig*(): NaviConfig =
 proc inBrowser(): bool {.importjs: "(typeof document !== 'undefined')".}
 
 proc checkUnsupported(cfg: NaviConfig) =
-  ## The js backend uses `fetch`, which cannot dial a Unix socket path.
+  ## The js backend uses `fetch`, which can neither dial a Unix socket path nor be
+  ## told which proxy to use.
   if cfg.unixSocket.len > 0:
     raise newException(ValueError,
       "navi: Unix domain sockets are not supported on the js backend")
+  # Ignoring it would send every request around the proxy without a word (#483).
+  if cfg.proxy.len > 0:
+    raise newException(ValueError,
+      "navi: config.proxy is not supported on the js backend, where fetch owns the " &
+      "connection; configure the proxy in the runtime")
 
 proc newNavi*(config = initNaviConfig()): Navi =
   checkUnsupported(config)

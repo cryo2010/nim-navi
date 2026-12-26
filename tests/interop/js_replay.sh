@@ -26,6 +26,9 @@ const server = http.createServer((req, res) => {
     if (req.url === '/hits') {
       res.writeHead(200); res.end(String(seen.get(req.headers['x-id']) || 0)); return;
     }
+    if (req.url === '/proxy-auth') {
+      res.writeHead(200); res.end(req.headers['proxy-authorization'] || 'none'); return;
+    }
     const id = req.headers['x-id'] || '';
     const n = (seen.get(id) || 0) + 1;
     seen.set(id, n);
