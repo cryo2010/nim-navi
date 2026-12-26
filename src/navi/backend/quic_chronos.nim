@@ -187,7 +187,8 @@ proc waitProgress(qc: QuicConn, sid: int64) {.async.} =
 type
   Attempt = object
     qc: QuicConn
-    done: Future[void]                ## completes once `qc` is verified, else fails
+    done: Future[ref CatchableError]  ## nil once `qc` is verified; why it was refused,
+                                      ## or a failed future, if it was not
   Race = ref object
     changed: Future[void]             ## completed when an attempt ends or the next is due
 
@@ -198,7 +199,7 @@ proc poker(race: Race): CallbackFunc =
     if race.changed != nil and not race.changed.finished: race.changed.complete()
 
 proc handshake(qc: QuicConn, dial: H3Dial, c: pointer, name: string,
-               tls: TlsConfig) {.async.} =
+               tls: TlsConfig): Future[ref CatchableError] {.async.} =
   ## Drive `c`, the connection of one attempt, until its peer is verified. On failure
   ## or cancellation everything the attempt held is released.
   qc.c = c
@@ -221,8 +222,8 @@ proc handshake(qc: QuicConn, dial: H3Dial, c: pointer, name: string,
         raise newException(QuicError,
           "navi HTTP/3: the peer closed the connection during the handshake")
       discard await step(qc)
-    h3Finish(c, name, tls)            # before the connection can carry a request (#419)
-    verified = true
+    result = h3Refusal(c, name, tls)  # before the connection can carry a request (#419)
+    verified = result.isNil
   finally:
     if not verified: qc.release()
 
@@ -236,7 +237,7 @@ proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsCo
                             authority = ""): Future[QuicConnChronos] {.async.} =
   ## `openConnChronos` to a host already resolved to the numeric addresses `ips`.
   ## Exported for the interop tests; navi reaches it through `openConnChronos`.
-  var dial = initH3Dial(ips, connectMs, totalMs)
+  let dial = initH3Dial(ips, connectMs, totalMs)
   var live: seq[Attempt]
   var winner: QuicConn
   let race = Race()
@@ -255,8 +256,9 @@ proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsCo
         let a = live[i]
         if not a.done.finished: inc i; continue
         live.delete(i)
-        if a.done.completed: winner = a.qc
-        else: dial.failed(a.done.error)
+        if not a.done.completed: dial.failed(a.done.error)
+        elif a.done.value.isNil: winner = a.qc
+        else: dial.failed(a.done.value)
       if winner != nil: break
       if live.len == 0:
         if dial.canStart: continue
@@ -271,7 +273,7 @@ proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsCo
 
 proc openConnChronos*(host: string, port: int, sni: string, tls: TlsConfig,
                       maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
-                      authority = ""): Future[QuicConnChronos] {.async.} =
+                      authority = ""): Future[QuicConnChronos] =
   ## Open a QUIC connection, complete the handshake, bind the h3 session, and
   ## start the background reader. `tls` is navi's full TLS policy, honoured as in
   ## `h3Open` (trust store, client credential, cipher bounds, SPKI pins and verify
@@ -282,8 +284,18 @@ proc openConnChronos*(host: string, port: int, sni: string, tls: TlsConfig,
   ## `connectMs`, else `totalMs`, else `h3HandshakeDefaultMs`. Raises `QuicError` on
   ## failure -- `QuicTlsError`, carrying the driver's reason, when TLS refused the
   ## connection (#446) -- and `ValueError` on a pin / callback rejection.
-  return await openConnAcrossChronos(h3Addrs(host, port), port,
-                                     (if sni.len > 0: sni else: host), tls, maxBody,
-                                     connectMs, totalMs, authority)
+  ##
+  ## Not an async proc: a chronos program leaks some 300 bytes for every async proc a
+  ## failure is raised through (as of chronos 4.6 on Nim 2.2.10; `startNext`,
+  ## `h3Refusal`). What the opener below and its callers raise still costs that much,
+  ## which the Alt-Svc backoff keeps rare.
+  var ips: seq[string]
+  try: ips = h3Addrs(host, port)
+  except CatchableError as e:
+    result = newFuture[QuicConnChronos]("navi.h3.open")
+    result.fail(e)
+    return
+  openConnAcrossChronos(ips, port, (if sni.len > 0: sni else: host), tls, maxBody,
+                        connectMs, totalMs, authority)
 
 include ./quic_common

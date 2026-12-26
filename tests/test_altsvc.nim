@@ -3,6 +3,7 @@
 import unittest
 import std/options
 import navi/core/[altsvc, url]
+import navi/backend/happyeyeballs
 
 suite "parseAltSvc":
   test "parseAltSvc should read an h3 advertisement with default max-age":
@@ -169,6 +170,17 @@ suite "alt-svc broken-endpoint backoff":
     c.markWorking("https", "example.com", 443)
     check c.h3Endpoint("https", "example.com", 443).isNone
 
+  test "h3ConnectMs should leave part of a request's budget for the fallback":
+    check h3ConnectMs(0, 0) == 0                 # nothing configured: the h3 default
+    check h3ConnectMs(-5, 0) == 0
+    check h3ConnectMs(2000, 0) == 2000           # only timeouts.connect
+    check h3ConnectMs(0, 3000) == 1500           # only timeouts.total or .attempt
+    check h3ConnectMs(2000, 3000) == 2000        # both: connect, as configured
+    check h3ConnectMs(3000, 3000) == 1500        # ... unless nothing would be left
+    check h3ConnectMs(high(int), 3000) == 1500
+    check h3ConnectMs(0, 1) == 1                 # never 0, which would be the default
+    check h3ConnectMs(0, high(int)) == high(int) div 2
+
   test "the backoff window should double with consecutive failures":
     check brokenBackoffSecs == 60
     check brokenBackoffMaxSecs == 960
@@ -176,13 +188,16 @@ suite "alt-svc broken-endpoint backoff":
     check min(brokenBackoffSecs shl 4, brokenBackoffMaxSecs) == brokenBackoffMaxSecs
     check min(brokenBackoffSecs shl 5, brokenBackoffMaxSecs) == brokenBackoffMaxSecs
 
-suite "openH3Tracked":
-  # The template binds `QuicError` at the expansion site on purpose (naming it in
-  # altsvc.nim would be an import cycle: navi/backend/quic imports altsvc), so the
-  # test declares its own stand-in and a fake open expression. That is exactly the
-  # contract the three real h3 openers rely on.
-  type QuicError = object of CatchableError
+# openH3Tracked binds `isH3EndpointFailure` at the expansion site on purpose (naming it in
+# altsvc.nim would be an import cycle: navi/backend/quic imports altsvc), so the test
+# declares its own stand-ins and a fake open expression. That is exactly the contract the
+# three real h3 openers rely on. A refused pin is a ValueError with the certificate mark.
+type QuicError = object of CatchableError
 
+proc isH3EndpointFailure(e: ref CatchableError): bool =
+  e of QuicError or e.isCertRejection
+
+suite "openH3Tracked":
   proc openOk(): string = "conn"
   proc openFails(): string = raise newException(QuicError, "no route to UDP")
 
@@ -207,20 +222,37 @@ suite "openH3Tracked":
     check raised                         # the original error reaches the caller
     check c.h3Endpoint("https", "example.com", 443).isNone
 
-  test "openH3Tracked should leave other errors alone":
-    # Only QuicError is a connect failure; anything else is not an Alt-Svc signal,
-    # so it propagates without touching the backoff (and without marking working).
+  test "openH3Tracked should mark broken and re-raise on a refused pin":
+    # Every later request would pay for the same handshake and refusal otherwise.
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
-    c.markBroken("https", "example.com", 443)
+    proc openRefused(): string =
+      let e = newException(ValueError, "pin")
+      e.markCertRejection()
+      raise e
     var raised = false
     try:
-      discard c.openH3Tracked("example.com", 443,
-                              (proc(): string = raise newException(ValueError, "x"))())
+      discard c.openH3Tracked("example.com", 443, openRefused())
     except ValueError:
       raised = true
     check raised
-    check c.h3Endpoint("https", "example.com", 443).isNone   # backoff untouched
+    check c.h3Endpoint("https", "example.com", 443).isNone
+
+  test "openH3Tracked should leave other errors alone":
+    # Such as a mistake in the caller's own configuration: not an Alt-Svc signal, so it
+    # propagates without starting a backoff, or ending one.
+    for broken in [false, true]:
+      let c = newAltSvcCache()
+      c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
+      if broken: c.markBroken("https", "example.com", 443)
+      var raised = false
+      try:
+        discard c.openH3Tracked("example.com", 443,
+                                (proc(): string = raise newException(ValueError, "x"))())
+      except ValueError:
+        raised = true
+      check raised
+      check c.h3Endpoint("https", "example.com", 443).isNone == broken
 
   test "openH3Tracked on a nil cache should still yield the connection":
     var c: AltSvcCache = nil

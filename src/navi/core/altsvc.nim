@@ -166,31 +166,50 @@ proc markWorking*(c: AltSvcCache, scheme, host: string, port: int) =
       e.failures = 0
       e.brokenUntil = default(MonoTime)
 
+proc h3ConnectMs*(connectMs, budgetMs: int): int =
+  ## The bound on the QUIC handshake with an alternative, for a request that has
+  ## `budgetMs` left (`timeouts.attempt` or what remains of `timeouts.total`; 0 = no
+  ## limit) and `timeouts.connect` = `connectMs`. 0 means the h3 default.
+  ##
+  ## A handshake that would use up the request's whole budget gets half of it. A
+  ## network that drops UDP is silent, so with all of it the request could only fail:
+  ## nothing would be left for the h2/h1 fallback that works there.
+  if budgetMs <= 0: max(0, connectMs)
+  elif connectMs in 1 ..< budgetMs: connectMs
+  else: max(1, budgetMs div 2)
+
 template openH3Tracked*(cache: AltSvcCache, host: string, port: int,
                         openExpr: untyped): untyped =
   ## Open an h3 connection through `openExpr`, keeping the origin's RFC 7838 2.4
-  ## bookkeeping in one place: a `QuicError` out of the open marks the alternative
-  ## broken (the next request then goes straight to TCP instead of paying the same
-  ## stalled QUIC handshake again) and is re-raised unchanged, while a successful
-  ## open clears any active backoff. Every h3 opener goes through here -- the sync
-  ## buffered transport, the sync streaming leg and the shared async `getH3Conn` --
-  ## so the policy can no longer be changed in two paths out of three, silently
-  ## leaving the per-request stall in the third (#453).
+  ## bookkeeping in one place: an error out of the open that is the alternative's
+  ## fault (`isH3EndpointFailure`: a `QuicError`, or a refused SPKI pin or verify
+  ## callback, which is a `ValueError`) marks the alternative broken and is re-raised
+  ## unchanged, while a successful open clears any active backoff. The next request
+  ## then goes straight to TCP instead of paying the same QUIC handshake again. That
+  ## does not forgive a refused pin: the caller got the error, whether it may fall back
+  ## is decided elsewhere, and the TCP connection checks the pins itself.
+  ##
+  ## Every h3 opener goes through here -- the sync buffered transport, the sync
+  ## streaming leg and the shared async `getH3Conn` -- so the policy can no longer be
+  ## changed in two paths out of three, silently leaving the per-request stall in the
+  ## third (#453).
   ##
   ## `openExpr` is untyped, so the same template serves a plain blocking call and an
-  ## `await`ed one under both asyncdispatch and chronos. `QuicError` is deliberately
-  ## left to bind at the expansion site: it lives in `navi/backend/quic`, which
-  ## imports this module, so naming it here would be an import cycle.
+  ## `await`ed one under both asyncdispatch and chronos. `isH3EndpointFailure` is
+  ## deliberately left to bind at the expansion site: it lives in `navi/backend/quic`,
+  ## which imports this module, so naming it here would be an import cycle.
   ##
   ## The scheme is always "https" (h3 is TLS-only) and `host`/`port` are the ORIGIN's,
   ## not the alternative's authority: that is how the cache is keyed.
+  mixin isH3EndpointFailure
   block:
     let trackedHost = host
     let trackedPort = port
     let trackedConn = try:
         openExpr
-      except QuicError:
-        cache.markBroken("https", trackedHost, trackedPort)
+      except CatchableError as e:
+        if isH3EndpointFailure(e):
+          cache.markBroken("https", trackedHost, trackedPort)
         raise
     cache.markWorking("https", trackedHost, trackedPort)
     trackedConn

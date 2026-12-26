@@ -101,6 +101,9 @@ type
     ## multiple `get` requests, then `close`. One request in flight at a time
     ## (blocking); the handle owns the UDP socket and the ngtcp2/nghttp3 state.
     handle: pointer
+    readMs: int            ## streaming reads: see `limitReads`
+    bounded: bool
+    deadline: MonoTime
 
 proc ngtcp2_version(least: cint): ptr Ngtcp2Info
   {.importc, cdecl, header: "ngtcp2/ngtcp2.h".}
@@ -192,8 +195,11 @@ proc navi_h3_service(c: pointer): cint {.importc, cdecl.}
   ## feed the datagrams that have arrived and run a due timer; never waits
 proc navi_h3_wait(cs: ptr pointer, n: csize_t, maxMs: cint) {.importc, cdecl.}
   ## poll `n` connections for input or a due timer
-proc navi_h3_pump*(c: pointer): cint {.importc, cdecl.}
-  ## One blocking send/recv/timer cycle (for the sync buffered + streaming drivers).
+proc navi_h3_pump*(c: pointer, maxMs = high(cint)): cint {.importc, cdecl.}
+  ## One blocking send/recv/timer cycle (for the sync buffered + streaming drivers),
+  ## waiting for input `maxMs` at most.
+proc navi_h3_enable_wake(c: pointer) {.importc, cdecl.}
+  ## make `navi_h3_wake` work; to be called before the connection changes threads
 proc navi_h3_submit*(c: pointer, verb, path, reqHeaders: cstring, body: ptr char,
                      bodyLen: csize_t, pull: H3BodyPull, pullEnv: pointer,
                      reqTrailers: cstring, capBody: cint): int64 {.importc, cdecl.}
@@ -358,10 +364,16 @@ proc quicFail*(what: string) {.noreturn.} =
     raise e
   raise newException(QuicError, msg)
 
+proc isH3EndpointFailure*(e: ref CatchableError): bool =
+  ## Whether opening a connection failed because of the endpoint, so that dialling it
+  ## again soon is pointless: any `QuicError`, and a certificate refused by an SPKI pin
+  ## or the verify callback. Not a cancellation, nor a mistake in the caller's config.
+  e of QuicError or e.isCertRejection
+
 proc h3CheckSocket*(handle: pointer, err: OSErrorCode) =
-  ## After a send or recv on the connection's socket failed with `err`: raise if the
-  ## handshake is still running and that says nothing answers at this address, so the
-  ## attempt ends now rather than at the deadline. Any other error is left to QUIC.
+  ## After a send or recv on the connection's socket failed with `err`: raise if that
+  ## means this address will not work, so the attempt ends now rather than at the
+  ## deadline. The driver decides (navi_h3_io_error), as it does for the sync client.
   if navi_h3_io_error(handle, cint(err)) != 0:
     raise newException(QuicError, h3Reason("navi HTTP/3 handshake failed"))
 
@@ -429,19 +441,35 @@ proc h3PostHandshakeVerify*(handle: pointer, host: string, cfg: TlsConfig)
 # `H3Dial` holds what the three backends decide the same way. Each drives the attempts
 # with its own I/O.
 
-type H3Dial* = object
+const
+  h3MaxAddresses* = 16
+    ## How many of a host's addresses are tried. Each attempt costs a socket, a TLS
+    ## session and a burst of 1200-byte datagrams, and an origin picks the addresses
+    ## through Alt-Svc and DNS, so without a limit it could make a client run out of
+    ## descriptors or send traffic to a thousand hosts of its choice. Families
+    ## alternate, so both are among the first ones.
+  h3RejectGraceMs* = 2_000
+    ## How long the last attempts get once an address has presented a certificate navi
+    ## refused and there is no other address to start on. Silence is how a dead address
+    ## looks to QUIC, so without this the rejection would be reported only when the
+    ## whole budget is spent. Long enough for a slow address to win even if it loses a
+    ## datagram, which QUIC repeats after one second.
+
+type H3Dial* = ref object
+  ## A ref: attempts that are already running must see what the others found out.
   ips: seq[string]
   next: int                       ## index of the next address to try
   lastStart, deadline: MonoTime
   budgetMs: int
   failure: ref CatchableError     ## what to raise if every address fails
+  rejectedAt: MonoTime            ## when `failure` became a certificate rejection
 
 proc initH3Dial*(ips: seq[string], connectMs, totalMs: int): H3Dial =
-  ## The handshakes to `ips` are bounded by `connectMs`, else `totalMs`, else
-  ## `h3HandshakeDefaultMs`, all of them together.
+  ## The handshakes to `ips`, or the first `h3MaxAddresses` of them, are bounded by
+  ## `connectMs`, else `totalMs`, else `h3HandshakeDefaultMs`, all of them together.
   let budgetMs = establishMs(connectMs, totalMs, h3HandshakeDefaultMs)
-  H3Dial(ips: ips, budgetMs: budgetMs,
-         deadline: getMonoTime() + initDuration(milliseconds = budgetMs))
+  H3Dial(ips: ips[0 ..< min(ips.len, h3MaxAddresses)], budgetMs: budgetMs,
+         deadline: deadlineAfter(budgetMs))
 
 proc h3Addrs*(host: string, port: int): seq[string] =
   ## The numeric addresses of `host`, address families alternating.
@@ -452,7 +480,14 @@ proc h3Addrs*(host: string, port: int): seq[string] =
   if result.len == 0:
     raise newException(QuicError, "navi HTTP/3: could not resolve " & host)
 
-proc expired*(d: H3Dial): bool = getMonoTime() >= d.deadline
+proc endsAt(d: H3Dial): MonoTime =
+  ## When the attempts in flight have to give up (see `h3RejectGraceMs`).
+  result = d.deadline
+  if d.failure.isCertRejection and d.next >= d.ips.len:
+    result = min(result, max(d.rejectedAt, d.lastStart) +
+                         initDuration(milliseconds = h3RejectGraceMs))
+
+proc expired*(d: H3Dial): bool = getMonoTime() >= d.endsAt
 
 proc timeoutError*(d: H3Dial): ref QuicError =
   newException(QuicError, connectTimeoutMsg(d.budgetMs))
@@ -465,7 +500,7 @@ proc canStart*(d: H3Dial): bool =
   ## tried, so that there is a failure to report.
   d.next < d.ips.len and (d.next == 0 or not d.expired)
 
-proc takeNext(d: var H3Dial, inFlight: int): string =
+proc takeNext(d: H3Dial, inFlight: int): string =
   ## The address to start an attempt on now, or "" when none is due.
   if not d.canStart or (inFlight > 0 and d.staggerMs > 0): return ""
   result = d.ips[d.next]
@@ -474,14 +509,16 @@ proc takeNext(d: var H3Dial, inFlight: int): string =
 
 proc waitMs*(d: H3Dial): int =
   ## How long to wait for the attempts in flight before looking again.
-  result = clamp(remainingMs(d.deadline), 0, h3HandshakeDefaultMs)
+  result = clamp(remainingMs(d.endsAt), 0, h3HandshakeDefaultMs)
   if d.canStart: result = min(result, d.staggerMs)
 
-proc failed*(d: var H3Dial, e: ref CatchableError) =
+proc failed*(d: H3Dial, e: ref CatchableError) =
   ## Record that one address failed. A certificate rejection is kept over a network
   ## failure, including a timeout: silence is how a dead address looks to QUIC, so
   ## letting it win would report an interception as an outage.
+  let known = d.failure.isCertRejection
   d.failure.keepFailure(e)
+  if not known and d.failure.isCertRejection: d.rejectedAt = getMonoTime()
 
 proc giveUp*(d: H3Dial) {.noreturn.} =
   ## Raise the failure that explains why no address worked.
@@ -501,7 +538,7 @@ proc h3Start(d: H3Dial, ip: string, port: int, name, authority: string,
   if result == nil:
     quicFail("navi HTTP/3 connect to " & name & " at " & ip & " port " & $port & " failed")
 
-proc startNext*(d: var H3Dial, inFlight, port: int, name, authority: string,
+proc startNext*(d: H3Dial, inFlight, port: int, name, authority: string,
                 tls: TlsConfig, maxBody: uint64): pointer =
   ## Create the connection for the next attempt, without any I/O; nil if none is due or
   ## it could not be created, which is recorded. `authority` "" means `name` on `port`,
@@ -524,6 +561,12 @@ proc h3Finish*(handle: pointer, name: string, tls: TlsConfig) =
   if navi_h3_draining(handle) != 0:
     raise newException(QuicError, "navi HTTP/3: the peer closed the new connection")
 
+proc h3Refusal*(handle: pointer, name: string, tls: TlsConfig): ref CatchableError =
+  ## `h3Finish` for the async openers: its failure as a value, nil if there is none.
+  ## Raising it inside an async proc would leak memory (see `startNext`).
+  try: h3Finish(handle, name, tls)
+  except CatchableError as e: result = e
+
 proc h3Advance(handle: pointer, dial: H3Dial, name: string, tls: TlsConfig): bool =
   ## One non-blocking step of an attempt's handshake: true once the peer is verified.
   ## Raises if the attempt failed.
@@ -537,10 +580,9 @@ proc h3Advance(handle: pointer, dial: H3Dial, name: string, tls: TlsConfig): boo
   if dial.expired: raise dial.timeoutError()
   if navi_h3_flush(handle) != 0: quicFail("navi HTTP/3 handshake failed")
 
-proc h3Connect(ips: seq[string], port: int, name, authority: string, tls: TlsConfig,
-               maxBody: uint64, connectMs, totalMs: int): pointer =
-  ## Blocking: race `ips` and return the verified connection, or raise.
-  var dial = initH3Dial(ips, connectMs, totalMs)
+proc h3Connect(dial: H3Dial, port: int, name, authority: string, tls: TlsConfig,
+               maxBody: uint64): pointer =
+  ## Blocking: race the addresses of `dial` and return the verified connection, or raise.
   var live: seq[pointer]              # attempts in flight, owned here
   try:
     while true:
@@ -570,7 +612,7 @@ proc h3OpenAcross*(ips: seq[string], port: int, sni: string, tls = TlsConfig(),
   ## `h3Open` to a host already resolved to the numeric addresses `ips`. Exported for
   ## the interop tests; navi reaches it through `h3Open`.
   # Connected before the constructor: Nim leaks the object it has begun if a field raises.
-  let h = h3Connect(ips, port, sni, authority, tls, maxBody, connectMs, totalMs)
+  let h = h3Connect(initH3Dial(ips, connectMs, totalMs), port, sni, authority, tls, maxBody)
   QuicConn(handle: h)
 
 proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
@@ -643,10 +685,8 @@ proc request*(c: QuicConn, verb: string, path = "/",
   ## harness's external watchdog killed it). The streaming h3 paths already enforce
   ## deadlines (awaitHeaders/readStreamBody); this closes the same gap for the
   ## buffered path. On expiry the stream is freed and navi's `TimeoutError` raised,
-  ## matching the timeout taxonomy of the h1/h2 backends. Enforcement granularity is
-  ## one pump cycle: the check runs between pumps, and a pump wakes on every inbound
-  ## packet or ngtcp2 timer, so any server still transmitting is bounded tightly and
-  ## only a fully-silent peer coasts to the next protocol timer first.
+  ## matching the timeout taxonomy of the h1/h2 backends. The check runs between pump
+  ## cycles, and no cycle waits past the deadline.
   if c.handle == nil:
     raise newException(QuicError, "navi HTTP/3: connection is closed")
   let reqHdr = encodeH3Fields(headers)
@@ -661,15 +701,15 @@ proc request*(c: QuicConn, verb: string, path = "/",
                            reqTrl.cstring, 1)   # buffered: enforce maxResponseBytes
   if sid < 0:
     raise newException(QuicError, "navi HTTP/3 submit failed")
-  let deadline = if deadlineMs > 0: epochTime() + deadlineMs.float / 1000.0
-                 else: 0.0
+  let deadline = deadlineAfter(deadlineMs)         # meaningful only if deadlineMs > 0
   while navi_h3_stream_done(c.handle, sid) == 0:   # drive until this stream completes
     if navi_h3_draining(c.handle) != 0: break      # peer closed gracefully (#278)
-    if deadline > 0 and epochTime() > deadline:
+    let leftMs = if deadlineMs > 0: remainingMs(deadline) else: maxBudgetMs
+    if leftMs <= 0:
       navi_h3_stream_free(c.handle, sid)
       raise newException(TimeoutError,
         "navi: HTTP/3 request timed out after " & $deadlineMs & " ms")
-    if navi_h3_pump(c.handle) != 0:
+    if navi_h3_pump(c.handle, cint(leftMs)) != 0:
       navi_h3_stream_free(c.handle, sid)
       raise newException(QuicSubmittedError, h3Reason("navi HTTP/3 pump failed"))
   if navi_h3_stream_done(c.handle, sid) == 0:      # connection drained before the response
@@ -727,6 +767,26 @@ proc close*(c: QuicConn) =
 # request, then drive the connection with navi_h3_pump between reads and pull the
 # response incrementally. One stream in flight per sync QuicConn.
 
+proc limitReads*(c: QuicConn, readMs, totalMs: int) =
+  ## Bound the streaming reads below as the TCP transport bounds its own: each may wait
+  ## `readMs` for the next piece of the response, and all of them together have
+  ## `totalMs` from now. 0 = unbounded.
+  c.readMs = readMs
+  c.bounded = totalMs > 0
+  c.deadline = deadlineAfter(totalMs)
+
+proc pumpRead(c: QuicConn, stalled: MonoTime) =
+  ## One cycle on behalf of a read that may wait until `stalled` (if `readMs` is set).
+  var leftMs = maxBudgetMs
+  if c.bounded:
+    leftMs = remainingMs(c.deadline)
+    if leftMs <= 0: raise newException(TimeoutError, "navi: request timed out")
+  if c.readMs > 0:
+    leftMs = min(leftMs, remainingMs(stalled))
+    if leftMs <= 0: raise newException(TimeoutError, "navi: read timed out")
+  if navi_h3_pump(c.handle, cint(leftMs)) != 0:
+    raise newException(QuicSubmittedError, h3Reason("navi HTTP/3 pump failed"))
+
 proc submitStream*(c: QuicConn, verb, path: string,
                    headers: openArray[(string, string)] = [];
                    trailers: openArray[(string, string)] = []): int64 =
@@ -748,7 +808,8 @@ proc submitStream*(c: QuicConn, verb, path: string,
 proc awaitHeaders*(c: QuicConn, sid: int64):
     tuple[status: int, headers: seq[(string, string)]] =
   ## Drive the connection until `sid`'s response headers are in, then return status +
-  ## headers (the stream stays open for the body). Raises on reset / transport error.
+  ## headers (the stream stays open for the body). Raises on reset / transport error,
+  ## and `TimeoutError` past the bounds set with `limitReads`.
   ##
   ## Only ever reached with `sid` already submitted, so EVERY failure here is
   ## post-submit and raises `QuicSubmittedError` (issue #378): the request is on the
@@ -761,6 +822,7 @@ proc awaitHeaders*(c: QuicConn, sid: int64):
   var status: clong
   var hbuf = newString(16 * 1024)
   var ready: cint
+  let stalled = deadlineAfter(c.readMs)
   while true:
     var hlen: csize_t
     if navi_h3_response_headers(c.handle, sid, addr status,
@@ -782,8 +844,7 @@ proc awaitHeaders*(c: QuicConn, sid: int64):
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully (#278)
       raise newException(QuicSubmittedError,
                          "navi HTTP/3 connection closed before headers")
-    if navi_h3_pump(c.handle) != 0:
-      raise newException(QuicSubmittedError, h3Reason("navi HTTP/3 pump failed"))
+    c.pumpRead(stalled)
 
 proc readStreamBody*(c: QuicConn, sid: int64): string =
   ## The next body chunk of `sid`, or "" at end of body (driving the connection until
@@ -794,6 +855,7 @@ proc readStreamBody*(c: QuicConn, sid: int64): string =
     raise newException(QuicSubmittedError, "navi HTTP/3: connection is closed")
   var buf = newString(64 * 1024)
   var eof: cint
+  let stalled = deadlineAfter(c.readMs)
   while true:
     let n = navi_h3_read_body(c.handle, sid, cast[ptr char](addr buf[0]),
                               csize_t(buf.len), addr eof)
@@ -802,8 +864,7 @@ proc readStreamBody*(c: QuicConn, sid: int64): string =
     if eof != 0: return ""
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully mid-stream (#278)
       raise newException(QuicSubmittedError, "navi HTTP/3 connection closed mid-stream")
-    if navi_h3_pump(c.handle) != 0:
-      raise newException(QuicSubmittedError, h3Reason("navi HTTP/3 pump failed"))
+    c.pumpRead(stalled)
 
 proc streamTrailers*(c: QuicConn, sid: int64): seq[(string, string)] =
   ## The response trailer fields of `sid` (they land after the body EOF); "" if none.
@@ -921,53 +982,44 @@ when compileOption("threads"):
     ## (single) thread, then hand the connection to a pump thread. Returns the pump
     ## and the response :status (the caller checks 200). `tls` is navi's full TLS
     ## policy, honoured exactly as in `h3Open` (trust store, client credential,
-    ## cipher bounds, SPKI pins and verify callback). Every stage is bounded by
-    ## `connectMs` (or, falling back like the sync `connect`, `totalMs`; 0 = a 30s
-    ## default): the QUIC handshake itself, the wait for the peer's SETTINGS, and the
-    ## wait for the CONNECT response, so neither a black-holed UDP path nor a server
-    ## that stalls after QUIC completes can hang the caller past that budget.
+    ## cipher bounds, SPKI pins and verify callback). ONE budget, `connectMs` (or,
+    ## falling back like the sync `connect`, `totalMs`; 0 = a 30s default), covers
+    ## everything: the QUIC handshake, the wait for the peer's SETTINGS, and the wait
+    ## for the CONNECT response, so neither a black-holed UDP path nor a server that
+    ## stalls after QUIC completes can hang the caller past it.
     ## `readMs` (0 = block indefinitely) is carried to the pump as the per-read stall
     ## bound `wsRecv` enforces, mirroring h1/h2 where each read is bounded by the
     ## configured readMs.
     let name = if sni.len > 0: sni else: host
-    # connectMs wins, then totalMs, else a 30s handshake default (mirroring how the
-    # sync `connect` resolves establishMs, but with an explicit backend floor).
-    let handshakeMs = establishMs(connectMs, totalMs, h3HandshakeDefaultMs)
+    let dial = initH3Dial(h3Addrs(host, port), connectMs, totalMs)
     # maxBody 0: WebSocket frames stream via read_body, so there is no buffered cap.
-    let h = h3Connect(h3Addrs(host, port), port, name, authority, tls, 0, connectMs,
-                      totalMs)
-    let deadline = epochTime() + float(handshakeMs) / 1000.0
+    let h = h3Connect(dial, port, name, authority, tls, 0)
+    template failWs(msg: string) =
+      # `msg` first: navi_h3_close is free to record a reason of its own.
+      let e = newException(QuicError, msg)
+      navi_h3_close(h)
+      raise e
+    template pumpWs(waitingFor: string) =
+      ## One cycle, within what the connect has left of the budget.
+      let leftMs = remainingMs(dial.deadline)
+      if leftMs <= 0: failWs("navi: h3 WebSocket handshake timed out")
+      if navi_h3_pump(h, cint(leftMs)) != 0:
+        failWs(h3Reason("navi: the HTTP/3 connection failed before " & waitingFor))
+      if navi_h3_draining(h) != 0:
+        failWs("navi: HTTP/3 connection closed before " & waitingFor)
     # RFC 9220 / RFC 8441 3: an Extended CONNECT may only be sent once the peer's
     # SETTINGS has arrived AND enabled SETTINGS_ENABLE_CONNECT_PROTOCOL. Drive the
     # connection until that SETTINGS lands (a deterministic signal, not an idle guess),
     # then require the capability -- so a server without it fails fast with a clear
     # diagnostic instead of late via a stream reset (#393). Same gate, same wording as
     # the h2 path in private/websocket.nim.
-    while navi_h3_peer_settings_seen(h) == 0:
-      if epochTime() > deadline:
-        navi_h3_close(h)
-        raise newException(QuicError, "navi: h3 WebSocket handshake timed out")
-      # Two different endings, split so each says which one it was and, for the
-      # transport failure, why. The reason is read BEFORE navi_h3_close, which is
-      # free to record one of its own.
-      if navi_h3_pump(h) != 0:
-        let why = h3Reason("navi: the HTTP/3 connection failed before the " &
-                           "server's SETTINGS")
-        navi_h3_close(h)
-        raise newException(QuicError, why)
-      if navi_h3_draining(h) != 0:
-        navi_h3_close(h)
-        raise newException(QuicError,
-          "navi: HTTP/3 connection closed before the server's SETTINGS")
+    while navi_h3_peer_settings_seen(h) == 0: pumpWs("the server's SETTINGS")
     if navi_h3_peer_allows_connect(h) == 0:
       navi_h3_close(h)
       raise newException(response.ProtocolError, h3NoConnectProtocolErr)
     let reqHdr = encodeH3Fields(headers)
     let sid = navi_h3_open_connect(h, path.cstring, reqHdr.cstring, "websocket".cstring)
-    if sid < 0:
-      let why = h3Reason("navi: h3 Extended CONNECT failed")
-      navi_h3_close(h)
-      raise newException(QuicError, why)
+    if sid < 0: failWs(h3Reason("navi: h3 Extended CONNECT failed"))
     var status: clong
     var hbuf = newString(16 * 1024)
     var ready: cint
@@ -975,16 +1027,12 @@ when compileOption("threads"):
     while true:                                    # pump until the response headers land
       if navi_h3_response_headers(h, sid, addr status, cast[ptr char](addr hbuf[0]),
                                   csize_t(hbuf.len), addr hlen, addr ready) != 0:
-        navi_h3_close(h); raise newException(QuicError, "navi: h3 stream gone")
+        failWs("navi: h3 stream gone")
       if ready != 0: break
-      if epochTime() > deadline:                   # server withheld the CONNECT response
-        navi_h3_close(h)
-        raise newException(QuicError, "navi: h3 WebSocket handshake timed out")
-      if navi_h3_pump(h) != 0:
-        let why = h3Reason("navi: the HTTP/3 connection failed while waiting for " &
-                           "the CONNECT response")
-        navi_h3_close(h)
-        raise newException(QuicError, why)
+      if navi_h3_stream_done(h, sid) != 0:         # reset: no response will come
+        failWs("navi: the server reset the Extended CONNECT stream")
+      pumpWs("the CONNECT response")
+    navi_h3_enable_wake(h)
     let p = cast[WsH3Pump](allocShared0(sizeof(WsH3PumpObj)))
     p.conn = h
     p.sid = sid
