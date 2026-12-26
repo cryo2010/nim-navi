@@ -1275,6 +1275,12 @@ frame: navi's echo of a codeless close is itself a close frame with an empty bod
 received code back on teardown (`ws.close(msg.closeCode)`) is a safe no-op: the socket
 is already closed by then, so nothing is sent.
 
+To negotiate a subprotocol, offer it in the `headers` argument and read the server's
+choice from `ws.protocol` ("" for none); `ws.headers` has the whole handshake response.
+A server that refuses the handshake raises `WsHandshakeError` (an `IOError`) with its
+`status` and `headers`. `ws.abort()` drops the connection without a close frame, which
+the server sees as 1006. (Native clients only.)
+
 Pass `maxMessageBytes` to bound a reassembled message; a peer can otherwise grow a
 single message without limit via continuation frames. When a message exceeds the cap,
 `receive` closes the connection with code 1009 (Message Too Big) and raises

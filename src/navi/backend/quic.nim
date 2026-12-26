@@ -814,10 +814,10 @@ when compileOption("threads"):
   proc openWsH3*(host: string, port: int, sni: string, tls: TlsConfig,
                  path: string, headers: seq[(string, string)],
                  connectMs = 0, readMs = 0, totalMs = 0):
-                 tuple[pump: WsH3Pump, status: int] =
+                 tuple[pump: WsH3Pump, status: int, headers: seq[(string, string)]] =
     ## Open a dedicated h3 connection, do the Extended CONNECT handshake on this
     ## (single) thread, then hand the connection to a pump thread. Returns the pump
-    ## and the response :status (the caller checks 200). `tls` is navi's full TLS
+    ## and the response :status and fields (the caller checks 200). `tls` is navi's full TLS
     ## policy, honoured exactly as in `h3Open` (trust store, client credential,
     ## cipher bounds, SPKI pins and verify callback). Every stage is bounded by
     ## `connectMs` (or, falling back like the sync `connect`, `totalMs`; 0 = a 30s
@@ -881,7 +881,10 @@ when compileOption("threads"):
       if navi_h3_response_headers(h, sid, addr status, cast[ptr char](addr hbuf[0]),
                                   csize_t(hbuf.len), addr hlen, addr ready) != 0:
         navi_h3_close(h); raise newException(QuicError, "navi: h3 stream gone")
-      if ready != 0: break
+      if ready != 0:
+        if int(hlen) <= hbuf.len: break
+        hbuf = newString(int(hlen))                # it did not fit: grow and re-read
+        continue
       if epochTime() > deadline:                   # server withheld the CONNECT response
         navi_h3_close(h)
         raise newException(QuicError, "navi: h3 WebSocket handshake timed out")
@@ -904,7 +907,8 @@ when compileOption("threads"):
       navi_h3_close(h)
       deallocShared(p)
       raise
-    (p, int(status))
+    hbuf.setLen(int(hlen))
+    (p, int(status), parseH3Fields(hbuf))
 
   proc wsSend*(p: WsH3Pump, data: string) =
     ## Queue an outbound frame and wake the pump to flush it.

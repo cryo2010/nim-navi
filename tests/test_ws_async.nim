@@ -599,3 +599,36 @@ suite "websocket handshake head cap (asyncdispatch, #406)":
 
     waitFor run()
     joinThread(th)
+
+suite "asyncdispatch websocket handshake response (vortex #432)":
+  test "the selected subprotocol should be readable, and abort should send no close frame":
+    var th: Thread[WsSrv]
+    var port: int
+    var after: string
+    startWsProtocol(th, port, after)
+    proc run(): Future[string] {.async.} =
+      let api = newNavi()
+      let ws = await api.websocket("ws://127.0.0.1:" & $port & "/chat",
+                                   initHeaders({"Sec-WebSocket-Protocol": "chat, json"}))
+      let selected = ws.protocol
+      await ws.abort()
+      await ws.abort()                          # idempotent
+      return selected
+    let selected = waitFor run()
+    joinThread(th)
+    check selected == "json"
+    check after == ""
+
+  test "a refused handshake should raise the status and headers":
+    var th: Thread[WsSrv]
+    var port: int
+    var after, got: string
+    startWsProtocol(th, port, after)
+    proc run(): Future[string] {.async.} =
+      let api = newNavi()
+      try: discard await api.websocket("ws://127.0.0.1:" & $port & "/chat")
+      except WsHandshakeError as e:
+        result = $e.status & " " & e.headers.get("x-reason")
+    got = waitFor run()
+    joinThread(th)
+    check got == "403 no protocol"

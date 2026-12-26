@@ -310,6 +310,29 @@ proc serveWsLastWords(ctx: WsSrv) {.thread.} =
       all.add encodeFrame(opClose, closePayload(closeGoingAway), masked = false)
       c.send(all)
 
+proc serveWsProtocol(ctx: WsSrv) {.thread.} =
+  ## Select the last offered subprotocol; answer 403 when none is offered. Reports in
+  ## `closeBody` what the client left behind after the handshake ("" for a bare EOF).
+  wsAcceptOne(ctx, server, c):
+    let head = wsReadHead(c)
+    var key, offered = ""
+    for line in head.splitLines:
+      let (name, value, ok) = parseHeaderLine(line)
+      if ok and cmpIgnoreCase(name, "sec-websocket-key") == 0: key = value
+      if ok and cmpIgnoreCase(name, "sec-websocket-protocol") == 0: offered = value
+    if offered.len == 0:
+      c.send("HTTP/1.1 403 Forbidden\r\nX-Reason: no protocol\r\nContent-Length: 0\r\n\r\n")
+    else:
+      c.send("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" &
+             "Connection: Upgrade\r\nSec-WebSocket-Accept: " & acceptFor(key) &
+             "\r\nSec-WebSocket-Protocol: " & offered.split(',')[^1].strip & "\r\n\r\n")
+      try:
+        while true:
+          let b = c.recv(4096)
+          if b.len == 0: break
+          ctx.closeBody[].add b
+      except CatchableError: discard
+
 proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var int) =
   ## Launch a WS server on an ephemeral port, write it to `port` (a mutable `var`),
   ## and block until it is listening.
@@ -349,4 +372,11 @@ proc startWsMisbehaveClose*(th: var Thread[WsSrv], port: var int, sawEof: var bo
   createThread(th, serveWsMisbehave,
                WsSrv(ready: addr ready, portOut: addr port, sawEof: addr sawEof,
                      closeBody: addr closeBody))
+  while not ready: sleep(1)
+
+proc startWsProtocol*(th: var Thread[WsSrv], port: var int, after: var string) =
+  ## The subprotocol server, plus the bytes the client sent after the handshake.
+  var ready = false
+  createThread(th, serveWsProtocol,
+               WsSrv(ready: addr ready, portOut: addr port, closeBody: addr after))
   while not ready: sleep(1)

@@ -134,6 +134,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   of an idempotent or keyed request whose pooled connection turned out to be closed. The
   error is raised instead, for `request()` and `stream()` on every protocol. The default
   is unchanged.
+- **WebSocket handshake responses are visible** on the three native clients:
+  `ws.headers`, `ws.protocol` (the subprotocol the server selected) and, when it
+  refuses, `WsHandshakeError` with its `status` and `headers` (still an `IOError`).
+  `ws.abort()` drops the connection without a close frame. A proxy needs all of them
+  to relay a WebSocket faithfully (vortex #432).
 - **`TLS conformance`, a self-hosted certificate-verification suite**
   (`tests/interop/tls_conformance.sh`, `nimble tlsConformance`), as CI jobs on Linux
   and Windows and a step of the macOS one. It covers what badssl.com did and more

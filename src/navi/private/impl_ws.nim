@@ -7,7 +7,7 @@
 
 export ws.WsMessage, ws.WsMessageKind, ws.closeNormal, ws.closeGoingAway,
        ws.closeProtocolError, ws.closeMessageTooBig, ws.closeNoStatus,
-       ws.closeAbnormal, ws.WsMessageTooLarge
+       ws.closeAbnormal, ws.WsMessageTooLarge, ws.WsHandshakeError
 
 type
   WsKind = enum wkH1, wkH2, wkH3
@@ -32,6 +32,7 @@ type
     open: bool                ## the WS protocol is open (not yet closed/closing)
     closed: bool              ## the transport has been torn down (closeRaw ran); keeps
                               ## teardown idempotent (h2/h3 own a dedicated connection)
+    headers*: Headers         ## of the server's handshake response; see `protocol`
     maxMessageBytes: int      ## cap on a reassembled message; 0 = unlimited
     keepAlive: int            ## ms between keepalive pings while receiving; 0 = off
     pingOutstanding: bool      ## a keepalive ping is awaiting any inbound byte
@@ -107,11 +108,12 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
       buf.add chunk
       headEnd = scanHeadEnd(buf, scanned)
     headEnd += 4
+    let answer = parseHandshake(buf[0 ..< headEnd])
     if not validate101(buf[0 ..< headEnd], key):
-      raise newException(IOError, "navi: websocket upgrade rejected: " &
+      raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
         buf[0 ..< headEnd].splitLines[0])
     result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
-                       maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                       headers: answer.headers, maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     if buf.len > headEnd:
       result.dec.feed(buf[headEnd .. ^1])
   except CatchableError:
@@ -143,12 +145,12 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
     # sec-websocket-version. h2ConnectHeaderList then applies the h2 rules.
     let reqHeaders = initHeaders(wsExtraFields(headers))
     let sid = await mux.openConnect(h2ConnectHeaderList(u, "websocket", reqHeaders))
-    let status = mux.respSnapshot(sid).status
-    if status < 200 or status >= 300:   # RFC 8441 5: any 2xx accepts the tunnel
-      raise newException(IOError,
-        "navi: WebSocket over h2 rejected with :status " & $status)
+    let answer = mux.respSnapshot(sid)
+    if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
+      raise rejected(answer.status, initHeaders(answer.headers),
+        "WebSocket over h2 rejected with :status " & $answer.status)
     result = WebSocket(tr: WsTransport(kind: wkH2, mux: mux, sid: sid), open: true,
-                       maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                       headers: initHeaders(answer.headers), maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
   except CatchableError:
     await mux.close()
     raise
@@ -163,13 +165,13 @@ when defined(naviHttp3):
     let qc = await openQuicConn(u.host, u.port, u.host, client.config.tls, 0'u64,
                                 client.config.connectMs, client.config.totalMs)
     try:
-      let (sid, status) = await qc.openConnect(u.requestTarget,
+      let (sid, status, fields) = await qc.openConnect(u.requestTarget,
                                                wsExtraFields(headers), "websocket")
       if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
-        raise newException(IOError,
-          "navi: WebSocket over h3 rejected with :status " & $status)
+        raise rejected(status, initHeaders(fields),
+          "WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, qc: qc, h3sid: sid), open: true,
-                         maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+                         headers: initHeaders(fields), maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
     except CatchableError:
       await qc.closeConn()
       raise
@@ -291,6 +293,17 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
         await ws.closeRaw()
     of wrNone: discard
     if o.ready: return o.message
+
+proc protocol*(ws: WebSocket): string =
+  ## The subprotocol the server selected from those offered in the
+  ## `Sec-WebSocket-Protocol` header; "" when it selected none.
+  ws.headers.get("sec-websocket-protocol")
+
+proc abort*(ws: WebSocket): Future[void] {.async.} =
+  ## Drop the connection without a close frame, which the server sees as an abnormal
+  ## closure (1006): for a caller whose own source of messages broke off. Idempotent.
+  ws.open = false
+  await ws.closeRaw()
 
 proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.async.} =
   ## Send a close frame (if still open) and tear the transport down. Idempotent: safe
