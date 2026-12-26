@@ -82,6 +82,17 @@ scenario "timeouts.read ends a send that the peer takes nothing of":
   await ws.close()
   await api.close()
 
+scenario "and a receive that nothing arrives for, with the WebSocket left open":
+  let api = newApi(read = 300)
+  let ws = await api.websocket(base() & "deaf")
+  for _ in 1 .. 2:
+    let e = ends((discard await ws.receive()), 250, 2_000)
+    doAssert e of resp.TimeoutError and "read timed out" in e.msg, e.msg
+  await ws.send("hello")
+  doAssert (await ws.receive()).data == "got 5"
+  await ws.close()
+  await api.close()
+
 scenario "so does timeouts.total":
   let api = newApi(total = 700)
   let ws = await api.websocket(base() & "deaf")
@@ -164,11 +175,12 @@ when not isSync:
       doAssert failure(await sending) of IOError
     await api.close()
 
-  scenario "timeouts.read ends a receive that nothing arrives for":
-    let api = newApi(read = 300)
-    let ws = await api.websocket(base() & "deaf")
-    let e = ends((discard await ws.receive()), 250, 2_000)
-    doAssert e of resp.TimeoutError and "read timed out" in e.msg, e.msg
+  scenario "a keepalive leaves a peer alone that is slow to make room":
+    let api = newApi()
+    let ws = await api.websocket(base() & "slow", keepAlive = 400)
+    let sending = ws.send(big)
+    doAssert (await ws.receive()).data == "got " & $big.len
+    await sending
     await ws.close()
     await api.close()
 
