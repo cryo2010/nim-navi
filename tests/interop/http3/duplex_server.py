@@ -76,6 +76,7 @@ class Request:
         parts = path.split("/")
         self.parts, self.route, self.name = parts, parts[1], parts[-1]
         self.trailers = []
+        self.held = b""         # what a stalled stream sent within its first window
         self.answered = False   # the response has ended
         self.attempt = 0        # which request of this name it is
 
@@ -142,6 +143,15 @@ class Origin(QuicConnectionProtocol):
             self.answer(sid, "200")
             self.reply(sid, b"hi")
             asyncio.ensure_future(self.unstall(sid, upload(r.name)))
+        elif r.route == "refuse":      # (without the 103, which aioquic cannot send)
+            self._quic.stalled.add(sid)
+            self.answer(sid, "413")
+            self.reply(sid, b"no", end=True)
+        elif r.route == "half":
+            self.answer(sid, "413", (b"content-length", b"4"))
+            self.reply(sid, b"no")
+            self.transmit()
+            asyncio.get_running_loop().call_later(0.05, self.hang_up)
         elif r.route == "drop":
             self._quic.close()
         elif r.route not in ("hangup", "hold", "to"):
@@ -190,6 +200,8 @@ class Origin(QuicConnectionProtocol):
     async def unstall(self, sid, u):
         await u.released.wait()
         self._quic.stalled.discard(sid)
+        if sid in self.requests:
+            self.reply(sid, self.requests[sid].held)
         self._quic.send_ping(sid)     # gives the next packet a reason to exist
         self.transmit()
 
@@ -197,22 +209,38 @@ class Origin(QuicConnectionProtocol):
         r = self.requests.get(sid)
         if r is None or not data:
             return
-        upload(r.name).bytes += len(data)
+        if r.attempt == upload(r.name).attempts:     # see `finish`
+            upload(r.name).bytes += len(data)
         if r.route == "hangup":
             self._quic.close()
         elif r.route == "to" and not r.answered:
             self.redirect(sid, r)
+        elif r.route == "stall" and not upload(r.name).released.is_set():
+            r.held += data
         elif r.route in ("echo", "stall"):
             self.reply(sid, data)
 
     def ended(self, sid):
         r = self.requests.get(sid)
-        if r is None or r.route in ("outcome", "release", "drop"):
+        if r is None or r.route in ("outcome", "release", "drop", "half"):
             return
         fields = "".join("%s=%s;" % (k.decode(), v.decode()) for k, v in r.trailers)
         upload(r.name).finish("complete", r.attempt, fields)
         if r.answered or r.route == "hold":
             return
+        if r.route == "stall" and not upload(r.name).released.is_set():
+            asyncio.ensure_future(self.end_released(sid, upload(r.name)))
+            return
+        self.finish_reply(sid, r)
+
+    async def end_released(self, sid, u):
+        """The end of a stalled request without a body, which nothing else holds back."""
+        await u.released.wait()
+        if sid in self.requests:
+            self.finish_reply(sid, self.requests[sid])
+            self.transmit()
+
+    def finish_reply(self, sid, r):
         if r.route in ("echo", "stall") and r.trailers:
             self.h3.send_headers(
                 sid, [(b"x-echo-" + k, v) for k, v in r.trailers], end_stream=True)
