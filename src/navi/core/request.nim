@@ -124,6 +124,15 @@ type
     maxIdleConnsPerHost*: int       ## idle pooled connections per origin; 0 = default (8)
     idleConnTimeout*: int           ## ms an idle pooled connection may live before it is
                                     ## evicted and closed; 0 (default) = no timeout
+    h2StreamWindow*: int            ## HTTP/2 receive window per stream in bytes: how much
+                                    ## of a response a server may send ahead of what the
+                                    ## caller has read, and so what a response that is not
+                                    ## read can take up in memory. 0 = default (8 MiB);
+                                    ## 16384 to 2^31-1. Not on `navi/js`.
+    h2ConnWindow*: int              ## HTTP/2 receive window per connection in bytes: what
+                                    ## may be on its way for all streams together. 0 =
+                                    ## default (1 GiB); 65535 to 2^31-1. Both windows
+                                    ## apply to connections opened from then on.
     timeouts*: Timeouts             ## per-phase deadlines (connect/read/total)
     resolvedProxy*: ResolvedProxy   ## proxy config resolved once at construction
                                     ## (env reads + URL parse + NO_PROXY split);
@@ -228,6 +237,18 @@ proc idleGlobal*(opts: NaviConfigBase): int = opts.maxIdleConns
   ## Global idle-connection cap; 0 = unlimited.
 proc idleTimeoutMs*(opts: NaviConfigBase): int = opts.idleConnTimeout
   ## Idle-connection lifetime in ms; 0 = no timeout.
+
+proc checkH2Windows*(opts: NaviConfigBase) =
+  ## Raise `ValueError` for an HTTP/2 window out of bounds. The most is what the protocol
+  ## can express; the least is one full DATA frame for a stream, and for a connection
+  ## the 65535 it starts with, which cannot be taken back (RFC 9113 6.9.2).
+  const most = 0x7fff_ffff
+  template check(value, least: int, name: string) =
+    if value != 0 and value notin least .. most:
+      raise newException(ValueError, "navi: " & name & " must be 0 or from " & $least &
+        " to " & $most & ", not " & $value)
+  check(opts.h2StreamWindow, 16_384, "h2StreamWindow")
+  check(opts.h2ConnWindow, 65_535, "h2ConnWindow")
 
 proc connectMs*(opts: NaviConfigBase): int = opts.timeouts.connect
   ## Deadline for TCP connect + TLS handshake, in ms; 0 disables.
@@ -468,6 +489,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   ## query string (url-encoded). `trailers` are sent after the body (chunked on h1,
   ## a trailing HEADERS block on h2/h3); they are per-request and not merged with
   ## the client's default headers.
+  opts.checkH2Windows()
   result.verb = verb
   result.url = join(opts.prefixUrl, target)
   if params.len > 0:

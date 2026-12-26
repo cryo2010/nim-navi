@@ -57,6 +57,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **An idle HTTP/1.1 connection is reused only if it is quiet.** Bytes that a server sends
+  beyond a response (a second response, a body in answer to a `HEAD`) could be taken for
+  the answer to the next request on the connection. Such a connection is now closed. So
+  is one that the server closed while it was idle, which means fewer re-sent requests, and
+  fewer errors with `retry.noReplay`. A request with `Connection: close` also ends the
+  connection if the server does not. See the README on what this cannot cover
+  (vortex #432).
 - **sync: a read that times out frees its 64 KiB buffer.** Nim does not free a string
   that a proc has assigned to `result` when it then raises, so every timed-out read lost
   one. Truncated compressed bodies, invalid Huffman strings in an h2 header and refused
@@ -398,6 +405,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   self-hosted `TLS conformance` suite replaces them (#481).
 
 ### Added
+- **`h2StreamWindow` and `h2ConnWindow` set the HTTP/2 receive windows**, which were fixed
+  at 8 MiB per stream and 1 GiB per connection. These stay the defaults. A smaller stream
+  window bounds what responses that nobody reads take up in memory (vortex #432).
 - **`api.jar = nil` turns cookies off** on the native clients, for one that acts for
   several users, such as a proxy. It crashed before (vortex #432).
 - **`retry.noReplay`** turns off the one re-send that `retry.limit` does not cover: that

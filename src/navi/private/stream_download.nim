@@ -186,9 +186,9 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       except CatchableError: discard
       raise
 
-  for dead in reapExpired(client.pool):    # close idle connections past idleConnTimeout
-    try: dead.transport.close() except CatchableError: discard
   var (found, pc) = popIdle(client.pool, key)
+  for dead in reapExpired(client.pool):    # what popIdle found too old or not quiet
+    try: dead.transport.close() except CatchableError: discard
   if found:
     # A pooled connection adopts the CURRENT config's read timeout and per-attempt
     # deadline, not the ones it was opened with (issue #360, which fixed only the
@@ -217,7 +217,8 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
                           totalMs)
   var npc = PooledConn[Conn](transport: transport)
   if transport.protocol == "h2":
-    npc.h2 = initH2Conn(client.sharedConnCap)
+    npc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
+                        client.config.h2ConnWindow)
     try: transport.sendAll(npc.h2.preamble())
     except CatchableError:
       try: transport.close()

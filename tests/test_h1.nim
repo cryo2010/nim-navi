@@ -241,22 +241,23 @@ suite "h1 parse":
     check p.takeBody() == ""
     check not p.keepAliveAfter()
 
-  test "the h1 parser should ignore bytes that arrive after a keep-alive response (#244)":
+  test "the h1 parser should not take bytes after a response for a part of it, nor reuse the connection (#244)":
     # A pooled connection can deliver the tail of the current response and the head
     # of whatever the server sends next in one read. The trailing bytes must not
-    # join the body, unfinish the response, or make it unpoolable.
+    # join the body or unfinish the response. Nobody asked for them, so they must not
+    # be taken for the answer to the next request either: the connection is done.
     var p = initH1Parser()
     p.feed("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello" &
            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
     check p.finished
     check p.toResponse().body == "hello"
-    check p.keepAliveAfter()
+    check not p.keepAliveAfter()
     var q = initH1Parser()                      # same, split across feeds
     q.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
     q.feed("lo\r\n0\r\n\r\nHTTP/1.1 204 No")
     check q.finished
     check q.toResponse().body == "hello"
-    check q.keepAliveAfter()
+    check not q.keepAliveAfter()
 
   test "the h1 parser should read a length body split across many feeds":
     var p = initH1Parser()

@@ -124,6 +124,7 @@ proc initNaviConfig*(): NaviConfig =
     retry: defaultRetryPolicy(), maxResponseBytes: 0, expectContinueMs: 0,
     auth: Auth(), proxy: "", unixSocket: "",
     maxIdleConns: 0, maxIdleConnsPerHost: 0, idleConnTimeout: 0,
+    h2StreamWindow: 0, h2ConnWindow: 0,
     timeouts: Timeouts(h2KeepAlive: defaultH2KeepAliveMs), resolvedProxy: nil,
     middleware: @[])
 
@@ -148,7 +149,8 @@ proc newNavi*(config = initNaviConfig()): Navi =
                                                  # newNavi(other.config)) is isolated
   cfg.resolvedProxy = buildResolvedProxy(cfg)    # resolve env/proxy/NO_PROXY once (#361)
   result = Navi(config: cfg,
-       pool: newPool[PooledConn[Conn]](cfg.idlePerHost, cfg.idleGlobal, cfg.idleTimeoutMs),
+       pool: newPool[PooledConn[Conn]](cfg.idlePerHost, cfg.idleGlobal, cfg.idleTimeoutMs,
+                                       quietIdle[Conn]),
        jar: newCookieJar(),
        muxes: newTable[string, H2Mux](),
        pendingMux: newTable[string, SharedConnect](),
@@ -171,7 +173,8 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
                                                      # different proxy must not inherit
                                                      # the parent's cache
   result = Navi(config: merged,
-       pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs),
+       pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs,
+                                       quietIdle[Conn]),
        jar: (if client.jar == nil: nil else: newCookieJar()),
        muxes: newTable[string, H2Mux](),
        pendingMux: newTable[string, SharedConnect](),
@@ -477,10 +480,10 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
 proc poolIdle(client: Navi, key: string, conn: Conn, keep: bool): bool =
   ## Hand `conn` to the pool after a clean exchange. If this returns false (the exchange
   ## does not leave it reusable, or the pool is full) the caller has to close it. Every
-  ## put goes through here, since `keep` is about the exchange alone: whoever gave the
-  ## request up at its last moment may have shut the connection down under it.
-  keep and conn.isOpen and
-    pushIdle(client.pool, key, PooledConn[Conn](transport: conn))
+  ## put goes through here. `keep` is about the exchange alone: whoever gave the request up
+  ## at its last moment may have shut the connection down under it, which the pool's own
+  ## check (`quiet`) sees.
+  keep and pushIdle(client.pool, key, PooledConn[Conn](transport: conn))
 
 include navi/private/impl_upload
 
@@ -566,6 +569,12 @@ proc closeQuietly(conn: Conn) {.async.} =
   try: await close(conn)
   except CatchableError: discard
 
+proc closeEvicted(client: Navi) =
+  ## Close the connections that `popIdle` passed over, and any others that are too old
+  ## (#313), off the request path: the one it returned is checked and should be used at
+  ## once.
+  for dead in reapExpired(client.pool): client.trackOrphan(closeQuietly(dead.transport))
+
 proc dropUnclaimed(client: Navi, sc: SharedConnect, origin: string) =
   ## Everyone who wanted the http/1.1 connection of `sc` has gone: pool it.
   if not sc.unclaimed: return
@@ -585,7 +594,9 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
     if conn.protocol == "h2":
       let mux = await newH2Mux(conn, client.sharedConnCap,
                                client.config.wantsDecompress,
-                               client.config.h2KeepAliveMs)
+                               client.config.h2KeepAliveMs,
+                               client.config.h2StreamWindow,
+                               client.config.h2ConnWindow)
       client.conns[].add mux
       # Installing into `muxes` must not silently orphan a DIFFERENT live mux: its
       # reader + keepalive would run until `close`. Others may
@@ -740,9 +751,8 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
         attempted = true             # loop once more through resolveReusableMux
 
   # 2. A pooled http/1.1 connection.
-  for dead in reapExpired(client.pool):    # close idle connections past idleConnTimeout
-    await close(dead.transport)
   var (found, pc) = popIdle(client.pool, origin)
+  client.closeEvicted()
   if found:
     # A pooled connection adopts the CURRENT config read timeout, not the one it was
     # opened with, honoring navi's live-config contract (issue #360). The whole-request

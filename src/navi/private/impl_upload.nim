@@ -238,7 +238,8 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int,
                                 up.trailersAtEnd != nil)
   let chunked = produced or req.trailers.len > 0
   let expectMs = h1ExpectMs(req, produced)
-  var parser = initH1Parser(streaming, req.verb == HEAD)   # HEAD: the answer has no body
+  var parser = initH1Parser(streaming, req.verb == HEAD,   # HEAD: the answer has no body
+                            req.headers.asksToClose)
   var head = serializeHead(req, chunked, expectMs > 0, conn.proxyAuth)
   if up == nil: head.add req.body
   var sendErr: ref CatchableError

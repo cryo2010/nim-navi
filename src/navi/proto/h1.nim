@@ -224,12 +224,23 @@ type
                             ## waiting for that body, so the connection must not be
                             ## pooled (`keepAliveAfter`) even though the response itself
                             ## is complete and self-delimited
+    closing: bool           ## the request said `Connection: close`; not every server
+                            ## complies, but the connection is not to be reused
 
-proc initH1Parser*(streaming = false, headRequest = false): H1Parser =
+proc asksToClose*(headers: Headers): bool =
+  ## Whether a message's `Connection` field says `close`. RFC 9110 5.3: the field may be
+  ## split across several lines, so every value counts.
+  for v in headers.getAll("connection"):
+    if "close" in v.toLowerAscii: return true
+
+proc initH1Parser*(streaming = false, headRequest = false, closing = false): H1Parser =
+  ## `headRequest` and `closing` (see `asksToClose`) describe the request that the
+  ## response answers.
   result.state = stStatusLine
   result.bodyMode = bmUntilClose
   result.streaming = streaming
   result.headRequest = headRequest
+  result.closing = closing
 
 proc addRange(dst: var string, src: string, first, n: int) {.inline.} =
   ## Append `src[first ..< first + n]` to `dst` without materializing the slice as
@@ -579,23 +590,18 @@ proc keepAliveAfter*(p: H1Parser): bool =
   ## whose body was not completely read leaves those bytes on the wire, so the next
   ## request on it parses stale body as its status line (a short read on a pooled
   ## keep-alive connection is exactly this case). Also requires a self-delimited body
-  ## (one that ends only at connection close cannot be pooled) and an HTTP/1.1 peer
-  ## that did not ask to close.
+  ## (one that ends only at connection close cannot be pooled), that neither side asked
+  ## to close, and an HTTP/1.1 peer.
   if p.state != stDone: return false
+  if p.pos < p.buf.len: return false   # more than the response: nobody asked for it
   if p.bodyMode == bmUntilClose: return false
   # An expect-gated request whose body we never sent: see `markBodySkipped`.
-  if p.bodySkipped: return false
+  if p.bodySkipped or p.closing: return false
   # Only pool an HTTP/1.1 peer. HTTP/1.0 keep-alive (via `Connection: keep-alive`) is
   # spec-permitted (RFC 9112 6.3) but notoriously ambiguous through proxies, so we
   # deliberately decline to reuse a 1.0 connection rather than risk a desync (#274).
   if p.version != "HTTP/1.1": return false
-  # RFC 9110 5.3: a field may be split across multiple lines with the same semantics
-  # as one comma-joined value. `get` returns only the first, so a peer that sends
-  # `Connection: keep-alive` then `Connection: close` would look reusable. Inspect
-  # every value.
-  for v in p.headers.getAll("connection"):
-    if "close" in v.toLowerAscii: return false
-  true
+  not p.headers.asksToClose()
 
 proc trailers*(p: H1Parser): Headers =
   ## Trailing header fields received after a chunked body (empty if none).

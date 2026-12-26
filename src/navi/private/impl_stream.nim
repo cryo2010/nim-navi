@@ -258,9 +258,8 @@ proc openStreamConn(client: Navi, req: Request,
         if attempted: break          # already retried once: stop coalescing, go fresh
         attempted = true             # loop once more through resolveReusableMux
 
-  for dead in reapExpired(client.pool):    # close idle connections past idleConnTimeout
-    await close(dead.transport)            # (the buffered path reaps too; issue #313)
   var (found, pc) = popIdle(client.pool, origin)
+  client.closeEvicted()
   if found:
     # A pooled connection adopts the CURRENT config's read timeout, not the one it was
     # opened with (issue #360, which fixed only the buffered path). It matters here

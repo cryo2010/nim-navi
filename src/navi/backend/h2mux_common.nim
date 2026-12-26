@@ -554,10 +554,12 @@ proc applyKeepAlive*(mux: H2Mux, keepAliveMs: int) =
 # --- the connection -----------------------------------------------------
 
 proc newH2Mux*(transport: be.Conn, maxBody = 0, decompress = false,
-               keepAliveMs = 0): Future[H2Mux] {.async.} =
+               keepAliveMs = 0, streamWindow = 0,
+               connWindow = 0): Future[H2Mux] {.async.} =
   ## Take ownership of a freshly connected h2 transport, send the preface, and
-  ## start the background reader.
-  let mux = H2Mux(transport: transport, h2: initH2Conn(maxBody), alive: true,
+  ## start the background reader. For the windows see `initH2Conn`.
+  let mux = H2Mux(transport: transport, alive: true,
+                  h2: initH2Conn(maxBody, streamWindow, connWindow),
                   decompress: decompress, cap: maxBody,
                   readerDone: newFuture[void]("h2mux.readerDone"),
                   settingsSeen: newFuture[void]("h2mux.settingsSeen"))
@@ -574,7 +576,8 @@ proc newH2Mux*(transport: be.Conn, maxBody = 0, decompress = false,
   mux.applyKeepAlive(keepAliveMs)
   result = mux
 
-proc newH2TunnelMux*(transport: be.Conn, keepAliveMs = 0): Future[H2Mux] {.async.} =
+proc newH2TunnelMux*(transport: be.Conn, keepAliveMs = 0, streamWindow = 0,
+                     connWindow = 0): Future[H2Mux] {.async.} =
   ## The dedicated mux for an Extended CONNECT tunnel (a WebSocket over h2,
   ## `doWebsocketH2`): nothing but the tunnel ever rides it, so it is opened with
   ## neither a body cap nor content decoding.
@@ -586,7 +589,7 @@ proc newH2TunnelMux*(transport: be.Conn, keepAliveMs = 0): Future[H2Mux] {.async
   ##   that decoder would also be unbounded, a decompression bomb that materializes
   ##   whole decoded chunks before the ws framing layer sees them. Tunnel bytes pass
   ##   through verbatim, as on the sync, h1 and h3 legs.
-  result = await newH2Mux(transport, 0, false, keepAliveMs)
+  result = await newH2Mux(transport, 0, false, keepAliveMs, streamWindow, connWindow)
 
 proc canReuse*(mux: H2Mux): bool =
   mux.takesRequests and not mux.retired and be.isOpen(mux.transport)

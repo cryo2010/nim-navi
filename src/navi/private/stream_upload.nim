@@ -192,7 +192,8 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: UploadBody, streaming: bool,
   let produced = up.bodyStream != nil or up.trailersAtEnd != nil
   result = Duplex(conn: conn, up: up, chunked: produced or req.trailers.len > 0)
   let expectMs = h1ExpectMs(req, produced)
-  parser = initH1Parser(streaming, req.verb == HEAD)     # HEAD: the answer has no body
+  parser = initH1Parser(streaming, req.verb == HEAD,    # HEAD: the answer has no body
+                        req.headers.asksToClose)
   result.wire = serializeHead(req, result.chunked, expectMs > 0, conn.proxyAuth)
   if not h1NeedsUpload(req, produced):
     result.wire.add req.body

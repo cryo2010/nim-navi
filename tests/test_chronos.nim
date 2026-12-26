@@ -60,15 +60,13 @@ suite "chronos entry end to end":
   test "an idempotent request is replayed on a fresh connection when the pooled one was closed before any response":
     var port = 0
     var accepts = 0
-    var closed1 = false
     var th: Thread[StaleCtx]
-    startStalePooled(th, port, addr closed1, addr accepts)
+    startStalePooled(th, port, addr accepts)
 
     let api = newNavi()
     let key = "http://127.0.0.1:" & $port
     check (waitFor api.get(key & "/")).status == 200   # conn 1, then pooled
     check api.pool.idleCount(key) == 1
-    waitFlag(addr closed1)                              # server closed the pooled conn
 
     # PUT is idempotent, so the pre-response drop is safe to replay (Go net/http line);
     # a non-idempotent POST would NOT be replayed here without an Idempotency-Key.

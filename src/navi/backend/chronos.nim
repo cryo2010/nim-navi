@@ -12,7 +12,8 @@ from std/nativesockets import SocketHandle
 import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
-import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./unsent
+import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./unsent,
+  ./chronos_idle
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
 import ../core/socks
@@ -555,6 +556,20 @@ proc startRead(c: Conn): Future[string] =
       return c.tls.readSome()
   plaintextRead(c)
 
+proc isOpen*(c: Conn): bool =
+  ## False once the connection was closed or shut down, by whoever did it.
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.isOpen
+  not c.transport.isNil and not c.transport.closed
+
+proc quiet*(c: Conn): bool {.raises: [].} =
+  ## Whether an idle connection is open with nothing waiting to be read, so that the
+  ## next response on it can only be the answer to the next request (see `Pool`).
+  if not c.isOpen or (not c.parked.isNil and not c.parked.fut.isNil): return false
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.quiet()
+  c.transport.waiting() == inNothing
+
 proc recvSome*(c: Conn): Future[string] {.async.} =
   ## One chunk; "" means the peer closed. Bounded by `readMs` (the per-read stall
   ## timeout) when set; on expiry the read is cancelled and TimeoutError is raised
@@ -665,12 +680,6 @@ proc shutdownConn*(c: Conn) =
     if not c.tls.isNil:
       c.tls.shutdownTransport(); return
   if not c.transport.isNil: c.transport.close()
-
-proc isOpen*(c: Conn): bool =
-  ## False once the connection was closed or shut down, by whoever did it.
-  when defined(ssl):
-    if not c.tls.isNil: return c.tls.isOpen
-  not c.transport.isNil and not c.transport.closed
 
 proc sleep*(ms: int): Future[void] {.async.} =
   await sleepAsync(ms.milliseconds)

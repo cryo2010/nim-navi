@@ -150,6 +150,7 @@ proc initNaviConfig*(): NaviConfig =
     retry: defaultRetryPolicy(), maxResponseBytes: 0, expectContinueMs: 0,
     auth: Auth(), proxy: "", unixSocket: "",
     maxIdleConns: 0, maxIdleConnsPerHost: 0, idleConnTimeout: 0,
+    h2StreamWindow: 0, h2ConnWindow: 0,
     timeouts: Timeouts(), resolvedProxy: nil, middleware: @[])
 
 proc newNavi*(config = initNaviConfig()): Navi =
@@ -170,7 +171,8 @@ proc newNavi*(config = initNaviConfig()): Navi =
                                                  # newNavi(other.config)) is isolated
   cfg.resolvedProxy = buildResolvedProxy(cfg)    # resolve env/proxy/NO_PROXY once (#361)
   result = Navi(config: cfg,
-    pool: newPool[PooledConn[Conn]](cfg.idlePerHost, cfg.idleGlobal, cfg.idleTimeoutMs),
+    pool: newPool[PooledConn[Conn]](cfg.idlePerHost, cfg.idleGlobal, cfg.idleTimeoutMs,
+                                    quietIdle[Conn]),
     jar: newCookieJar())
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
@@ -189,7 +191,8 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
                                                      # different proxy must not inherit
                                                      # the parent's cache
   result = Navi(config: merged,
-    pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs),
+    pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs,
+                                    quietIdle[Conn]),
     jar: (if client.jar == nil: nil else: newCookieJar()))
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()

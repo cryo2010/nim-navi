@@ -113,28 +113,35 @@ type
                                  ## debited by every DATA payload, credited by every
                                  ## connection WINDOW_UPDATE. Negative = overrun -> GOAWAY
                                  ## with FLOW_CONTROL_ERROR (RFC 9113 6.9.1)
+    streamWindow, connWindow: int  ## the receive windows granted to the peer
     peerInitialWindow: int       ## peer's SETTINGS_INITIAL_WINDOW_SIZE
     maxConcurrent: int           ## peer's SETTINGS_MAX_CONCURRENT_STREAMS
     peerConnectProtocol: bool    ## peer sent SETTINGS_ENABLE_CONNECT_PROTOCOL=1 (RFC 8441)
 
 const
   defaultWindow = 65535          ## HTTP/2 default flow-control window (RFC 9113)
-  recvWindowSize = 8 * 1024 * 1024
+  defaultStreamWindow = 8 * 1024 * 1024
     ## Per-stream receive window we advertise (SETTINGS_INITIAL_WINDOW_SIZE), so a
     ## single download is not throttled to the 64 KiB default per round trip.
-  streamReplenish = recvWindowSize div 2
-  connReplenish = 4 * 1024 * 1024
+  defaultConnWindow = defaultWindow + 0x3fff0000
+    ## Connection receive window, opened with a WINDOW_UPDATE in the preface so
+    ## downloads are not throttled to the 64 KiB default.
+  maxReplenish = 4 * 1024 * 1024
     ## Batch flow-control replenishment: emit a WINDOW_UPDATE only when consumed-
-    ## but-unacked bytes cross these thresholds, instead of one per DATA frame.
-  connWindowBump = 0x3fff0000'u32
-    ## Connection-level WINDOW_UPDATE sent in the preface so downloads are not
-    ## throttled to the 64 KiB default connection window.
+    ## but-unacked bytes reach half the window or this, instead of one per DATA frame.
 
-proc initH2Conn*(maxBody = 0): H2Conn =
+proc initH2Conn*(maxBody = 0, streamWindow = 0, connWindow = 0): H2Conn =
+  ## The windows are what the peer may send on a stream and in all before we give
+  ## credit back; 0 is the default. A connection starts with 65535 (RFC 9113 6.9.2),
+  ## so that is the least `connWindow` can be.
+  let streamWindow = if streamWindow > 0: streamWindow else: defaultStreamWindow
+  let connWindow = if connWindow > 0: max(connWindow, defaultWindow)
+                   else: defaultConnWindow
   H2Conn(dec: initHpackDecoder(), nextId: 1, maxFrameSize: defaultMaxFrameSize,
          maxBodyBytes: maxBody, streams: initTable[uint32, Stream](),
          connSendWindow: defaultWindow, peerInitialWindow: defaultWindow,
-         connRecvWindow: defaultWindow + int(connWindowBump),  # matches `preamble`
+         connRecvWindow: connWindow,    # matches `preamble`
+         streamWindow: streamWindow, connWindow: connWindow,
          maxConcurrent: int.high)   # RFC 9113: unlimited until the peer says otherwise
 
 proc maxConcurrentStreams*(c: H2Conn): int = c.maxConcurrent
@@ -152,21 +159,21 @@ proc sawPeerSettings*(c: H2Conn): bool = c.sawSettings
   ## first frame (RFC 9113 3.4), so this flips on the first feed that carries it.
 
 proc preamble*(c: H2Conn): string =
-  ## Connection preface, our SETTINGS (server push disabled, a large per-stream
-  ## receive window), and a large connection-level WINDOW_UPDATE so downloads are
-  ## not throttled to the 64 KiB default.
+  ## Connection preface, our SETTINGS (server push disabled, the per-stream receive
+  ## window), and the WINDOW_UPDATE that opens the connection-level window.
   result = connectionPreface
   result.add encodeSettings({settingsEnablePush: 0'u32,
-                             settingsInitialWindowSize: uint32(recvWindowSize),
+                             settingsInitialWindowSize: uint32(c.streamWindow),
                              settingsMaxHeaderListSize: uint32(defaultMaxHeaderList)})
-  result.add encodeWindowUpdate(0, connWindowBump)
+  if c.connWindow > defaultWindow:             # an increment of 0 is an error
+    result.add encodeWindowUpdate(0, uint32(c.connWindow - defaultWindow))
 
 proc openStream*(c: H2Conn): uint32 =
   result = c.nextId
   c.nextId += 2
   # bodyCap MUST be named here: -1 inherits the connection's maxBodyBytes, while the
   # field's default (0) would mean UNCAPPED and silently drop the connection's cap.
-  c.streams[result] = Stream(sendWindow: c.peerInitialWindow, recvWindow: recvWindowSize,
+  c.streams[result] = Stream(sendWindow: c.peerInitialWindow, recvWindow: c.streamWindow,
                              bodyCap: -1, contentLength: -1)
 
 proc encodeHeaderFrames(c: H2Conn, streamId: uint32, headers: openArray[HeaderPair],
@@ -389,7 +396,7 @@ proc replenishConn(c: H2Conn, n: int, outbuf: var string) =
   ## batched. Every DATA frame's payload counts against the connection window,
   ## regardless of stream state (RFC 9113 6.9.1) -- see the DATA handler.
   c.connRecvPending += n
-  if c.connRecvPending >= connReplenish:
+  if c.connRecvPending >= min(maxReplenish, c.connWindow div 2):
     outbuf.add encodeWindowUpdate(0, uint32(c.connRecvPending))
     c.connRecvWindow += c.connRecvPending    # the peer regains this much connection window
     c.connRecvPending = 0
@@ -399,7 +406,7 @@ proc replenishStream(c: H2Conn, sid: uint32, s: Stream, n: int, outbuf: var stri
   ## emit a WINDOW_UPDATE only once the unacked total crosses the threshold. The
   ## connection window is the caller's responsibility.
   s.recvPending += n
-  if s.recvPending >= streamReplenish:
+  if s.recvPending >= min(maxReplenish, c.streamWindow div 2):
     outbuf.add encodeWindowUpdate(sid, uint32(s.recvPending))
     s.recvWindow += s.recvPending            # the peer regains this much stream window
     s.recvPending = 0

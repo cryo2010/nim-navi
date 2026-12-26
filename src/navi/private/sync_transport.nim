@@ -28,7 +28,8 @@ proc serveOnce(client: Navi, pc: var PooledConn[Conn], req: Request, sink: BodyS
       # outlives the request that opened it and is shared with an `sse()` view,
       # whose cap is 0 (#466). It is only the connection default -- every request
       # registers its own cap on its own stream.
-      pc.h2 = initH2Conn(client.sharedConnCap)
+      pc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
+                         client.config.h2ConnWindow)
       pc.transport.sendAll(pc.h2.preamble())
     let d = h2OpenDuplex(pc.transport, pc.h2, req, up, cap)
     result = h2Finish(d, pc.h2, d.sid, (if gated: userSink else: sink),
@@ -58,10 +59,10 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
   let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
   let key = connKey(rq.url, proxy)
 
-  for dead in reapExpired(client.pool):   # close idle connections past idleConnTimeout;
-    dead.transport.close()                # popIdle only defers expired entries, it does
-                                          # not close them, so sweep here too (issue #313)
   var (found, pc) = popIdle(client.pool, key)
+  for dead in reapExpired(client.pool):   # popIdle only sets aside what is too old or
+    try: dead.transport.close()           # no longer quiet; closing is up to us (#313)
+    except CatchableError: discard
   if found:
     # navi's live-config contract: `client.config.timeouts.*` are read per request,
     # so a connection taken from the idle pool must adopt the CURRENT read timeout

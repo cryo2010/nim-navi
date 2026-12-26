@@ -11,7 +11,8 @@
 
 import std/[asyncdispatch, deques, nativesockets, oserrors, strutils, tables, monotimes,
             times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./unsent
+import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness,
+  ./unsent, ./readiness
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
 import ../core/socks
@@ -1234,6 +1235,16 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
       c.parked.fut = readFut
     return (true, "")
   return (false, await readFut)
+
+proc quiet*(c: Conn): bool {.raises: [].} =
+  ## Whether an idle connection is open with nothing waiting to be read, so that the
+  ## next response on it can only be the answer to the next request (see `Pool`).
+  if not c.isOpen: return false
+  if not c.parked.isNil and not c.parked.fut.isNil: return false
+  let waiting = readableNow(c.fd.SocketHandle)
+  when defined(ssl):
+    if not c.ssl.isNil: return tlsQuiet(c.ssl, c.hop, waiting)
+  not waiting
 
 proc discardParked(c: Conn) =
   ## Retire a parked read on teardown. Nobody will await it, and an asyncdispatch
