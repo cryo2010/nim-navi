@@ -193,6 +193,12 @@ echo ">>> building and running the h3 sanitizer check (ASan + UBSan)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -d:useMalloc \
   --passC:"-fsanitize=address,undefined -fno-omit-frame-pointer" \
   --passL:"-fsanitize=address,undefined" -o:/tmp/leak_asan "$DIR/leak_test.nim"
-ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:print_stacktrace=1 \
-UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:suppressions="$ROOT/tests/leakcheck/navi.ubsan.supp" \
-  /tmp/leak_asan
+export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:print_stacktrace=1
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:suppressions="$ROOT/tests/leakcheck/navi.ubsan.supp"
+/tmp/leak_asan
+
+echo ">>> ... and the certificate verification suite, whose refused, dead and abandoned"
+echo ">>> connection attempts are the ones torn down half way"
+NAVI_H3V_NIMFLAGS="-d:useMalloc --passC:-fsanitize=address,undefined \
+  --passC:-fno-omit-frame-pointer --passL:-fsanitize=address,undefined" \
+  bash "$DIR/verify.sh"

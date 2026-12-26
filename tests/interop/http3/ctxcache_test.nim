@@ -91,7 +91,7 @@ const iters = 50
 let t0 = epochTime()
 for i in 1 .. iters:
   let h = navi_h3_new("127.0.0.1".cstring, "4433".cstring, "localhost".cstring,
-                      addr bt, 0)
+                      "localhost:4433".cstring, addr bt, 0)
   doAssert h != nil, "navi_h3_new failed"
   navi_h3_close(h)
 let ms = (epochTime() - t0) * 1000.0

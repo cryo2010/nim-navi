@@ -3,7 +3,8 @@
 # in their certificate, on the sync, asyncdispatch and chronos clients. Called by
 # run.sh inside the toolchain image; also runs on its own there:
 #   docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify.sh
-# verify_sabotage.sh checks that it fails when verification is broken.
+# verify_sabotage.sh checks that it fails when verification is broken. NAVI_H3V_NIMFLAGS
+# adds compiler flags: run.sh repeats the suite with the sanitizers on.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,17 +64,19 @@ cert nointer      inter     -1  30 "${LEAF[@]}" "$HERE"
 cert noncaissuer  notca     -1  30 "${LEAF[@]}" "$HERE"
 cert untrusted    otherroot -1  30 "${LEAF[@]}" "$HERE"
 cert selfsigned   self      -1  30 "${LEAF[@]}" "$HERE"
+cert nocert       inter     -1  30 "${LEAF[@]}" "$HERE"
 
-# The matrix: <case> <host the client asks for> <port> <X509 code> <certificates sent
-# after the leaf>. The origins listen on 127.0.0.1, and on ::1 for the IPv6 literals:
+# The matrix: <case> <host the client asks for> <port> <X509 code> <TLS alert the origin
+# must be sent> <certificates sent after the leaf>. The alerts (RFC 8446 6.2):
+# 42 bad_certificate, 45 certificate_expired, 48 unknown_ca. The origins listen on 127.0.0.1, and on ::1 for the IPv6 literals:
 # without IPv6 loopback they do not start and the suite fails, rather than skip. The
 # untrusted origin sends its root, which gives it a code of its own (19) where a chain
 # that merely stops short gets 20.
 SPECS=()
 CASES=0
 add_case() {
-  local name=$1 host=$2 port=$3 code=$4 pem out codes
-  shift 4
+  local name=$1 host=$2 port=$3 code=$4 alert=$5 pem out codes
+  shift 5
   : >"$WORK/$name.rest"
   for pem in "$@"; do cat "$WORK/$pem.pem" >>"$WORK/$name.rest"; done
   cat "$WORK/$name.pem" "$WORK/$name.rest" >"$WORK/$name.chain"
@@ -93,22 +96,39 @@ add_case() {
   fi
   [ "$codes" = "$code" ] || die "the $name chain is not the test it claims to be:" \
     "expected X509 code $code, openssl verify said: $out"
-  echo "$name $host $port $code" >>"$WORK/cases"
+  echo "$name $host $port $code $alert" >>"$WORK/cases"
   SPECS+=("$name=${host/localhost/127.0.0.1}=$port=$WORK/$name.chain=$WORK/$name.key")
   CASES=$((CASES + 1))
 }
-add_case valid        localhost 4450 0  inter
-add_case expired      localhost 4451 10 inter
-add_case notyetvalid  localhost 4452 9  inter
-add_case wrongname    localhost 4453 62 inter
-add_case nointer      localhost 4454 20
-add_case noncaissuer  localhost 4455 79 notca
-add_case untrusted    localhost 4456 19 otherroot
-add_case selfsigned   localhost 4457 18
-add_case wrongip      127.0.0.1 4458 64 inter
-add_case validip6     ::1       4459 0  inter
-add_case wrongip6     ::1       4462 64 inter
+add_case valid        localhost 4450 0  0  inter
+add_case expired      localhost 4451 10 45 inter
+add_case notyetvalid  localhost 4452 9  45 inter
+add_case wrongname    localhost 4453 62 42 inter
+add_case nointer      localhost 4454 20 48
+add_case noncaissuer  localhost 4455 79 48 notca
+add_case untrusted    localhost 4456 19 48 otherroot
+add_case selfsigned   localhost 4457 18 48
+add_case wrongip      127.0.0.1 4458 64 42 inter
+add_case validip6     ::1       4459 0  0  inter
+add_case wrongip6     ::1       4462 64 42 inter
 echo "h3 verify: $CASES chains generated and preflighted"
+
+# Origins outside the matrix (their X509 code is -1): <case> <address> <port> <leaf>
+# <key> [quirk of verify_server.py].
+add_origin() {
+  echo "$1 $2 $3 -1 0" >>"$WORK/cases"
+  cat "$WORK/$4.pem" "$WORK/inter.pem" >"$WORK/$1.chain"
+  SPECS+=("$1${6:++$6}=$2=$3=$WORK/$1.chain=$WORK/$5.key")
+}
+add_origin nocert       127.0.0.1 4465 nocert nocert nocert
+add_origin badsig       127.0.0.1 4466 valid expired   # not this certificate's key
+# One port for the host whose addresses differ; verify_test.nim adds the dead ones.
+add_origin addr-expired 127.0.0.2 4467 expired expired
+add_origin addr-valid   127.0.0.3 4467 valid valid
+add_origin addr-slow    127.0.0.4 4467 valid valid slow
+add_origin addr-valid6  ::1       4467 valid valid
+add_origin only-v6      ::1       4468 valid valid
+add_origin only-v4      127.0.0.1 4469 valid valid
 
 # wait_for <what> <pid> <log> <command...>: until the command succeeds, or die.
 wait_for() {
@@ -132,12 +152,13 @@ wait_for "the QUIC origins" "$SERVER_PID" "$WORK/server.out" \
   grep -q listening "$WORK/server.out"
 
 H3V_CHAIN="$WORK/valid.chain" H3V_KEY="$WORK/valid.key" \
-H3V_VALID_PORT=4450 H3V_EXPIRED_PORT=4451 \
+H3V_VALID_PORT=4450 H3V_EXPIRED_PORT=4451 H3V_V6_PORT=4468 H3V_V4_PORT=4469 \
   caddy run --config "$DIR/verify.Caddyfile" --adapter caddyfile \
   >"$WORK/caddy.out" 2>&1 &
 CADDY_PID=$!
-wait_for "the h2 origins" "$CADDY_PID" "$WORK/caddy.out" port_open 4460
-wait_for "the h2 origins" "$CADDY_PID" "$WORK/caddy.out" port_open 4461
+for port in 4460 4461 4463 4464; do
+  wait_for "the h2 origins" "$CADDY_PID" "$WORK/caddy.out" port_open "$port"
+done
 
 export NAVI_H3V_CASES="$WORK/cases" NAVI_H3V_LOG="$WORK/origin.log"
 FAILED=0
@@ -151,16 +172,22 @@ probe() {
     | tee -a "$WORK/results" || FAILED=1
 }
 
+PIDS=()
 for PROBE in sync async chronos; do
   case $PROBE in
     sync) define=() ;;
     async) define=(-d:useAsync) ;;
     chronos) define=(-d:useChronos) ;;
   esac
-  echo ">>> h3 certificate verification: $PROBE"
   nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 "${define[@]}" \
-    --nimcache:"$WORK/cache-$PROBE" -o:"$WORK/$PROBE" "$DIR/verify_test.nim"
+    ${NAVI_H3V_NIMFLAGS:-} \
+    --nimcache:"$WORK/cache-$PROBE" -o:"$WORK/$PROBE" "$DIR/verify_test.nim" &
+  PIDS+=($!)
+done
+for pid in "${PIDS[@]}"; do wait "$pid" || die "a probe did not compile"; done
 
+for PROBE in sync async chronos; do
+  echo ">>> h3 certificate verification: $PROBE"
   probe root matrix
   # The default store, which on this leg honours SSL_CERT_FILE: the same origin is
   # accepted when the store holds its root and refused when it holds another root or
@@ -170,13 +197,16 @@ for PROBE in sync async chronos; do
   probe "" store valid 20
   # caFile replaces the default store rather than adding to it.
   SSL_CERT_FILE="$WORK/root.pem" probe otherroot store valid 20
-  probe root fallback https://localhost:4460/ https://localhost:4461/
+  probe root addresses
+  probe root fallback https://localhost:4460/ https://localhost:4461/ \
+    https://localhost:4463/ https://localhost:4464/
 done
 
 [ "$FAILED" -eq 0 ] || die "FAILED, see the FAIL lines above"
-# A probe that quietly ran less than it should must not pass: 11 cases with verification
-# off and on, 4 trust-store steps and 2 fallback steps, on 3 backends.
-EXPECTED=$(((11 * 2 + 4 + 2) * 3))
+# A probe that quietly ran less than it should must not pass: on 3 backends, 11 cases
+# with verification off and on, 6 other refusals, 4 trust-store steps, 16 steps with
+# several addresses and 3 fallback steps; and on 2, giving up between addresses.
+EXPECTED=$(((11 * 2 + 6 + 4 + 16 + 3) * 3 + 2))
 RAN=$(sed -n 's/^checks=//p' "$WORK/results" | awk '{ n += $1 } END { print n + 0 }')
 [ "$RAN" -eq "$EXPECTED" ] || die "$RAN checks ran, expected $EXPECTED"
 echo "NAVI HTTP/3 VERIFY OK ($RAN checks)"

@@ -1,8 +1,8 @@
 {
 	# The h2 origins of the fallback probe (verify.sh): a valid certificate, no h3 of
 	# their own, and an Alt-Svc pointing at one of verify_server.py's QUIC listeners.
-	# The address is spelled out because "localhost" may resolve to ::1 first, where they
-	# do not listen; the certificate must still match the origin's name (RFC 7838 2.1).
+	# The first two spell the address out; the certificate must still match the origin's
+	# name (RFC 7838 2.1).
 	# A second Caddy next to the main origin's, hence no admin endpoint.
 	admin off
 	auto_https off
@@ -20,5 +20,18 @@ https://localhost:4460 {
 https://localhost:4461 {
 	tls {$H3V_CHAIN} {$H3V_KEY}
 	header Alt-Svc `h3="127.0.0.1:{$H3V_VALID_PORT}"; ma=86400`
+	respond "over tcp" 200
+}
+
+# localhost is two addresses; each of these h3 origins answers on one of them.
+https://localhost:4463 {
+	tls {$H3V_CHAIN} {$H3V_KEY}
+	header Alt-Svc `h3="localhost:{$H3V_V6_PORT}"; ma=86400`
+	respond "over tcp" 200
+}
+
+https://localhost:4464 {
+	tls {$H3V_CHAIN} {$H3V_KEY}
+	header Alt-Svc `h3="localhost:{$H3V_V4_PORT}"; ma=86400`
 	respond "over tcp" 200
 }
