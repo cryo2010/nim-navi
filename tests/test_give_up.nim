@@ -1,7 +1,7 @@
-## Handles and clients that nobody closes, on the sync client. The async twin is
-## give_up_spec.nim.
+## Handles and clients that nobody closes, and a stream() whose time is up, on the sync
+## client. The async twin is give_up_spec.nim.
 import unittest
-import std/os
+import std/[monotimes, os, times]
 import navi
 import navi/core/cancel
 import ./support_late
@@ -50,6 +50,17 @@ suite "handles that nobody closes, sync":
     token.cancel()
     expect RequestCancelledError: stream.drain(proc(data: string) = discard)
     check waitUntil(not peer.connected)
+    api.close()
+    peer.stop()
+
+  test "timeouts.total should bound stream() with its redirects":
+    let peer = startLate()
+    var cfg = config()
+    cfg.timeouts.total = 1000
+    let api = newNavi(cfg)
+    let start = getMonoTime()
+    expect navi.TimeoutError: discard api.stream(GET, peer.url("/700/again"))
+    check (getMonoTime() - start).inMilliseconds in 900 .. 1300
     api.close()
     peer.stop()
 

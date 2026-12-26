@@ -26,6 +26,7 @@ A <case> may end in one or more "+<quirk>", which are not part of its name:
     mute    complete the handshake, say nothing in HTTP/3, hang up 8 s later
     reset   reset the stream of every request
     hangup  close the connection on every request
+    full    allow no request stream
 "nocert" and "mtls" go by the certificate, so such a case needs one of its own.
 
 Usage: verify_server.py <logfile> <case>=<address>=<port>=<chain.pem>=<key.pem> ...
@@ -109,6 +110,8 @@ def make_protocol(case, quirks, log):
             super().__init__(*args, **kwargs)
             self.conn_id = next(conn_ids)
             self.h3 = None
+            if "full" in quirks:
+                self._quic._local_max_streams_bidi.value = 0
             self.record("open")
 
         def record(self, what):

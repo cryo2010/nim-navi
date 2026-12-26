@@ -625,7 +625,9 @@ proc runFallback(ca, badUrl, goodUrl, v6Url, v4Url, silentUrl, muteUrl: string) 
       var version = ""
       let ms = timed: version = now(api.post(silentUrl, body = "x")).httpVersion
       doAssert sendersTo(hole) == 1, "h3 was not tried"
-      doAssert version == "HTTP/2" and ms < limitMs, version & " in " & $ms & " ms"
+      # The handshake gets half. One that got all of it would leave a few milliseconds,
+      # which are enough for this origin.
+      doAssert version == "HTTP/2" and ms < limitMs * 3 div 4, version & " in " & $ms & " ms"
       doAssert now(api.get(silentUrl)).httpVersion == "HTTP/2"
       doAssert sendersTo(hole) == 0, "h3 was tried again"
       now api.close()
@@ -655,6 +657,22 @@ proc runFallback(ca, badUrl, goodUrl, v6Url, v4Url, silentUrl, muteUrl: string) 
           except navi.TimeoutError: outcome = "timeout"
         doAssert outcome == "timeout" and ms in 2400 .. 3200, outcome & " in " & $ms & " ms"
         api.close()
+    check "h3 origin without room for a stream, then no answer over TCP: one budget":
+      # Nothing was sent on h3, so even a POST falls back. The handshake took 400 ms.
+      const limitMs = 1500
+      let api = clientFor(proc(cfg: var NaviConfig) = cfg.timeouts.total = limitMs)
+      privateAccess(typeof(api[]))
+      api.altSvc.record("https", "localhost", silentPort,
+                        "h3=\"127.0.0.1:" & $findCase("full").port & "\"; ma=60")
+      var outcome = ""
+      var ms = 0
+      let events = seenByOrigin("full"):
+        ms = timed:
+          try: outcome = api.stream(POST, stallUrl, body = "x").httpVersion
+          except navi.TimeoutError: outcome = "timeout"
+      doAssert events.len > 0, "h3 was not tried"
+      doAssert outcome == "timeout" and ms in 1400 .. 1800, outcome & " in " & $ms & " ms"
+      api.close()
     for limit in ["read", "total"]:
       check "h3 origin that never answers, timeouts." & limit & ": stream() gives up in time":
         const limitMs = 2500

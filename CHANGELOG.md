@@ -68,6 +68,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   that a proc has assigned to `result` when it then raises, so every timed-out read lost
   one. Truncated compressed bodies, invalid Huffman strings in an h2 header and refused
   WebSocket headers leaked in the same way on all three native clients.
+- **sync: `timeouts.total` bounds `stream()` with its redirects and its fallback from
+  HTTP/3.** Every redirect or digest hop started with the whole budget, and so did the TCP
+  connection that followed an h3 connection on which the server allowed no request.
 - **asyncdispatch: a connect that was under way when the client was closed no longer
   leaks a TLS context** (about 850 KB), and no longer goes on to shake hands.
 - **A request that outlives `close` closes its connection** instead of returning it to a

@@ -1,6 +1,7 @@
 ## An http/1.1 keep-alive server that answers when told to. It runs on its own thread and
 ## serves one connection after the other. The path says what a request gets:
-## `/<ms>/ok`, `/<ms>/part` (a body that never ends) or `/<ms>/ws`, after so many ms.
+## `/<ms>/ok`, `/<ms>/part` (a body that never ends), `/<ms>/again` (a redirect to
+## `/<ms>/ok`) or `/<ms>/ws`, after so many ms.
 import std/[atomics, net, os, strutils]
 import navi/proto/ws
 import ./support_port
@@ -37,6 +38,8 @@ proc serveOne(c: Socket) =
     sleep(parseInt(path[1]))
     case path[2]
     of "ok": c.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", flags = {})
+    of "again": c.send("HTTP/1.1 302 Found\r\nLocation: /" & path[1] &
+                       "/ok\r\nContent-Length: 0\r\n\r\n", flags = {})
     of "part": c.send("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nsome", flags = {})
     else:
       c.send("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" &
