@@ -30,6 +30,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   asyncdispatch a body read given up by `timeouts.total` went on holding its connection.
 - **`stream()` validates what it sends.** Like `request()`, it now refuses a CR, LF or NUL
   in the host, the target or a header with a `ValueError`.
+- **A streamed http/1.1 body refuses a `Transfer-Encoding` that does not match it.** The
+  body goes out chunked, but a caller's own `Transfer-Encoding` header was sent as it was.
+  A value that does not end in `chunked` now raises `ValueError`, from `request()` and
+  `stream()` alike.
 - **`timeouts.total` and a `CancelToken` apply to a sync `stream()` over HTTP/3**, which
   had no bound once the connection was up.
 - **macOS programs now load OpenSSL 3 instead of silently running on Apple's

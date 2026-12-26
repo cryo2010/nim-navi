@@ -45,6 +45,17 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false): stri
     raise newException(ValueError,
       "navi: use a streaming body (bodyStream) for chunked transfer; " &
       "do not set a Transfer-Encoding request header manually")
+  if chunked:
+    # A field the caller did set has to end in `chunked`, once: the body below is framed
+    # that way, and under any other coding a peer cannot tell where it ends (RFC 9112
+    # 6.1), so it would read the framing as body, or the body as the next request.
+    let codings = req.headers.getAll("transfer-encoding").join(",").split(',')
+    for i, coding in codings:
+      if codings.len == 1 and coding.len == 0: break          # not set
+      if (cmpIgnoreCase(coding.strip, "chunked") == 0) != (i == codings.high):
+        raise newException(ValueError,
+          "navi: a streamed body is sent chunked; the Transfer-Encoding request header '" &
+          codings.join(",") & "' does not say so")
   # navi owns the length too: on the chunked path a caller-supplied Content-Length is
   # dropped rather than emitted next to Transfer-Encoding: chunked. Both framing
   # headers on one request is the CL.TE smuggling ambiguity (RFC 9112 6.1 tells a

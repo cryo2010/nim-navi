@@ -631,6 +631,23 @@ proc duplexSpec(leg: Leg) =
           check readAll(sr) == "10000000"
           await api.close()
 
+      test "a Transfer-Encoding that hides the chunked framing is refused":
+        scenario:
+          let api = newApi(leg)
+          for (value, fine) in [("chunked", true), ("gzip, chunked", true), ("gzip", false),
+                                ("identity", false), ("chunked, gzip", false)]:
+            let id = fresh()
+            checkpoint value
+            let why = failureOf:
+              let sr = await api.stream(POST, "/sink/" & id, body = chunks(2),
+                                        headers = initHeaders({"transfer-encoding": value}))
+              check readAll(sr) == $wanted(2).len
+            check (why.len == 0) == fine
+            if not fine:
+              check "ValueError" in why
+              check api.outcome(id, "0 ").startsWith("0 ")
+          await api.close()
+
       test "an Expect on a connection the server had closed is sent on a new one":
         scenario:
           let api = newApi(leg)

@@ -117,8 +117,9 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int):
                 up.trailersAtEnd != nil
   let gated = req.expectContinueMs > 0 and req.sendsExpectContinue()
   var parser = initH1Parser(true, req.verb == HEAD)
+  let head = serializeHead(req, chunked, gated)      # (a refusal is not a failed send)
   try:
-    await sendAll(conn, serializeHead(req, chunked, gated))
+    await sendAll(conn, head)
   except CatchableError as e:
     when declared(CancelledError):
       if e of CancelledError: raise e

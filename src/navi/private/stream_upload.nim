@@ -138,7 +138,8 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: UploadBody,
     chunked: up.bodyStream != nil or req.trailers.len > 0 or up.trailersAtEnd != nil)
   let gated = req.expectContinueMs > 0 and req.sendsExpectContinue()
   parser = initH1Parser(true, req.verb == HEAD)
-  try: conn.sendAll(serializeHead(req, result.chunked, gated))
+  let head = serializeHead(req, result.chunked, gated)   # (a refusal is not a failed send)
+  try: conn.sendAll(head)
   except CatchableError as e:
     raise newException(KeepAliveRaceError,
       "navi: http/1.1 send failed before any response: " & e.msg)
