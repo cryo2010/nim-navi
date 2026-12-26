@@ -43,7 +43,8 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
       # `sharedConnCap` (the connection DEFAULT), not `config.maxResponseBytes`: this
       # connection is pooled and may later serve an `sse()` view, whose cap is 0
       # (#466). Each request still registers its own cap on its own stream.
-      h2 = initH2Conn(client.sharedConnCap)
+      h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
+                      client.config.h2ConnWindow)
       pc.h2 = h2
       transport.sendAll(h2.preamble())
 

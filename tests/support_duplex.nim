@@ -29,6 +29,8 @@
 ##                request arrives, without an answer.
 ##   /wedge/ID    (h2) 200 and "hi" at once and all the window there is, but nothing more
 ##                is read from the connection until `/release/ID`, which ends it.
+##   /flood/N/ID  (h2) 200 and N bytes, as fast as the client's windows allow. `/outcome`
+##                counts them as body bytes.
 ##   /pings/ID    (h2) 200, then PING frames, reading nothing more.
 ##   /drop/ID     the connection is closed at once, with no answer.
 ##   /expect/ID   (h1) a 417 without reading the body.
@@ -293,6 +295,7 @@ proc serveH2(c: Socket, first: string) =
       let n = min(min(s.reply.len - s.at, 16_384), min(s.window, connWindow))
       if n <= 0: return
       c.put(encodeData(sid, s.reply[s.at ..< s.at + n], false))
+      if s.route == "flood": took(s.id, n)
       s.at += n
       s.window -= n
       connWindow -= n
@@ -365,6 +368,10 @@ proc serveH2(c: Socket, first: string) =
               of "to": s.parts = parts
               of "hop": redirect(sid, s, parts)
               of "stall": (answer(sid, "200"); s.reply = "hi")
+              of "flood":
+                answer(sid, "200")
+                s.reply = repeat('x', parseInt(parts[2]))
+                s.finishing = true
               of "wedge":
                 c.put(encodeWindowUpdate(0, 1 shl 30) & encodeWindowUpdate(sid, 1 shl 30))
                 answer(sid, "200")

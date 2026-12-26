@@ -91,6 +91,7 @@ proc initNaviConfig*(): NaviConfig =
     retry: defaultRetryPolicy(), maxResponseBytes: 0, expectContinueMs: 0,
     auth: Auth(), proxy: "", unixSocket: "",
     maxIdleConns: 0, maxIdleConnsPerHost: 0, idleConnTimeout: 0,
+    h2StreamWindow: 0, h2ConnWindow: 0,
     timeouts: Timeouts(h2KeepAlive: defaultH2KeepAliveMs), resolvedProxy: nil,
     middleware: @[])
 
@@ -568,7 +569,9 @@ proc openFreshConn(client: Navi, rq: Request, origin: string,
     if conn.protocol == "h2":
       let mux = await newH2Mux(conn, client.sharedConnCap,
                                client.config.wantsDecompress,
-                               client.config.h2KeepAliveMs)
+                               client.config.h2KeepAliveMs,
+                               client.config.h2StreamWindow,
+                               client.config.h2ConnWindow)
       # Installing into `muxes` must not silently orphan a DIFFERENT live mux another
       # racer cached in the meantime: its reader + keepalive would run forever, its fd
       # unreachable for close. Close the displaced one fire-and-forget (off the request

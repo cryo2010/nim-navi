@@ -860,7 +860,8 @@ template serveOnce(client, pc, rq, sink, key: typed;
         # outlives the request that opened it and is shared with an `sse()` view,
         # whose cap is 0 (#466). It is only the connection default -- every request
         # registers its own cap on its own stream below.
-        pc.h2 = initH2Conn(client.sharedConnCap)
+        pc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
+                           client.config.h2ConnWindow)
         await sendAll(pc.transport, pc.h2.preamble())
       if gated:
         r = h2GatedStream(pc.transport, pc.h2, rq, userSink, gate,

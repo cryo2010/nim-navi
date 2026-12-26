@@ -513,6 +513,48 @@ proc duplexSpec(leg: Leg) =
           check api.outcome(id, sent).startsWith(sent)
           await api.close()
 
+    if leg.version == "HTTP/2":
+      test "a server sends no more ahead than the configured stream window":
+        scenario:
+          for (window, sent) in [(0, 8 * 1024 * 1024), (100_000, 100_000)]:
+            let api = newClient(leg)
+            api.config.h2StreamWindow = window
+            let id = fresh()
+            let sr = await api.stream(GET, "/flood/9000000/" & id)
+            await nap(200)                              # room to send more than it may
+            let got = newClient(leg).outcome(id, " " & $sent & " ")
+            checkpoint "outcome: " & got
+            if syncClient and window == 0:              # reads nothing meanwhile, so
+              check parseInt(got.split(' ')[2]) <= sent # TCP holds the server up first
+            else: check got.split(' ')[2] == $sent
+            check readAll(sr).len == 9_000_000          # and all of it, once it is read
+            await api.close()
+
+      test "a response larger than a small connection window arrives in full":
+        scenario:
+          let api = newClient(leg)
+          api.config.h2StreamWindow = 16_384
+          api.config.h2ConnWindow = 65_535
+          check (await api.get("/flood/3000000/" & fresh())).body.len == 3_000_000
+          let sr = await api.stream(GET, "/flood/3000000/" & fresh())
+          check readAll(sr).len == 3_000_000
+          await api.close()
+
+    test "HTTP/2 windows out of bounds are refused before anything is sent":
+      scenario:
+        for (stream, conn) in [(16_383, 0), (-1, 0), (0x7fff_ffff + 1, 0), (0, 65_534),
+                               (0, -1), (0, 0x7fff_ffff + 1)]:
+          let api = newClient(leg)
+          api.config.h2StreamWindow = stream
+          api.config.h2ConnWindow = conn
+          let id = fresh()
+          let buffered = failureOf: discard await api.get("/early/" & id)
+          let streamed = failureOf: discard await api.stream(GET, "/early/" & id)
+          check "ValueError" in buffered
+          check "ValueError" in streamed
+          check newClient(leg).outcome(id, "0 ").startsWith("0 ")
+          await api.close()
+
     when not syncClient:
       test "one token cancels every exchange it was given to":
         scenario:

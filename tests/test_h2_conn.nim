@@ -209,6 +209,36 @@ suite "h2 receive-side flow control":
     let toSend = c.feed(server)
     check firstFrameOfType(toSend, ftWindowUpdate)
 
+  test "the windows can be configured, and are what is granted and enforced":
+    proc preface(c: H2Conn): tuple[stream, conn: int] =
+      result.conn = 65535
+      var d: FrameDecoder
+      d.feed(c.preamble()[connectionPreface.len .. ^1])
+      var f: Frame
+      while d.next(f):
+        if f.typ == uint8(ftSettings):
+          for (id, v) in parseSettings(f.payload):
+            if id == settingsInitialWindowSize: result.stream = v.int
+        elif f.typ == uint8(ftWindowUpdate):
+          check f.payload != "\0\0\0\0"             # an increment of 0 is an error
+          result.conn += readU32(f.payload, 0).int
+    check initH2Conn().preface == (8 * 1024 * 1024, 0x3fff_ffff)
+    check initH2Conn(0, 16_384, 65_535).preface == (16_384, 65_535)
+    check initH2Conn(0, 0x7fff_ffff, 0x7fff_ffff).preface == (0x7fff_ffff, 0x7fff_ffff)
+
+    let c = initH2Conn(0, streamWindow = 40_000)
+    discard c.feed(encodeSettings([]))
+    let id = c.openStream()
+    c.setSinkMode(id)
+    let within = c.feed(headForStream(id) & encodeData(id, repeat("x", 16_000), false) &
+                        encodeData(id, repeat("x", 16_000), false))
+    check not firstFrameOfType(within, ftRstStream)
+    check not firstFrameOfType(within, ftWindowUpdate)
+    check firstFrameOfType(c.ackRecv(id, 20_000), ftWindowUpdate)   # half of it is read
+    let beyond = c.feed(encodeData(id, repeat("x", 16_000), false) &
+                        encodeData(id, repeat("x", 13_000), false))
+    check firstFrameOfType(beyond, ftRstStream)          # 61000 sent, 60000 granted
+
 proc dataBytes(s: string): int =
   ## Total DATA-frame payload bytes in a serialized frame sequence.
   var d: FrameDecoder

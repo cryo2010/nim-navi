@@ -223,7 +223,8 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
                           client.config.totalMs)
   var npc = PooledConn[Conn](transport: transport)
   if transport.protocol == "h2":
-    npc.h2 = initH2Conn(client.sharedConnCap)
+    npc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
+                        client.config.h2ConnWindow)
     try: transport.sendAll(npc.h2.preamble())
     except CatchableError:
       try: transport.close()

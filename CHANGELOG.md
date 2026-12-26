@@ -149,6 +149,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   self-hosted `TLS conformance` suite replaces them (#481).
 
 ### Added
+- **`h2StreamWindow` and `h2ConnWindow` set the HTTP/2 receive windows**, which were fixed
+  at 8 MiB per stream and 1 GiB per connection. These stay the defaults. A smaller stream
+  window bounds what responses that nobody reads take up in memory (vortex #432).
 - **`api.jar = nil` turns cookies off** on the native clients, for one that acts for
   several users, such as a proxy. It crashed before (vortex #432).
 - **`retry.noReplay`** turns off the one re-send that `retry.limit` does not cover: that
