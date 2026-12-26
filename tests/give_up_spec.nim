@@ -66,13 +66,13 @@ suite "waiting for a peer that is slow, " & backendName:
     let peer = startReader(rkWs)
     let api = newNavi(config(read = 500))
     let ws = waitFor api.websocket(peer.url("ws"))
+    let start = getMonoTime()
+    proc ms(): int64 = (getMonoTime() - start).inMilliseconds
     let receiving = ws.receive()
-    var ms = 0
-    while not receiving.finished and ms < 3000:
+    while not receiving.finished and ms() < 3000:
       waitFor ws.ping("are you there")
       pause(50)
-      ms += 50
-    check ms in 400 .. 2500
+    check ms() in 400'i64 .. 2500'i64
     check failure(receiving) of naviresp.TimeoutError
     waitFor ws.close()
     waitFor api.close()

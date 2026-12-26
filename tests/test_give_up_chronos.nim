@@ -1,6 +1,7 @@
 ## Slow peers and abandoned requests, on chronos; see give_up_spec.nim.
 import unittest
-import std/[net, options, os, strutils]
+import std/[monotimes, net, options, os, strutils]
+from std/times import inMilliseconds
 import navi/chronos
 import navi/backend/api             # ProxyTarget
 import navi/backend/chronos as be
