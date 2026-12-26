@@ -64,8 +64,8 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false): stri
       if not req.absoluteForm: continue
       callerProxyAuth = true
     result.add(k & ": " & v & "\r\n")
-  if req.absoluteForm and req.proxyAuth.len > 0 and not callerProxyAuth:
-    result.add("Proxy-Authorization: " & req.proxyAuth & "\r\n")
+  if req.absoluteForm and req.proxyAuth.reveal.len > 0 and not callerProxyAuth:
+    result.add("Proxy-Authorization: " & req.proxyAuth.reveal & "\r\n")
   if chunked:
     if not req.headers.contains("transfer-encoding"):
       result.add("Transfer-Encoding: chunked\r\n")

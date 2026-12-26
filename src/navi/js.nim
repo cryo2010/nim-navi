@@ -29,6 +29,7 @@ from std/strutils import startsWith, toLowerAscii
 import navi/private/entryguard
 import navi/proto/sse
 import navi/core/public
+import navi/core/cancel          # armHook, disarmHook
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/retry
 import navi/core/sinkgate
@@ -467,7 +468,9 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## the `each` template for the common case.
   if sr.phase != spOpen:
     raise newException(IOError, "navi: stream already drained or closed")
-  throwIfCancelled(sr.cancel)
+  if sr.cancel.cancelled:
+    await sr.close()
+    throwIfCancelled(sr.cancel)
   try:
     await drainToSink(sr.res, sink, sr.cap)
     sr.phase = spDrained

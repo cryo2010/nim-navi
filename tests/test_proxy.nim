@@ -372,7 +372,17 @@ suite "proxy credentials on the wire (#483)":
     rq.url = parseUrl("http://direct.test/")
     rq.applyProxy(cfg.resolveProxy(rq.url))
     check rq.fieldsNamed("proxy-authorization").len == 0
-    check rq.proxyAuth == ""
+    check rq.proxyAuth.reveal == ""
+
+  test "a printed request does not show the proxy's credentials":
+    # `Request` is what a middleware logs, and `$` works on any object.
+    delEnv("NO_PROXY")
+    let cfg = resolved(proxy = "http://u:p@p.test")
+    var rq = Request(verb: GET, url: parseUrl("http://x.test/"), headers: initHeaders())
+    rq.applyProxy(cfg.resolveProxy(rq.url))
+    check rq.proxyAuth.reveal == "Basic dTpw"
+    check "dTpw" notin $rq
+    check "[redacted]" in $rq
 
   test "h2, h3 and the WebSocket handshakes drop a caller-set Proxy-Authorization":
     let rq = Request(verb: GET, url: parseUrl("https://x.test/"), headers: withAuth())

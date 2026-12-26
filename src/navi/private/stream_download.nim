@@ -330,7 +330,9 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
   ## for every transport (as the h3 arm always was) rather than a per-protocol ladder.
   if sr.phase != spOpen:
     raise newException(IOError, "navi: stream already drained or closed")
-  throwIfCancelled(sr.cancel)
+  if sr.cancel.cancelled:
+    sr.close()
+    throwIfCancelled(sr.cancel)
   try:
     while true:
       let c = sr.readChunk()

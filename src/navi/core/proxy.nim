@@ -247,8 +247,8 @@ proc applyProxy*(rq: var Request, proxy: ProxyTarget) =
   rq.absoluteForm = usesAbsoluteForm(proxy, rq.url.isTls)
   rq.proxyAuth =
     if rq.absoluteForm and (proxy.user.len > 0 or proxy.pass.len > 0):
-      "Basic " & base64.encode(proxy.user & ":" & proxy.pass)
-    else: ""
+      hopSecret("Basic " & base64.encode(proxy.user & ":" & proxy.pass))
+    else: HopSecret()
 
 proc tunnelProxy*(opts: NaviConfigBase, url: Url): ProxyTarget =
   ## `resolveProxy` for a connection that must reach the target end to end whatever

@@ -137,6 +137,11 @@ type
     ## stream cannot truncate the upload. `toBody` wraps it into a `BodyProducer`
     ## (see the `BodyIterator` overload).
 
+  HopSecret* = object
+    ## A credential navi carries on a `Request` for its own use. `$` does not show it, so
+    ## neither does a `Request` that is printed or logged.
+    value: string
+
   Request* = object
     verb*: HttpVerb
     url*: Url
@@ -158,7 +163,7 @@ type
                                 ## is treated as non-replayable too. Set by the request
                                 ## builder / async `requestResolved`.
     absoluteForm*: bool         ## use absolute-URI on the request line (http proxy)
-    proxyAuth*: string          ## the proxy's own `Proxy-Authorization` value. Written
+    proxyAuth*: HopSecret       ## the proxy's own `Proxy-Authorization` value. Written
                                 ## only together with `absoluteForm`, i.e. when the
                                 ## proxy is what reads the request; set by the engine
                                 ## per dispatch (`applyProxy`), never by the caller.
@@ -182,6 +187,10 @@ type
                                 ## stream) registers a hook here that takes it down, and
                                 ## no new step may begin. On the request because every
                                 ## step has that at hand; set by the engine.
+
+proc hopSecret*(value: string): HopSecret = HopSecret(value: value)
+proc reveal*(s: HopSecret): lent string = s.value
+proc `$`*(s: HopSecret): string = (if s.value.len > 0: "[redacted]" else: "")
 
 proc carriesBody*(req: Request): bool =
   ## Whether this request will put content on the wire: a buffered body, a sync
