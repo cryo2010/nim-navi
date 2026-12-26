@@ -829,6 +829,76 @@ proc recvSome*(c: Conn): string =
   else:
     result.setLen(n)
 
+# --- full duplex: writing and reading without waiting for either ----------------
+# For a request body sent while the response is read (`stream()` with a body): one
+# thread serves both directions, so neither call may block on its own.
+
+proc trySend*(c: Conn, data: string, off: int): int =
+  ## Write as much of `data[off..^1]` as goes out without waiting, one TLS record at
+  ## most: the count written, 0 when the socket takes nothing now. Raises IOError when
+  ## the connection is gone. After a 0 the next write must offer the same bytes again
+  ## (more may follow them, and the string may have moved).
+  let left = data.len - off
+  if left <= 0: return 0
+  c.fd.setBlocking(false)
+  defer: c.fd.setBlocking(true)
+  when defined(ssl):
+    if not c.ssl.isNil:
+      discard SSL_ctrl(c.ssl, SSL_CTRL_MODE.cint, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, nil)
+      ErrClearError()
+      let n = SSL_write(c.ssl, cast[cstring](unsafeAddr data[off]), min(left, 16 * 1024)).int
+      let wouldBlock = n < 0 and lastIoTimedOut()
+      if n > 0: return n
+      case SSL_get_error(c.ssl, n.cint)
+      of SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_READ: return 0
+      of SSL_ERROR_SYSCALL:
+        if wouldBlock: return 0
+      else: discard
+      raise newException(IOError, "navi: SSL_write failed")
+  result = sysSend(c.fd, unsafeAddr data[off], left)
+  if result < 0 and lastIoTimedOut(): return 0
+  if result <= 0: raise newException(IOError, "navi: socket write failed")
+
+proc tryRecv*(c: Conn): tuple[blocked: bool, data: string] =
+  ## `recvSome` without the wait: `blocked` when there is nothing to read now, else one
+  ## chunk, "" meaning that the peer closed. A TLS record that has arrived only in part
+  ## (or carries no application data) reads as `blocked`, where `recvSome` would wait
+  ## for the rest and hold up the write side.
+  when defined(ssl):
+    if not c.ssl.isNil:
+      result.data = newStringUninit(naviReadBufSize)
+      c.fd.setBlocking(false)
+      defer: c.fd.setBlocking(true)
+      ErrClearError()
+      let n = SSL_read(c.ssl, addr result.data[0], result.data.len).int
+      let wouldBlock = n < 0 and lastIoTimedOut()
+      result.data.setLen(max(n, 0))
+      if n > 0: return
+      case SSL_get_error(c.ssl, n.cint)       # the verdicts of `sslReadSome`
+      of SSL_ERROR_ZERO_RETURN: return
+      of SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE: result.blocked = true
+      of SSL_ERROR_SYSCALL:
+        if wouldBlock: result.blocked = true
+        else: c.markUncleanEof()
+      of SSL_ERROR_SSL: raise newException(IOError, "navi: TLS read failed")
+      else: c.markUncleanEof()
+      return
+  if not c.waitReadable(0): return (true, "")
+  result.data = newStringUninit(naviReadBufSize)
+  result.data.setLen(max(sysRecv(c.fd, addr result.data[0], result.data.len), 0))
+
+proc checkDeadline*(c: Conn) =
+  ## Raise navi's TimeoutError once the overall deadline has lapsed. For a loop that may
+  ## go on without ever having to wait.
+  discard c.readBudgetMs()
+
+proc waitEither*(c: Conn, write: bool) =
+  ## Park until there is something to read or, with `write`, until the socket takes more.
+  ## Bounded like a read: by the read stall limit and the overall deadline.
+  let ms = c.readBudgetMs()
+  var pfd = initPollFd(c.fd, if write: pollRead or pollWrite else: pollRead)
+  if pollWait(addr pfd, 1, if ms <= 0: -1 else: ms) == 0: c.readTimedOut()
+
 proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
   ## A bounded read that leaves the connection usable when it expires: waits at most
   ## `ms` for the peer to say something and reads one chunk if it does, otherwise

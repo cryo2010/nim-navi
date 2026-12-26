@@ -240,10 +240,64 @@ proc streamTooLarge*(qc: QuicConn, sid: int64): bool =
   ## flagged it; readStreamBody then reports EOF). Check at EOF, before freeStream.
   qc.c != nil and navi_h3_stream_too_large(qc.c, sid) != 0
 
-proc freeStream*(qc: QuicConn, sid: int64) =
-  ## Drop `sid` (after an EOF+reset check, or to abandon an undrained handle).
-  if qc.c != nil: navi_h3_stream_free(qc.c, sid)
-  qc.recvReady.del(sid)
+proc uploadKey(sid: int64): int64 = -2 - sid
+  ## `recvReady` key an upload parks on, apart from the reader of the same stream. Real
+  ## ids are never negative and -1 is `settingsWaitId`.
+
+proc freeStream*(qc: QuicConn, sid: int64) {.gcsafe, raises: [].} =
+  ## Drop `sid` (after an EOF+reset check, or to abandon an undrained handle). A read or
+  ## an upload still parked on it is woken, to find it gone.
+  try:
+    if qc.c != nil: navi_h3_stream_free(qc.c, sid)
+    for key in [sid, uploadKey(sid)]:
+      let parked = qc.recvReady.getOrDefault(key, nil)
+      if parked != nil:
+        qc.recvReady.del(key)
+        if not parked.finished: parked.complete()
+  except Exception: discard   # asyncdispatch types `complete` as raising; it cannot here
+
+# --- duplex request bodies (stream() with a body) ----------------------------
+# The body is queued chunk by chunk while the response is read. The driver's reader
+# pauses when the queue is empty, so a producer that awaits is not a problem here, as it
+# is for the synchronous pull of `requestOnConn`.
+
+proc submitUpload*(qc: QuicConn, verb, path: string,
+                   headers: seq[(string, string)]): int64 =
+  ## Like `submitStream`, with the send side left open for `uploadSend`/`uploadFinish`.
+  if not qc.alive: return -1
+  let reqHdr = encodeH3Fields(headers)
+  result = navi_h3_upload_open(qc.c, verb.cstring, path.cstring, reqHdr.cstring)
+  wake(qc)
+
+proc uploadPending*(qc: QuicConn, sid: int64): int64 =
+  ## Body bytes queued or unacknowledged; -1 once `sid` takes no more (see `uploading`).
+  if qc.c == nil: -1'i64 else: navi_h3_upload_pending(qc.c, sid)
+
+proc uploading*(qc: QuicConn, sid: int64): bool =
+  ## Whether the request body of `sid` is still wanted: false once the stream is gone or
+  ## its response has ended.
+  qc.alive and qc.uploadPending(sid) >= 0
+
+proc uploadSent*(qc: QuicConn, sid: int64): bool =
+  ## Whether the whole request, its end included, has been written to the wire.
+  qc.c != nil and navi_h3_upload_sent(qc.c, sid) != 0
+
+proc uploadSend*(qc: QuicConn, sid: int64, data: string) =
+  if data.len > 0 and
+     navi_h3_tunnel_send(qc.c, sid, unsafeAddr data[0], csize_t(data.len)) != 0:
+    raise newException(QuicSubmittedError, "navi HTTP/3 upload failed")
+  wake(qc)
+
+proc uploadFinish*(qc: QuicConn, sid: int64, trailers: seq[(string, string)]) =
+  ## End the request body, followed by `trailers`.
+  let blob = encodeH3Fields(trailers)
+  if navi_h3_upload_finish(qc.c, sid, blob.cstring) != 0:
+    raise newException(QuicSubmittedError, "navi HTTP/3 upload failed")
+  wake(qc)
+
+proc awaitUploadProgress*(qc: QuicConn, sid: int64): Future[void] =
+  ## Park an upload until the connection has moved (acknowledgements, window updates).
+  qc.waitProgress(uploadKey(sid))
 
 # --- WebSocket-over-h3 tunnel (RFC 9220 Extended CONNECT) ---------------------
 # A CONNECT stream kept open for full-duplex frames: openConnect handshakes,

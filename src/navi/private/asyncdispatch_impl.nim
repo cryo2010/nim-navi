@@ -35,6 +35,16 @@ when defined(naviHttp3):
 
 template msOf(ms: int): int = ms
 
+proc spawnTask(fut: Future[void]) =
+  ## Run a task that handles every error itself in the background.
+  asyncCheck fut
+
+proc cancelPull(fut: Future[string]) {.gcsafe, raises: [].} =
+  ## Tell a body producer that its pending chunk is no longer wanted. asyncdispatch
+  ## cannot cancel: the pull stays pending until the producer completes it, and the
+  ## chunk is then dropped.
+  discard fut
+
 proc awaitWithin[T](fut: Future[T], deadline: Future[void]): Future[bool] =
   ## Wait for `fut`, giving up once the long-lived `deadline` completes; true if `fut`
   ## finished. Neither future is consumed, so ONE deadline can bound a whole series of

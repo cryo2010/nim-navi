@@ -1,0 +1,198 @@
+"""The HTTP/3 origin for the duplex `stream()` tests (duplex_*.nim).
+
+The h3 twin of tests/support_duplex.nim, with the same routes: it answers while the
+request body is still arriving, or withholds flow control from it, and records what
+became of each upload. Caddy cannot play this part, because a reverse proxy or a file
+server does neither on demand.
+
+A small HTTP/1.1 listener on the TCP port of the same number carries the Alt-Svc header
+the client learns h3 from, and answers /outcome and /release.
+
+Usage: duplex_server.py <certfile> <keyfile> <port>
+Prints "listening" on stdout once both sockets are bound.
+"""
+
+import asyncio
+import ssl
+import sys
+
+from aioquic.asyncio import QuicConnectionProtocol, serve
+from aioquic.h3.connection import H3Connection
+from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
+from aioquic.quic.events import ConnectionTerminated, StreamReset
+
+
+class Upload:
+    def __init__(self):
+        self.attempts = 0
+        self.bytes = 0
+        self.state = ""
+        self.trailers = ""
+        self.released = asyncio.Event()
+
+    def begin(self):
+        self.attempts += 1
+        self.state, self.bytes, self.trailers = "pending", 0, ""
+
+    def finish(self, state, trailers=""):
+        if self.state == "pending":
+            self.state, self.trailers = state, trailers
+
+
+uploads = {}
+
+
+def upload(name):
+    return uploads.setdefault(name, Upload())
+
+
+def control(route, name):
+    u = upload(name)
+    if route == "release":
+        u.released.set()
+    return ("%d %s %d %s" % (u.attempts, u.state, u.bytes, u.trailers)).encode()
+
+
+# aioquic extends a stream's receive window by itself as data arrives. A stalled stream
+# must not get any, which is what makes backpressure reach the client.
+extend_window = QuicConnection._write_stream_limits
+
+
+def write_stream_limits(self, builder, space, stream):
+    if stream.stream_id not in getattr(self, "stalled", ()):
+        extend_window(self, builder=builder, space=space, stream=stream)
+
+
+QuicConnection._write_stream_limits = write_stream_limits
+
+
+class Request:
+    def __init__(self, path):
+        parts = path.split("/")
+        self.parts, self.route, self.name = parts, parts[1], parts[-1]
+        self.trailers = []
+        self.answered = False   # the response has ended
+
+
+class Origin(QuicConnectionProtocol):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.h3 = None
+        self.requests = {}
+        self._quic.stalled = set()
+
+    def quic_event_received(self, event):
+        if self.h3 is None:
+            self.h3 = H3Connection(self._quic)
+        if isinstance(event, ConnectionTerminated):
+            for r in self.requests.values():
+                upload(r.name).finish("aborted")
+            return
+        if isinstance(event, StreamReset) and event.stream_id in self.requests:
+            upload(self.requests.pop(event.stream_id).name).finish("aborted")
+        for e in self.h3.handle_event(event):
+            if isinstance(e, HeadersReceived):
+                if e.stream_id in self.requests:
+                    self.requests[e.stream_id].trailers = e.headers
+                else:
+                    self.begin(e.stream_id, dict(e.headers)[b":path"].decode())
+            elif isinstance(e, DataReceived):
+                self.body(e.stream_id, e.data)
+            if getattr(e, "stream_ended", False):
+                self.ended(e.stream_id)
+
+    def answer(self, sid, status, *extra):
+        self.h3.send_headers(sid, [(b":status", status.encode()), *extra])
+
+    def reply(self, sid, data, end=False):
+        self.h3.send_data(sid, data, end)
+        if end:
+            self.requests[sid].answered = True
+
+    def begin(self, sid, path):
+        r = self.requests[sid] = Request(path)
+        if r.route in ("outcome", "release"):
+            self.answer(sid, "200")
+            self.reply(sid, control(r.route, r.name), end=True)
+            return
+        upload(r.name).begin()
+        if r.route == "early":
+            self.answer(sid, "200")
+            self.reply(sid, b"early", end=True)
+        elif r.route == "to":
+            self.answer(sid, r.parts[2],
+                        (b"location", ("/%s/%s" % (r.parts[3], r.name)).encode()))
+            self.reply(sid, b"", end=True)
+        elif r.route == "stall":
+            self._quic.stalled.add(sid)
+            self.answer(sid, "200")
+            self.reply(sid, b"hi")
+            asyncio.ensure_future(self.unstall(sid, upload(r.name)))
+        elif r.route == "drop":
+            self._quic.close()
+        elif r.route not in ("hangup", "hold"):
+            self.answer(sid, "200")
+
+    async def unstall(self, sid, u):
+        await u.released.wait()
+        self._quic.stalled.discard(sid)
+        self._quic.send_ping(sid)     # gives the next packet a reason to exist
+        self.transmit()
+
+    def body(self, sid, data):
+        r = self.requests.get(sid)
+        if r is None or not data:
+            return
+        upload(r.name).bytes += len(data)
+        if r.route == "hangup":
+            self._quic.close()
+        elif r.route in ("echo", "stall"):
+            self.reply(sid, data)
+
+    def ended(self, sid):
+        r = self.requests.get(sid)
+        if r is None or r.route in ("outcome", "release", "drop"):
+            return
+        fields = "".join("%s=%s;" % (k.decode(), v.decode()) for k, v in r.trailers)
+        upload(r.name).finish("complete", fields)
+        if r.answered or r.route == "hold":
+            return
+        if r.route in ("echo", "stall") and r.trailers:
+            self.h3.send_headers(
+                sid, [(b"x-echo-" + k, v) for k, v in r.trailers], end_stream=True)
+            r.answered = True
+        elif r.route == "sink":
+            self.reply(sid, str(upload(r.name).bytes).encode(), end=True)
+        else:
+            self.reply(sid, b"", end=True)
+
+
+async def bootstrap(reader, writer, port):
+    """One HTTP/1.1 connection of the Alt-Svc listener."""
+    try:
+        while True:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode()
+            parts = head.split(" ")[1].split("/")
+            body = control(parts[1], parts[-1])
+            writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\n"
+                         b'alt-svc: h3=":%d"; ma=3600\r\n\r\n%s' % (len(body), port, body))
+            await writer.drain()
+    except (asyncio.IncompleteReadError, ConnectionError):
+        writer.close()
+
+
+async def main(certfile, keyfile, port):
+    config = QuicConfiguration(is_client=False, alpn_protocols=["h3"])
+    config.load_cert_chain(certfile, keyfile)
+    await serve("127.0.0.1", port, configuration=config, create_protocol=Origin)
+    tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    tls.load_cert_chain(certfile, keyfile)
+    await asyncio.start_server(lambda r, w: bootstrap(r, w, port), "127.0.0.1", port, ssl=tls)
+    print("listening", flush=True)
+    await asyncio.Event().wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(main(sys.argv[1], sys.argv[2], int(sys.argv[3])))

@@ -1,0 +1,549 @@
+## Shared spec for `stream()` with a request body: full duplex, on every native client
+## over http/1.1 and h2, or over h3 when the environment names an origin for it. Each
+## includer imports its client and defines `duplexBackend`, `syncClient`, and the shims
+## `scenario`, `nap` and `chunks` below, then `include`s this. Not named `t*`, so the
+## runner does not compile it alone.
+##
+## `scenario:` runs its block as an async proc (or inline on the sync client).
+## `chunks(n, body)` is a body producer that runs `body` before each of its `n` chunks,
+## with `i` the index of the chunk, and yields "chunk <i>;".
+import std/[strutils, times, sets]
+from std/os import getCurrentProcessId, getEnv
+when defined(posix): from std/posix import fcntl, F_GETFD
+
+type Leg = object
+  name, base: string
+  http: set[HttpVersion]
+  version: string      ## what the exchange must have run on
+
+proc newClient(leg: Leg, readMs = 0, totalMs = 0): Navi =
+  var cfg = initNaviConfig()
+  cfg.tls.insecureSkipVerify = true
+  cfg.http = leg.http
+  cfg.timeouts.read = readMs
+  cfg.timeouts.total = totalMs
+  cfg.prefixUrl = leg.base
+  newNavi(cfg)
+
+template newApi(leg: Leg, readMs = 0, totalMs = 0): Navi =
+  block:
+    let api = newClient(leg, readMs, totalMs)
+    if H3 in leg.http: discard await api.get("/outcome/none")   # learn the Alt-Svc
+    api
+
+var serial = 0
+proc fresh(): string =
+  ## An upload name nothing else uses, another run against the same h3 origin included.
+  inc serial
+  duplexBackend & "-" & $getCurrentProcessId() & "-" & $serial
+
+proc wanted(n: int): string =
+  for i in 0 ..< n: result.add "chunk " & $i & ";"
+
+template outcome(api: Navi, id, want: string): string =
+  ## What the origin made of upload `id`, once it is `want` or 4 s have passed.
+  block:
+    var got = ""
+    for _ in 0 ..< 200:
+      got = (await api.get("/outcome/" & id)).body
+      if want in got: break
+      await nap(20)
+    got
+
+template cutShort(api: Navi, id: string): bool =
+  ## Whether the origin saw upload `id` once, and end without its end marker. A request
+  ## given up before the server got round to reading it may leave no trace at all.
+  block:
+    let got = api.outcome(id, "aborted")
+    checkpoint "outcome: " & got
+    got.startsWith("1 aborted ") or got.startsWith("0 ")
+
+template readAll(sr: StreamResponse): string =
+  block:
+    var all = ""
+    while true:
+      let c = await sr.readChunk()
+      if c.len == 0: break
+      all.add c
+    all
+
+template failureOf(body: untyped): string =
+  ## Name and message of what `body` raises, "" when nothing.
+  block:
+    var got = ""
+    try: body
+    except CatchableError as e: got = $e.name & ": " & e.msg
+    got
+
+proc openFds(): int =
+  when defined(posix):
+    for fd in 0 ..< 1024:              # (listing /dev/fd misses some now and then)
+      if fcntl(fd.cint, F_GETFD) != -1: inc result
+
+when not syncClient:
+  proc endless(made: ref int): auto =
+    chunks(100_000):
+      inc made[]
+      await nap(2)
+
+proc duplexSpec(leg: Leg) =
+  suite "stream() with a request body (" & duplexBackend & ", " & leg.name & ")":
+    test "the response is read while the body is still being produced":
+      scenario:
+        let api = newApi(leg)
+        let id = fresh()
+        var made = 0
+        var seen = 0
+        when syncClient:
+          let body = chunks(40): (nap(3); inc made)
+        else:
+          # Every chunk after the first waits for the echo of the one before it, so any
+          # end-to-end buffering in either direction is a deadlock.
+          let body = chunks(40):
+            while seen < i: await nap(1)
+            inc made
+        let sr = await api.stream(POST, "/echo/" & id, body = body)
+        check sr.status == 200
+        check sr.httpVersion == leg.version
+        check not sr.bodySent
+        var got = await sr.readChunk()
+        check made < 40
+        while true:
+          seen = got.count(';')
+          let c = await sr.readChunk()
+          if c.len == 0: break
+          got.add c
+        check got == wanted(40)
+        check sr.bodySent
+        checkpoint "outcome: " & api.outcome(id, "complete")
+        check api.outcome(id, "complete").startsWith("1 complete " & $wanted(40).len & " ")
+        await api.close()
+
+    test "every kind of body goes through, and the connection is reused":
+      scenario:
+        let api = newApi(leg)
+        # The echo of a body larger than every buffer on the way only fits when both
+        # directions move at once.
+        let big = repeat("0123456789abcdef", 256 * 1024)
+        block:
+          let sr = await api.stream(POST, "/echo/" & fresh(), body = big)
+          check readAll(sr) == big
+          check sr.bodySent
+        block:
+          let sr = await api.stream(POST, "/sink/" & fresh(), body = big)
+          check readAll(sr) == $big.len
+        block:
+          let sr = await api.stream.post("/echo/" & fresh(), body = "small")
+          check readAll(sr) == "small"
+        block:
+          let sr = await api.stream.put("/echo/" & fresh(), body = %*{"a": 1})
+          check readAll(sr) == """{"a":1}"""
+        block:
+          var left = 3
+          let p: BodyProducer = proc(): string =
+            if left > 0: (dec left; result = "sync;")
+          let sr = await api.stream.patch("/echo/" & fresh(), body = p)
+          check readAll(sr) == "sync;sync;sync;"
+        block:
+          let it: BodyIterator = iterator(): string {.closure.} =
+            for i in 0 .. 2: yield "it;"
+          let sr = await api.stream(POST, "/echo/" & fresh(), body = it)
+          check readAll(sr) == "it;it;it;"
+        block:
+          let sr = await api.stream(POST, "/echo/" & fresh())
+          check readAll(sr) == ""
+          check sr.bodySent
+        let before = connectionsMade()         # (stays 0 over h3)
+        for _ in 0 ..< 5:
+          let sr = await api.stream(POST, "/echo/" & fresh(), body = chunks(3))
+          check readAll(sr) == wanted(3)
+        check connectionsMade() <= before + 1
+        await api.close()
+
+    test "a body that went out whole counts as sent, however fast the answer":
+      scenario:
+        let api = newApi(leg)
+        let some = repeat('x', 700_000)
+        var missed = 0
+        for _ in 0 ..< 40:
+          let sr = await api.stream(POST, "/echo/" & fresh(), body = some)
+          check readAll(sr).len == some.len
+          if not sr.bodySent: inc missed
+        check missed == 0
+        await api.close()
+
+    test "trailers known up front and at the end of the body reach the server":
+      scenario:
+        let api = newApi(leg)
+        let id = fresh()
+        var made = 0
+        var askedAt = -1
+        let sr = await api.stream(POST, "/sink/" & id, body = chunks(5, inc made),
+          trailers = initHeaders({"x-early": "1"}),
+          trailersAtEnd = proc(): Headers =
+            askedAt = made
+            initHeaders({"x-late": "2"}))
+        check readAll(sr) == $wanted(5).len
+        check askedAt == 5
+        let got = api.outcome(id, "complete")
+        check "x-early=1;" in got
+        check "x-late=2;" in got
+        await api.close()
+
+    test "late trailers cannot smuggle a header, and fail the request":
+      scenario:
+        let api = newApi(leg)
+        let id = fresh()
+        let why = failureOf:
+          let sr = await api.stream(POST, "/sink/" & id, body = chunks(2),
+            trailersAtEnd = proc(): Headers = initHeaders({"x-a": "b\r\nx-evil: 1"}))
+          discard readAll(sr)
+        check "ValueError" in why
+        check api.cutShort(id)
+        await api.close()
+
+    test "a response that ends first is complete, and cuts the upload short":
+      scenario:
+        let api = newApi(leg)
+        let id = fresh()
+        var made = 0
+        let body = chunks(100_000):
+          inc made
+          await nap(2)
+        let sr = await api.stream(POST, "/early/" & id, body = body)
+        check sr.status == 200
+        check readAll(sr) == "early"
+        check not sr.bodySent
+        check api.cutShort(id)
+        let stoppedAt = made
+        await nap(60)
+        check made <= stoppedAt + 1          # nobody goes on asking for chunks
+        # The client is still good for the next request.
+        check (await api.post("/sink/" & fresh(), body = "after")).body == "5"
+        await api.close()
+
+    test "a failing producer fails the read and aborts the request":
+      scenario:
+        let api = newApi(leg)
+        let id = fresh()
+        var got = ""
+        var sent = false
+        let why = failureOf:
+          let body = chunks(10):
+            if i == 5:
+              await nap(30)
+              raise newException(ValueError, "source broke")
+          let sr = await api.stream(POST, "/echo/" & id, body = body)
+          try:
+            while true:
+              let c = await sr.readChunk()
+              if c.len == 0: break
+              got.add c
+          finally: sent = sr.bodySent
+        check why.startsWith("ValueError: source broke")
+        check not sent
+        check wanted(5).startsWith(got)
+        check api.cutShort(id)
+        await api.close()
+
+    test "a producer that fails before the headers fails the open":
+      scenario:
+        let api = newApi(leg)
+        let id = fresh()
+        let why = failureOf:
+          let body = chunks(10):
+            if i == 2: raise newException(ValueError, "source broke")
+          let sr = await api.stream(POST, "/hold/" & id, body = body)
+          discard readAll(sr)
+        check why.startsWith("ValueError: source broke")
+        check api.cutShort(id)
+        await api.close()
+
+    test "closing the handle aborts the upload":
+      scenario:
+        let api = newApi(leg)
+        let id = fresh()
+        var made = 0
+        let body = chunks(100_000):
+          inc made
+          await nap(2)
+        let sr = await api.stream(POST, "/echo/" & id, body = body)
+        discard await sr.readChunk()
+        await sr.close()
+        check not sr.bodySent
+        check api.cutShort(id)
+        let stoppedAt = made
+        await nap(60)
+        check made <= stoppedAt + 1
+        await api.close()
+
+    test "the total deadline ends a stalled exchange, and the upload with it":
+      scenario:
+        let api = newApi(leg, totalMs = 600)
+        let id = fresh()
+        let t0 = epochTime()
+        let why = failureOf:
+          let sr = await api.stream(POST, "/stall/" & id, body = chunks(100_000, await nap(2)))
+          discard readAll(sr)
+        check "TimeoutError" in why
+        check epochTime() - t0 < 5.0
+        let other = newApi(leg)
+        discard await other.get("/release/" & id)
+        check other.cutShort(id)
+        await other.close()
+        await api.close()
+
+    test "a produced body is never sent twice":
+      scenario:
+        let api = newApi(leg)
+        block:                               # the server hangs up after the first bytes,
+          let id = fresh()                   # on a connection that was used before
+          discard await api.get("/outcome/" & id)
+          let why = failureOf:
+            let sr = await api.stream(PUT, "/hangup/" & id, body = chunks(200, await nap(1)))
+            discard readAll(sr)
+          check why.len > 0
+          checkpoint "outcome: " & api.outcome(id, "aborted")
+          check api.outcome(id, "aborted").startsWith("1 ")
+        block:                               # a redirect that keeps the body
+          let id = fresh()
+          let sr = await api.stream(POST, "/to/307/sink/" & id, body = chunks(3))
+          check sr.status == 307
+          check sr.headers.get("location") == "/sink/" & id
+          await sr.close()
+          check api.outcome(id, " ").startsWith("1 ")
+        block:                               # one that drops it is followed
+          let id = fresh()
+          let sr = await api.stream(POST, "/to/303/sink/" & id, body = chunks(3))
+          check sr.status == 200
+          check readAll(sr) == "0"
+          checkpoint "outcome: " & api.outcome(id, "complete")
+          check api.outcome(id, "complete").startsWith("2 ")
+        block:                               # a buffered body can be sent again
+          let id = fresh()
+          let sr = await api.stream(POST, "/to/307/sink/" & id, body = "again")
+          check readAll(sr) == "5"
+          checkpoint "outcome: " & api.outcome(id, "complete")
+          check api.outcome(id, "complete").startsWith("2 complete 5 ")
+        await api.close()
+
+    when defined(posix):
+      test "exchanges that end badly leave no descriptor behind":
+        scenario:
+          let api = newApi(leg)
+          template round() =
+            discard failureOf:
+              let sr = await api.stream(GET, "/drop/" & fresh())
+              discard readAll(sr)              # (h3 may be retried over TCP)
+            discard failureOf:
+              discard await api.stream(POST, "/drop/" & fresh(), body = chunks(3))
+            block:
+              let sr = await api.stream(POST, "/early/" & fresh(), body = chunks(50, await nap(1)))
+              discard readAll(sr)
+            block:
+              let sr = await api.stream(POST, "/echo/" & fresh(), body = chunks(50, await nap(1)))
+              await sr.close()
+            block:
+              let failing = chunks(5):
+                if i == 3: raise newException(ValueError, "source broke")
+              discard failureOf:
+                let sr = await api.stream(POST, "/echo/" & fresh(), body = failing)
+                discard readAll(sr)
+          round()
+          await nap(400)
+          let before = openFds()
+          for _ in 0 ..< 4: round()
+          for _ in 0 ..< 150:                  # the origin's half closes in its own time
+            if openFds() <= before: break
+            await nap(20)
+          check openFds() <= before
+          await api.close()
+
+    test "a CR/LF in a header is refused before anything is sent":
+      scenario:
+        let api = newApi(leg)
+        let id = fresh()
+        let why = failureOf:
+          discard await api.stream(POST, "/sink/" & id, body = "x",
+                                   headers = initHeaders({"x-a": "b\r\nx-evil: 1"}))
+        check "ValueError" in why
+        check api.outcome(id, "0 ").startsWith("0 ")
+        await api.close()
+
+    when not syncClient:
+      test "the producer is not asked for more than the server takes":
+        scenario:
+          let api = newApi(leg)
+          let id = fresh()
+          let chunk = repeat('x', 64 * 1024)
+          var made = 0
+          let source = proc(): Future[string] {.async.} =
+            if made == 400: return ""
+            inc made
+            return chunk
+          let sr = await api.stream(POST, "/stall/" & id, body = source)
+          var size = (await sr.readChunk()).len
+          var last = -1
+          while last != made:
+            last = made
+            await nap(150)
+          check made < 200                     # of 400, 25 MiB
+          discard await api.get("/release/" & id)
+          while true:
+            let c = await sr.readChunk()
+            if c.len == 0: break
+            size += c.len
+          check size == "hi".len + 400 * chunk.len
+          check sr.bodySent
+          await api.close()
+
+      test "cancelling aborts a read whose producer is stuck":
+        scenario:
+          let api = newApi(leg)
+          let id = fresh()
+          let token = newCancelToken()
+          var stuck, producerCancelled = false
+          let body = chunks(5):
+            if i == 1:
+              stuck = true
+              try: await nap(8_000)
+              except CatchableError:
+                producerCancelled = true
+                raise
+          let sr = await api.stream(POST, "/echo/" & id, cancel = token, body = body)
+          check (await sr.readChunk()) == wanted(1)
+          let pending = sr.readChunk()
+          while not stuck: await nap(1)
+          await nap(20)
+          let t0 = epochTime()
+          token.cancel()
+          let why = failureOf: discard await pending
+          check "RequestCancelledError" in why
+          check epochTime() - t0 < 2.0
+          check producerCancelled == (duplexBackend == "chronos")
+          check api.cutShort(id)
+          await api.close()
+
+      test "an open that times out stops uploading":
+        scenario:
+          let api = newApi(leg, totalMs = 400)
+          let id = fresh()
+          var made = 0
+          let why = failureOf:
+            let body = chunks(100_000):
+              inc made
+              await nap(5)
+            discard await api.stream(POST, "/hold/" & id, body = body)
+          check "TimeoutError" in why
+          let other = newApi(leg)
+          check other.cutShort(id)
+          let stoppedAt = made
+          await nap(100)
+          check made <= stoppedAt + 1
+          await other.close()
+          await api.close()
+
+      test "a dropped handle stops uploading":
+        scenario:
+          let api = newApi(leg)
+          let id = fresh()
+          let made = new(int)
+          # The source comes from a proc of its own: a closure made next to the handle
+          # would share its environment, and keep the handle alive.
+          let body = endless(made)
+          proc openAndDrop() {.async.} =
+            let sr = await api.stream(POST, "/echo/" & id, body = body)
+            discard await sr.readChunk()
+          await openAndDrop()
+          GC_fullCollect()
+          check api.cutShort(id)
+          let stoppedAt = made[]
+          await nap(60)
+          check made[] <= stoppedAt + 1
+          await api.close()
+
+      test "a dropped download is closed, not leaked and not a crash":
+        scenario:
+          let api = newApi(leg)
+          proc openAndDrop() {.async.} =
+            let sr = await api.stream(GET, "/stall/" & fresh())
+            discard await sr.readChunk()
+          for _ in 0 ..< 3:
+            await openAndDrop()
+            GC_fullCollect()
+          let sr = await api.stream(GET, "/early/" & fresh())
+          check readAll(sr) == "early"
+          await api.close()
+
+      test "uploads side by side do not disturb each other":
+        scenario:
+          let api = newApi(leg)
+          var done = 0
+          proc one() {.async.} =
+            let sr = await api.stream(POST, "/echo/" & fresh(), body = chunks(20, await nap(1)))
+            if readAll(sr) == wanted(20): inc done
+          var all: seq[Future[void]]
+          for _ in 0 ..< 12: all.add one()
+          for f in all: await f
+          check done == 12
+          await api.close()
+
+    if leg.version == "HTTP/1.1":
+      test "a server that answers and hangs up is heard":
+        scenario:
+          let api = newApi(leg)
+          let sr = await api.stream(POST, "/slam/" & fresh(), body = chunks(3_000, await nap(1)))
+          check sr.status == 413
+          check readAll(sr) == "slam"
+          check not sr.bodySent
+          await api.close()
+
+      test "a failed upload is not taken for the end of an undelimited response":
+        scenario:
+          let api = newApi(leg)
+          let body = chunks(5):
+            await nap(50)                      # the response is well under way by then
+            if i == 3: raise newException(ValueError, "source broke")
+          let sr = await api.stream(POST, "/raw/" & fresh(), body = body)
+          check (await sr.readChunk()).len > 0
+          let why = failureOf: discard readAll(sr)
+          check why.startsWith("ValueError: source broke")
+          await api.close()
+
+      test "an Expect the server refuses leaves the producer untouched":
+        scenario:
+          let api = newApi(leg)
+          api.config.expectContinueMs = 3_000
+          var made = 0
+          let sr = await api.stream(POST, "/expect/" & fresh(), body = chunks(3, inc made))
+          check sr.status == 417
+          check readAll(sr) == "no"
+          check made == 0
+          check not sr.bodySent
+          await api.close()
+
+      test "the read timeout does not count the time a producer takes":
+        scenario:
+          let api = newApi(leg, readMs = 250)
+          let sr = await api.stream(POST, "/sink/" & fresh(), body = chunks(4, await nap(200)))
+          check readAll(sr) == $wanted(4).len
+          # A server that keeps silent once it has the whole body is timed out.
+          let why = failureOf:
+            let held = await api.stream(POST, "/hold/" & fresh(), body = chunks(2))
+            discard readAll(held)
+          check "TimeoutError" in why
+          await api.close()
+
+proc runLegs() =
+  # tests/interop/http3/run.sh runs this same program against duplex_server.py.
+  let h3Origin = getEnv("NAVI_DUPLEX_H3")
+  if h3Origin.len > 0:
+    duplexSpec(Leg(name: "h3", base: h3Origin, http: {H1, H3}, version: "HTTP/3"))
+    return
+  duplexSpec(Leg(name: "http/1.1", base: startOrigin(tls = false).url(""), http: {H1},
+                 version: "HTTP/1.1"))
+  when not defined(windows):
+    let origin = startOrigin(tls = true)
+    duplexSpec(Leg(name: "http/1.1 over TLS", base: origin.url(""), http: {H1},
+                   version: "HTTP/1.1"))
+    duplexSpec(Leg(name: "h2", base: origin.url(""), http: {H1, H2}, version: "HTTP/2"))

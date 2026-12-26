@@ -1,0 +1,29 @@
+## `stream()` with a request body on the asyncdispatch client: duplex_spec.nim over http/1.1
+## and h2, against the origin in support_duplex.nim.
+import unittest
+import std/json
+import navi/asyncdispatch
+import ./support_duplex
+
+const
+  duplexBackend = "asyncdispatch"
+  syncClient = false
+
+template scenario(body: untyped) =
+  proc run() {.async.} = body
+  waitFor run()
+template nap(ms: int): untyped = sleepAsync(ms)
+template chunks(n: int, body: untyped): untyped =
+  block:
+    var next = 0
+    proc(): Future[string] {.async.} =
+      if next == n: return ""
+      let i {.inject, used.} = next
+      inc next
+      body
+      return "chunk " & $i & ";"
+template chunks(n: int): untyped =
+  chunks(n): discard
+
+include ./duplex_spec
+runLegs()
