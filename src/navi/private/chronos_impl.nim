@@ -46,8 +46,12 @@ proc awaitWithin[T](fut: Future[T], deadline: Future[void]): Future[bool] {.asyn
   discard await race(fut, deadline)
   return fut.finished
 
-proc guard[T](totalMs: int; fut: Future[T];
-              cancel: CancelToken): Future[T] {.async.} =
+template newAbort(ms: int; cancel: CancelToken): CancelToken =
+  ## chronos cancels the code itself, so there is nothing to take down from outside.
+  CancelToken(nil)
+
+proc guard[T](totalMs: int; fut: Future[T]; cancel: CancelToken;
+              abort: CancelToken = nil): Future[T] {.async.} =
   ## Bound the whole operation by `timeout` and `cancel`. On either, the in-flight
   ## request is cancelled via chronos structured cancellation (its cleanup closes
   ## the socket) and TimeoutError / RequestCancelledError is raised.
@@ -57,7 +61,7 @@ proc guard[T](totalMs: int; fut: Future[T];
   if ms <= 0 and cancel == nil:
     return await fut
   var cancelFut = newFuture[void]("navi.cancel")
-  armCancelHook(cancel, cancelFut)
+  let hook = armCancelHook(cancel, cancelFut)
   var timer: Future[void] = nil
   if ms > 0: timer = sleepAsync(ms.milliseconds)
   try:
@@ -67,13 +71,30 @@ proc guard[T](totalMs: int; fut: Future[T];
     if timer != nil: cands.add(FutureBase(timer))
     discard await race(cands)
     if fut.finished:
+      if fut.failed: throwIfCancelled(cancel)   # a cancel wins over a failure then
       return await fut
     await fut.cancelAndWait()
     raiseGuardExpiry(ms, cancel)
   finally:
-    if cancel != nil: cancel.disarmHook()
+    cancel.disarmHook(hook)
     if not cancelFut.finished: cancelFut.complete()
     if timer != nil and not timer.finished: timer.cancelSoon()
+
+proc sharedWait[T](task: Future[T]; abort: CancelToken = nil) {.async.} =
+  ## Wait for a task that others wait for too, without reading its outcome. `join`, since
+  ## a plain `await` would cancel the task if the one who waits is cancelled.
+  await task.join()
+
+template giveUp(task: Future[void]; stop: CancelToken) =
+  ## End a connect that nobody waits for any more, and wait until it has cleaned up.
+  await noCancel task.cancelAndWait()
+
+proc settlesWithin(fut: Future[void]; ms: int): Future[bool] {.async.} =
+  ## Whether `fut` finishes within `ms`. It is left running if not.
+  return await withTimeout(fut.join(), ms.milliseconds)
+
+template dropTask(fut: Future[void]) =
+  if not fut.finished: fut.cancelSoon()
 
 include navi/private/impl_common
 

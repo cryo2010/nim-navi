@@ -14,7 +14,8 @@
 proc requestOnConn*(qc: QuicConn, verb, path: string,
                     headers: seq[(string, string)], body: string,
                     producer: proc(): string {.closure, raises: [CatchableError].} = nil,
-                    trailers: seq[(string, string)] = @[]):
+                    trailers: seq[(string, string)] = @[],
+                    abort: CancelToken = nil):
                     Future[Http3Response] {.async.} =
   ## Run one buffered HTTP/3 request on the shared connection, concurrently with
   ## others. Awaits the whole response. The request body is buffered (`body`) or
@@ -26,6 +27,9 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   ## Anything that fails once the stream is submitted raises `QuicSubmittedError`: the
   ## server may have processed the request and the producer may have been drained, so
   ## the caller must only fall back when the request is replayable and idempotent.
+  ##
+  ## `abort` (`Request.abort`) ends the wait and frees the stream.
+  throwIfCancelled(abort)
   if not qc.alive:
     raise newException(QuicError, "navi HTTP/3 connection is closed")
   let reqHdr = encodeH3Fields(headers)
@@ -48,8 +52,15 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
     raise newException(QuicError, "navi HTTP/3 submit failed")
   let fut = newFuture[void]("navi.h3.stream")
   qc.waiters[sid] = fut
+  let hook =
+    if abort.isNil: 0
+    else: abort.armHook(proc() {.gcsafe, raises: [].} =
+      {.cast(raises: []).}:
+        if not fut.finished:
+          fut.fail(newException(RequestCancelledError, "navi: request cancelled")))
   var consumed = false                     # true once take_response has taken the stream
   defer:
+    abort.disarmHook(hook)
     qc.waiters.del(sid)
     if pe != nil: GC_unref(pe)
     if not consumed and qc.c != nil:       # cancelled, reset, or take failed: free the
@@ -243,7 +254,12 @@ proc streamTooLarge*(qc: QuicConn, sid: int64): bool =
 proc freeStream*(qc: QuicConn, sid: int64) =
   ## Drop `sid` (after an EOF+reset check, or to abandon an undrained handle).
   if qc.c != nil: navi_h3_stream_free(qc.c, sid)
+  # Wake a read that is parked on the stream: it finds the stream gone and raises. Out of
+  # the table nothing else could wake it.
+  let parked = qc.recvReady.getOrDefault(sid, nil)
   qc.recvReady.del(sid)
+  if parked != nil and not parked.finished:
+    {.cast(raises: []).}: parked.complete()
 
 # --- WebSocket-over-h3 tunnel (RFC 9220 Extended CONNECT) ---------------------
 # A CONNECT stream kept open for full-duplex frames: openConnect handshakes,

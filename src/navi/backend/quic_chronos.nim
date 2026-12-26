@@ -18,6 +18,7 @@ when not defined(naviHttp3):
 import std/[os, strutils, tables]
 import pkg/chronos
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
+import ../core/cancel     # Request.abort
 import ./quic
 export quic
 

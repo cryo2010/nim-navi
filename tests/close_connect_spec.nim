@@ -172,6 +172,36 @@ suite "a closed client, " & backendName:
     check peer.accepts == 2
     peer.stop()
 
+  test "requests that share a connect should all end, and none connect again":
+    let peer = startPeer(pkStall)
+    let api = client()
+    let url = "https://127.0.0.1:" & $peer.port & "/"
+    let first = api.get(url)
+    let second = api.get(url)
+    let streamed = api.stream(GET, url)
+    waitUntil peer.accepts == 1
+    check within(api.close(), promptMs)
+    check first.refused
+    check second.refused
+    check streamed.refused
+    check peer.accepts == 1
+    peer.stop()
+
+  test "a request that is cancelled as the client closes should say so":
+    for closeFirst in [false, true]:
+      let peer = startPeer(pkStall)
+      let api = client()
+      let token = newCancelToken()
+      let request = api.get("https://127.0.0.1:" & $peer.port & "/", cancel = token)
+      waitUntil peer.accepts == 1
+      var closed: Future[void]
+      if closeFirst: closed = api.close()
+      token.cancel()
+      if not closeFirst: closed = api.close()
+      expect RequestCancelledError: discard waitFor request
+      check within(closed, promptMs)
+      peer.stop()
+
   test "a request that outlives the client should not leave its connection behind":
     let gate = startGate("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
     let api = client()

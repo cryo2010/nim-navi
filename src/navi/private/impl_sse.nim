@@ -42,7 +42,16 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   var h = s.headers
   let lid = s.parser.lastEventId()
   if lid.len > 0: h["last-event-id"] = lid
-  let handle = await s.client.stream(s.verb, s.target, h, s.params, s.cancel)
+  # `idleTimeoutMs` bounds the open: the view has no total timeout.
+  let handle =
+    try: await s.client.openWithin(s.idleTimeoutMs, s.verb, s.target, h, s.params,
+                                   s.cancel)
+    except TimeoutError:
+      raise newException(IOError, "navi: SSE connect timed out after " &
+                         $s.idleTimeoutMs & " ms")
+  if s.closed:                     # while it was opening
+    await handle.close()
+    raise newException(IOError, "navi: SSE stream closed")
   if handle.status != 200:
     await handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
@@ -142,14 +151,7 @@ proc sse*(client: Navi, target: string, verb = GET,
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
     idleTimeoutMs: idleTimeoutMs, parser: initSseParser(lastEventId))
-  let openFut = s.openConn()
-  # `withTimeout` (not asyncdispatch's retention-free `withinMs`, issue #468): this
-  # body is shared with chronos, whose `withTimeout` cancels the loser, and the bound
-  # is armed once per CONNECT rather than per request or per read -- so the timer a
-  # won connect leaves behind is one per stream, not one per unit of traffic.
-  if idleTimeoutMs > 0 and not await withTimeout(openFut, msOf(idleTimeoutMs)):
-    raise newException(IOError, "navi: SSE connect timed out after " & $idleTimeoutMs & " ms")
-  await openFut                      # complete (or surface openConn's own error)
+  await s.openConn()
   s.started = true
   return s
 
@@ -244,6 +246,9 @@ proc awaitRead(s: SseStream, readFut: Future[string]): Future[bool] {.async.} =
 proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## The next event, or none once the stream ends. Reconnects transparently on a
   ## drop when enabled, resending Last-Event-ID.
+  ##
+  ## Once the stream's `cancel` token is tripped this raises `RequestCancelledError`, and
+  ## the stream is over.
   while true:
     if s.closed: return none(SseEvent)   # also catches a close during a parked read
     let ev = s.parser.next()
@@ -285,11 +290,12 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       await sleepAsync(msOf(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs)))
       if s.closed: return none(SseEvent)    # closed during the backoff: do not reconnect
       try:
-        let openFut = s.openConn()
-        if s.idleTimeoutMs > 0 and not await withTimeout(openFut, msOf(s.idleTimeoutMs)):
-          raise newException(IOError, "navi: SSE reconnect timed out")
-        await openFut
+        await s.openConn()
+      except RequestCancelledError:
+        s.closed = true
+        raise
       except CatchableError as e:
+        raiseCancellation(e)
         if e of ClientClosedError: s.closed = true   # it can never connect again
         if s.closed: return none(SseEvent)
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
@@ -321,7 +327,12 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
         continue
       chunk = await readFut
       s.lastByteAt = getMonoTime()      # a byte landed: the idle window starts over
-    except CatchableError:
+    except RequestCancelledError:
+      s.handle = nil                    # the read has disposed of it
+      s.closed = true
+      raise
+    except CatchableError as e:
+      raiseCancellation(e)
       s.dropConn()
       if not s.reconnect: raise
       continue

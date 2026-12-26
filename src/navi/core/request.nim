@@ -5,7 +5,7 @@
 
 import std/[options, json, jsonutils, base64, tables, strutils]
 from std/uri import encodeQuery
-import ./headers, ./url, ./response, ./multipart, ./version
+import ./headers, ./url, ./response, ./multipart, ./version, ./cancel
 import ../backend/api
 export options, multipart
 
@@ -174,6 +174,14 @@ type
                                 ## backends ignore it (their outer `guard` bounds the
                                 ## whole request); their connect already `discard`s the
                                 ## total deadline.
+    abort*: CancelToken         ## asyncdispatch only, nil elsewhere: tripped when nobody
+                                ## waits for this request any more (a timeout, or the
+                                ## caller's own token). asyncdispatch cannot cancel the
+                                ## code that carries the request out, so whatever it holds
+                                ## on the wire (a connect, an http/1.1 connection, a
+                                ## stream) registers a hook here that takes it down, and
+                                ## no new step may begin. On the request because every
+                                ## step has that at hand; set by the engine.
 
 proc carriesBody*(req: Request): bool =
   ## Whether this request will put content on the wire: a buffered body, a sync

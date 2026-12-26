@@ -12,6 +12,7 @@
 import std/[asyncdispatch, deques, nativesockets, oserrors, strutils, monotimes, times, base64]
 import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./unsent
 import ../core/response  # for navi's TimeoutError
+import ../core/cancel
 import ../core/socks
 when defined(ssl):
   import std/openssl
@@ -602,16 +603,19 @@ proc closeSync*(c: Conn)      # forward decl: connect's timeout cleanup reclaims
 
 proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               proxy: ProxyTarget, alpn: seq[string] = @[],
-              connectMs = 0, readMs = 0, totalMs = 0): Future[Conn] {.async.} =
+              connectMs = 0, readMs = 0, totalMs = 0,
+              abort: CancelToken = nil): Future[Conn] {.async.} =
   ## Dial `host:port` (or the proxy), upgrading to TLS for https with a CONNECT
   ## tunnel when proxied. The handshake completes here so the ALPN result (h2 vs
   ## http/1.1) is known before any request. `connectMs` bounds establishment (TCP
   ## + TLS); `readMs` is stored for per-read timeouts. `totalMs` is enforced by the
   ## async entry's `guard`, so it is accepted for signature parity with the other
   ## backends but unused here. TLS requires `-d:ssl`. Raises `ClientClosedError` if the
-  ## client that `cfg` belongs to is closed, before or during the connect.
+  ## client that `cfg` belongs to is closed, before or during the connect, and
+  ## `RequestCancelledError` once `abort` is tripped.
   discard totalMs
   requireOpen(cfg.contextStore)
+  throwIfCancelled(abort)
   inc openedConnections
   var conn: Conn
   conn.fd = invalidFd
@@ -621,8 +625,9 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`
   when defined(ssl):
     if tls or proxy.tls: conn.uncleanEof = new(bool)   # see closedCleanly
-  # Set by the path below that gives up on `establish`, for a connectMs that is up or a
-  # client that was closed, and raises. asyncdispatch cannot cancel, so this cell is the
+  # Set by the path below that gives up on `establish`, for a connectMs that is up, a
+  # client that was closed or a request that was given up, and raises. asyncdispatch
+  # cannot cancel, so this cell is the
   # only way to tell the still-running `establish` that its result has no owner any more
   # (issue #443).
   # A `ref` rather than a plain local so the value is shared no matter how the async
@@ -801,16 +806,22 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   # chaos FD assertion catches. Reclaim the conn when the abandoned establish
   # settles; a failed establish already closed its own fd, so closeSync then no-ops.
   let estFut = establish()
-  # Closing the client is one more way for the wait to end, handled like the timeout.
+  # Closing the client, or giving the request up, is one more way for the wait to end,
+  # handled like the timeout.
   var closing: Future[void] = nil
-  if not cfg.contextStore.isNil: closing = newFuture[void]("navi.connect.closing")
-  let hook = onClose(cfg.contextStore, proc() {.gcsafe, raises: [].} =
+  if not cfg.contextStore.isNil or not abort.isNil:
+    closing = newFuture[void]("navi.connect.closing")
+  let quit = proc() {.closure, gcsafe, raises: [].} =
     {.cast(raises: []).}:
       # At once, because `establish` may run before we do.
       abandoned[] = true
       shutdownConn(conn)
-      if not closing.finished: closing.complete())
-  defer: forget(cfg.contextStore, hook)
+      if not closing.finished: closing.complete()
+  let hook = onClose(cfg.contextStore, quit)
+  let aborting = abort.armHook(quit)
+  defer:
+    forget(cfg.contextStore, hook)
+    abort.disarmHook(aborting)
   if (connectMs > 0 or closing != nil) and
      not await withinMs(estFut, connectMs, closing):
     # The establish future is abandoned here (asyncdispatch has no cancellation). It
@@ -840,9 +851,12 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
         if estFut.failed: discard estFut.error
         closeSync(conn))
     if cfg.contextStore.isClosed: raise closedError()
+    throwIfCancelled(abort)
     raise newException(response.TimeoutError, connectTimeoutMsg(connectMs))
-  if cfg.contextStore.isClosed:       # while `establish` was finishing: too late to use
+  if cfg.contextStore.isClosed or abort.cancelled:
+    # While `establish` was finishing: too late to use.
     if estFut.failed: discard estFut.error else: closeSync(conn)
+    throwIfCancelled(abort)
     raise closedError()
   await estFut
   return conn

@@ -24,7 +24,7 @@
 ## the sink. A false positive (it streams a body that later turns out NOT to be
 ## final) would be a correctness bug, so `wantsDelivery` errs toward `false`.
 
-import ./headers, ./request, ./redirect, ./retry
+import ./headers, ./request, ./redirect, ./retry, ./cancel
 when not defined(js):
   import ./digest
 
@@ -55,6 +55,8 @@ type
                                ## replay guards: a half-delivered body must never be
                                ## re-issued, so once fed, every retry/replay point
                                ## raises instead of retrying.
+    abort*: CancelToken        ## `Request.abort` of the attempt under way: a request
+                               ## that was given up delivers nothing more to the sink
 
 proc newSinkGate*(): SinkGate = SinkGate()
 

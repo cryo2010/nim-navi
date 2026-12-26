@@ -9,6 +9,7 @@ import ./fairness                # sliceRestart after a real park (#462)
 from ../proto/h2/frame import encodePing   # keepalive PING (a non-stream control frame)
 import ../core/response          # for ResponseTooLargeError
 import ../core/request           # for BodyProducer
+import ../core/cancel            # for giving a request up
 import ../core/decompress        # for streaming response decompression
 import ./asyncdispatch as be     # for Conn / BodySink
 import ./api as beapi            # naviReadBufSize (the mux turn budget)

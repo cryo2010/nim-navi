@@ -1,10 +1,21 @@
 ## Shared native async client body, `include`d by private/asyncdispatch_impl.nim
 ## and private/chronos_impl.nim. The includer's prelude provides: the backend
 ## imports (Future/await/{.async.}/Conn/H2Mux/sleepAsync/withTimeout resolve
-## there), claimEntry, `naviMwClosure`, `QuicConn`/`openQuicConn`, `msOf`, and
-## `guard`; `kaRecv` is forward-declared here and defined per backend AFTER the
+## there), claimEntry, `naviMwClosure`, `QuicConn`/`openQuicConn`, `msOf`, `guard`,
+## `newAbort`, `sharedWait`, `giveUp` and `settlesWithin`; `kaRecv` is
+## forward-declared here and defined per backend AFTER the
 ## include. Not a standalone module: do not `nim check` it directly.
 
+
+template onAbort(abort: CancelToken, teardown: untyped): int =
+  ## Have `teardown` run if the request is given up (`Request.abort`); the result is for
+  ## `disarmHook`, once what it takes down is not the request's any more.
+  if abort.isNil: 0
+  else:
+    abort.armHook(proc() {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        try: teardown
+        except Exception: discard)
 
 type
   NaviContext* = ref object
@@ -21,6 +32,8 @@ type
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call);
                              ## forwarded to the request core once the chain is spent
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
+    abort: CancelToken       ## `Request.abort`, kept here because `req` is the
+                             ## middleware's to replace
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.naviMwClosure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -38,6 +51,19 @@ type
     ## The detached-teardown list, behind a ref so a client and any `sharedView` of
     ## it append to (and reap from) the same one (see `Navi.orphanCloses`).
 
+  SharedConnect = ref object
+    ## A connect to an origin that may speak h2, which every request to that origin
+    ## waits for. It runs as a task of its own: the request that started it is one
+    ## waiter among others and can give up without taking them with it. Only when the
+    ## last waiter has left is the connect given up too.
+    task: Future[void]       ## `runConnect`; never fails, and no waiter may cancel it
+    stop: CancelToken        ## gives the connect up (asyncdispatch)
+    waiting: int             ## the requests in `awaitConnect`
+    mux: H2Mux               ## outcome: the connection, if the origin speaks h2
+    conn: Conn               ## outcome: an http/1.1 connection, for one request ...
+    unclaimed: bool          ## ... while this is set
+    error: ref CatchableError  ## outcome: why there is no connection
+
   Navi* = ref object
     config*: NaviConfig
       ## The client's live configuration. Mutate it to reconfigure between
@@ -49,9 +75,9 @@ type
     pool*: Pool[PooledConn[Conn]]
     jar*: CookieJar
     muxes: TableRef[string, H2Mux]              ## live shared h2 connections
-    pendingMux: TableRef[string, Future[H2Mux]] ## in-flight connects (coalescing)
+    pendingMux: TableRef[string, SharedConnect] ## in-flight connects (coalescing)
     sseMuxes: TableRef[string, H2Mux]           ## the same, for this client's SSE
-    ssePendingMux: TableRef[string, Future[H2Mux]]  ## streams only (#466). An h2
+    ssePendingMux: TableRef[string, SharedConnect]  ## streams only (#466). An h2
                                                 ## connection carries ONE read bound for
                                                 ## every stream on it (the transport's,
                                                 ## from `timeouts.read`), and an SSE
@@ -118,9 +144,9 @@ proc newNavi*(config = initNaviConfig()): Navi =
        pool: newPool[PooledConn[Conn]](cfg.idlePerHost, cfg.idleGlobal, cfg.idleTimeoutMs),
        jar: newCookieJar(),
        muxes: newTable[string, H2Mux](),
-       pendingMux: newTable[string, Future[H2Mux]](),
+       pendingMux: newTable[string, SharedConnect](),
        sseMuxes: newTable[string, H2Mux](),
-       ssePendingMux: newTable[string, Future[H2Mux]](),
+       ssePendingMux: newTable[string, SharedConnect](),
        orphanCloses: newOrphanCloses())
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
@@ -140,9 +166,9 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
        pool: newPool[PooledConn[Conn]](merged.idlePerHost, merged.idleGlobal, merged.idleTimeoutMs),
        jar: newCookieJar(),
        muxes: newTable[string, H2Mux](),
-       pendingMux: newTable[string, Future[H2Mux]](),
+       pendingMux: newTable[string, SharedConnect](),
        sseMuxes: newTable[string, H2Mux](),
-       ssePendingMux: newTable[string, Future[H2Mux]](),
+       ssePendingMux: newTable[string, SharedConnect](),
        orphanCloses: newOrphanCloses())
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
@@ -197,7 +223,7 @@ iterator muxTables(client: Navi): TableRef[string, H2Mux] =
   yield client.muxes
   if client.sseMuxes != nil: yield client.sseMuxes
 
-iterator pendingMuxTables(client: Navi): TableRef[string, Future[H2Mux]] =
+iterator pendingMuxTables(client: Navi): TableRef[string, SharedConnect] =
   ## The in-flight-connect twin of `muxTables`.
   yield client.pendingMux
   if client.ssePendingMux != nil: yield client.ssePendingMux
@@ -280,15 +306,11 @@ proc close*(client: Navi): Future[void] {.async.} =
   var sweeps = 0
   while true:
     inc sweeps
-    var pendingMuxes: seq[Future[H2Mux]]
+    var connects: seq[SharedConnect]
     for t in client.pendingMuxTables:          # the request table AND the SSE one (#466)
-      for f in t.values: pendingMuxes.add f
+      for sc in t.values: connects.add sc
       t.clear()
-    for f in pendingMuxes:
-      try:
-        let mux = await f
-        if mux != nil: await mux.close()
-      except CatchableError: discard   # a failed connect has nothing to close
+    for sc in connects: await sharedWait(sc.task)   # it caches its h2 connection below
     var muxList: seq[H2Mux]
     for t in client.muxTables:                 # ditto: an SSE mux is reaped here like
       for mux in t.values: muxList.add mux     # any other, so `close` leaves no fd and
@@ -415,11 +437,13 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
     # handle's own sendAndReadHeaders, not muxRequest), so this buffers into r.body.
     result = toResponse(await mux.request(h2HeaderList(req), req.body, req.bodyStream,
                                           h2TrailerList(req), asyncStream,
-                                          client.config.maxResponseBytes))
+                                          client.config.maxResponseBytes, req.abort))
     return
   let sid = await mux.sendAndReadHeaders(h2HeaderList(req), req.body, req.bodyStream,
                                          h2TrailerList(req), false, asyncStream,
-                                         client.config.maxResponseBytes)
+                                         client.config.maxResponseBytes, req.abort)
+  let hook = onAbort(req.abort, mux.dropStream(sid))
+  defer: req.abort.disarmHook(hook)
   var snap = toResponse(mux.respSnapshot(sid))
   mux.captureTrailers(sid)                 # so a full drain keeps the trailing HEADERS
   let eff = (if gate.wantsDelivery(snap.httpVersion, snap.status, snap.headers):
@@ -457,6 +481,7 @@ proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
   # that makes every request time out would otherwise leak one connection each
   # (surfaced by the chaos stress harness's FD assertion). A clean exchange still
   # takes the pool-or-close path unchanged.
+  let hook = onAbort(req.abort, shutdownConn(conn))
   try:
     if not userSink.isNil and not gate.isNil:
       var parser = h1SendAndReadHeaders(conn, req, true, asyncStream)
@@ -469,6 +494,8 @@ proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
   except CatchableError:
     await close(conn)
     raise
+  finally:
+    req.abort.disarmHook(hook)      # before the connection can serve anyone else
   let pc = PooledConn[Conn](transport: conn)
   if not (keep and pushIdle(client.pool, origin, pc)):
     await close(conn)
@@ -510,7 +537,90 @@ proc trackOrphan(client: Navi, fut: Future[void]) =
   live.add fut
   client.orphanCloses[] = live
 
-proc resolveReusableMux(client: Navi, origin: string): Future[H2Mux] {.async.} =
+proc closeQuietly(conn: Conn) {.async.} =
+  try: await close(conn)
+  except CatchableError: discard
+
+proc dropUnclaimed(client: Navi, sc: SharedConnect, origin: string) =
+  ## Everyone who wanted the http/1.1 connection of `sc` has gone: pool it.
+  if not sc.unclaimed: return
+  sc.unclaimed = false
+  if not pushIdle(client.pool, origin, PooledConn[Conn](transport: sc.conn)):
+    client.trackOrphan(closeQuietly(sc.conn))
+
+proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
+                proxy: ProxyTarget) {.async.} =
+  ## The task of a `SharedConnect`: connect, start and cache the h2 connection if it is
+  ## one, and store the outcome. It answers to nobody, so it never raises.
+  try:
+    let conn = await connect(rq.url.host, rq.url.port, rq.url.isTls,
+                             client.config.tls, proxy, @["h2", "http/1.1"],
+                             client.config.connectMs, client.config.readMs,
+                             abort = sc.stop)
+    if conn.protocol == "h2":
+      let mux = await newH2Mux(conn, client.sharedConnCap,
+                               client.config.wantsDecompress,
+                               client.config.h2KeepAliveMs)
+      # Installing into `muxes` must not silently orphan a DIFFERENT live mux another
+      # racer cached in the meantime: its reader + keepalive would run forever, its fd
+      # unreachable for close. Close the displaced one off the request path, but keep
+      # the future reachable so close() reaps it; its own dead-guard no-ops if it
+      # already exited.
+      let prior = client.muxes.getOrDefault(origin, nil)
+      if prior != nil and prior != mux:
+        client.trackOrphan(closeOrphanMux(prior))
+      client.muxes[origin] = mux
+      sc.mux = mux
+    else:
+      sc.conn = conn                 # this origin is http/1.1
+      sc.unclaimed = true
+  except CatchableError as e:
+    sc.error = e
+  if client.pendingMux.getOrDefault(origin, nil) == sc: client.pendingMux.del(origin)
+  if sc.waiting == 0: client.dropUnclaimed(sc, origin)
+
+proc startConnect(client: Navi, rq: Request, origin: string,
+                  proxy: ProxyTarget): SharedConnect =
+  result = SharedConnect(stop: newCancelToken(), waiting: 1)   # the caller, for now
+  client.pendingMux[origin] = result
+  result.task = client.runConnect(result, rq, origin, proxy)
+  client.trackOrphan(result.task)      # `close` waits for it whoever still does
+  dec result.waiting
+
+type ConnectOutcome = tuple[conn: Conn, hasConn: bool, mux: H2Mux]
+
+proc awaitConnect(client: Navi, sc: SharedConnect, origin: string, abort: CancelToken,
+                  claim = false): Future[ConnectOutcome] {.async.} =
+  ## Wait for `sc` and return its h2 connection, or raise what it failed with. If the
+  ## origin speaks http/1.1 there is one connection for the first waiter with `claim`,
+  ## and nothing for the others.
+  inc sc.waiting
+  var outcome: ConnectOutcome
+  var failure: ref CatchableError
+  try:
+    await sharedWait(sc.task, abort)
+    failure = sc.error
+    outcome.mux = sc.mux
+    if claim and sc.unclaimed:
+      sc.unclaimed = false
+      outcome.conn = sc.conn
+      outcome.hasConn = true
+  except CatchableError as e:
+    failure = e                          # this waiter gives up
+  dec sc.waiting
+  if sc.waiting == 0:
+    if sc.task.finished: client.dropUnclaimed(sc, origin)
+    else:
+      # Out of the table first: a request that comes now must not join a connect that
+      # is about to fail.
+      if client.pendingMux.getOrDefault(origin, nil) == sc:
+        client.pendingMux.del(origin)
+      giveUp(sc.task, sc.stop)
+  if failure != nil: raise failure
+  return outcome
+
+proc resolveReusableMux(client: Navi, origin: string,
+                        abort: CancelToken): Future[H2Mux] {.async.} =
   ## Resolve a shared h2 connection to reuse for `origin`: a live cached mux, or -- when
   ## a concurrent connect is in flight -- the mux that coalescing connect yields. Returns
   ## nil when there is neither (or the pending connect turned out http/1.1), so the caller
@@ -520,7 +630,7 @@ proc resolveReusableMux(client: Navi, origin: string): Future[H2Mux] {.async.} =
   if client.muxes.hasKey(origin) and client.muxes[origin].canReuse:
     return client.muxes[origin]
   if client.pendingMux.hasKey(origin):
-    let mux = await client.pendingMux[origin]
+    let mux = (await client.awaitConnect(client.pendingMux[origin], origin, abort)).mux
     if mux != nil and mux.canReuse: return mux
     # else: that connect turned out http/1.1, or resolved dead -- fall through
   return nil
@@ -528,68 +638,33 @@ proc resolveReusableMux(client: Navi, origin: string): Future[H2Mux] {.async.} =
 proc openFreshConn(client: Navi, rq: Request, origin: string,
                    wantH2: bool): Future[tuple[conn: Conn, mux: H2Mux]] {.async.} =
   ## Open a fresh connection to `rq`'s origin, coalescing concurrent cold connects
-  ## to the same new origin through one `pendingMux` future so a burst still lands on
+  ## to the same new origin through one `SharedConnect` so a burst still lands on
   ## a single h2 connection. Returns (conn, mux): a non-nil `mux` is a live, cached
-  ## shared h2 connection whose pending future has been completed (use `mux`); a nil
-  ## `mux` means the origin negotiated http/1.1 (use `conn`). Raises on connect/
-  ## handshake failure, failing the pending future so coalesced waiters observe it
-  ## too. `applyProxy` must already have run on `rq` (it is what the caller sends
+  ## shared h2 connection (use `mux`); a nil `mux` means the origin negotiated http/1.1
+  ## (use `conn`). Raises on connect/handshake failure, and so do the requests that
+  ## joined. `applyProxy` must already have run on `rq` (it is what the caller sends
   ## with). Shared by the buffered (transportInner) and streaming
   ## (openStreamConn) routers so the coalescing dance lives in one place.
   let proxyTarget = resolveProxy(client.config, rq.url)
-  let alpn = if wantH2: @["h2", "http/1.1"] else: @[]
   if not wantH2:
     let conn = await connect(rq.url.host, rq.url.port, rq.url.isTls,
-                             client.config.tls, proxyTarget, alpn,
-                             client.config.connectMs, client.config.readMs)
+                             client.config.tls, proxyTarget, @[],
+                             client.config.connectMs, client.config.readMs,
+                             abort = rq.abort)
     return (conn, H2Mux(nil))
-  # A concurrent racer may already have a connect in flight (or a live mux) for this
-  # origin -- e.g. N waiters displaced from a reused mux by a keep-alive race in one
-  # tick, each reaching here. Coalesce onto it (no await before this check ran in the
-  # caller's lookup, but the reap/popIdle awaits since then open a window) rather than
-  # opening a second connection and overwriting the pendingMux slot, which would orphan
-  # the racer's connection where `client.close`/`pruneDeadMuxes` can never reach it.
-  if client.pendingMux.hasKey(origin):
-    let existing = await client.pendingMux[origin]
-    if existing != nil and existing.canReuse: return (default(Conn), existing)
-    # else: that connect turned out http/1.1 or resolved dead -- open our own below
-  let pending = newFuture[H2Mux]("navi.pendingMux")
-  client.pendingMux[origin] = pending
-  try:
-    let conn = await connect(rq.url.host, rq.url.port, rq.url.isTls,
-                             client.config.tls, proxyTarget, alpn,
-                             client.config.connectMs, client.config.readMs)
-    if conn.protocol == "h2":
-      let mux = await newH2Mux(conn, client.sharedConnCap,
-                               client.config.wantsDecompress,
-                               client.config.h2KeepAliveMs)
-      # Installing into `muxes` must not silently orphan a DIFFERENT live mux another
-      # racer cached in the meantime: its reader + keepalive would run forever, its fd
-      # unreachable for close. Close the displaced one fire-and-forget (off the request
-      # path -- close is async and we must not block here); our own entry, if a racer
-      # replaced it, is left alone. `pending.del` likewise only removes OUR future.
-      let prior = client.muxes.getOrDefault(origin, nil)
-      if prior != nil and prior != mux:      # a racer cached a DIFFERENT live mux here:
-        client.trackOrphan(closeOrphanMux(prior))  # close it off the request path but keep
-                                             # the future reachable so close() reaps it; its
-                                             # own dead-guard no-ops if it already exited.
-      client.muxes[origin] = mux
-      if client.pendingMux.getOrDefault(origin, nil) == pending:
-        client.pendingMux.del(origin)
-      pending.complete(mux)
-      return (conn, mux)
-    else:
-      if client.pendingMux.getOrDefault(origin, nil) == pending:
-        client.pendingMux.del(origin)
-      pending.complete(nil)          # this origin is http/1.1
-      return (conn, H2Mux(nil))
-  except CatchableError as e:
-    if client.pendingMux.getOrDefault(origin, nil) == pending:
-      client.pendingMux.del(origin)
-    # A failure after the branch already completed `pending` (h1 fallback, or a
-    # post-handshake error) must not complete the future twice (mirrors chronos).
-    if not pending.finished: pending.fail(e)
-    raise
+  # A concurrent racer may already have a connect in flight for this origin -- e.g. N
+  # waiters displaced from a reused mux by a keep-alive race in one tick, each reaching
+  # here. Join it rather than opening a second connection. If it turns out http/1.1 (or
+  # dead) there is nothing left to share, so then each opens its own.
+  var joined = false
+  while true:
+    var sc = if joined: nil else: client.pendingMux.getOrDefault(origin, nil)
+    let own = sc == nil
+    if own: sc = client.startConnect(rq, origin, proxyTarget)
+    joined = true
+    let got = await client.awaitConnect(sc, origin, rq.abort, claim = true)
+    if got.hasConn: return (got.conn, H2Mux(nil))
+    if got.mux != nil and (own or got.mux.canReuse): return (default(Conn), got.mux)
 
 proc transportInner(client: Navi, req: Request, sink: BodySink,
                     asyncStream: AsyncBodyProducer = nil,
@@ -622,7 +697,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
     # it at most twice (the initial dispatch, then one retry after a replayable race).
     var attempted = false            # whether we already dispatched on a resolved mux
     while true:
-      let mux = await client.resolveReusableMux(origin)
+      let mux = await client.resolveReusableMux(origin, req.abort)
       if mux == nil: break           # no live/pending mux (or it turned out h1): fall through
       mux.applyKeepAlive(client.config.h2KeepAliveMs)   # adopt the CURRENT keepalive
                                      # interval, not the one it was opened with (#360)
@@ -650,6 +725,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
     # deadline is enforced by the async entry's `guard`, so only `readMs` is re-armed.
     rearm(pc.transport, client.config.readMs)
     let gated = not userSink.isNil and not gate.isNil
+    let hook = onAbort(req.abort, shutdownConn(pc.transport))
     try:
       var keep = false
       var parser = h1SendAndReadHeaders(pc.transport, req, not sink.isNil or gated,
@@ -661,11 +737,14 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
         h1DrainBody(pc.transport, parser, sink, keep,
                     client.config.wantsDecompress, client.config.maxResponseBytes)
         result = parser.toResponse()
+      req.abort.disarmHook(hook)      # before the connection can serve anyone else
       if not (keep and pushIdle(client.pool, origin, pc)): await close(pc.transport)
       return
     except CatchableError as e:
+      req.abort.disarmHook(hook)
       await close(pc.transport)  # stale
       raiseCancellation(e)
+      throwIfCancelled(req.abort)
       # A half-delivered gated body must never be replayed onto a fresh connection.
       if gate != nil and gate.fed: raise
       # Replay on a fresh connection only when safe (matching Go net/http; RFC 9110
@@ -715,7 +794,9 @@ when defined(naviHttp3):
       if client.h3conns.hasKey(origin) and client.h3conns[origin].alive:
         return client.h3conns[origin]
       if client.pendingH3.hasKey(origin):
-        let qc = await client.pendingH3[origin]
+        let shared = client.pendingH3[origin]
+        await sharedWait(shared, req.abort)
+        let qc = shared.read
         if qc != nil and qc.alive: return qc
         continue          # that connect resolved dead (rare race): re-check from top
       # Register the in-flight connect synchronously (no await before this) so racing
@@ -750,7 +831,14 @@ when defined(naviHttp3):
         return qc
       except CatchableError as e:
         client.pendingH3.del(origin)
-        if not pending.finished: pending.fail(e)
+        if not pending.finished:
+          # The others who wait did not cancel anything: to them the alternative was not
+          # reached, so they go on over h2 or h1.
+          when declared(CancelledError):
+            if e of CancelledError:
+              pending.fail(newException(QuicError, "navi HTTP/3 connect was given up"))
+              raise
+          pending.fail(e)
         raise
 
   proc h3Transport(client: Navi, req: Request,
@@ -771,7 +859,7 @@ when defined(naviHttp3):
     let qc = await client.getH3Conn(origin, ep, req)
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
-                                     req.bodyStream, fwdTrl)
+                                     req.bodyStream, fwdTrl, req.abort)
       result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
       result.trailers = initHeaders(r.trailers)
     except QuicError:
@@ -855,6 +943,9 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   when defined(naviHttp3):
     client.recordAltSvc(rq, result)
 
+proc trip(t: CancelToken) = t.cancel()
+  ## For `guardedAttempt`, where `cancel` is the name of a parameter.
+
 template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
                          asyncStream, userSink, gate: typed) =
   ## Run one attempt of the retry loop, bounded by the per-attempt budget (issue
@@ -866,11 +957,20 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
   ## attempt runs inline, exactly as before.
   mixin guard, followRedirects
   if attemptMs > 0:
+    # What ends the request ends this attempt; what ends this attempt is not to touch
+    # the next one.
+    let ending = newAbort(attemptMs, cancel)
+    let link = onAbort(startReq.abort, trip(ending))
+    var tryReq = startReq
+    tryReq.abort = ending
+    if gate != nil: gate.abort = ending
     proc attemptOnce(): Future[Response] {.async.} =
       var r: Response
-      followRedirects(client, startReq, r, asyncStream, userSink, gate)
+      followRedirects(client, tryReq, r, asyncStream, userSink, gate)
       return r
-    resp = await guard(attemptMs, attemptOnce(), cancel)
+    try: resp = await guard(attemptMs, attemptOnce(), cancel, ending)
+    finally: startReq.abort.disarmHook(link)
+    if gate != nil: gate.abort = startReq.abort    # not after a failure: see `wrapSink`
   else:
     followRedirects(client, startReq, resp, asyncStream, userSink, gate)
 
@@ -894,7 +994,9 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## Run the rest of the chain: the next middleware, or -- once they are
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
   let mws = ctx.clientv.config.middleware
+  throwIfCancelled(ctx.abort)
   if ctx.idx >= mws.len:
+    ctx.req.abort = ctx.abort
     ctx.res = await doRequest(ctx.clientv, ctx.req, ctx.asyncStream,
                               ctx.userSink, ctx.gate)
   else:
@@ -920,6 +1022,7 @@ proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   ## the deliverChunk path does. Nil in -> nil out.
   if s.isNil: return nil
   result = proc(data: string): Future[void] {.async.} =
+    throwIfCancelled(gate.abort)
     gate.fed = true
     var keep: bool
     {.cast(gcsafe).}:
@@ -933,6 +1036,7 @@ proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
   ## the gate as fed before each delivery. Nil in -> nil out.
   if s.isNil: return nil
   result = proc(data: string): Future[void] {.async.} =
+    throwIfCancelled(gate.abort)
     gate.fed = true
     {.cast(gcsafe).}:
       {.cast(raises: [CatchableError]).}:
@@ -957,12 +1061,15 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                          form, params, trailers)
   if asyncStream != nil:
     req.hasStreamedBody = true   # non-replayable: pulled once, cannot rewind
+  let abort = newAbort(client.config.totalMs, cancel)
+  req.abort = abort
+  if gate != nil: gate.abort = abort
   if client.config.middleware.len == 0:
     return await guard(client.config.totalMs,
-                       doRequest(client, req, asyncStream, userSink, gate), cancel)
+                       doRequest(client, req, asyncStream, userSink, gate), cancel, abort)
   let ctx = NaviContext(req: req, clientv: client, asyncStream: asyncStream,
-                        userSink: userSink, gate: gate)
-  return await guard(client.config.totalMs, runChain(ctx), cancel)
+                        userSink: userSink, gate: gate, abort: abort)
+  return await guard(client.config.totalMs, runChain(ctx), cancel, abort)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
                  headers = initHeaders(), body: B = "",

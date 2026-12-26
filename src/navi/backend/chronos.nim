@@ -14,6 +14,7 @@ import pkg/chronos/streams/asyncstream
 import ./api
 import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./unsent
 import ../core/response  # for navi's TimeoutError
+import ../core/cancel
 import ../core/socks
 
 const shutdownGraceMs = 1000
@@ -235,13 +236,15 @@ proc close*(c: Conn): Future[void] {.async.}    # `connect` disposes with it
 
 proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               proxy: ProxyTarget, alpn: seq[string] = @[],
-              connectMs = 0, readMs = 0, totalMs = 0): Future[Conn] {.async.} =
+              connectMs = 0, readMs = 0, totalMs = 0,
+              abort: CancelToken = nil): Future[Conn] {.async.} =
   ## `connectMs` bounds establishment (TCP connect + TLS handshake); `readMs` is
   ## stored for per-read timeouts. `totalMs` is enforced by the chronos entry's
   ## guard (structured cancellation), so it is unused here. `alpn` (e.g.
   ## @["h2","http/1.1"]) is offered on the TLS handshake; the negotiated protocol
   ## lands in `Conn.protocol`. TLS requires `-d:ssl`. Raises `ClientClosedError` if the
-  ## client that `cfg` belongs to is closed, before or during the connect.
+  ## client that `cfg` belongs to is closed, before or during the connect. `abort` is
+  ## for asyncdispatch: cancel the future instead.
   discard totalMs
   requireOpen(cfg.contextStore)
   var conn: Conn
@@ -424,22 +427,28 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   let est = establish()
   # Closing the client cancels `est`, whose teardown then runs as for any other cancel.
   let hook = onClose(cfg.contextStore, proc() = est.cancelSoon())
+  proc dispose() {.async.} =
+    ## End `est`, and close what it may have finished in the meantime.
+    await est.cancelAndWait()
+    if est.completed: await conn.close()
   try:
-    if connectMs > 0 and not await withTimeout(est, connectMs.milliseconds):
-      # `withTimeout` cancelled `est` and waited for it to settle before completing
-      # false, so establish's own teardown has already run; cancelAndWait is the
-      # belt-and-braces no-op that also covers a cancel still in flight.
-      await noCancel est.cancelAndWait()
-      raise newException(response.TimeoutError, connectTimeoutMsg(connectMs))
-    await est
+    # `join`, so that a CancelledError here can only mean that the caller was cancelled,
+    # and is reported as that even if the client closes at the same moment.
+    let done = if connectMs > 0: await withTimeout(est.join(), connectMs.milliseconds)
+               else: (await est.join(); true)
+    if not done:
+      await noCancel dispose()
+      if not cfg.contextStore.isClosed:
+        raise newException(response.TimeoutError, connectTimeoutMsg(connectMs))
   except CancelledError as e:
-    if cfg.contextStore.isClosed: raise closedError()
+    await noCancel dispose()
     raise e
   finally:
     forget(cfg.contextStore, hook)
-  if cfg.contextStore.isClosed:       # while `est` was finishing: it is too late to use
-    await noCancel conn.close()
+  if cfg.contextStore.isClosed:       # perhaps only while `est` was finishing
+    await noCancel dispose()
     raise closedError()
+  await est
   return conn
 
 template yieldSlice() =

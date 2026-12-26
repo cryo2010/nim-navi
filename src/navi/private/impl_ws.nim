@@ -76,6 +76,31 @@ proc sendRaw(ws: WebSocket, data: string): Future[void] {.async.} =
     await ws.abort()
     raise e
 
+const goodbyeMs = 1000
+  ## How long a goodbye waits for a peer that takes nothing.
+
+proc takenBytes(ws: WebSocket): int =
+  ## What the peer has taken so far, over h1 and h2.
+  case ws.tr.kind
+  of wkH1: ws.tr.conn.takenBytes
+  of wkH2: ws.tr.mux.takenBytes
+  of wkH3: 0
+
+proc goodbye(ws: WebSocket, last: Future[void]) {.async.} =
+  ## Wait for `last`, the last thing this WebSocket writes. It queues behind a send that
+  ## is still under way, and that one may never end: `close` has to, so a peer that takes
+  ## nothing for `goodbyeMs` gets no goodbye. One that is only slow gets everything that
+  ## was sent before. (Over h3 the driver takes every write at once.)
+  var taken = ws.takenBytes
+  try:
+    while not await last.settlesWithin(goodbyeMs):
+      let now = ws.takenBytes
+      if now <= taken:
+        await ws.abort()
+        break
+      taken = now
+  finally: dropTask(last)
+
 proc recvRaw(ws: WebSocket): Future[string] =
   ## Read the next inbound chunk ("" on EOF / peer half-close).
   case ws.tr.kind
@@ -95,7 +120,7 @@ proc closeRaw(ws: WebSocket): Future[void] {.async.} =
   case ws.tr.kind
   of wkH1: await ws.tr.conn.close()
   of wkH2:
-    await ws.tr.mux.tunnelClose(ws.tr.sid)
+    await ws.goodbye(ws.tr.mux.tunnelClose(ws.tr.sid))
     await ws.tr.mux.close()
   of wkH3:
     when defined(naviHttp3):
@@ -103,11 +128,15 @@ proc closeRaw(ws: WebSocket): Future[void] {.async.} =
       await ws.tr.qc.closeConn()
 
 proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
-                   maxMessageBytes, keepAlive: int): Future[WebSocket] {.async.} =
+                   maxMessageBytes, keepAlive: int,
+                   abort: CancelToken): Future[WebSocket] {.async.} =
   ## WebSocket over an HTTP/1.1 Upgrade (RFC 6455): the universal transport.
   let conn = await connect(u.host, u.port, u.isTls, client.config.tls,
                            tunnelProxy(client.config, u), @[],
-                           client.config.connectMs, client.config.readMs)
+                           client.config.connectMs, client.config.readMs,
+                           abort = abort)
+  let hook = onAbort(abort, shutdownConn(conn))
+  defer: abort.disarmHook(hook)
   let key = genKey()
   # Close the connection on any handshake failure (its close is async, so this
   # uses try/except rather than defer).
@@ -130,6 +159,7 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
     result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
                        sendMs: client.config.totalMs,
                        maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+    throwIfCancelled(abort)       # given up just now: nobody would close it
     if buf.len > headEnd:
       result.dec.feed(buf[headEnd .. ^1])
   except CatchableError:
@@ -137,13 +167,15 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
     raise
 
 proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
-                   maxMessageBytes, keepAlive: int): Future[WebSocket] {.async.} =
+                   maxMessageBytes, keepAlive: int,
+                   abort: CancelToken): Future[WebSocket] {.async.} =
   ## WebSocket over HTTP/2 Extended CONNECT (RFC 8441). Dials a dedicated h2
   ## connection (ALPN "h2"), opens a CONNECT stream with `:protocol=websocket`,
   ## and tunnels frames as DATA. Sec-WebSocket-Key/Accept are not used over h2.
   let conn = await connect(u.host, u.port, u.isTls, client.config.tls,
                            tunnelProxy(client.config, u), @["h2", "http/1.1"],
-                           client.config.connectMs, client.config.readMs)
+                           client.config.connectMs, client.config.readMs,
+                           abort = abort)
   if conn.protocol != "h2":
     let got = if conn.protocol.len > 0: conn.protocol else: "http/1.1"
     await conn.close()
@@ -155,6 +187,8 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
   # (uncapped) decoder. `maxMessageBytes` is the WebSocket's size bound, as on the
   # h1 and h3 legs.
   let mux = await newH2TunnelMux(conn, client.config.h2KeepAliveMs)
+  let hook = onAbort(abort, client.trackOrphan(closeOrphanMux(mux)))
+  defer: abort.disarmHook(hook)
   try:
     # One field policy for every Extended CONNECT (h2 and h3): wsExtraFields drops
     # the h1-only handshake fields and the hop-by-hop ones, and adds
@@ -168,13 +202,15 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
     result = WebSocket(tr: WsTransport(kind: wkH2, mux: mux, sid: sid), open: true,
                        sendMs: client.config.totalMs,
                        maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+    throwIfCancelled(abort)       # given up just now: nobody would close it
   except CatchableError:
     await mux.close()
     raise
 
 when defined(naviHttp3):
   proc doWebsocketH3(client: Navi, u: Url, headers: Headers,
-                     maxMessageBytes, keepAlive: int): Future[WebSocket] {.async.} =
+                     maxMessageBytes, keepAlive: int,
+                     abort: CancelToken): Future[WebSocket] {.async.} =
     ## WebSocket over HTTP/3 Extended CONNECT (RFC 9220). Dials a dedicated h3
     ## (QUIC) connection to the origin and opens a CONNECT `:protocol=websocket`
     ## stream, tunnelling frames as DATA. Sec-WebSocket-Key/Accept are not used.
@@ -187,6 +223,8 @@ when defined(naviHttp3):
     let qc = await openQuicConn(u.host, u.port, u.host, client.config.tls, 0'u64,
                                 client.config.connectMs, client.config.totalMs,
                                 u.authority)
+    let hook = onAbort(abort, client.trackOrphan(closeOrphanQuic(qc)))
+    defer: abort.disarmHook(hook)
     try:
       let (sid, status) = await qc.openConnect(u.requestTarget,
                                                wsExtraFields(headers), "websocket")
@@ -196,22 +234,23 @@ when defined(naviHttp3):
       result = WebSocket(tr: WsTransport(kind: wkH3, qc: qc, h3sid: sid), open: true,
                          sendMs: client.config.totalMs,
                          maxMessageBytes: maxMessageBytes, keepAlive: keepAlive)
+      throwIfCancelled(abort)       # given up just now: nobody would close it
     except CatchableError:
       await qc.closeConn()
       raise
 
 proc doWebsocket(client: Navi, url: string,
-                 headers = initHeaders(),
-                 maxMessageBytes = 0, keepAlive = 0): Future[WebSocket] {.async.} =
+                 headers: Headers, maxMessageBytes, keepAlive: int,
+                 abort: CancelToken): Future[WebSocket] {.async.} =
   let u = parseWsUrl(url)   # ws:// -> http://, wss:// -> https:// (#435)
   let httpset = client.config.http
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport
-    return await client.doWebsocketH1(u, headers, maxMessageBytes, keepAlive)
+    return await client.doWebsocketH1(u, headers, maxMessageBytes, keepAlive, abort)
   elif H2 in httpset and u.isTls:                    # opt-in h2 (RFC 8441) by excluding H1
-    return await client.doWebsocketH2(u, headers, maxMessageBytes, keepAlive)
+    return await client.doWebsocketH2(u, headers, maxMessageBytes, keepAlive, abort)
   elif H3 in httpset and u.isTls:                    # opt-in h3 (RFC 9220): config.http = {H3}
     when defined(naviHttp3):
-      return await client.doWebsocketH3(u, headers, maxMessageBytes, keepAlive)
+      return await client.doWebsocketH3(u, headers, maxMessageBytes, keepAlive, abort)
     else:
       raise newException(ProtocolError,
         "navi: WebSocket over h3 requires a -d:naviHttp3 build")
@@ -242,8 +281,9 @@ proc websocket*(client: Navi, url: string,
   ## `receive` is in progress*, and raises `TimeoutError` (closing the connection) if
   ## another interval passes with still nothing back -- so a dead peer is detected
   ## instead of awaiting forever.
+  let abort = newAbort(client.config.totalMs, nil)
   result = await guard(client.config.totalMs,
-    doWebsocket(client, url, headers, maxMessageBytes, keepAlive), nil)
+    doWebsocket(client, url, headers, maxMessageBytes, keepAlive, abort), nil, abort)
 
 proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} =
   ## Send a text (default) or binary message. Client frames are masked. Raises
@@ -263,7 +303,7 @@ proc failClose(ws: WebSocket, code: uint16): Future[void] {.async.} =
   ## over the error that triggered it, so a caller can `raise` straight after.
   if ws.open:
     ws.open = false
-    try: await ws.sendRaw(encodeFrame(opClose, closePayload(code)))
+    try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, closePayload(code))))
     except CatchableError: discard
   try: await ws.closeRaw()
   except CatchableError: discard
@@ -315,7 +355,7 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
       await ws.sendRaw(encodeFrame(opPong, o.replyPayload))
     of wrCloseEcho:
       if ws.open:
-        try: await ws.sendRaw(encodeFrame(opClose, o.replyPayload))
+        try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, o.replyPayload)))
         except CatchableError: discard
         ws.open = false
         await ws.closeRaw()
@@ -332,12 +372,15 @@ proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.asyn
   ## while a close frame would actually be sent. Once the socket is closed there is
   ## nothing to send, so mirroring a code `receive` reported (`ws.close(m.closeCode)`,
   ## which is 1005 or 1006 after a codeless close or an abrupt EOF) is a safe no-op.
+  ##
+  ## Sends that are still under way are finished first, unless the peer takes nothing for
+  ## a second: they fail then, and the connection is dropped without a close frame.
   if ws.open:
     if code == closeNoStatus or code == closeAbnormal or code == 1015'u16:
       raise newException(ValueError, "navi: WebSocket close code " & $code &
         " is reserved and must never be sent (RFC 6455 7.4.1)")
     ws.open = false
-    try: await ws.sendRaw(encodeFrame(opClose, closePayload(code, reason)))
+    try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, closePayload(code, reason))))
     except CatchableError: discard
   await ws.closeRaw()
 
@@ -401,7 +444,7 @@ proc readDataFrame(ws: WebSocket): Future[tuple[f: Frame, eof: bool]] {.async.} 
 proc closeOnFrame(ws: WebSocket, f: Frame): Future[void] {.async.} =
   ## Echo a peer close and drop the transport (used when a close interrupts a stream).
   if ws.open:
-    try: await ws.sendRaw(encodeFrame(opClose, f.payload))
+    try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, f.payload)))
     except CatchableError: discard
     ws.open = false
     await ws.closeRaw()

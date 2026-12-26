@@ -154,6 +154,7 @@ template h1SendBody(conn, req: typed; asyncStream: typed = nil;
         {.cast(gcsafe).}:
           {.cast(raises: [CatchableError]).}:
             chunk = await asyncStream()
+        throwIfCancelled(req.abort)
         if chunk.len == 0: break
         coalesceChunk(conn, pending, chunk)
       # Producer EOF: the terminator (plus any trailers) rides along with whatever is
@@ -1072,6 +1073,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     let bodyReplayable = isReplayable(req)
     while true:
       throwIfCancelled(cancel)
+      throwIfCancelled(req.abort)
       # This attempt's budget: the remaining whole-request time, further capped by
       # `config.timeouts.attempt` when set (issue #375). On the sync/batch paths
       # `deadlineMs` bounds connect + reads directly; on the async backends it is
@@ -1088,6 +1090,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         gotResp = true
       except CatchableError as e:
         raiseCancellation(e)
+        throwIfCancelled(req.abort)      # nobody is waiting for another attempt
         # A half-delivered gated body must never be re-issued (it would double-feed
         # the sink), so once the sink has been fed, propagate rather than retry.
         if gate != nil and gate.fed: raise

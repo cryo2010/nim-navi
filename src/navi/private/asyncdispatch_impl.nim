@@ -58,11 +58,24 @@ proc awaitWithin[T](fut: Future[T], deadline: Future[void]): Future[bool] =
   deadline.addCallback(settle)
   res
 
-proc guard[T](totalMs: int; fut: Future[T];
-              cancel: CancelToken): Future[T] {.async.} =
-  ## Bound the whole request (all attempts) by `timeout` and `cancel`. On expiry
-  ## or cancellation the abandoned future runs to completion in the background
-  ## (asyncdispatch has no true cancellation); its socket is later reclaimed.
+proc newAbort(ms: int; cancel: CancelToken): CancelToken =
+  ## What `guard` trips when it stops waiting; nil if it always waits to the end.
+  if ms > 0 or cancel != nil: newCancelToken() else: nil
+
+proc retireFailure[T](fut: Future[T]) =
+  ## Nobody waits for `fut` any more: observe its failure from a callback, since one
+  ## that is never read orphans its stack trace at process exit.
+  fut.addCallback(proc() {.gcsafe.} =
+    if fut.failed: discard fut.error)
+
+proc guard[T](totalMs: int; fut: Future[T]; cancel: CancelToken;
+              abort: CancelToken = nil): Future[T] {.async.} =
+  ## Bound the whole request (all attempts) by `timeout` and `cancel`. asyncdispatch has
+  ## no true cancellation, so on expiry or cancellation the code behind `fut` keeps
+  ## running with nobody to wait for it. `abort` is tripped then: the hooks on it take
+  ## down whatever that code waits for (see `Request.abort`), so that it ends at once and
+  ## a request reported as timed out cannot complete later. Without `abort` the caller
+  ## has to see to that.
   ## Shared scaffolding (hook arming + expiry error) lives in guard_common; the
   ## await/timeout CORE below is asyncdispatch-specific and must not be unified.
   ##
@@ -86,15 +99,15 @@ proc guard[T](totalMs: int; fut: Future[T];
   ## request wins, and slices a long bound so the spent entry (which cannot be
   ## removed) is reclaimed within a second instead of in `totalMs`.
   ##
-  ## The reverse case is unchanged: on expiry or cancellation `fut` is abandoned and
-  ## drains in the background, and the callback `withinMs` leaves on it holds an
-  ## emptied env, so the losers do not keep each other (or the timer) alive either.
+  ## In the reverse case, on expiry or cancellation, the callback `withinMs` leaves on
+  ## `fut` holds an emptied env, so the losers do not keep each other (or the timer)
+  ## alive either.
   ## (chronos never had this: its guard cancels the timer in its `finally`.)
   let ms = totalMs
   if ms <= 0 and cancel == nil:
     return await fut
   var cancelFut = newFuture[void]("navi.cancel")
-  armCancelHook(cancel, cancelFut)
+  let hook = armCancelHook(cancel, cancelFut)
   try:
     # CORE (asyncdispatch): race the future against cancel and -- when there is one
     # -- a timer, dropping the loser's hold on the winner either way; on expiry
@@ -102,13 +115,40 @@ proc guard[T](totalMs: int; fut: Future[T];
     # fails, so a failed request surfaces through `fut.read` below, as before.
     discard await withinMs(fut, ms, cancelFut)
     if fut.finished:
+      if fut.failed and cancel.cancelled:   # a cancel wins over a failure at that moment
+        discard fut.error
+        throwIfCancelled(cancel)
       return fut.read
+    retireFailure(fut)
+    abort.cancel()
     raiseGuardExpiry(ms, cancel)
   finally:
     # Completing `cancelFut` here runs (and so clears) the callback `withinMs` left
     # on it when the request won, which is what releases the race's closure env.
-    if cancel != nil: cancel.disarmHook()
+    cancel.disarmHook(hook)
     if not cancelFut.finished: cancelFut.complete()
+
+proc sharedWait[T](task: Future[T]; abort: CancelToken = nil) {.async.} =
+  ## Wait for a task that others wait for too, without reading its outcome. Raises
+  ## `RequestCancelledError` once `abort` is tripped; the task goes on.
+  if task.finished: return
+  let gaveUp = newFuture[void]("navi.sharedWait")
+  let hook = armCancelHook(abort, gaveUp)
+  discard await withinMs(task, 0, gaveUp)
+  abort.disarmHook(hook)
+  throwIfCancelled(abort)
+
+template giveUp(task: Future[void]; stop: CancelToken) =
+  ## End a connect that nobody waits for any more.
+  stop.cancel()
+
+proc settlesWithin(fut: Future[void]; ms: int): Future[bool] =
+  ## Whether `fut` finishes within `ms`. It is left running if not.
+  withinMs(fut, ms)
+
+template dropTask(fut: Future[void]) =
+  ## Leave a task behind that will end by itself, its connection being gone.
+  retireFailure(fut)
 
 include navi/private/impl_common
 

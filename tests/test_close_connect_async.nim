@@ -5,6 +5,7 @@ from std/nativesockets import Domain
 import navi/asyncdispatch
 import navi/backend/asyncdispatch as be
 import navi/backend/[happyeyeballs, openssl_ctx, tls_store]
+import navi/core/cancel
 import navi/core/response as naviresp
 import ./support_tls, ./support_gate
 
