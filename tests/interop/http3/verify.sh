@@ -4,7 +4,8 @@
 # run.sh inside the toolchain image; also runs on its own there:
 #   docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify.sh
 # verify_sabotage.sh checks that it fails when verification is broken. NAVI_H3V_NIMFLAGS
-# adds compiler flags: run.sh repeats the suite with the sanitizers on.
+# adds compiler flags: run.sh repeats the suite with the sanitizers on. NAVI_H3V_BACKENDS
+# limits it to some of "sync async chronos".
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -65,6 +66,10 @@ cert noncaissuer  notca     -1  30 "${LEAF[@]}" "$HERE"
 cert untrusted    otherroot -1  30 "${LEAF[@]}" "$HERE"
 cert selfsigned   self      -1  30 "${LEAF[@]}" "$HERE"
 cert nocert       inter     -1  30 "${LEAF[@]}" "$HERE"
+cert mtls         inter     -1  30 "${LEAF[@]}" "$HERE"
+cert mtlsexpired  inter     -60 -30 "${LEAF[@]}" "$HERE"
+cert client       inter     -1  30 "basicConstraints=critical,CA:FALSE" \
+  "extendedKeyUsage=clientAuth"
 
 # The matrix: <case> <host the client asks for> <port> <X509 code> <TLS alert the origin
 # must be sent> <certificates sent after the leaf>. The alerts (RFC 8446 6.2):
@@ -114,7 +119,7 @@ add_case wrongip6     ::1       4462 64 42 inter
 echo "h3 verify: $CASES chains generated and preflighted"
 
 # Origins outside the matrix (their X509 code is -1): <case> <address> <port> <leaf>
-# <key> [quirk of verify_server.py].
+# <key> [quirks of verify_server.py, joined by "+"].
 add_origin() {
   echo "$1 $2 $3 -1 0" >>"$WORK/cases"
   cat "$WORK/$4.pem" "$WORK/inter.pem" >"$WORK/$1.chain"
@@ -122,6 +127,11 @@ add_origin() {
 }
 add_origin nocert       127.0.0.1 4465 nocert nocert nocert
 add_origin badsig       127.0.0.1 4466 valid expired   # not this certificate's key
+add_origin mtls         127.0.0.1 4470 mtls mtls mtls
+add_origin mtls-expired 127.0.0.1 4471 mtlsexpired mtlsexpired mtls
+add_origin mute         127.0.0.1 4472 valid valid slow+mute
+add_origin ws-reset     127.0.0.1 4473 valid valid reset
+add_origin ws-hangup    127.0.0.1 4474 valid valid hangup
 # One port for the host whose addresses differ; verify_test.nim adds the dead ones.
 add_origin addr-expired 127.0.0.2 4467 expired expired
 add_origin addr-valid   127.0.0.3 4467 valid valid
@@ -153,14 +163,20 @@ wait_for "the QUIC origins" "$SERVER_PID" "$WORK/server.out" \
 
 H3V_CHAIN="$WORK/valid.chain" H3V_KEY="$WORK/valid.key" \
 H3V_VALID_PORT=4450 H3V_EXPIRED_PORT=4451 H3V_V6_PORT=4468 H3V_V4_PORT=4469 \
+H3V_SILENT_PORT=4476 H3V_MUTE_PORT=4472 \
   caddy run --config "$DIR/verify.Caddyfile" --adapter caddyfile \
   >"$WORK/caddy.out" 2>&1 &
 CADDY_PID=$!
-for port in 4460 4461 4463 4464; do
+for port in 4460 4461 4463 4464 4478 4479; do
   wait_for "the h2 origins" "$CADDY_PID" "$WORK/caddy.out" port_open "$port"
 done
 
 export NAVI_H3V_CASES="$WORK/cases" NAVI_H3V_LOG="$WORK/origin.log"
+export NAVI_H3V_CLIENT="$WORK/client"    # .pem and .key: the client's own credential
+# The pin of the h2 origins' certificate, which the expired h3 origin does not have.
+NAVI_H3V_PIN=$(ossl x509 -in "$WORK/valid.pem" -pubkey -noout \
+  | ossl pkey -pubin -outform der | ossl dgst -sha256 -binary | ossl base64)
+export NAVI_H3V_PIN
 FAILED=0
 # probe <caFile name or ""> <args...>: one process, so a step that changes the default
 # store through SSL_CERT_FILE is not answered from an SSL_CTX cached by another. stderr
@@ -172,8 +188,9 @@ probe() {
     | tee -a "$WORK/results" || FAILED=1
 }
 
+PROBES=${NAVI_H3V_BACKENDS:-sync async chronos}
 PIDS=()
-for PROBE in sync async chronos; do
+for PROBE in $PROBES; do
   case $PROBE in
     sync) define=() ;;
     async) define=(-d:useAsync) ;;
@@ -186,7 +203,7 @@ for PROBE in sync async chronos; do
 done
 for pid in "${PIDS[@]}"; do wait "$pid" || die "a probe did not compile"; done
 
-for PROBE in sync async chronos; do
+for PROBE in $PROBES; do
   echo ">>> h3 certificate verification: $PROBE"
   probe root matrix
   # The default store, which on this leg honours SSL_CERT_FILE: the same origin is
@@ -198,15 +215,28 @@ for PROBE in sync async chronos; do
   # caFile replaces the default store rather than adding to it.
   SSL_CERT_FILE="$WORK/root.pem" probe otherroot store valid 20
   probe root addresses
-  probe root fallback https://localhost:4460/ https://localhost:4461/ \
-    https://localhost:4463/ https://localhost:4464/
+  # std/asyncdispatch never frees an exception that an async proc catches after an await
+  # (Nim 2.2.10), and falling back to h2 is just that: no leak detection for this step.
+  leaks=
+  if [ "$PROBE" = async ]; then leaks=:detect_leaks=0; fi
+  ASAN_OPTIONS="${ASAN_OPTIONS:-}$leaks" probe root fallback \
+    https://localhost:4460/ https://localhost:4461/ \
+    https://localhost:4463/ https://localhost:4464/ https://localhost:4478/ \
+    https://localhost:4479/
+  if [ "$PROBE" = sync ]; then probe root websocket; fi
 done
 
 [ "$FAILED" -eq 0 ] || die "FAILED, see the FAIL lines above"
-# A probe that quietly ran less than it should must not pass: on 3 backends, 11 cases
-# with verification off and on, 6 other refusals, 4 trust-store steps, 16 steps with
-# several addresses and 3 fallback steps; and on 2, giving up between addresses.
-EXPECTED=$(((11 * 2 + 6 + 4 + 16 + 3) * 3 + 2))
+# A probe that quietly ran less than it should must not pass. Each backend: 11 cases with
+# verification off and on, 6 other refusals, 4 with a client certificate, 4 trust-store
+# steps, 29 steps with several addresses or a failing socket and 6 fallback steps. Sync
+# also: the cap on addresses, 5 timeouts, 3 WebSockets. The others: giving up early.
+EXPECTED=0
+for PROBE in $PROBES; do
+  EXPECTED=$((EXPECTED + 11 * 2 + 6 + 4 + 4 + 29 + 6))
+  if [ "$PROBE" = sync ]; then more=$((1 + 5 + 3)); else more=1; fi
+  EXPECTED=$((EXPECTED + more))
+done
 RAN=$(sed -n 's/^checks=//p' "$WORK/results" | awk '{ n += $1 } END { print n + 0 }')
 [ "$RAN" -eq "$EXPECTED" ] || die "$RAN checks ran, expected $EXPECTED"
 echo "NAVI HTTP/3 VERIFY OK ($RAN checks)"
