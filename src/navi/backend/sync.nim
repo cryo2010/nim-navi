@@ -984,7 +984,9 @@ proc waitEither*(c: Conn, write: bool) =
   while true:
     var pfd = initPollFd(c.fd, if write: pollRead or pollWrite else: pollRead)
     if pollWait(addr pfd, 1, c.withinDeadline(limit.waitMs)) > 0: return
-    if limit.stalled(nil, c.fd): c.readTimedOut()
+    if limit.stalled(nil, c.fd):
+      if write: raise newException(response.TimeoutError, writeTimeoutMsg(c.readMs))
+      c.readTimedOut()
 
 proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
   ## A bounded read that leaves the connection usable when it expires: waits at most

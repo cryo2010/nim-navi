@@ -37,6 +37,8 @@ type
                         ## next is made.
     pulled: bool        ## the source has been asked for a chunk: a producer cannot be
                         ## replayed from here on
+    writing: bool       ## a write is under way (h1). It has its own limit, which ends the
+                        ## exchange, so the read timeout does not run meanwhile.
     sent: bool          ## the whole body, end marker included, went to the transport
                         ## (h1 and h3; an h2 stream knows by itself)
     ending: bool        ## the last of the request is being written: the end marker, or
@@ -144,10 +146,10 @@ proc recvBounded(h: H1Side): Future[string] {.async.} =
   ## `recvSome` while the request body is still going out. `timeouts.read` is there to
   ## notice a silent server, so a wait counts only if the server was the one waited for:
   ## not while the producer has yet to come up with a chunk, nor while the server was
-  ## taking the body.
+  ## taking the body. One that stops taking it is noticed by the write.
   var since = getMonoTime()
   while not (h.up.sent or h.up.stopped):
-    if h.up.pulling != nil: since = getMonoTime()
+    if h.up.pulling != nil or h.up.writing: since = getMonoTime()
     elif h.up.movedAt > since: since = h.up.movedAt
     let left = h.readMs - (getMonoTime() - since).inMilliseconds.int
     if left <= 0:
@@ -181,6 +183,10 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
   ## A sync producer cannot say whether its next chunk is ready, so each goes out alone
   ## unless the caller says that nobody waits for it (`coalesce`).
   var pending = ""
+  template write(data: string) =
+    up.writing = true
+    try: await sendAll(conn, data)
+    finally: up.writing = false
   template flush() =
     # In slices, whatever size the producer deals in: each write done is a sign that the
     # server is taking the body, which `recvBounded` looks for.
@@ -189,7 +195,7 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
       let n = min(uploadSliceSize, pending.len - at)
       let slice = if n == pending.len: move(pending) else: pending.substr(at, at + n - 1)
       at += n
-      await sendAll(conn, if chunked: encodeChunk(slice) else: slice)
+      write(if chunked: encodeChunk(slice) else: slice)
       up.movedAt = getMonoTime()
     pending.setLen(0)
   try:
@@ -203,7 +209,7 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
         var tail = if chunked: encodeChunk(pending) else: pending
         if chunked: tail.add finalChunk(up.lastTrailers())
         up.ending = true
-        if tail.len > 0: await sendAll(conn, tail)
+        if tail.len > 0: write(tail)
         up.sent = true
         return
       if pending.len + chunk.len > h1CoalesceSize: flush()
