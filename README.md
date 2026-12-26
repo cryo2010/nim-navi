@@ -402,7 +402,7 @@ server's certificate was refused the message contains the same X509 reason and i
 code, e.g. `certificate verification failed: certificate has expired (10)`. When a host
 has several addresses and all of them fail, that rejection is the error you get, even if
 the last address merely refused the connection (a connect timeout still reports as a
-timeout). The type is
+timeout, except over HTTP/3, where silence is how a dead address looks). The type is
 defined in `navi/backend/quic`, which the `navi`, `navi/asyncdispatch` and
 `navi/chronos` entry modules do not re-export, so code that wants to catch it by
 name imports that module as well.
@@ -1410,7 +1410,7 @@ let results = api.parallel(@[
 
 ### Happy Eyeballs
 
-When a host resolves to several addresses (typical of dual-stack IPv4/IPv6 hosts and CDN pools), navi follows [RFC 8305](https://www.rfc-editor.org/rfc/rfc8305): it interleaves the address families and **races** the connection attempts, staggered by ~250ms, using whichever completes first. A slow or blackholed address no longer stalls the whole connect for the full timeout before the next is tried. If the TLS handshake then fails on the winning address, the remaining addresses are re-raced (handshake-aware fallback).
+When a host resolves to several addresses (typical of dual-stack IPv4/IPv6 hosts and CDN pools), navi follows [RFC 8305](https://www.rfc-editor.org/rfc/rfc8305): it interleaves the address families and **races** the connection attempts, staggered by ~250ms, using whichever completes first. A slow or blackholed address no longer stalls the whole connect for the full timeout before the next is tried. If the TLS handshake then fails on the winning address, the remaining addresses are re-raced (handshake-aware fallback). Over HTTP/3 the whole QUIC handshake, certificate check included, is what is raced, because a UDP connect on its own says nothing about whether the address answers.
 
 > [!NOTE]
 > `navi/js` delegates connection setup to the host runtime's `fetch`.

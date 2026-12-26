@@ -93,7 +93,14 @@ QUIC handshake in the shared C driver (`src/navi/backend/h3client.cpp`, driven b
 credential and cipher selection are configured on the QUIC `SSL_CTX`, the chain and
 hostname are checked before the h3 session is bound, and the pins/verify callback run
 from Nim on the exported leaf before the connection carries a request or is pooled
-(#419). Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
+(#419). Those checks run after the server's handshake flight and before the client's is
+sent, so a refused server gets neither a request nor the client certificate, only a
+`CONNECTION_CLOSE` with a TLS alert (and never anything beyond the alert code). There is
+no session resumption or 0-RTT on this leg. Each address of a host is verified on its own
+connection; if all of them fail, a certificate rejection is the error reported, here even
+when the connect budget runs out, because a dead address looks like silence to QUIC. An
+h3 failure still falls back to h2/h1, which verifies the server itself, except for a
+refused pin or callback, which is final. Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
 An `https://` proxy gets the same verification, against the proxy's own name, before
 navi sends it a `CONNECT`, credentials or a request, and `insecureSkipVerify` does not

@@ -49,6 +49,21 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **IPv6 literals are bracketed** in a `CONNECT` request, in the h2 `:authority` and in
   a WebSocket `Host` header. A proxy's status line has its control characters replaced
   before it goes into an error message (#483).
+- **HTTP/3 tries every address of a host.** The QUIC client used the first address it
+  could open a socket to, which on UDP says nothing about whether anything answers, so a
+  dead first address cost the whole connect budget and the fallback to h2. The three
+  native clients now race the addresses as they do for TCP (families alternating, the
+  next one after 250 ms or once nothing is in flight) inside the one connect budget, on
+  fresh QUIC and TLS state each. A refused port also ends the attempt at once on
+  asyncdispatch and chronos instead of at the deadline. A certificate rejection is
+  reported even if another address fails later or the budget runs out (#484).
+- **An HTTP/3 server is told why its certificate was refused.** The connection was closed
+  with `NO_ERROR`; the `CONNECTION_CLOSE` now carries the TLS alert for the X509 error
+  (`certificate_expired`, `unknown_ca`, `bad_certificate`, ...), `certificate_unknown`
+  for a refused SPKI pin or verify callback, and OpenSSL's own alert when it refused the
+  handshake (#484).
+- **HTTP/3 requests name the origin in `:authority`.** They carried the port of the
+  Alt-Svc alternative instead of the origin's, and an IPv6 literal without brackets.
 - **A rejected certificate is no longer reported as "connection refused".** When a
   host has several addresses (`localhost` is `127.0.0.1` and `::1`) and one of them
   answered with a certificate navi refused, the sync, asyncdispatch and chronos

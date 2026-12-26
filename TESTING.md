@@ -389,7 +389,13 @@ say nothing about it. `tests/interop/http3/verify.sh`, part of the `HTTP/3 inter
 runs the expired, not-yet-valid, wrong-name, wrong-address (IPv4 and IPv6),
 missing-intermediate, non-CA issuer,
 untrusted-root and self-signed cases on all three clients. Each needs the X509 code in the `QuicTlsError`
-and an origin that saw no request. It also checks the default store, where this leg
+and an origin that saw no request, nor the end of the handshake, but did receive the TLS
+alert for that defect; so do a wrong pin, a refusing verify callback, an empty
+certificate list and a signature by another key. The suite then gives one host several
+addresses, some silent, some refusing, some with an expired certificate, and checks which
+one is used, how long that takes, which error is reported when none works, and that
+nothing is left open after a win, a timeout or a cancellation. `run.sh` runs all of it a
+second time under ASan+UBSan. It also checks the default store, where this leg
 does honour `SSL_CERT_FILE`, and that a refused h3 origin falls back to a verified h2
 one. `verify_sabotage.sh` is its sabotage check, also nightly. The image's toolchain is
 pinned by commit, version and digest so an upstream release cannot break the check (see
