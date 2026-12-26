@@ -550,6 +550,19 @@ proc duplexSpec(leg: Leg) =
           check made[] <= stoppedAt + 1
           await api.close()
 
+      test "handles dropped in the middle of a write are not a crash":
+        scenario:
+          let api = newApi(leg)
+          let chunk = repeat('x', 200_000)
+          proc openAndDrop(reads: int) {.async.} =
+            let sr = await api.stream(POST, "/echo/" & fresh(), body = blobs(1000, chunk))
+            for _ in 0 ..< reads: discard await sr.readChunk()
+          for i in 0 ..< 60: await openAndDrop(i mod 4 + 1)
+          await nap(50)
+          let sr = await api.stream(GET, "/early/" & fresh())
+          check readAll(sr) == "early"
+          await api.close()
+
       test "a dropped download is closed, not leaked and not a crash":
         scenario:
           let api = newApi(leg)

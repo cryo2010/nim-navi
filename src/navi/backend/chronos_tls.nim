@@ -69,10 +69,17 @@ when defined(ssl):
                slot: slot, writeLock: newAsyncLock(),
                inBuf: newStringUninit(tlsBufSize))   # overwritten by every readOnce
 
+  template checkOpen(t: ChronosTls) =
+    ## `closeSync` frees the SSL and its BIOs under whatever is suspended here (a
+    ## `stream()` handle dropped while its request body is going out), so every step
+    ## that follows an await asks before it touches them.
+    if t.sslp.isNil: raise newException(IOError, "navi: connection closed")
+
   proc drainOut(t: ChronosTls) {.async.} =
     ## Push any ciphertext OpenSSL queued in the write-BIO onto the transport.
     ## Caller holds `writeLock`.
     while true:
+      t.checkOpen()
       let pending = bioCtrlPending(t.wbio)
       if pending <= 0: break
       var buf = newStringUninit(pending)   # bioRead fills it, then setLen(n): no zero-fill
@@ -90,6 +97,7 @@ when defined(ssl):
     ## The pending check comes before the acquire. Taking the lock only to find
     ## there is nothing to send is what used to park the h2 mux reader behind every
     ## outbound write (issue #444).
+    t.checkOpen()
     if bioCtrlPending(t.wbio) <= 0: return
     await t.writeLock.acquire()
     try: await t.drainOut()
@@ -168,7 +176,7 @@ when defined(ssl):
     except CatchableError:
       t.uncleanEof = true
       return false
-    if n <= 0:
+    if n <= 0 or t.sslp.isNil:
       # The transport ended before OpenSSL reported a close_notify (SSL_ERROR_ZERO_
       # RETURN would have come back from SSL_read without ever reaching feedIn), so
       # this EOF is unauthenticated. It is still reported as an EOF -- one before any
@@ -213,6 +221,7 @@ when defined(ssl):
       try:
         var off = 0
         while off < data.len:
+          t.checkOpen()
           ErrClearError()   # see `readSome`: SSL_get_error needs an empty error queue
           let n = SSL_write(t.sslp, cast[cstring](addr data[off]), data.len - off)
           if n > 0:
@@ -257,6 +266,7 @@ when defined(ssl):
       # one event loop drives every connection, so a stale entry from another
       # connection's teardown would otherwise report SSL_ERROR_SSL for what is really
       # a would-block and kill a healthy read. Clear it before every SSL_* call.
+      t.checkOpen()
       ErrClearError()
       let n = SSL_read(t.sslp, addr buf[0], buf.len)
       if n > 0:
