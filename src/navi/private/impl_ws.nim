@@ -403,7 +403,9 @@ proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.asyn
         " is reserved and must never be sent (RFC 6455 7.4.1)")
     ws.open = false
     try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, closePayload(code, reason))))
-    except CatchableError: discard
+    except CatchableError as e:
+      await ws.abort()                   # no goodbye if nobody waits for it
+      raiseCancellation(e)
   await ws.closeRaw()
 
 # --- WebSocket streaming (a large message, one frame at a time) ---
