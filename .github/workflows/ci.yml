@@ -450,6 +450,13 @@ jobs:
       # window, so a 4 MiB write parks. The greeting must still reach the reader.
       - name: Run the TLS read-during-write test
         run: bash tests/interop/tls_read_during_write.sh
+
+      # Requests on shared HTTP/2 connections (asyncdispatch and chronos): an answer
+      # that comes before the body is out, close with requests left on a connection that
+      # takes no new ones, and a WebSocket close that is cancelled.
+      - name: Run the HTTP/2 shared-connection test
+        run: bash tests/interop/h2_mux.sh
+
       # Establishment and read budgets as single wall clocks (#442): a TLS server
       # that never answers the ClientHello (the bounded handshake must end at the
       # budget as navi's TimeoutError), one that writes a bare TLS record header

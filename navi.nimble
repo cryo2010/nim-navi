@@ -292,6 +292,11 @@ task tlsReadDuringWrite, "The chronos TLS pump reads while its own write is in f
   # `readSome` instead of parking behind the write lock (issue #444).
   exec "bash tests/interop/tls_read_during_write.sh"
 
+task h2Mux, "Requests on shared h2 connections, both async clients (needs openssl + python3 + chronos)":
+  # An answer that comes before the request body is out, `close` with requests left on
+  # a connection that takes no new ones, and a WebSocket `close` that is cancelled.
+  exec "bash tests/interop/h2_mux.sh"
+
 task tlsTruncate, "Unclean TLS close vs a body delimited by the close, all native clients (needs openssl + python3)":
   # A TLS server that answers with an un-framed body and then cuts the connection
   # with a RST (and with a bare FIN) instead of a close_notify: navi must refuse
