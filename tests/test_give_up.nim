@@ -2,6 +2,7 @@
 ## give_up_spec.nim.
 import unittest
 import std/os
+when defined(posix): from std/posix import fcntl, F_GETFD
 import navi
 import navi/core/cancel
 import ./support_late
@@ -52,6 +53,24 @@ suite "handles that nobody closes, sync":
     check waitUntil(not peer.connected)
     api.close()
     peer.stop()
+
+  when defined(posix):
+    test "a stream whose connection fails before the headers should leave no descriptor":
+      proc openFds(): int =
+        for fd in 0 ..< 1024:
+          if fcntl(fd.cint, F_GETFD) != -1: inc result
+      let peer = startLate()
+      let api = newNavi(config())
+      proc fails(n: int) =
+        for _ in 1 .. n:
+          expect IOError: discard api.stream(GET, peer.url("/0/hangup"))
+          check waitUntil(not peer.connected)
+      fails(2)
+      let before = openFds()
+      fails(20)
+      check openFds() <= before + 1              # (the peer's own come and go)
+      api.close()
+      peer.stop()
 
   test "one that is dropped should hang up":
     let peer = startLate()

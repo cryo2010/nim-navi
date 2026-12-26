@@ -161,6 +161,35 @@ proc duplexSpec(leg: Leg) =
           await api.close()
         await other.close()
 
+    when not syncClient:
+      test "a sink that is busy does not outlast the timeout or the token":
+        scenario:
+          let other = newApi(leg)
+          for how in ["timeout", "token"]:
+            checkpoint how
+            let api = newApi(leg, totalMs = if how == "timeout": 600 else: 0)
+            let token = if how == "token": newCancelToken() else: nil
+            let id = fresh()
+            let sr = await api.stream(GET, "/stall/" & id, cancel = token)
+            var fed = 0
+            proc trip() {.async.} =
+              await nap(300)
+              if token != nil: token.cancel()
+            let tripping = trip()
+            let t0 = epochTime()
+            let why = failureOf:
+              sr.each(c):
+                inc fed
+                await nap(3000)
+            check (if how == "timeout": "TimeoutError" else: "RequestCancelledError") in why
+            check epochTime() - t0 < 1.5
+            check fed == 1
+            await tripping
+            discard await other.get("/release/" & id)
+            await sr.close()
+            await api.close()
+          await other.close()
+
     test "a handle that was closed has nothing more to read":
       scenario:
         let api = newApi(leg)
