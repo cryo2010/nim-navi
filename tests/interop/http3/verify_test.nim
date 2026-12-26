@@ -686,9 +686,9 @@ proc runWebSocket(ca: string) =
       let port = findCase(name).port
       result.ms = timed:
         try:
-          let (pump, status) = openWsH3("127.0.0.1", port, "localhost",
-                                        TlsConfig(caFile: ca), "/", @[],
-                                        connectMs = connectMs)
+          let (pump, status, _) = openWsH3("127.0.0.1", port, "localhost",
+                                           TlsConfig(caFile: ca), "/", @[],
+                                           connectMs = connectMs)
           wsClose(pump)
           result.outcome = "opened with " & $status
         except CatchableError as e: result.outcome = $e.name & ": " & e.msg
