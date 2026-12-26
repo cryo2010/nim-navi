@@ -104,9 +104,9 @@ echo "== installing the working tree as a nimble package into $nb =="
 # empty scratch nimbleDir. It needs --nim pointed at the real toolchain binary:
 # on a choosenim host the `nim` on PATH is a thin shim with no lib/ beside it and
 # nimble rejects it ("No system nim found"). The compiler can name its own
-# toolchain, so derive it from that and fall back to a plain install if either
-# the probe or the install does not take. Downloading a toolchain is slow, not
-# wrong, so the fallback must not fail the check.
+# toolchain, so derive it from that; if that fails, nimble looks for one itself.
+# Either way it stays offline, with the pinned packages: an install that does not
+# work is a failure, never a reason to download a toolchain nobody pinned.
 nimbin=""
 if libpath="$(nim --hints:off --eval:'import std/compilesettings
 echo querySetting(SingleValueSetting.libPath)' 2>/dev/null | tail -1)"; then
@@ -115,38 +115,22 @@ echo querySetting(SingleValueSetting.libPath)' 2>/dev/null | tail -1)"; then
   esac
 fi
 
-# nimble 0.22 exits 0 even when it gave up ("No system nim found" is printed as
-# an Error and still returns 0), so whether an install worked is decided by
-# looking for the package it should have produced, never by the exit status.
-installed_navi() {
-  local found
-  shopt -s nullglob
-  found=( "$nb"/pkgs2/navi-* )
-  shopt -u nullglob
-  [ "${#found[@]}" -eq 1 ]
-}
+toolchain=()
+if [ -n "$nimbin" ]; then toolchain=( --useSystemNim --nim:"$nimbin" ); fi
 
 # navi's own dependency first, at its pinned commit. --offline then keeps nimble from
-# replacing it with a newer release.
+# replacing it with a newer release. nimble 0.22 exits 0 even when it gave up ("No system
+# nim found" is printed as an Error and still returns 0), so whether an install worked is
+# decided by looking for the package it should have produced, never by the exit status.
 sh "$root/tests/packaging/nimble_deps.sh" --dir "$nb" checksums
-if [ -n "$nimbin" ]; then
-  ( cd "$stage" && nimble install -y --offline --useSystemNim --nim:"$nimbin" --nimbleDir:"$nb" ) || true
-fi
-if installed_navi; then
-  echo "   installed with the system Nim at $nimbin (no toolchain download)"
-else
-  [ -z "$nimbin" ] || echo "   --useSystemNim did not take; retrying without it"
-  rm -rf "$nb"
-  mkdir -p "$nb"
-  sh "$root/tests/packaging/nimble_deps.sh" --dir "$nb"
-  ( cd "$stage" && nimble install -y --nimbleDir:"$nb" )
-fi
+( cd "$stage" && nimble install -y --offline ${toolchain[@]+"${toolchain[@]}"} --nimbleDir:"$nb" ) || true
 
 shopt -s nullglob
 installed=( "$nb"/pkgs2/navi-* )
 shopt -u nullglob
 if [ "${#installed[@]}" -ne 1 ]; then
   echo "FAIL: expected exactly one installed navi in $nb/pkgs2, found ${#installed[@]}" >&2
+  echo "      (installed offline with ${nimbin:-the Nim nimble found}; nimble's output is above)" >&2
   exit 1
 fi
 pkg="${installed[0]}"
