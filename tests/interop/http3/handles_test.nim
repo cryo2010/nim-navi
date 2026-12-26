@@ -1,0 +1,304 @@
+## What becomes of an h3 stream, WebSocket or connection that somebody lets go of: handles
+## that nobody closes, answers that come with the timeout, requests cancelled beside others
+## on the same connection, streams the server resets, and a client that is closed. The h3
+## twin of tests/give_up_spec.nim. Built by run.sh with -d:useSync, -d:useAsync or
+## -d:useChronos, under orc and arc, against handles_origin.py on NAVI_H3_HANDLES_PORT.
+import std/[importutils, monotimes, options, os, strutils]
+from std/times import inMilliseconds
+when defined(useAsync):
+  import navi/asyncdispatch
+elif defined(useChronos):
+  import navi/chronos
+else:
+  import navi
+import navi/core/[altsvc, cancel]
+import navi/core/response as naviresp
+from navi/backend/quic import QuicError, QuicSubmittedError
+
+const isSync = not defined(useAsync) and not defined(useChronos)
+let port = parseInt(getEnv("NAVI_H3_HANDLES_PORT"))
+let origin = "https://localhost:" & $port
+
+proc seen(what: string): int = readFile(getEnv("NAVI_H3_HANDLES_LOG")).count(what & "\n")
+
+when isSync:
+  proc pause(ms: int) = os.sleep(ms)
+  template now(x: untyped): untyped = x
+elif defined(useChronos):
+  proc pause(ms: int) = waitFor sleepAsync(chronos.milliseconds(ms))
+  template now(x: untyped): untyped = waitFor x
+else:
+  proc pause(ms: int) = waitFor sleepAsync(ms)
+  template now(x: untyped): untyped = waitFor x
+
+template waitUntil(cond: untyped, ms = 5000): bool =
+  block:
+    var ok = false
+    for _ in 1 .. ms div 10:
+      ok = cond
+      if ok: break
+      pause(10)
+    ok
+
+proc client(total = 0, http = {H1, H2, H3}): Navi =
+  ## One that knows the origin's h3 endpoint. Nothing listens on the origin's TCP port, so
+  ## that falling back to h2 shows as an error.
+  var cfg = initNaviConfig()
+  cfg.tls.caFile = getEnv("NAVI_H3_CA")
+  cfg.http = http
+  cfg.retry.limit = 0
+  cfg.timeouts = default(typeof(cfg.timeouts))
+  cfg.timeouts.total = total
+  result = newNavi(cfg)
+  privateAccess(typeof(result[]))
+  result.altSvc.record("https", "localhost", port, "h3=\":" & $port & "\"; ma=600")
+
+proc served(api: Navi, path: string) =
+  let r = now api.get(origin & path)
+  doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok"), $r.httpVersion & " " & r.body
+
+proc openFds(): int =
+  for _ in walkDir("/proc/self/fd"): inc result
+
+type
+  Kind = enum kStream = "part", kSse = "sse", kSocket = "ws"
+  Loop = ref object
+    me: Loop
+    stream: StreamResponse
+    events: typeof(now default(Navi).sse(""))
+    socket: WebSocket
+
+proc open(l: Loop, api: Navi, kind: Kind) =
+  let path = "/0/" & $kind
+  case kind
+  of kStream:
+    l.stream = now api.stream.get(origin & path)
+    doAssert l.stream.httpVersion == "HTTP/3"
+  of kSse:
+    l.events = now api.sse(origin & path)
+    doAssert l.events.httpVersion == "HTTP/3"
+  of kSocket: l.socket = now api.websocket(origin.replace("https", "wss") & path)
+
+proc clientFor(kind: Kind): Navi =
+  client(http = (if kind == kSocket: {H3} else: {H1, H2, H3}))
+
+proc lose(api: Navi, kind: Kind, cycle = false) =
+  let l = Loop()
+  if cycle: l.me = l
+  l.open(api, kind)
+
+proc testDropped() =
+  for cycle in [false, true]:
+    if cycle and not defined(gcOrc): continue
+    for kind in Kind:
+      let api = clientFor(kind)
+      for _ in 1 .. 2:
+        let before = seen("gone /0/" & $kind)
+        api.lose(kind, cycle)
+        if cycle:
+          doAssert seen("gone /0/" & $kind) == before
+          GC_fullCollect()
+        doAssert waitUntil(seen("gone /0/" & $kind) == before + 1), $kind & " lives on"
+      if kind != kSocket: api.served("/0/ok")      # on the same connection
+      now api.close()
+  echo "a dropped handle ended its stream"
+
+proc testDroppedLate() =
+  ## The client, and the connection with it, is gone before the handle is.
+  let fds = openFds()
+  for kind in Kind:
+    block:
+      let api = clientFor(kind)
+      let l = Loop()
+      l.open(api, kind)
+      now api.close()
+    if defined(gcOrc): GC_fullCollect()
+    pause(200)
+  doAssert waitUntil(openFds() <= fds), "descriptors: " & $fds & ", then " & $openFds()
+  echo "a handle dropped after its client did no harm"
+
+when not isSync:
+  proc failure[T](fut: Future[T], ms = 5000): ref CatchableError =
+    doAssert waitUntil(fut.finished, ms), "still running"
+    try:
+      when T is void: waitFor fut
+      else: discard waitFor fut
+    except CatchableError as e: return e
+
+  proc must[E](e: ref CatchableError, want: typedesc[E], what: string) =
+    doAssert e != nil, what & ": it succeeded"
+    doAssert e of E, what & ": " & $e.name & ": " & e.msg
+
+  proc testCloseClient() =
+    for kind in Kind:                              # opened before the close
+      if kind == kSocket: continue
+      let api = client()
+      let l = Loop()
+      l.open(api, kind)
+      if kind == kStream:
+        doAssert (waitFor l.stream.readChunk()).len > 0
+        let reading = l.stream.readChunk()
+        pause(50)
+        waitFor api.close()
+        failure(reading).must(ClientClosedError, "reading a stream")
+      else:
+        doAssert (waitFor l.events.next()).isSome
+        let reading = l.events.next()
+        pause(50)
+        waitFor api.close()
+        doAssert waitUntil(reading.finished), "the event stream goes on"
+        discard failure(reading)
+    for coldly in [false, true]:                   # requests waiting for the answer
+      let api = client()
+      if not coldly: api.served("/0/ok")
+      let getting = api.get(origin & "/silent")
+      let posting = api.post(origin & "/silent", body = "x")
+      let opening = api.stream.get(origin & "/silent")
+      if not coldly: pause(200)
+      waitFor api.close()
+      failure(getting).must(ClientClosedError, "GET")
+      failure(posting).must(ClientClosedError, "POST")
+      failure(opening).must(ClientClosedError, "stream()")
+    doAssert waitUntil(seen("left") == seen("joined")), "a connection stays"
+    echo "closing the client ended its requests with ClientClosedError"
+
+  proc testBystanders() =
+    # One stream that is reset, or many that are cancelled, are nobody else's business.
+    # Every cancelled stream has to end at the origin too, which counts them (RFC 9000 4.6).
+    let api = client()
+    api.served("/0/ok")
+    let connections = seen("joined")
+    let (opened, gone) = (seen("open /silent"), seen("gone /silent"))
+    let other = api.post(origin & "/1500/ok", body = "x")
+    pause(50)
+    failure(api.post(origin & "/0/reset", body = "x")).must(QuicSubmittedError, "a reset")
+    doAssert not other.finished or failure(other) == nil, "ended with the stream reset"
+    for _ in 1 .. 8:
+      let token = newCancelToken()
+      var given: seq[Future[Response]]
+      var streams: seq[Future[StreamResponse]]
+      for _ in 1 .. 20:
+        given.add api.get(origin & "/silent", cancel = token)
+        streams.add api.stream.get(origin & "/silent", cancel = token)
+      pause(30)
+      token.cancel()
+      for f in given: failure(f).must(RequestCancelledError, "a cancelled request")
+      for f in streams: failure(f).must(RequestCancelledError, "a cancelled stream()")
+      pause(30)
+    doAssert failure(other) == nil, "a request nobody cancelled failed"
+    doAssert other.read.httpVersion == "HTTP/3"
+    api.served("/0/ok")
+    doAssert seen("joined") == connections, "the connection was replaced"
+    doAssert seen("open /silent") - opened >= 100
+    doAssert waitUntil(seen("gone /silent") - gone == seen("open /silent") - opened),
+      "a cancelled stream goes on"
+    waitFor api.close()
+    echo "requests on the same connection were left alone"
+
+  proc testDyingConnection() =
+    # A request that nobody cancelled must not say that somebody did, and one that may
+    # have been processed must not be sent again unless that is harmless.
+    let api = client()
+    api.served("/0/ok")
+    let token = newCancelToken()                   # never tripped
+    let posts = seen("POST /300/ok")
+    let connections = seen("joined")
+    let posting = api.post(origin & "/300/ok", body = "x", cancel = token)
+    let opening = api.stream(POST, origin & "/300/ok", cancel = token)
+    pause(50)
+    discard failure(api.post(origin & "/0/die", body = "x"))
+    failure(posting).must(QuicSubmittedError, "POST")
+    failure(opening).must(QuicSubmittedError, "stream()")
+    doAssert seen("POST /300/ok") == posts + 2
+    api.served("/0/ok")                               # opens the next connection
+    doAssert seen("joined") == connections + 1
+    waitFor api.close()
+    echo "a dying connection was not mistaken for a cancellation"
+
+  template bothDue(opening: untyped) =
+    ## As in give_up_spec: the answer (after 60 ms) and the timer (100 ms) are both due
+    ## when the event loop looks again.
+    pause(30)
+    os.sleep(150)
+    doAssert waitUntil(opening.finished, 3000)
+
+  proc testBothDue() =
+    for i in 1 .. 5:
+      for kind in Kind:
+        if kind == kSse: continue                  # opened by `stream`
+        let api = clientFor(kind)
+        if kind != kSocket: api.served("/0/ok")
+        api.config.timeouts.total = 100
+        let path = "/60/" & $kind
+        let gone = seen("gone " & path)
+        let opened = seen("open " & path)
+        if kind == kSocket:
+          let opening = api.websocket(origin.replace("https", "wss") & path)
+          bothDue(opening)
+          if failure(opening) == nil: waitFor opening.read.close()
+        else:
+          let opening = api.stream.get(origin & path)
+          bothDue(opening)
+          if failure(opening) == nil: waitFor opening.read.close()
+        # Everything that got to the origin is over there, with the client still open.
+        doAssert waitUntil(seen("gone " & path) - gone == seen("open " & path) - opened),
+          $kind & " was lost"
+        waitFor api.close()
+    echo "what opened as the timeout fired was not lost"
+
+  proc testStuckSink() =
+    for viaToken in [false, true]:
+      let api = client()
+      api.served("/0/ok")
+      let token = newCancelToken()
+      if not viaToken: api.config.timeouts.total = 500
+      let stream = waitFor api.stream.get(origin & "/0/part", cancel = token)
+      let gone = seen("gone /0/part")
+      let never = newFuture[void]("sink")
+      var got = 0
+      let counter = addr got
+      let draining = stream.drain(proc(data: string): Future[void] {.async.} =
+        inc counter[]
+        await never)
+      doAssert waitUntil(got == 1)
+      let t0 = getMonoTime()
+      if viaToken: token.cancel()
+      let e = failure(draining, 3000)
+      if viaToken: e.must(RequestCancelledError, "drain")
+      else: e.must(naviresp.TimeoutError, "drain")
+      doAssert (getMonoTime() - t0).inMilliseconds < 2000
+      doAssert waitUntil(seen("gone /0/part") == gone + 1), "the stream goes on"
+      api.config.timeouts.total = 0
+      api.served("/0/ok")
+      waitFor api.close()
+    echo "drain was given up while its sink was busy"
+
+proc testTrippedToken() =
+  let api = client()
+  let token = newCancelToken()
+  let stream = now api.stream.get(origin & "/0/part", cancel = token)
+  let gone = seen("gone /0/part")
+  token.cancel()
+  try:
+    when isSync: stream.drain(proc(data: string) = discard)
+    else: waitFor stream.drain(proc(data: string): Future[void] {.async.} = discard)
+    doAssert false, "it was drained"
+  except RequestCancelledError: discard
+  doAssert waitUntil(seen("gone /0/part") == gone + 1), "the stream goes on"
+  now api.close()
+  echo "drain on a token tripped before hung up"
+
+let all = commandLineParams()
+template run(name: untyped) =
+  if all.len == 0 or astToStr(name) in all: name()
+
+run testDropped
+run testDroppedLate
+run testTrippedToken
+when not isSync:
+  run testCloseClient
+  run testBystanders
+  run testDyingConnection
+  run testBothDue
+  run testStuckSink
+echo "NAVI HTTP/3 HANDLES OK"

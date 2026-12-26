@@ -100,7 +100,10 @@ no session resumption or 0-RTT on this leg. Each address of a host is verified o
 connection; if all of them fail, a certificate rejection is the error reported, here even
 when the connect budget runs out, because a dead address looks like silence to QUIC. An
 h3 failure still falls back to h2/h1, which verifies the server itself, except for a
-refused pin or callback, which is final. Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
+refused pin or callback, which is an error for that request. After either, requests avoid
+the h3 endpoint for a while and use h2/h1, where the same checks apply. An origin that
+names a host with many addresses gets connection attempts to 16 of them at most, and
+forged ICMP errors are ignored once the server has sent an authentic packet. Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
 An `https://` proxy gets the same verification, against the proxy's own name, before
 navi sends it a `CONNECT`, credentials or a request, and `insecureSkipVerify` does not

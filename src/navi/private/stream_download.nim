@@ -66,6 +66,7 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
   let key = connKey(rq.url, proxy)
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
+  var totalMs = client.config.totalMs    # less what a failed h3 attempt has used
 
   when defined(naviHttp3):
     # Stream over HTTP/3 when the origin has advertised h3 (Alt-Svc). Blocking twin
@@ -83,6 +84,7 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
        client.config.tls.h3TlsUsable and not proxy.isSet:   # see `allowsH3`
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
       if ep.isSome:
+        let deadline = deadlineAfter(totalMs)
         try:
           # RFC 7838 2.4: stop dialling an alternative that will not connect (#432);
           # the mark-broken/mark-working pair is shared with the other h3 openers (#453).
@@ -90,9 +92,10 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
             h3Open(ep.get.host, ep.get.port, sni = rq.url.host,
                    tls = client.config.tls,
                    maxBody = uint64(max(0, client.sharedConnCap)),
-                   connectMs = client.config.connectMs,
-                   totalMs = client.config.totalMs,
+                   connectMs = h3ConnectMs(client.config.connectMs, totalMs),
                    authority = rq.url.authority))
+          conn.limitReads(client.config.readMs,
+                          if totalMs > 0: max(1, remainingMs(deadline)) else: 0)
           var fwd: seq[(string, string)]
           for k, v in rq.headers:
             let lk = k.toLowerAscii
@@ -113,10 +116,10 @@ proc openStream(client: Navi, req0: Request): StreamResponse =
           # connection; all that is left is whether this request may be replayed.
           if not mayFallBackFromH3(rq, e of QuicSubmittedError): raise
           # otherwise fall back to the h2/h1 transport below
+          if totalMs > 0: totalMs = max(1, remainingMs(deadline))
 
   for dead in reapExpired(client.pool):    # close idle connections past idleConnTimeout
     try: dead.transport.close() except CatchableError: discard
-  var totalMs = client.config.totalMs
   var (found, pc) = popIdle(client.pool, key)
   if found:
     # A pooled connection adopts the CURRENT config's read timeout and per-attempt

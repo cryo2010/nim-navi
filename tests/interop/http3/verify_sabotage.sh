@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Proves that verify.sh can fail: breaks the h3 leg's certificate verification, the alert
-# it sends and its use of a host's other addresses, one way at a time, and requires
-# verify.sh to fail in exactly the cases that depend on what was broken, on every backend
-# that has it. Runs in the toolchain image:
+# it sends, its use of a host's other addresses, its time limits and its handling of
+# socket errors and of a closed client, one way at a time, and requires verify.sh to fail
+# in exactly the cases that depend on what was broken, on every backend that has it. Runs
+# in the toolchain image:
 #   docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify_sabotage.sh
 # With an argument, only the mutants whose description contains it.
 #
@@ -16,6 +17,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 exec python3 -I - "$ROOT" "$@" <<'PY'
 import collections
+import os
 import pathlib
 import re
 import shutil
@@ -25,12 +27,20 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(sys.argv[1])
-BACKENDS = ("sync", "asyncdispatch", "chronos")
+# The name in the checks' output, and in NAVI_H3V_BACKENDS.
+BACKENDS = {"sync": "sync", "asyncdispatch": "async", "chronos": "chronos"}
 CPP = "src/navi/backend/h3client.cpp"
 API = "src/navi/backend/api.nim"
 QUIC = "src/navi/backend/quic.nim"
 ASYNC = "src/navi/backend/quic_async.nim"
 CHRONOS = "src/navi/backend/quic_chronos.nim"
+LIFETIME = "src/navi/backend/lifetime.nim"
+TIMING = "src/navi/backend/timing.nim"
+ALTSVC = "src/navi/core/altsvc.nim"
+SYNC_CLIENT = "src/navi.nim"
+ASYNC_WS = "src/navi/private/impl_ws.nim"
+SYNC_STREAM = "src/navi/private/stream_download.nim"
+ASYNC_CLIENT = "src/navi/private/impl_common.nim"
 
 
 def refused(what, code):
@@ -43,6 +53,38 @@ KEPT = ["expired certificate, then a silent address: the rejection is reported",
 LATE = ["a silent address, then an expired certificate: the rejection is reported",
         "a refusing address, then an expired certificate: the rejection is reported"]
 SKIPPED = "expired certificate, then a good one: served, nothing sent to the first"
+SLOW_WINS = "expired certificate, then a slow good one: served by the slow one"
+MANY = "a host with 24 silent addresses: 16 are tried"
+MTLS_EXPIRED = "mtls-expired: refused, the client certificate is not sent"
+MTLS_PIN = "mtls: wrong SPKI pin, the client certificate is not sent"
+MTLS_SENT = ["mtls: sent the client certificate once accepted, verify=true",
+             "mtls-expired: sent the client certificate once accepted, verify=false"]
+ALT_PIN = "Alt-Svc to an h3 origin with the wrong SPKI pin: refused once, then left alone"
+IN_TIME = ["Alt-Svc to a silent h3 origin, only timeouts.%s set: over h2 in time" % limit
+           for limit in ("total", "attempt")]
+STREAM = {limit: "h3 origin that never answers, timeouts.%s: stream() gives up in time" % limit
+          for limit in ("read", "total")}
+ONE_ATTEMPT = "h3 origin that never answers, timeouts.attempt: one attempt is one budget"
+FALLBACK = {how: "silent h3 origin, then no answer over TCP: the %s has one budget" % how
+            for how in ("request", "stream")}
+WS_BUDGET = "WebSocket to a slow server without SETTINGS: one connect budget for it all"
+WS_RESET = "ws-reset: the WebSocket open fails, at once"
+WS_HANGUP = "ws-hangup: the WebSocket open fails, at once"
+DESCRIPTOR = "an open connection holds one descriptor, closed on exec"
+HUGE = ["connect timeout %d: served" % ms for ms in (2**63 - 1, (2**63 - 1) // 10**6)]
+CANNOT_SEND = ["sending fails with %s: an error, at once" % e for e in ("EPERM", "EMSGSIZE")]
+LATE_ICMP = "\"unreachable\" once the server has answered: served"
+SEND_LOST = ["sending fails with %s on an open connection: served" % e
+             for e in ("ECONNREFUSED", "EPERM", "EMSGSIZE")]
+CLOSED = ["closed client: requests open no h3 connection and cache no context",
+          "closed client: a WebSocket opens no h3 connection and caches no context"]
+CLOSED_BY_CALLBACK = "the verify callback closes the client: its connection is not used"
+CLOSE_ENDS = ["closing the client ends the h3 connect of a %s, at once" % what
+              for what in ("request", "stream", "WebSocket")]
+WS_GIVEN_UP = "a WebSocket given up while it waits for SETTINGS: its connection is closed"
+CLOSE_STOPS = "closing the client while its h3 connect waits: no other address is tried"
+CLOSE_RACE = ("closing the client as its h3 connect succeeds: "
+              "the connection is not handed out")
 CHOOSES = "the verify callback sees each address's certificate and chooses"
 PIN_KEPT = "wrong SPKI pin, then a silent address: the pin failure is reported"
 OWN = ["wrong SPKI pin: refused, nothing sent",
@@ -59,7 +101,7 @@ FDS = "no attempt left a descriptor behind"
 VIA_ALT_SVC = ["Alt-Svc to a valid h3 origin: the POST goes over h3", ONE_SILENT]
 EXPIRED = [refused("expired", 10),
            "Alt-Svc to an expired h3 origin: the POST falls back to h2, nothing sent on h3",
-           SKIPPED] + KEPT + LATE
+           SKIPPED, SLOW_WINS, MTLS_EXPIRED] + KEPT + LATE
 NOT_YET = [refused("notyetvalid", 9)]
 TIME = EXPIRED + NOT_YET
 NAME = [refused("wrongname", 62)]
@@ -71,6 +113,13 @@ UNTRUSTED = [refused("nointer", 20), refused("untrusted", 19), refused("selfsign
              refused("SSL_CERT_FILE=otherroot.pem caFile=(unset)", 20),
              refused("SSL_CERT_FILE=(unset) caFile=(unset)", 20)] + REPLACES
 ALL = TIME + NAME + IP + NONCA + UNTRUSTED
+# Refused by navi itself.
+BY_NAVI = ALL + OWN + [CHOOSES, PIN_KEPT, MTLS_PIN, ALT_PIN, CLOSED_BY_CALLBACK]
+
+
+def where(checks, only_sync=(), only_async=(), backends=BACKENDS):
+    """`checks` on each of `backends`, and those that only sync or only the others have."""
+    return {b: checks + list(only_sync if b == "sync" else only_async) for b in backends}
 
 RESULT = "    long vr = SSL_get_verify_result(c->ssl);   // chain + hostname (SSL_set1_host)\n"
 NO_VERIFY = "  SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);\n"
@@ -80,6 +129,9 @@ WANTS = "proc wantsVerify*(tls: TlsConfig): bool = "
 
 ALERT = "      c->close_tls_alert = verify_alert(vr);\n"
 STARTED = "  if not d.canStart or (inFlight > 0 and d.staggerMs > 0): return \"\"\n"
+IO_ERROR = "  if (c->peer_answered || transient(err)) return 0;\n"
+REFUSAL = "    result = h3Refusal(c, name, tls)  #"
+WS_CONNECTED = "    let h = h3Connect(dial, port, name, authority, tls, 0)\n"
 LOSERS = "    for a in live: await a.abandon()\n"
 
 # (what is broken, file, text, replacement, the checks that must fail: on every backend,
@@ -111,15 +163,16 @@ MUTANTS = [
     ("a certificate that is not valid yet gets another alert", CPP,
      "    case X509_V_ERR_CERT_NOT_YET_VALID:\n", "", NOT_YET),
     ("no alert for a refused pin or callback", QUIC,
-     "    navi_h3_reject_cert(handle)\n", "", OWN + [CHOOSES, PIN_KEPT]),
+     "    navi_h3_reject_cert(handle)\n", "", OWN + [CHOOSES, PIN_KEPT, MTLS_PIN, ALT_PIN]),
     ("no alert for what OpenSSL refused", CPP,
      "      c->close_tls_alert = alert;\n", "      (void)alert;\n", IN_HANDSHAKE),
     ("only the first address is tried", QUIC,
      "  d.next < d.ips.len and (d.next == 0 or not d.expired)", "  d.next == 0 and d.ips.len > 0",
-     SILENT_FIRST + REFUSING_FIRST + LATE + [SKIPPED, CHOOSES]),
+     where(SILENT_FIRST + REFUSING_FIRST + LATE + [SKIPPED, SLOW_WINS, CHOOSES, FDS],
+           [MANY], [CLOSE_ENDS[2], CLOSE_RACE, WS_GIVEN_UP])),
     ("the next address waits for the one before it to fail", QUIC,
      STARTED, STARTED.replace(" and d.staggerMs > 0", ""),
-     SILENT_FIRST + LATE[:1]),
+     where(SILENT_FIRST + LATE[:1] + [FDS], [MANY], [CLOSE_RACE])),
     ("the last failure is reported, whatever came before", QUIC,
      "  d.failure.keepFailure(e)\n", "  d.failure = e\n",
      KEPT + LATE[:1] + [PIN_KEPT]),
@@ -127,21 +180,100 @@ MUTANTS = [
      "    if code == naviH3ErrTlsVerify: e.markCertRejection()\n", "",
      KEPT + LATE[:1]),
     ("a rejected pin is not marked as one", QUIC,
-     "    e.markCertRejection()\n    raise\n", "    raise\n", [PIN_KEPT]),
-    # The sync client is told by its next send() too, so it stays prompt without this.
-    ("a refusing address is waited for", CPP,
-     "  if (c->handshake_done || !unreachable(err)) return 0;", "  if (err) return 0;",
-     dict.fromkeys(BACKENDS[1:], ["two refusing addresses: an error, at once"])),
+     "    e.markCertRejection()\n    raise\n", "    raise\n", [PIN_KEPT, ALT_PIN]),
+    ("a refusing address is waited for", CPP, IO_ERROR, "  if (err) return 0;\n",
+     ["two refusing addresses: an error, at once"] + CANNOT_SEND),
+    ("an ICMP error ends the handshake at any point", CPP,
+     IO_ERROR, IO_ERROR.replace("peer_answered", "handshake_done"), [LATE_ICMP]),
+    ("a socket error always ends the connection", CPP,
+     IO_ERROR, IO_ERROR.replace("c->peer_answered || ", ""), [LATE_ICMP] + SEND_LOST),
+    ("a rejection waits for the silent addresses", QUIC,
+     "  if d.failure.isCertRejection and d.next >= d.ips.len:\n", "  if false:\n",
+     KEPT[:1] + LATE[:1] + [PIN_KEPT]),
+    ("a rejection does not wait for a slow address", QUIC,
+     "  h3RejectGraceMs* = 2_000\n", "  h3RejectGraceMs* = 0\n",
+     [SLOW_WINS, SKIPPED, CHOOSES]),
+    ("no limit on the addresses", QUIC,
+     "ips[0 ..< min(ips.len, h3MaxAddresses)]", "ips", {"sync": [MANY]}),
+    ("a refused pin does not mark the alternative broken", QUIC,
+     "  e of QuicError or e.isCertRejection\n", "  e of QuicError\n", [ALT_PIN]),
+    ("every connection has a wake pipe", CPP, "    c->max_body = max_body;\n",
+     "    c->max_body = max_body;\n    navi_h3_enable_wake(c.get());\n", [DESCRIPTOR]),
+    ("child processes inherit the socket", CPP,
+     "  fcntl(sock.fd, F_SETFD, FD_CLOEXEC);", "", [DESCRIPTOR]),
+    ("a huge timeout overflows the clock", TIMING,
+     "clamp(ms, 0, maxBudgetMs)", "ms", HUGE),
+    ("the client's last flight goes out before the check", QUIC,
+     "    h3Finish(handle, name, tls)       #",
+     "    discard navi_h3_flush(handle)\n    h3Finish(handle, name, tls)       #",
+     {"sync": BY_NAVI}),
+    ("the client's last flight goes out before the check", ASYNC,
+     REFUSAL, "    await step(qc)\n" + REFUSAL, {"asyncdispatch": BY_NAVI}),
+    ("the client's last flight goes out before the check", CHRONOS,
+     REFUSAL, "    discard await step(qc)\n" + REFUSAL, {"chronos": BY_NAVI}),
+    ("the client certificate is ignored", CPP,
+     "  if (!apply_client_cert(ctx.get(), t)) return nullptr;\n", "", MTLS_SENT),
+    ("the handshake may use up the request's budget", ALTSVC,
+     "  else: max(1, budgetMs div 2)\n", "  else: budgetMs\n", IN_TIME),
+    ("the handshake does not know the request's budget", SYNC_CLIENT,
+     "h3ConnectMs(client.config.connectMs, leftMs())", "client.config.connectMs",
+     {"sync": IN_TIME + [FALLBACK["request"]]}),
+    ("the handshake does not know the request's budget", ASYNC_CLIENT,
+     "h3ConnectMs(client.config.connectMs,\n"
+     "                                         totalMsFor(client.config, req)), 0,",
+     "client.config.connectMs, 0,", where(IN_TIME, backends=("asyncdispatch", "chronos"))),
+    ("the request gets a budget of its own after the handshake", SYNC_CLIENT,
+     "max(1, remainingMs(deadline)) else: 0\n    proc capMs",
+     "budgetMs else: 0\n    proc capMs", {"sync": [ONE_ATTEMPT]}),
+    ("the h2 fallback gets a budget of its own", SYNC_CLIENT,
+     "    if fallbackMs > 0:\n", "    if false:\n", {"sync": [FALLBACK["request"]]}),
+    ("the h2 fallback of a stream gets a budget of its own", SYNC_STREAM,
+     "          if totalMs > 0: totalMs = max(1, remainingMs(deadline))\n", "",
+     {"sync": [FALLBACK["stream"]]}),
+    ("a streamed read ignores timeouts.read", QUIC,
+     "  if c.readMs > 0:\n    leftMs", "  if false:\n    leftMs", {"sync": [STREAM["read"]]}),
+    ("a streamed read ignores timeouts.total", QUIC,
+     "  if c.bounded:\n", "  if false:\n", {"sync": [STREAM["total"]]}),
+    ("a WebSocket gets a second budget after the handshake", QUIC, WS_CONNECTED,
+     WS_CONNECTED + "    dial.deadline = deadlineAfter(dial.budgetMs)\n",
+     {"sync": [WS_BUDGET]}),
+    # chronos cancels the open itself.
+    ("a WebSocket that is given up keeps its connection", ASYNC_WS,
+     "onAbort(abort, client.trackOrphan(closeOrphanQuic(qc)))", "onAbort(CancelToken(nil), (discard))",
+     {"asyncdispatch": [WS_GIVEN_UP]}),
+    ("a stream the server reset is waited for", CPP,
+     "    cb.stream_reset = on_stream_reset;\n", "", {"sync": [WS_RESET]}),
+    ("a closed connection is waited for", QUIC,
+     "      if navi_h3_draining(h) != 0:\n", "      if false:\n", {"sync": [WS_HANGUP]}),
+    ("a closed client goes on connecting", LIFETIME,
+     "not store.isNil and cast[ClientLifetime](store).closed", "false",
+     where(CLOSED + [CLOSED_BY_CALLBACK], [], CLOSE_ENDS + [CLOSE_STOPS, CLOSE_RACE])),
+    ("a closed client looks the host up", QUIC,
+     "  requireOpen(tls.contextStore)\n  try:\n", "  try:\n", CLOSED[1:]),
+    ("a client closed by the verify callback uses the connection", QUIC,
+     "  requireOpen(tls.contextStore)       #", "  #", {"sync": [CLOSED_BY_CALLBACK]}),
+    ("a race goes on after the client is closed", QUIC,
+     "  requireOpen(d.store)\n  let ip", "  let ip",
+     where(CLOSE_ENDS + [CLOSE_STOPS], backends=("asyncdispatch", "chronos"))),
+    # The WebSocket's localhost has two addresses: the race wakes up for the second.
+    ("closing the client does not end its h3 connects", ASYNC,
+     "onClose(tls.contextStore, race.closer)", "AbortHook(nil)", {"asyncdispatch": CLOSE_ENDS[:2]}),
+    ("a connection is handed out after the client is closed", ASYNC,
+     "  if tls.contextStore.isClosed:  ", "  if false:  ", {"asyncdispatch": [CLOSE_RACE]}),
+    ("closing the client does not end its h3 connects", CHRONOS,
+     "onClose(tls.contextStore, race.closer)", "AbortHook(nil)", {"chronos": CLOSE_ENDS[:2]}),
+    ("a connection is handed out after the client is closed", CHRONOS,
+     "  if tls.contextStore.isClosed:  ", "  if false:  ", {"chronos": [CLOSE_RACE]}),
     ("requests name the alternative, not the origin", QUIC,
      "    if authority.len > 0: authority\n", "    if false: authority\n", VIA_ALT_SVC),
     ("the attempts that lost are left open", QUIC,
      "  finally:\n    for h in live: navi_h3_close(h)\n", "  finally: discard\n",
      {"sync": [FDS]}),
     ("the attempts that lost are left open", ASYNC, LOSERS, "    discard\n",
-     {"asyncdispatch": [FDS]}),
+     {"asyncdispatch": [FDS, CLOSE_RACE] + CLOSE_ENDS}),
     ("the attempts that lost are left open", CHRONOS, LOSERS, "    discard\n",
      {"chronos": ["cancelled while trying the second address: everything is released",
-                  FDS]}),
+                  FDS, CLOSE_RACE] + CLOSE_ENDS}),
 ]
 
 if len(sys.argv) > 2:
@@ -150,9 +282,10 @@ if len(sys.argv) > 2:
         sys.exit("h3 sabotage: no mutant matches " + sys.argv[2])
 
 
-def run_suite(edit=None):
-    """Run verify.sh from a fresh, optionally edited copy of the tree. Returns its exit
-    code, how many checks passed, a Counter of (check, backend) failures, the output."""
+def run_suite(edit=None, backends=BACKENDS):
+    """Run verify.sh on `backends` from a fresh, optionally edited copy of the tree.
+    Returns its exit code, a Counter of how many checks passed per backend, a Counter of
+    (check, backend) failures, the output."""
     with tempfile.TemporaryDirectory(prefix="navi-h3-sabotage-") as tmp:
         tree = pathlib.Path(tmp, "navi")
         shutil.copytree(ROOT, tree, ignore=shutil.ignore_patterns(".git", "nimcache"))
@@ -163,33 +296,37 @@ def run_suite(edit=None):
                 sys.exit("h3 sabotage: expected exactly one match in %s, found %d, for:\n%s"
                          % (name, source.count(old), old))
             (tree / name).write_text(source.replace(old, new))
-        r = subprocess.run(["bash", str(tree / "tests/interop/http3/verify.sh")],
+        env = dict(os.environ, NAVI_H3V_BACKENDS=" ".join(BACKENDS[b] for b in backends))
+        r = subprocess.run(["bash", str(tree / "tests/interop/http3/verify.sh")], env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, errors="replace")
     failed = collections.Counter(
         re.findall(r"^FAIL: (.*?) \((%s)\): " % "|".join(BACKENDS), r.stdout, re.M))
-    return r.returncode, len(re.findall(r"^ok: ", r.stdout, re.M)), failed, r.stdout
+    passed = collections.Counter(
+        re.findall(r"^ok: .* \((%s)\)$" % "|".join(BACKENDS), r.stdout, re.M))
+    return r.returncode, passed, failed, r.stdout
 
 
 start = time.monotonic()
 code, total, failed, out = run_suite()
 if code != 0 or failed or not re.search(r"^NAVI HTTP/3 VERIFY OK ", out, re.M):
     sys.exit("%s\nh3 sabotage: the unmodified tree does not pass verify.sh" % out)
-print("baseline: %d checks pass" % total, flush=True)
+print("baseline: %d checks pass" % total.total(), flush=True)
 
 survived = 0
 for what, name, old, new, checks in MUTANTS:
-    code, passed, failed, out = run_suite((name, old, new))
     if isinstance(checks, list):
-        checks = dict.fromkeys(BACKENDS, checks)
+        checks = where(checks)
+    code, passed, failed, out = run_suite((name, old, new), checks)
+    ran = passed + collections.Counter(b for _, b in failed.elements())
     expected = collections.Counter((c, b) for b in checks for c in checks[b])
-    if code != 0 and failed == expected and passed + failed.total() == total:
+    if code != 0 and failed == expected and all(ran[b] == total[b] for b in checks):
         print("caught: %s (%d checks failed)" % (what, failed.total()), flush=True)
         continue
     survived += 1
     print(out)
     print("NOT CAUGHT: %s: exit %d, %d passed, %d failed, of %d" % (
-        what, code, passed, failed.total(), total))
+        what, code, passed.total(), failed.total(), sum(total[b] for b in checks)))
     for check, backend in sorted((expected - failed).elements()):
         print("  should have failed: %s (%s)" % (check, backend))
     for check, backend in sorted((failed - expected).elements()):

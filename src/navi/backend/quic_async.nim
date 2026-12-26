@@ -14,7 +14,7 @@ when not defined(naviHttp3):
 import std/[asyncdispatch, nativesockets, os, strutils, tables]
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ../core/cancel     # Request.abort
-import ./quic
+import ./quic, ./lifetime
 export quic
 
 proc sockSend(fd: cint, buf: pointer, len: csize_t, flags: cint): int
@@ -41,6 +41,7 @@ type
                                       ## (this backend must never poke -- see below)
     scratch: string                   ## reusable body-read buffer (see quic_common)
     alive*: bool
+    clientClosed: bool                ## closed because its client was (see `closeConn`)
     abandoned: bool                   ## another address won: end this handshake
     readerDone: Future[void]
   QuicConn = QuicConnAsync            ## the name the shared quic_common fragment uses
@@ -152,7 +153,8 @@ proc waitProgress(qc: QuicConn, sid: int64) {.async.} =
 type
   Attempt = object
     qc: QuicConn
-    done: Future[void]                ## completes once `qc` is verified, else fails
+    done: Future[ref CatchableError]  ## nil once `qc` is verified; why it was refused,
+                                      ## or a failed future, if it was not
   Race = ref object
     changed: Future[void]             ## completed when an attempt ends or the next is due
 
@@ -162,8 +164,15 @@ proc poker(race: Race): proc() {.closure, gcsafe.} =
   result = proc() =
     if race.changed != nil and not race.changed.finished: race.changed.complete()
 
+proc closer(race: Race): AbortProc =
+  ## Wakes the race when the client is closed: it then starts nothing more, and ends the
+  ## attempts in flight.
+  let poke = race.poker
+  result = proc() {.gcsafe, raises: [].} =
+    {.cast(raises: []).}: poke()
+
 proc handshake(qc: QuicConn, dial: H3Dial, c: pointer, name: string,
-               tls: TlsConfig) {.async.} =
+               tls: TlsConfig): Future[ref CatchableError] {.async.} =
   ## Drive `c`, the connection of one attempt, until its peer is verified. On failure
   ## everything the attempt held is released.
   qc.c = c
@@ -189,8 +198,8 @@ proc handshake(qc: QuicConn, dial: H3Dial, c: pointer, name: string,
           "navi HTTP/3: the peer closed the connection during the handshake")
       await step(qc)
       if qc.abandoned: raise newException(QuicError, "navi HTTP/3: attempt abandoned")
-    h3Finish(c, name, tls)            # before the connection can carry a request (#419)
-    verified = true
+    result = h3Refusal(c, name, tls)  # before the connection can carry a request (#419)
+    verified = result.isNil
   finally:
     if not verified: qc.release()
 
@@ -206,10 +215,11 @@ proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConf
                           authority = ""): Future[QuicConnAsync] {.async.} =
   ## `openConnAsync` to a host already resolved to the numeric addresses `ips`.
   ## Exported for the interop tests; navi reaches it through `openConnAsync`.
-  var dial = initH3Dial(ips, connectMs, totalMs)
+  let dial = initH3Dial(ips, connectMs, totalMs, tls)
   var live: seq[Attempt]
   var winner: QuicConn
   let race = Race()
+  let hook = onClose(tls.contextStore, race.closer)
   try:
     while winner == nil:
       let c = dial.startNext(live.len, port, sni, authority, tls, maxBody)
@@ -225,7 +235,10 @@ proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConf
         let a = live[i]
         if not a.done.finished: inc i; continue
         live.delete(i)
-        if not a.done.failed: winner = a.qc
+        if not a.done.failed:
+          let refusal = a.done.read
+          if refusal.isNil: winner = a.qc
+          else: dial.failed(refusal)
         elif a.done.error of CatchableError:
           dial.failed((ref CatchableError)(a.done.error))
         else: raise a.done.error
@@ -238,6 +251,10 @@ proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConf
       await race.changed              # the attempts end themselves at the deadline
   finally:
     for a in live: await a.abandon()
+    forget(tls.contextStore, hook)
+  if tls.contextStore.isClosed:       # while the others were ending: too late to use
+    winner.release()
+    raise closedError()
   asyncCheck reader(winner)
   return winner
 
@@ -253,8 +270,9 @@ proc openConnAsync*(host: string, port: int, sni: string, tls: TlsConfig,
   ## Every address of `host` is tried (quic.nim's `H3Dial`) within one budget:
   ## `connectMs`, else `totalMs`, else `h3HandshakeDefaultMs`. Raises `QuicError` on
   ## failure -- `QuicTlsError`, carrying the driver's reason, when TLS refused the
-  ## connection (#446) -- and `ValueError` on a pin / callback rejection.
-  return await openConnAcrossAsync(h3Addrs(host, port), port,
+  ## connection (#446) -- `ValueError` on a pin / callback rejection, and
+  ## `ClientClosedError` if the client that `tls` belongs to is closed, even meanwhile.
+  return await openConnAcrossAsync(h3Addrs(host, port, tls), port,
                                    (if sni.len > 0: sni else: host), tls, maxBody,
                                    connectMs, totalMs, authority)
 

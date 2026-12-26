@@ -30,6 +30,20 @@ https://localhost:4463 {
 	respond "over tcp" 200
 }
 
+# This h3 origin is a socket nobody reads (verify_test.nim).
+https://localhost:4478 {
+	tls {$H3V_CHAIN} {$H3V_KEY}
+	header Alt-Svc `h3="127.0.0.1:{$H3V_SILENT_PORT}"; ma=86400`
+	respond "over tcp" 200
+}
+
+# This one completes the handshake and then says nothing.
+https://localhost:4479 {
+	tls {$H3V_CHAIN} {$H3V_KEY}
+	header Alt-Svc `h3="127.0.0.1:{$H3V_MUTE_PORT}"; ma=86400`
+	respond "over tcp" 200
+}
+
 https://localhost:4464 {
 	tls {$H3V_CHAIN} {$H3V_KEY}
 	header Alt-Svc `h3="localhost:{$H3V_V4_PORT}"; ma=86400`

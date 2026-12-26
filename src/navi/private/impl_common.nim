@@ -288,7 +288,7 @@ proc close*(client: Navi): Future[void] {.async.} =
   ## closing the client ends that stream (#466): close the client when you are done
   ## with its streams, not while one is running.
   ##
-  ## The client is closed for good: whatever still needs a new TCP or TLS connection
+  ## The client is closed for good: whatever still needs a new connection
   ## fails with `ClientClosedError`, and so does a connect that is under way, at once and
   ## without sending anything more. A connection already handed out (an open WebSocket, a
   ## request in progress on http/1.1) carries on until it is done.
@@ -331,13 +331,13 @@ proc close*(client: Navi): Future[void] {.async.} =
       for f in pendingConns:
         try:
           let qc = await f
-          if qc != nil: await qc.closeConn()
+          if qc != nil: await qc.closeConn(clientClosed = true)
         except CatchableError: discard
       var connList: seq[QuicConn]
       for qc in client.h3conns.values: connList.add qc
       client.h3conns.clear()
       for qc in connList:
-        await qc.closeConn()
+        await qc.closeConn(clientClosed = true)
     # Reap every displaced/evicted shared connection whose teardown was detached off
     # the request path (trackOrphan): a QuicError-evicted h3 conn or a race-displaced
     # h2 mux. Under asyncdispatch these detached futures are NOT reliably driven to
@@ -821,7 +821,8 @@ when defined(naviHttp3):
         let qc = client.altSvc.openH3Tracked(req.url.host, req.url.port,
           await openQuicConn(ep.host, ep.port, req.url.host, client.config.tls,
                              uint64(max(0, client.sharedConnCap)),
-                             client.config.connectMs, client.config.totalMs,
+                             h3ConnectMs(client.config.connectMs,
+                                         totalMsFor(client.config, req)), 0,
                              req.url.authority))
         # A dead-but-uncleaned prior conn can occupy this slot: the loop above only
         # returns a cached entry when it is `alive`, so a `not alive` one falls
@@ -873,23 +874,10 @@ when defined(naviHttp3):
       result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
       result.trailers = initHeaders(r.trailers)
     except QuicError:
-      if client.h3conns.getOrDefault(origin, nil) == qc:
-        client.h3conns.del(origin)       # drop a dead connection
-        # A QuicError can be stream-scoped (e.g. the server RESET_STREAMed one
-        # response) with the connection object still alive: its background reader
-        # keeps the UDP fd registered until closeConn. Evicting such a conn from the
-        # table without closing it orphans that fd + reader where neither the next
-        # request nor client.close can ever reach them -- under a hostile server
-        # (stress chaos: truncate/garbage/vanish) evictions are constant and the
-        # process accretes one leaked fd per eviction. Close it off the request path,
-        # exactly like closeOrphanMux for displaced h2 muxes; a conn whose reader
-        # already died self-cleaned (closeConn no-ops), so this only acts on the
-        # live-orphan case. Retain the future via trackOrphan so close() awaits it:
-        # under asyncdispatch a detached (asyncSpawn) close is NOT reliably driven to
-        # completion by background draining before the process samples its fds, so a
-        # hostile server that forces constant evictions leaked one UDP socket +
-        # wake-pipe pair per eviction (the CHAOS-FAIL(fd) the h3 chaos surfaced).
-        client.trackOrphan(closeOrphanQuic(qc))
+      # A connection that lives on stays for the others: its server reset this one stream,
+      # or takes no more streams for now. A dead one has already cleaned up after itself.
+      if not qc.alive and client.h3conns.getOrDefault(origin, nil) == qc:
+        client.h3conns.del(origin)
       raise
 
 proc transport(client: Navi, req: Request, sink: BodySink,

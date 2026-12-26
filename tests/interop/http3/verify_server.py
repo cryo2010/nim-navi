@@ -7,6 +7,7 @@ only thing standing between a client and the 200 is the client's own certificate
 What each connection did is appended to the log file, one event per line:
 
     <case> <conn> open
+    <case> <conn> client-certificate <subject, or - for an empty list>
     <case> <conn> handshake
     <case> <conn> stream id=<id> bytes=<n>
     <case> <conn> request method=<m> authority=<a> authorization=<value or ->
@@ -18,8 +19,14 @@ What each connection did is appended to the log file, one event per line:
 only once the connection has drained, after which it accepts no further packet, so a
 reader that has seen `closed` has seen everything.
 
-A <case> may end in "+<quirk>", which is not part of its name: "nocert" sends an empty
-certificate list, and "slow" holds every datagram from the client back for a while.
+A <case> may end in one or more "+<quirk>", which are not part of its name:
+    nocert  send an empty certificate list
+    mtls    ask the client for a certificate, and log what comes
+    slow    hold every datagram from the client back for a while
+    mute    complete the handshake, say nothing in HTTP/3, hang up 8 s later
+    reset   reset the stream of every request
+    hangup  close the connection on every request
+"nocert" and "mtls" go by the certificate, so such a case needs one of its own.
 
 Usage: verify_server.py <logfile> <case>=<address>=<port>=<chain.pem>=<key.pem> ...
 Prints "listening" on stdout once every socket is bound.
@@ -68,8 +75,36 @@ def send_no_certificates(chains):
     tls.push_certificate = push_certificate
 
 
-def make_protocol(case, log):
+def request_certificates(leaves):
+    """Make a server configured with one of `leaves` ask for a client certificate. The
+    connection being served (`serving`) logs what it is sent."""
+    hello = tls.Context._server_handle_hello
+    received = tls.Context._server_handle_certificate
+
+    def server_handle_hello(self, *args, **kwargs):
+        if self.certificate.public_bytes(Encoding.DER) in leaves:
+            self._request_client_certificate = True
+        return hello(self, *args, **kwargs)
+
+    def server_handle_certificate(self, *args, **kwargs):
+        received(self, *args, **kwargs)
+        cert = self._peer_certificate
+        serving[0].record("client-certificate " + (
+            cert.subject.rfc4514_string() if cert is not None else "-"))
+
+    tls.Context._server_handle_hello = server_handle_hello
+    tls.Context._server_handle_certificate = server_handle_certificate
+
+
+serving = [None]   # the protocol whose datagram is being handled
+
+
+def make_protocol(case, quirks, log):
     class CaseProtocol(QuicConnectionProtocol):
+        def datagram_received(self, data, addr):
+            serving[0] = self
+            super().datagram_received(data, addr)
+
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.conn_id = next(conn_ids)
@@ -81,10 +116,12 @@ def make_protocol(case, log):
             log.flush()
 
         def quic_event_received(self, event: QuicEvent) -> None:
-            if isinstance(event, ProtocolNegotiated):
+            if isinstance(event, ProtocolNegotiated) and "mute" not in quirks:
                 self.h3 = H3Connection(self._quic)
             elif isinstance(event, HandshakeCompleted):
                 self.record("handshake")
+                if "mute" in quirks:
+                    asyncio.get_running_loop().call_later(8, self.close)
             elif isinstance(event, StreamDataReceived):
                 self.record("stream id=%d bytes=%d" % (event.stream_id, len(event.data)))
             elif isinstance(event, ConnectionTerminated):
@@ -98,6 +135,13 @@ def make_protocol(case, log):
                         fields[b":method"].decode(),
                         fields[b":authority"].decode(),
                         fields.get(b"authorization", b"-").decode()))
+                    if "reset" in quirks:
+                        self._quic.reset_stream(h3_event.stream_id, 0x10b)
+                        self.transmit()
+                        continue
+                    if "hangup" in quirks:
+                        self.close()
+                        continue
                 if (isinstance(h3_event, (HeadersReceived, DataReceived))
                         and h3_event.stream_ended):
                     self.h3.send_headers(h3_event.stream_id, [(b":status", b"200")])
@@ -110,17 +154,23 @@ def make_protocol(case, log):
 
 async def main(logfile, specs):
     with open(logfile, "a") as log:
+        nocert, mtls = [], []
         for spec in specs:
             case, address, port, chain, key = spec.split("=")
-            case, _, quirk = case.partition("+")
+            case, *quirks = case.split("+")
             config = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN)
             config.load_cert_chain(chain, key)
-            if quirk == "nocert":
-                send_no_certificates([config.certificate.public_bytes(Encoding.DER)])
+            leaf = config.certificate.public_bytes(Encoding.DER)
+            if "nocert" in quirks:
+                nocert.append(leaf)
+            if "mtls" in quirks:
+                mtls.append(leaf)
             server = await serve(address, int(port), configuration=config,
-                                 create_protocol=make_protocol(case, log))
-            if quirk == "slow":
+                                 create_protocol=make_protocol(case, quirks, log))
+            if "slow" in quirks:
                 hold_back(server)
+        send_no_certificates(nocert)
+        request_certificates(mtls)
         print("listening", flush=True)
         await asyncio.Event().wait()
 

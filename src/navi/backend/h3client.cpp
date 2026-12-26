@@ -262,6 +262,7 @@ struct H3Conn {
   ngtcp2_crypto_ossl_ctx *ossl = nullptr;
   std::string authority;
   bool handshake_done = false;
+  bool peer_answered = false;   // an authentic packet arrived (see navi_h3_io_error)
   bool want_verify = false; // verify the peer certificate after the handshake (see below)
   bool has_abort = false;   // some stream's producer failed; reset it in send_step
   bool draining = false;    // peer closed the connection gracefully (CONNECTION_CLOSE /
@@ -286,7 +287,8 @@ struct H3Conn {
   std::unordered_map<int64_t, Stream> streams;   // live streams by id
   // Self-pipe (RAII: closed with the connection) so another thread can interrupt the
   // pump's poll() to flush an outbound frame promptly -- the sync WebSocket's pump
-  // thread. navi_h3_wake writes the write end; navi_h3_pump polls the read end.
+  // thread. navi_h3_wake writes the write end; navi_h3_pump polls the read end. Made by
+  // navi_h3_enable_wake: every other connection does without the two descriptors.
   FdGuard wake_r, wake_w;
 
   // Teardown order is deliberate and load-bearing (which is why this is an explicit
@@ -345,6 +347,21 @@ int get_new_cid(ngtcp2_conn *, ngtcp2_cid *cid, std::uint8_t *token,
 int hs_done(ngtcp2_conn *, void *ud) {
   static_cast<H3Conn *>(ud)->handshake_done = true;
   return 0;
+}
+
+// Whether the datagram navi_h3_recv is handling held a packet that passed its integrity
+// check. ngtcp2 drops the others silently, and this callback, the one place that knows,
+// is not told the connection.
+thread_local bool g_authentic = false;
+
+int on_decrypt(std::uint8_t *dest, const ngtcp2_crypto_aead *aead,
+               const ngtcp2_crypto_aead_ctx *aead_ctx, const std::uint8_t *ciphertext,
+               std::size_t ciphertextlen, const std::uint8_t *nonce, std::size_t noncelen,
+               const std::uint8_t *aad, std::size_t aadlen) {
+  const int rv = ngtcp2_crypto_decrypt_cb(dest, aead, aead_ctx, ciphertext, ciphertextlen,
+                                          nonce, noncelen, aad, aadlen);
+  if (rv == 0) g_authentic = true;
+  return rv;
 }
 
 int on_recv_stream_data(ngtcp2_conn *conn, std::uint32_t flags,
@@ -414,6 +431,22 @@ int on_stream_close(ngtcp2_conn *, std::uint32_t, std::int64_t stream_id,
   // (on_end_stream runs first), so this never mislabels a successful response.
   auto it = c->streams.find(stream_id);
   if (it != c->streams.end() && !it->second.done) {
+    it->second.reset = true;
+    it->second.done = true;
+  }
+  return 0;
+}
+
+// The server gave up on its half of a stream. on_stream_close comes only once our half
+// is over as well, which for a tunnel or an upload may be never, so end the stream here.
+int on_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, std::uint64_t,
+                    void *ud, void *) {
+  auto *c = static_cast<H3Conn *>(ud);
+  auto it = c->streams.find(stream_id);
+  if (it == c->streams.end()) return 0;
+  if (c->h3 && nghttp3_conn_shutdown_stream_read(c->h3, stream_id) != 0)
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (!it->second.done) {
     it->second.reset = true;
     it->second.done = true;
   }
@@ -736,6 +769,7 @@ int udp_connect(const char *ip, const char *port, H3Conn *c) {
   c->path.remote.addr = reinterpret_cast<ngtcp2_sockaddr *>(&c->remote_ss);
   c->path.remote.addrlen = res->ai_addrlen;
   fcntl(sock.fd, F_SETFL, fcntl(sock.fd, F_GETFL, 0) | O_NONBLOCK);  // async reader
+  fcntl(sock.fd, F_SETFD, FD_CLOEXEC);   // as for TCP: child processes do not get it
   socklen_t ll = sizeof c->local_ss;
   getsockname(sock.fd, reinterpret_cast<sockaddr *>(&c->local_ss), &ll);
   c->path.local.addr = reinterpret_cast<ngtcp2_sockaddr *>(&c->local_ss);
@@ -751,8 +785,9 @@ bool unreachable(int err) noexcept {
          err == EHOSTDOWN || err == ENETDOWN;
 }
 
-// Whether a failed send() lost only this datagram, which QUIC retransmits.
-bool send_retryable(int err) noexcept {
+// Whether a failed send() or recv() says nothing about the path: there was no data, or
+// no room for this one datagram, which QUIC sends again.
+bool transient(int err) noexcept {
   return err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS || err == EINTR;
 }
 
@@ -1444,7 +1479,9 @@ ngtcp2_ssize navi_h3_send(H3Conn *c, std::uint8_t *buf, std::size_t buflen) {
 int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
   clear_error();   // see navi_h3_new: never report a stale reason as this one
   ngtcp2_pkt_info pi{};
+  g_authentic = false;
   int rv = ngtcp2_conn_read_pkt(c->conn, &c->path, &pi, pkt, len, now_ns());
+  if (g_authentic) c->peer_answered = true;
   if (rv == 0) return 0;
   // A received CONNECTION_CLOSE (closing/draining) or a drop-connection signal is the
   // peer ending the connection, not an I/O failure. Flag it and report it distinctly;
@@ -1491,12 +1528,21 @@ int navi_h3_handle_timeout(H3Conn *c) {
 }
 
 // Classify `err`, the errno of a send() or recv() that failed on the connection's
-// socket. While the handshake is running, an unreachable peer fails the attempt (-1,
-// reason recorded) so that the caller can move to the host's next address at once.
-// Afterwards, and for any other error, 0: QUIC recovers a lost datagram itself.
+// socket; the one place this is decided, for all three clients.
+//
+// Until the server has answered, an error that is not transient fails the attempt (-1,
+// reason recorded), so that the caller moves to the host's next address, or to h2, at
+// once. That covers an unreachable peer, but also a local refusal to send: EPERM or
+// EACCES from a firewall, EMSGSIZE from a path too small for the 1200 bytes QUIC needs.
+//
+// Once an authentic packet has arrived from the server, no error ends the connection
+// (0). ICMP is not authenticated, EMSGSIZE is how ngtcp2's path MTU probes fail, and a
+// lost datagram is recovered; a path that is really gone runs into QUIC's own timers.
 int navi_h3_io_error(H3Conn *c, int err) {
-  if (c->handshake_done || !unreachable(err)) return 0;
-  set_error(NAVI_H3_ERR_NETWORK, "nothing answered: %s", std::strerror(err));
+  if (c->peer_answered || transient(err)) return 0;
+  set_error(NAVI_H3_ERR_NETWORK, "%s: %s",
+            unreachable(err) ? "nothing answered" : "the socket failed",
+            std::strerror(err));
   return -1;
 }
 
@@ -1508,10 +1554,8 @@ int navi_h3_flush(H3Conn *c) {
   ngtcp2_ssize n;
   while ((n = navi_h3_send(c, buf.data(), buf.size())) > 0)
     if (send(c->fd, buf.data(), static_cast<std::size_t>(n), 0) < 0 &&
-        !send_retryable(errno)) {
-      set_error(NAVI_H3_ERR_NETWORK, "datagram send failed: %s", std::strerror(errno));
+        navi_h3_io_error(c, errno) != 0)
       return -1;
-    }
   return n < 0 ? -1 : 0;
 }
 
@@ -1559,13 +1603,27 @@ void navi_h3_wait(H3Conn *const *cs, std::size_t n, int max_ms) {
 }
 
 // One blocking I/O cycle: flush all pending datagrams, then wait (bounded by the
-// QUIC timer) for one readable batch or the timer, and service it. The building
-// block for the sync blocking loops (buffered request, streaming reader, WebSocket
-// pump). Returns 0 on success, -1 on a transport error.
-int navi_h3_pump(H3Conn *c) {
+// QUIC timer and by `max_ms`) for one readable batch or the timer, and service it. The
+// building block for the sync blocking loops (buffered request, streaming reader,
+// WebSocket pump). Returns 0 on success, -1 on a transport error.
+int navi_h3_pump(H3Conn *c, int max_ms) {
   if (navi_h3_flush(c) != 0) return -1;
-  navi_h3_wait(&c, 1, INT_MAX);
+  navi_h3_wait(&c, 1, max_ms);
   return navi_h3_service(c);
+}
+
+// Give the connection the self-pipe navi_h3_wake needs (nonblocking, close-on-exec).
+// Call it before another thread can see the connection. Best-effort: without the pipe
+// a queued frame just waits for the next QUIC timer.
+void navi_h3_enable_wake(H3Conn *c) {
+  int wp[2];
+  if (c->wake_w.fd >= 0 || ::pipe(wp) != 0) return;
+  for (int f : wp) {
+    ::fcntl(f, F_SETFL, ::fcntl(f, F_GETFL, 0) | O_NONBLOCK);
+    ::fcntl(f, F_SETFD, FD_CLOEXEC);
+  }
+  c->wake_r.fd = wp[0];
+  c->wake_w.fd = wp[1];
 }
 
 // Wake the pump's poll() from another thread so a just-enqueued outbound frame is
@@ -1742,17 +1800,6 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
     c->authority = authority;
     c->fd = udp_connect(ip, port, c.get());
     if (c->fd < 0) return nullptr;   // the reason is already recorded
-    // Self-pipe for navi_h3_wake (nonblocking, close-on-exec). Best-effort: if it
-    // fails the pump still works, a send just waits for the next QUIC timer wakeup.
-    int wp[2];
-    if (::pipe(wp) == 0) {
-      for (int f : wp) {
-        ::fcntl(f, F_SETFL, ::fcntl(f, F_GETFL, 0) | O_NONBLOCK);
-        ::fcntl(f, F_SETFD, FD_CLOEXEC);
-      }
-      c->wake_r.fd = wp[0];
-      c->wake_w.fd = wp[1];
-    }
 
     // The whole TLS policy (trust store, client credential, cipher and version
     // bounds) is built once per policy and shared: this hands back a reference to a
@@ -1820,7 +1867,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
     cb.client_initial = ngtcp2_crypto_client_initial_cb;
     cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
     cb.encrypt = ngtcp2_crypto_encrypt_cb;
-    cb.decrypt = ngtcp2_crypto_decrypt_cb;
+    cb.decrypt = on_decrypt;
     cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
     cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
     cb.update_key = ngtcp2_crypto_update_key_cb;
@@ -1834,6 +1881,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
     cb.recv_stream_data = on_recv_stream_data;
     cb.acked_stream_data_offset = on_acked;
     cb.stream_close = on_stream_close;
+    cb.stream_reset = on_stream_reset;
     cb.extend_max_stream_data = on_extend_max_stream_data;   // resume a blocked upload
 
     ngtcp2_settings settings;
@@ -2046,6 +2094,7 @@ std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
     }
     // nghttp3 copies the header data during submit, so nva may be freed after.
     if (nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(), drp, nullptr) != 0) {
+      ngtcp2_conn_shutdown_stream(c->conn, 0, sid, 0);   // gives its place back
       c->streams.erase(sid);
       return -1;
     }

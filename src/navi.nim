@@ -23,6 +23,7 @@ from std/strutils import startsWith, find, splitLines, strip, cmpIgnoreCase,
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic
+  import navi/backend/timing
   from std/times import epochTime
 
   type H3Cached = object
@@ -251,7 +252,7 @@ proc sharedConnCap(client: Navi): int =
 proc close*(client: Navi) =
   ## Close all idle pooled connections, freeing their TLS contexts and cached
   ## sessions. Optional but recommended when done with a client, and final: a later
-  ## request that needs a TCP or TLS connection raises `ClientClosedError`. Without it,
+  ## request that needs a new connection raises `ClientClosedError`. Without it,
   ## pooled connections are reclaimed only at process exit (and their OpenSSL contexts
   ## leak until then).
   ##
@@ -359,16 +360,22 @@ when defined(naviHttp3):
       let lk = k.toLowerAscii
       if not isForbiddenTrailer(lk):     # the shared h1/h2/h3 trailer filter (#296)
         fwdTrl.add((lk, v))
-    # Bound the blocking drive loop with the client's own budget: attempt (the
-    # per-attempt wall clock) when set, else read, else total. Without a cap the
-    # sync h3 leg has NO timeout at all -- pump waits on the ngtcp2 timer/socket,
-    # so a stalling or drip-feeding h3 server wedges the calling thread forever,
-    # beyond the reach of every configured timeout (the h1/h2 sync path at least
-    # has socket-level read timeouts). 0 (no timeouts configured) preserves the
-    # historical unbounded behavior.
-    let capMs = if client.config.attemptMs > 0: client.config.attemptMs
-                elif client.config.readMs > 0: client.config.readMs
-                else: client.config.totalMs
+    # Bound the blocking drive loop with the client's own budget: what is left of the
+    # attempt (which `timeouts.total` caps too), and `timeouts.read` unless a
+    # per-attempt limit is set. Without a cap the sync h3 leg has NO timeout at all --
+    # pump waits on the ngtcp2 timer/socket, so a stalling or drip-feeding h3 server
+    # wedges the calling thread forever, beyond the reach of every configured timeout
+    # (the h1/h2 sync path at least has socket-level read timeouts). 0 (no timeouts
+    # configured) preserves the historical unbounded behavior.
+    let budgetMs = totalMsFor(client.config, req)
+    let deadline = deadlineAfter(budgetMs)
+    proc leftMs(): int =
+      if budgetMs > 0: max(1, remainingMs(deadline)) else: 0
+    proc capMs(): int =
+      result = leftMs()
+      if client.config.attemptMs <= 0 and client.config.readMs > 0:
+        result = if result > 0: min(result, client.config.readMs)
+                 else: client.config.readMs
     let origin = originKey(req.url)
     var retried = false
     while true:
@@ -387,13 +394,12 @@ when defined(naviHttp3):
           h3Open(ep.host, ep.port, sni = req.url.host,
                  tls = client.config.tls,
                  maxBody = uint64(max(0, client.config.maxResponseBytes)),
-                 connectMs = client.config.connectMs,
-                 totalMs = client.config.totalMs,
+                 connectMs = h3ConnectMs(client.config.connectMs, leftMs()),
                  authority = req.url.authority))
         client.h3conns[origin] = H3Cached(conn: conn, lastUse: epochTime())
       try:
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,
-                             req.bodyStream, fwdTrl, deadlineMs = capMs)
+                             req.bodyStream, fwdTrl, deadlineMs = capMs())
         client.h3conns[].withValue(origin, e):
           if e.conn == conn: e.lastUse = epochTime()
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
@@ -435,6 +441,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   ## / `gate` (when set) stream the FINAL response body to the caller's gated sink; the
   ## h3 leg stays buffered (the performRequest fallback delivers its final body).
   if asyncStream != nil: discard   # accepted for parity; never set on the sync path
+  var fallbackMs = 0                 # what a failed h3 attempt left of the budget
   when defined(naviHttp3):
     # Any verb may use h3, whether its body is buffered or streamed (bodyStream is
     # pulled over the h3 request stream, just like h2). The h3 body is buffered here;
@@ -443,6 +450,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
        client.config.allowsH3(req.url):
       let ep = client.altSvc.h3Endpoint("https", req.url.host, req.url.port)
       if ep.isSome:
+        let budgetMs = totalMsFor(client.config, req)
+        let deadline = deadlineAfter(budgetMs)
         try: return h3Transport(client, req, ep.get)
         except QuicError as e:
           # Same fall-back discipline as the h1/h2 fall-through (#378): a bare
@@ -453,8 +462,14 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           # its producer may already have been pulled, so only a replayable (buffered)
           # body may be handed to h2/h1.
           if not mayFallBackFromH3(req, e of QuicSubmittedError): raise
-          # fall through to the h2/h1 transport below
-  result = poolTransport(client, req, sink, nil, userSink, gate)
+          # fall through to the h2/h1 transport below, with what is left of the budget
+          if budgetMs > 0: fallbackMs = max(1, remainingMs(deadline))
+  result =
+    if fallbackMs > 0:
+      var rq = req                     # copied only here: the body may be large
+      rq.deadlineMs = fallbackMs
+      poolTransport(client, rq, sink, nil, userSink, gate)
+    else: poolTransport(client, req, sink, nil, userSink, gate)
   when defined(naviHttp3):
     let alt = result.headers.get("alt-svc")
     if alt.len > 0:

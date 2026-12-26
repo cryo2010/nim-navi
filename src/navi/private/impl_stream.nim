@@ -477,23 +477,24 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
       raise
   of skH3:
     when defined(naviHttp3):
-      # Reuse readChunk's decode/cap/free per chunk; it sets `drained` at EOF. The
-      # sink is a bare closure (no chronos raises annotation); navi's contract is it
-      # raises at most CatchableError -- discharge chronos's strict effects here, as
-      # drainDownload does. `readChunk` frees the stream on its own error/EOF, but a
-      # SINK error escapes it while the guard is already disarmed (above), so free the
-      # stream here too or it leaks on the shared connection (mirrors skH1/skH2).
-      try:
+      # `readChunkRaw` decodes, applies the cap and frees the stream at its end or on an
+      # error of its own. A sink that raises, or is given up, leaves that to this proc, the
+      # guard being disarmed.
+      let hook = onAbort(abort, sr.qc.freeStream(sr.h3sid))
+      defer: abort.disarmHook(hook)
+      proc drainH3(): Future[bool] {.async.} =
         while true:
-          let chunk = await sr.readChunk()
-          if chunk.len == 0: break
+          let chunk = await sr.readChunkRaw()
+          if chunk.len == 0: return true
           {.cast(gcsafe).}:
             {.cast(raises: [CatchableError]).}:
               await sink(chunk)
+      try:
+        if guarded: discard await guard(budget, drainH3(), sr.cancel, abort)
+        else: discard await drainH3()
       except CatchableError:
-        if sr.phase == spOpen:
-          sr.phase = spDrained
-          sr.qc.freeStream(sr.h3sid)
+        if sr.phase == spOpen: sr.phase = spDrained
+        sr.qc.freeStream(sr.h3sid)
         raise
     else: discard
 

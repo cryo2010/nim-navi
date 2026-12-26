@@ -159,6 +159,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **chronos: a cancelled h2 request gives its stream back at once.** It counted against
   the server's limit until the server sent something, and for good if it was cancelled
   while waiting for the response headers.
+- **asyncdispatch, chronos: a stream that the server resets no longer ends the other
+  requests on its HTTP/3 connection**, and neither does reaching the server's stream limit.
+- **asyncdispatch, chronos: `drain` over HTTP/3 ends at `timeouts.total` or a cancelled
+  token while its sink is busy**, as over h1 and h2.
 - **asyncdispatch, chronos: an idle event stream over HTTP/3 reconnects.** The read that
   `idleTimeoutMs` gave up on was never woken, so `next` hung.
 - **asyncdispatch, chronos: a body of more than 2 GiB can be sent over TLS.** Its length
@@ -196,6 +200,28 @@ onward (pre-1.0, minor versions may include breaking changes).
   (`certificate_expired`, `unknown_ca`, `bad_certificate`, ...), `certificate_unknown`
   for a refused SPKI pin or verify callback, and OpenSSL's own alert when it refused the
   handshake (#484).
+- **HTTP/3 connect limits.** A certificate rejection is reported within 2 s of the last
+  attempt starting instead of after the whole connect budget when another address stays
+  silent. At most 16 addresses of an endpoint are tried, with one descriptor each instead
+  of three, which child processes no longer inherit. A timeout near `high(int)` no longer
+  raises `OverflowDefect` (#484).
+- **A refused SPKI pin or verify callback makes navi back off from the h3 endpoint**, as
+  other h3 connect failures do. The request that met it still raises; the next ones go
+  over h2/h1, which checks the pins too, instead of repeating the QUIC handshake (#484).
+- **HTTP/3 leaves time for the fallback.** With only `timeouts.total` or
+  `timeouts.attempt` set, a network that drops UDP used up the whole budget, or 30 s on
+  the sync client whatever `timeouts.attempt` said; the QUIC handshake now gets half of
+  it. On the sync client the handshake, the request and the fallback share one budget,
+  and `stream()` over h3 honours `timeouts.read` and `timeouts.total`, which it ignored
+  (#484).
+- **HTTP/3 socket errors are treated alike on all clients.** Before the server has
+  answered, an error that is not transient (unreachable, EPERM, EMSGSIZE) ends the
+  attempt at once, on asyncdispatch and chronos too; afterwards none does, so an ICMP
+  error can no longer break a handshake in progress, or an open sync connection (#484).
+- **sync WebSocket over h3: one budget for the whole open.** The wait for SETTINGS and
+  the CONNECT response started a second one, and could overrun it by up to 15 s. A server
+  that resets the CONNECT stream or closes is noticed at once. On all clients, a stream
+  the server resets while navi's side is still open now ends instead of hanging (#484).
 - **HTTP/3 requests name the origin in `:authority`.** They carried the port of the
   Alt-Svc alternative instead of the origin's, and an IPv6 literal without brackets.
 - **A rejected certificate is no longer reported as "connection refused".** When a
@@ -258,11 +284,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A closed native client opens no new connection.** A later request used to connect as
   if nothing had happened, on contexts that nobody freed. Now it raises
   `ClientClosedError` (an `IOError`, never retried), and on asyncdispatch and chronos so
-  does a TCP or TLS connect that is still under way, at once and without sending anything
-  more. An SSE stream ends instead of reconnecting. Connections already handed out, such
-  as an open WebSocket or a request in progress on http/1.1, carry on. HTTP/3 connects are
-  not covered.
-- **asyncdispatch, chronos: `close` ends h2 requests in progress with
+  does a connect that is still under way, over TCP, TLS or QUIC, at once and without
+  sending any request. An SSE stream ends instead of reconnecting. Connections already
+  handed out, such as an open WebSocket or a request in progress on http/1.1, carry on.
+- **asyncdispatch, chronos: `close` ends h2 and HTTP/3 requests in progress with
   `ClientClosedError`**, still an `IOError`.
 - **`CancelToken`'s `armHook` and `disarmHook` are no longer exported.** They were an
   internal matter of the clients and never documented. `newCancelToken`, `cancel` and
