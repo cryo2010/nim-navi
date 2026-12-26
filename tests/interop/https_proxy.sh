@@ -84,8 +84,10 @@ for backend in "${backends[@]}"; do
   if [ "$mode" = leaks ]; then
     build "leak_$backend" https_proxy_leak.nim -d:useMalloc -g --debugger:native
     echo "== https proxy, $backend ($mm) under Valgrind =="
-    # A std/asyncdispatch or chronos future that fails keeps its Nim exception (a
-    # bare `try: await failing() except` loop does), so on those backends only a
+    # Every awaited std/asyncdispatch or chronos future that fails loses its Nim
+    # exception, message and stack trace, with no navi involved (50 rounds of a bare
+    # `try: await failing() except` lose 50, with Nim 2.2.10 and chronos 4.6, orc and
+    # arc). Those are all that is lost here as well, so on those backends only a
     # record that OpenSSL allocated counts as a leak. Invalid accesses and
     # descriptors count everywhere.
     kinds=none
