@@ -733,7 +733,8 @@ template awaitFairVoid(fut: typed) =
   await ioFut
   if parks: sliceRestart()
 
-proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
+proc sendAll*(c: Conn, data: string, fair = true,
+              flags = {SocketFlag.SafeDisconn}): Future[void] {.async.} =
   ## Write all of `data`. `sslWrite` writes straight to the fd and only parks on
   ## WANT_WRITE, so an upload whose send buffer keeps draining never returns to the
   ## loop on its own; with `fair` (the default) the call yields once the write is
@@ -767,8 +768,12 @@ proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
       # (a 1 ms ticker saw one tick in 300 ms). `data` lives in this proc's
       # environment until the await returns, so the pointer stays valid. On POSIX
       # both overloads park on the selector.
-      awaitFairVoid(send(c.fd, unsafeAddr data[0], data.len))
+      awaitFairVoid(send(c.fd, unsafeAddr data[0], data.len, flags))
   if fair: yieldSlice()
+
+proc sendBody*(c: Conn, data: string): Future[void] = sendAll(c, data, flags = {})
+  ## `sendAll` that fails if the peer is gone. Without TLS asyncdispatch otherwise
+  ## reports such a write as done (`SafeDisconn`), which an upload would take for sent.
 
 proc rearm*(c: var Conn, readMs = 0, totalMs = 0) =
   ## Re-apply the current config's read timeout to a connection taken from the idle

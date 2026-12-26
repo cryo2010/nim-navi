@@ -1018,6 +1018,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
     requestResolved(client, verb, target, headers, toBody(body), form, params,
                     cancel, trailers, nil, wrapSink(sink, gate), gate)
 
+include navi/private/impl_upload
 include navi/private/impl_stream
 include navi/private/stream_verbs
 include navi/private/impl_sse

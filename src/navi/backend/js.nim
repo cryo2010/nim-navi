@@ -242,11 +242,12 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
   ## signal combination), even without a cancel token or timeout.
   var controller: JsObject
   let wantCancel = cancel != nil
+  var hook = 0
   let wantGated = not userSink.isNil and not gate.isNil
   if wantCancel or wantGated:
     controller = newAbortController()
     if wantCancel:
-      cancel.armHook(proc() {.gcsafe, raises: [].} = controller.abort())
+      hook = cancel.armHook(proc() {.gcsafe, raises: [].} = controller.abort())
   var signal: JsObject
   let haveController = wantCancel or wantGated
   if haveController and timeout > 0: signal = anySignal(signalOf(controller), abortAfter(timeout))
@@ -263,7 +264,7 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
       raise newException(RequestCancelledError, "navi: request cancelled")
     raise fetchRejected()
   finally:
-    if wantCancel: cancel.disarmHook()
+    cancel.disarmHook(hook)
   if wantGated:
     # js `fetch` hides the negotiated version, so httpVersion is "" (protocolAllowed
     # passes on js, http == {}); the redirect/digest mirrors are inert (fetch follows

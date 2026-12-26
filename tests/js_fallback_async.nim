@@ -15,3 +15,14 @@ proc fetchThing*(url: string): Future[Response] {.async.} =
   cfg.middleware = @[bearer("secret")]
   let api = newNavi(cfg)
   return await api.get(url, params = @{"q": "x"})
+
+proc uploadThing*(url: string): Future[bool] {.async.} =
+  ## A streaming upload: on js the producer is buffered, but the call must still build.
+  var left = 3
+  let produce = proc(): Future[string] {.async.} =
+    if left == 0: return ""
+    dec left
+    return "chunk"
+  let res = await newNavi().stream.post(url, body = produce)
+  res.each(chunk): discard chunk.len
+  return res.bodySent

@@ -8,6 +8,33 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Fixed
+- HTTP/3: what a server sent before it closed the connection is delivered, however late
+  it is read. The asyncdispatch and chronos clients dropped the unread rest of a response,
+  its trailers, or a WebSocket's last messages and close frame; the sync WebSocket lost
+  what came with the close. A `request()` whose answer arrived together with the close
+  could crash the process on the asyncdispatch client (vortex #431).
+- WebSocket: a ping or pong that cannot be sent, as the server has closed the connection,
+  no longer raises from `receive` and hides the messages that had arrived before it. Over
+  HTTP/2, neither does a window update (vortex #431).
+- **One `CancelToken` cancels every request it was given to.** With several in flight at
+  once on an async client only the last to start was aborted. On `navi/js` a token
+  tripped while `stream()` collects its body now keeps the request from being sent.
+- **`request()` returns the answer to an upload the server refused half way** (http/1.1).
+  A server that sends, say, a 507 and closes while the body is going out made the request
+  fail with a write error; the answer is now read first, as `stream()` does, and an async
+  producer is not asked for more. A server that closes with some of the body unread
+  resets the connection, and over TLS or on Windows that may still take the answer with
+  it; `stream()` reads while it sends and is the safer choice there.
+- **`request()` sends what an async producer has made while it works on the next chunk**
+  (http/1.1). Small chunks are still collected into one write if they come at once, but no
+  longer held back over a pause.
+- **An h2 upload whose producer is waiting returns as soon as the server has answered,
+  reset the stream or closed the connection**, instead of after the next chunk.
+- **A resolved address can no longer be another thread's (macOS, and Linux on musl).** The
+  IPv4 addresses to connect to went through a static buffer that every thread of the
+  process shares there. If another thread formatted an address at that moment, which any
+  `accept` does, the sync and asyncdispatch clients failed with "nodename nor servname
+  provided" or connected to the wrong address.
 - **A rejected certificate is no longer reported as "connection refused".** When a
   host has several addresses (`localhost` is `127.0.0.1` and `::1`) and one of them
   answered with a certificate navi refused, the sync, asyncdispatch and chronos
@@ -20,6 +47,22 @@ onward (pre-1.0, minor versions may include breaking changes).
   deadline and the poll woke a few milliseconds early (seen on Windows), the client
   took it for the gate expiring and sent the body instead of raising
   `TimeoutError` (#481).
+- **Dropping an undrained `stream()` handle on the async clients closes its connection.**
+  The guard that does so captured the environment of the proc it was written in, the
+  handle included, so it kept the handle alive until the cycle collector took both, and
+  then ran with that environment already cleared: on asyncdispatch the process crashed.
+- **A `stream()` that fails or times out leaves nothing behind.** An http/1.1 connection
+  whose open failed was not closed on the async clients; an h2 stream whose wait for the
+  headers was cancelled (chronos) kept its slot on the shared connection; and on
+  asyncdispatch a body read given up by `timeouts.total` went on holding its connection.
+- **`stream()` validates what it sends.** Like `request()`, it now refuses a CR, LF or NUL
+  in the host, the target or a header with a `ValueError`.
+- **A streamed http/1.1 body refuses a `Transfer-Encoding` that does not match it.** The
+  body goes out chunked, but a caller's own `Transfer-Encoding` header was sent as it was.
+  A value that does not end in `chunked` now raises `ValueError`, from `request()` and
+  `stream()` alike.
+- **`timeouts.total` and a `CancelToken` apply to a sync `stream()` over HTTP/3**, which
+  had no bound once the connection was up.
 - **macOS programs now load OpenSSL 3 instead of silently running on Apple's
   LibreSSL, with nothing in the program's own config.** `std/openssl` loads
   libssl/libcrypto by name, and on macOS no OpenSSL 3 is on dyld's search path
@@ -87,6 +130,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   self-hosted `TLS conformance` suite replaces them (#481).
 
 ### Added
+- **`retry.noReplay`** turns off the one re-send that `retry.limit` does not cover: that
+  of an idempotent or keyed request whose pooled connection turned out to be closed. The
+  error is raised instead, for `request()` and `stream()` on every protocol. The default
+  is unchanged.
 - **`TLS conformance`, a self-hosted certificate-verification suite**
   (`tests/interop/tls_conformance.sh`, `nimble tlsConformance`), as CI jobs on Linux
   and Windows and a step of the macOS one. It covers what badssl.com did and more
@@ -107,6 +154,17 @@ onward (pre-1.0, minor versions may include breaking changes).
   whose outages failed every job (#481).
 - **The nightly live-server check also runs on Windows**, and fails when no site
   answered or when a public certificate is rejected (#481).
+- **`StreamResponse.trailers`** (cryo2010/nim-vortex#432): the trailer fields of a streamed
+  response, available once its body has been read to the end, over h1, h2 and h3. Empty on
+  `navi/js`, where `fetch` does not expose them.
+- **`stream()` takes a request body, in full duplex** (cryo2010/nim-vortex#432):
+  `api.stream.post(url, body = producer)` returns when the response headers arrive, and the
+  upload goes on while the response is read, over h1, h2 and h3 on all three native
+  clients. There is backpressure in both directions, an upload that fails or is given up
+  always reaches the server as an aborted request, and a producer is never replayed.
+  `trailers` and the late-bound `trailersAtEnd` (new type `TrailerProducer`) send request
+  trailers, and `bodySent` tells whether the server was sent the whole body. `navi/js`
+  buffers the body. See "Full duplex" in the README.
 - **`macos` CI job**: on `macos-latest` the default suite, then the packaging
   check with `--h3 --expect-openssl3 --hardened`. The check builds consumers outside the tree and requires
   each to bind OpenSSL 3 with no `DYLD_*` set, each h3 consumer to map one

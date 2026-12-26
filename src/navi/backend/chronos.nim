@@ -436,6 +436,9 @@ proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
     awaitFairVoid(c.writer.write(data))
   if fair: yieldSlice()
 
+proc sendBody*(c: Conn, data: string): Future[void] = sendAll(c, data)
+  ## `sendAll` that is sure to fail if the peer is gone (see the asyncdispatch twin).
+
 proc plaintextRead(c: Conn): Future[string] {.async.} =
   var buf = newStringUninit(naviReadBufSize)   # overwritten by readOnce then setLen(n): no zero-fill
   var n = 0

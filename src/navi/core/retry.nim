@@ -61,7 +61,8 @@ proc replayableAfterError*(req: Request, e: ref Exception): bool =
   ## on a fresh connection after `e` when the method is idempotent, or the error makes it
   ## replayable regardless of method (`replayableAnyMethod`). Orthogonal to `isReplayable`
   ## (body rewindability), which the caller must also check.
-  isIdempotent(req.verb) or replayableAnyMethod(req, e)
+  ## Never with `retry.noReplay`.
+  not req.noReplay and (isIdempotent(req.verb) or replayableAnyMethod(req, e))
 
 proc mayFallBackFromH3*(req: Request, submitted: bool): bool =
   ## Whether an HTTP/3 attempt that failed with a `QuicError` may be re-sent over
@@ -79,8 +80,9 @@ proc mayFallBackFromH3*(req: Request, submitted: bool): bool =
   ## h2/h1 would upload a truncated body. `isReplayable` therefore gates the submitted
   ## case, exactly as it does in the retry loop, `maybeDigest` and `followRedirects`;
   ## a pre-submit failure never invoked the producer, so it still falls back freely.
+  ## `retry.noReplay` rules out the submitted case only: before it nothing was sent.
   if not submitted: return true
-  isReplayable(req) and isIdempotent(req.verb)
+  not req.noReplay and isReplayable(req) and isIdempotent(req.verb)
 
 proc shouldRetryAfterError*(attempt: int; bodyReplayable, replayableAnyMethod: bool;
                             verb: HttpVerb; policy: RetryPolicy): bool =

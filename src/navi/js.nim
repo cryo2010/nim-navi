@@ -260,24 +260,10 @@ proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
     gate.fed = true
     await s(data)
 
-proc requestResolved(client: Navi, verb: HttpVerb, target: string,
-                     headers: Headers, body: ResolvedBody,
-                     form: seq[(string, string)],
-                     params: seq[(string, string)],
-                     cancel: CancelToken,
-                     trailers: Headers,
-                     asyncStream: AsyncBodyProducer = nil,
-                     userSink: BodySink = nil,
-                     gate: SinkGate = nil): Future[Response] {.async.} =
-  ## `fetch` cannot reliably stream a request body (`ReadableStream` +
-  ## `duplex: "half"` support is uneven across runtimes), so a streamed body
-  ## (`BodyProducer`, closure `BodyIterator`, or an `AsyncBodyProducer`) is
-  ## **buffered**: its producer is drained into a full body before sending. The
-  ## iterator wrapper only returns "" at the true end of body, so buffering cannot
-  ## truncate it. `trailers` are rejected: `fetch` cannot send request trailers.
-  if trailers.len > 0:
-    raise newException(ValueError,
-      "navi: request trailers are not supported on the js backend (fetch cannot send them)")
+proc bufferBody(body: ResolvedBody, asyncStream: AsyncBodyProducer):
+    Future[ResolvedBody] {.async.} =
+  ## `body` with a producer drained into a full string, since `fetch` cannot reliably
+  ## stream an upload.
   var resolved = body
   if asyncStream != nil:
     # Async producer: drain it (awaiting each chunk) into a buffered body. fetch
@@ -297,6 +283,27 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
       buffered.add chunk
     resolved.content = buffered
     resolved.stream = nil
+  return resolved
+
+proc requestResolved(client: Navi, verb: HttpVerb, target: string,
+                     headers: Headers, body: ResolvedBody,
+                     form: seq[(string, string)],
+                     params: seq[(string, string)],
+                     cancel: CancelToken,
+                     trailers: Headers,
+                     asyncStream: AsyncBodyProducer = nil,
+                     userSink: BodySink = nil,
+                     gate: SinkGate = nil): Future[Response] {.async.} =
+  ## `fetch` cannot reliably stream a request body (`ReadableStream` +
+  ## `duplex: "half"` support is uneven across runtimes), so a streamed body
+  ## (`BodyProducer`, closure `BodyIterator`, or an `AsyncBodyProducer`) is
+  ## **buffered**: its producer is drained into a full body before sending. The
+  ## iterator wrapper only returns "" at the true end of body, so buffering cannot
+  ## truncate it. `trailers` are rejected: `fetch` cannot send request trailers.
+  if trailers.len > 0:
+    raise newException(ValueError,
+      "navi: request trailers are not supported on the js backend (fetch cannot send them)")
+  let resolved = await bufferBody(body, asyncStream)
   let req = buildRequest(client.config, verb, target, headers, resolved,
                          form, params)
   if client.config.middleware.len == 0:
@@ -377,6 +384,7 @@ type
     res: JsObject              ## the fetch Response (body still unread)
     controller: JsObject       ## AbortController for the body stream
     cancel: CancelToken
+    hook: int                  ## its wakeup for this response, see `armHook`
     cap: int
     phase: StreamPhase         ## spOpen -> spDrained (body fully read) or spClosed
                                ## (body aborted without draining); see StreamPhase
@@ -396,7 +404,7 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
   ## body has been drained. Async for parity with the native backends' `close`.
   if sr.phase != spOpen: return
   sr.phase = spClosed
-  if not sr.cancel.isNil: sr.cancel.disarmHook()
+  sr.cancel.disarmHook(sr.hook)
   abortBody(sr.controller)
 
 proc status*(sr: StreamResponse): int = sr.resp.status
@@ -407,9 +415,38 @@ proc headers*(sr: StreamResponse): Headers = sr.resp.headers
 proc ok*(sr: StreamResponse): bool = sr.resp.ok
   ## Whether the status is 2xx (checked by the caller; the pull API never throws).
 
-proc stream*(client: Navi, verb: HttpVerb, target: string,
-             headers = initHeaders(), params: seq[(string, string)] = @[],
-             cancel: CancelToken = nil): Future[StreamResponse] {.async.} =
+proc trailers*(sr: StreamResponse): Headers = initHeaders()
+  ## Always empty here: `fetch` does not expose response trailers.
+proc bodySent*(sr: StreamResponse): bool = true
+  ## Whether the whole request body was sent. Always true here: the body is buffered and
+  ## goes out with the request, so there is no upload left to be cut short.
+
+proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Headers,
+                    params: seq[(string, string)], cancel: CancelToken,
+                    body: ResolvedBody, hasTrailers: bool,
+                    asyncStream: AsyncBodyProducer = nil): Future[StreamResponse]
+                    {.async.} =
+  ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
+  if hasTrailers:
+    raise newException(ValueError,
+      "navi: request trailers are not supported on the js backend (fetch cannot send them)")
+  throwIfCancelled(cancel)
+  let resolved = await bufferBody(body, asyncStream)
+  throwIfCancelled(cancel)             # a producer may have taken its time
+  var rq = buildRequest(client.config, verb, target, headers, resolved, params = params)
+  if not client.jar.isNil: applyCookies(client.jar, rq)
+  let (res, controller) = await fetchOpen(rq, client.config.totalMs)
+  let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
+  let handle = StreamResponse(resp: headerSnapshot(res), client: client, res: res,
+    controller: controller, cancel: cancel, hook: hook, cap: client.config.maxResponseBytes)
+  if not client.jar.isNil: storeCookies(client.jar, rq.url, handle.resp)
+  return handle
+
+proc stream*[B](client: Navi, verb: HttpVerb, target: string,
+                headers = initHeaders(), params: seq[(string, string)] = @[],
+                cancel: CancelToken = nil, body: B = "",
+                trailers = initHeaders(),
+                trailersAtEnd: TrailerProducer = nil): Future[StreamResponse] =
   ## Open a streaming response: fetch and resolve status/headers, returning a
   ## handle whose body streams on demand via `each`/`drain`. Does NOT throw on a
   ## non-2xx status (inspect `status`), and middleware is not applied. Redirects,
@@ -418,16 +455,18 @@ proc stream*(client: Navi, verb: HttpVerb, target: string,
   ## The verb-named sugar `api.stream.get(target)` (and the six other verbs) forwards
   ## here; this verb-as-argument form is the full-control layer, as `request` is to
   ## the buffered verb helpers.
-  throwIfCancelled(cancel)
-  var rq = buildRequest(client.config, verb, target, headers, params = params)
-  if not client.jar.isNil: applyCookies(client.jar, rq)
-  let (res, controller) = await fetchOpen(rq, client.config.totalMs)
-  if not cancel.isNil:
-    cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
-  let handle = StreamResponse(resp: headerSnapshot(res), client: client, res: res,
-    controller: controller, cancel: cancel, cap: client.config.maxResponseBytes)
-  if not client.jar.isNil: storeCookies(client.jar, rq.url, handle.resp)
-  return handle
+  ##
+  ## `body` is dispatched by type as in `request`. `fetch` cannot reliably stream an
+  ## upload, so a producer is drained into memory first, and the response starts only
+  ## after the whole body has been sent (the native clients are full duplex). `trailers`
+  ## and `trailersAtEnd` are rejected with `ValueError`, as `request` rejects trailers.
+  let hasTrailers = trailers.len > 0 or trailersAtEnd != nil
+  when B is AsyncBodyProducer:
+    streamResolved(client, verb, target, headers, params, cancel, ResolvedBody(),
+                   hasTrailers, body)
+  else:
+    streamResolved(client, verb, target, headers, params, cancel, toBody(body),
+                   hasTrailers)
 
 proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
   ## Pull the next body chunk as bytes, or an empty seq once the body is fully read.
@@ -442,13 +481,13 @@ proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
   var bytes = await readOne(sr.reader)
   if bytes.len == 0:                      # end of body
     sr.phase = spDrained
-    if not sr.cancel.isNil: sr.cancel.disarmHook()
+    sr.cancel.disarmHook(sr.hook)
     return bytes
   sr.seen += bytes.len
   if sr.cap > 0 and sr.seen > sr.cap:
     sr.phase = spDrained
     abortBody(sr.controller)
-    if not sr.cancel.isNil: sr.cancel.disarmHook()
+    sr.cancel.disarmHook(sr.hook)
     raise newException(ResponseTooLargeError,
       "navi: response exceeded maxResponseBytes")
   return bytes
@@ -468,7 +507,7 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
     sr.phase = spDrained
     raise
   finally:
-    if not sr.cancel.isNil: sr.cancel.disarmHook()
+    sr.cancel.disarmHook(sr.hook)
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each chunk with `chunk` bound to

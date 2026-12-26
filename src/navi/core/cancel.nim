@@ -10,9 +10,12 @@ type
   RequestCancelledError* = object of CatchableError
     ## Raised by a request whose `CancelToken` was cancelled.
 
+  CancelHook* = proc() {.closure, gcsafe, raises: [].}
   CancelToken* = ref object
     fired: bool
-    hook: proc() {.closure, gcsafe, raises: [].}  ## async wakeup; nil on the sync backend
+    hooks: seq[tuple[id: int, run: CancelHook]]
+      ## async wakeups, one per request in flight; none on the sync backend
+    lastId: int
 
 proc newCancelToken*(): CancelToken = CancelToken()
 
@@ -21,8 +24,8 @@ proc cancel*(t: CancelToken) =
   ## (for the async backends) another task in the same event loop.
   if t == nil or t.fired: return
   t.fired = true
-  let h = t.hook
-  if h != nil: h()
+  let hooks = move(t.hooks)          # each may disarm others while it runs
+  for h in hooks: h.run()
 
 proc cancelled*(t: CancelToken): bool =
   ## Whether the token has been tripped.
@@ -33,14 +36,23 @@ proc throwIfCancelled*(t: CancelToken) =
   if t != nil and t.fired:
     raise newException(RequestCancelledError, "navi: request cancelled")
 
-proc armHook*(t: CancelToken, h: proc() {.closure, gcsafe, raises: [].}) =
-  ## Backend-internal: register the wakeup that aborts an in-flight request. If
-  ## the token is already tripped, fires it at once so no cancellation is missed.
-  if t == nil: return
-  t.hook = h
-  if t.fired and h != nil: h()
+proc armHook*(t: CancelToken, h: CancelHook): int {.discardable.} =
+  ## Backend-internal: register the wakeup that aborts an in-flight request, and return
+  ## the id to disarm it with. If the token is already tripped, fires it at once so no
+  ## cancellation is missed.
+  if t == nil or h == nil: return
+  if t.fired:
+    h()
+    return
+  inc t.lastId
+  t.hooks.add (t.lastId, h)
+  t.lastId
 
-proc disarmHook*(t: CancelToken) =
-  ## Backend-internal: drop the wakeup once the request has settled, so the token
-  ## holds no reference to the finished request's future.
-  if t != nil: t.hook = nil
+proc disarmHook*(t: CancelToken, id: int) =
+  ## Backend-internal: drop one request's wakeup once it has settled, so the token
+  ## holds no reference to the finished request's future. Others keep theirs.
+  if t == nil: return
+  for i in 0 ..< t.hooks.len:
+    if t.hooks[i].id == id:
+      t.hooks.del i
+      return

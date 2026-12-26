@@ -42,6 +42,30 @@ suite "async websocket client end to end":
 
     waitFor run()
 
+  test "what arrived before the server went is received, though its pings cannot be answered":
+    var th: Thread[WsSrv]
+    var port: int
+    startWsLastWords(th, port)
+    proc run() {.async.} =
+      let api = newNavi()
+      let ws = await api.websocket("ws://127.0.0.1:" & $port & "/chat")
+      check (await ws.receive()).data == "one"
+      for _ in 0 ..< 2:                  # the server is gone: from here on a write fails
+        try: await ws.send("anyone?")
+        except CatchableError: discard
+        await sleepAsync(60)
+      var rest: seq[string]
+      while true:
+        let m = await ws.receive()
+        if m.kind == wmClose:
+          check m.closeCode == closeGoingAway
+          break
+        rest.add m.data
+      check rest == @["two", "three"]
+      await ws.close()
+    waitFor run()
+    joinThread(th)
+
   test "keepalive should raise TimeoutError when the peer never responds":
     var th: Thread[WsSrv]
     var port: int

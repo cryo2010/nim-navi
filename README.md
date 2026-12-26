@@ -187,6 +187,7 @@ Every client shares the same API, and the below table details where they differ.
 | Streaming upload | ✓ | ✓ | ✓ | buffered |
 | `Expect: 100-continue` (`expectContinueMs`) | ✓ | ✓ | ✓ | ✗ |
 | Streaming download (pull) | ✓ | ✓ | ✓ | ✓ |
+| Full-duplex upload (`stream()` with a body) | ✓ (one thread) | ✓ | ✓ | buffered |
 | Sink download (push, `sink =`) | ✓ | ✓ | ✓ | ✓ |
 | Cookie jar | ✓ | ✓ | ✓ | ✓ |
 | Proxy (HTTP + SOCKS5) | ✓ | ✓ | ✓ | ✗ |
@@ -298,6 +299,7 @@ let api = newNavi(config)
 | `retry.limit` | `int` | `2` | Retry attempts; `0` disables. |
 | `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms. |
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs eligible for retry. |
+| `retry.noReplay` | `bool` | `false` | Never re-send a request whose connection broke before an answer; the error is raised instead. See [Retries](#retries). |
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Response statuses that trigger a retry. |
 | `throwHttpErrors` | `bool` | `true` | Raise `HttpError` on a non-2xx response. |
 | `unixSocket` | `string` | `""` | Dial this Unix socket path instead of TCP (POSIX; native clients); the URL host is used only for the Host header and TLS SNI. Bypasses proxies. |
@@ -619,6 +621,16 @@ api.config.retry.statuses = @[429, 503]           # response statuses that trigg
 api.config.retry.maxDelay = 30_000                # cap the wait between attempts (ms)
 ```
 
+`limit` does not cover one case. A pooled connection may turn out to be closed only when a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it. This holds for `request()` and `stream()` on every protocol. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
+
+```nim
+let api = newNavi()
+api.config.retry.limit = 0
+api.config.retry.noReplay = true   # each request is sent at most once, or raises
+```
+
+Redirects and digest challenges are still answered with a new request, and a request that finds no HTTP/3 connection still goes to HTTP/2 or HTTP/1.1, since nothing has been sent then.
+
 ### Timeouts
 
 Set `config.timeouts.total` to bound the whole request, including all retries and their backoff (raising `TimeoutError`). The async clients (asyncdispatch/chronos/js) enforce it with an outer guard that aborts in-flight IO; the sync client enforces it cooperatively, at each connect and read boundary.
@@ -882,6 +894,10 @@ cannot escape it: to stop early, don't call `each` and `close` the handle, or ra
 from the body (which closes the connection and propagates). For an explicit sink
 instead of the loop, use `res.drain(sink)`.
 
+`res.trailers` holds the trailer fields that followed the body, over h1, h2 and h3. They
+come last on the wire, so it is empty until the body has been read to its end (and always
+on `navi/js`, where `fetch` does not expose them).
+
 A handle you open but do not fully drain holds its connection, so `close` it if you
 decide not to read the body. The native handles also close on destruction as a
 backstop; on `navi/js` (no deterministic destructors) call `close` explicitly.
@@ -1009,9 +1025,10 @@ Like the synchronous `BodyProducer`, an async producer is **not replayable**: a
 request carrying one is sent once and never auto-retried, redirected (307/308), or
 digest-replayed, since its producer cannot rewind. The sync client rejects an async
 producer at compile time (it has no event loop to await it). Two paths buffer instead
-of streaming, awaiting each chunk into a full body before sending: HTTP/3 (its C-side
-body pull is synchronous) and `navi/js` (`fetch` cannot stream a request body), so
-the constant-memory property holds on h1 and h2.
+of streaming, awaiting each chunk into a full body before sending: `request()` over
+HTTP/3 (its C-side body pull is synchronous; `stream()` below has no such limit) and
+`navi/js` (`fetch` cannot stream a request body), so the constant-memory property holds
+on h1 and h2.
 
 Any other value is serialized as JSON (`application/json`) via the catch-all arm, so
 an object, ref, or seq can be posted directly:
@@ -1021,6 +1038,64 @@ type Note = object
   title, body: string
 discard api.post("https://example.com/notes", body = Note(title: "hi", body: "there"))
 ```
+
+#### Full duplex: a response while the request is still being sent
+
+`request()` answers once the exchange is over. `stream()` takes a body too, and returns
+as soon as the response *headers* arrive, which may be long before the upload ends. The
+rest of the body goes out while you read the response, over h1, h2 and h3 alike:
+
+```nim
+proc forward(inbound: Inbound) {.async.} =
+  let res = await api.stream.post("https://origin.example/rpc",
+    headers = inbound.headers,
+    body = proc(): Future[string] {.async.} = return await inbound.nextChunk(),
+    trailersAtEnd = proc(): Headers = inbound.trailers)   # known only at the end
+  await inbound.reply(res.status, res.headers)
+  res.each(chunk):
+    await inbound.write(chunk)
+  await inbound.finish(res.trailers)
+  if not res.bodySent: log "the origin answered without taking the whole body"
+```
+
+`body` is dispatched by type as in `request`, and `trailers` are the ones you know up
+front. `trailersAtEnd` is called once, after the producer has reported end of body.
+
+- **Backpressure runs both ways.** The producer is asked for a chunk only once the one
+  before it has gone out (over h3, once fewer than 1 MiB are in flight), and the response
+  is read as fast as you consume it.
+- **A body cut short never looks complete.** When the producer raises, its error comes
+  out of `stream()` or of the read in progress, and the server sees an aborted request: a
+  closed connection without the last chunk on h1, a stream reset on h2 and h3.
+- **A response that ends first ends the exchange.** You get all of it, the rest of the
+  upload is cancelled, and `bodySent` stays `false`. A complete response alone does not
+  tell you that the server took the whole body.
+- **`close`, the `CancelToken` and `timeouts.total` stop the upload** as well as the
+  download. On chronos the producer's pending chunk is cancelled; asyncdispatch cannot
+  cancel, so there it is dropped when it arrives. Do `close` a handle you give up on: a
+  producer written in the proc that holds the handle shares its environment and keeps it
+  alive.
+- **Nothing is replayed behind your back.** Once a producer has been asked for its first
+  chunk the request is not sent again: not on a stale connection, not for a digest
+  challenge, and a 307/308 is handed to you as it is. (A server may answer before that:
+  such a redirect is followed, and its target gets the whole body.) A buffered body can be
+  replayed.
+- `timeouts.read` bounds the wait for the server, so on h1 it does not run while the
+  producer is the slow one. On h2 it is a bound on the whole connection: leave it off, or
+  above the longest pause of your producer. A server that is slow to take the body is not
+  silent, but navi sees only what the system tells it, which comes in steps of a megabyte
+  or two: allow for that much at the slowest rate you expect. For the same reason the
+  timeout runs from the last bytes the *system* took. It may go on taking some for a few
+  seconds after the server has stopped reading, until its buffers are full (Windows does).
+- **A server that answers early and closes** should read on for a moment first (RFC 9112,
+  9.6). If it does not, its reset ends the upload. An answer navi has read by then is
+  good. One it has not is discarded by Windows, and often lost over TLS elsewhere; the call
+  then fails as it does for any broken connection.
+
+The **sync** client has no background task. The thread that reads the response also sends
+the body, a step at a time, so the upload moves only while you are inside `readChunk`,
+`drain` or `each`, and a producer that blocks holds up the response too. On **`navi/js`**
+the body is buffered and sent before the response starts, and trailers are rejected.
 
 #### Expect: 100-continue
 

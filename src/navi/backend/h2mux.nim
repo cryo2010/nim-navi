@@ -25,6 +25,13 @@ proc yieldTurn(): Future[void] =
   ## I/O pass.
   sleepAsync(0)
 
+template onPulled(pull: Future[string], then: untyped) =
+  ## Run `then` when a producer's pending chunk is there.
+  pull.addCallback(proc() {.gcsafe.} = then)
+
+proc dropPull(pull: Future[string]) = discard
+  ## asyncdispatch cannot cancel: the chunk is ignored when it arrives.
+
 include ./h2mux_common
 
 proc isCancellation(e: ref CatchableError): bool {.gcsafe, raises: [].} =

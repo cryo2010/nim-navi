@@ -68,14 +68,16 @@ proc h2ConnectHeaderList*(url: Url, protocol: string, extra: Headers): seq[Heade
   result.add((":authority", authority))
   result.appendMappedHeaders(extra)
 
-proc h2TrailerList*(req: Request): seq[HeaderPair] =
+proc h2TrailerList*(trailers: Headers): seq[HeaderPair] =
   ## Request trailer fields as HPACK pairs (lowercased names). Pseudo-headers and
   ## fields that are meaningless or forbidden in a trailer section (framing,
   ## routing, and `Trailer` itself, RFC 9110 6.5.1) are dropped -- through the shared
   ## `isForbiddenTrailer`, which h1 and h3 filter with too (#296).
-  for (name, value) in req.trailers.pairs:
+  for (name, value) in trailers.pairs:
     if isForbiddenTrailer(name): continue
     result.add((name.toLowerAscii, value))
+
+proc h2TrailerList*(req: Request): seq[HeaderPair] = h2TrailerList(req.trailers)
 
 proc toResponse*(r: H2Response): Response =
   var headers: Headers

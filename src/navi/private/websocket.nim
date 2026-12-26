@@ -61,7 +61,9 @@ proc pumpH2(w: WsH2) =
     w.eof = true
     return
   let toSend = w.h2.feed(chunk)
-  if toSend.len > 0: w.sock.sendAll(toSend)
+  if toSend.len > 0:
+    try: w.sock.sendAll(toSend)
+    except CatchableError: w.eof = true   # what was just read still counts
   let body = w.h2.takeBody(w.sid)         # drain before the eof check: a final DATA
   if body.len > 0: w.inbuf.add body       # frame can carry END_STREAM with its payload
   if w.h2.connError.len > 0 or w.h2.streamEnded(w.sid) or w.h2.streamReset(w.sid):
@@ -136,6 +138,12 @@ proc sendRaw(ws: WebSocket, data: string) =
   of wkH1: ws.tr.conn.sendAll(data)
   of wkH2: h2Send(ws.tr.h2c, data)
   of wkH3: h3Send(ws, data)
+
+proc sendControl(ws: WebSocket, opcode: Opcode, payload: string) =
+  ## Send a ping or pong. A failure is left to the read side: the peer may have gone, and
+  ## the frames that arrived before that must still reach the caller.
+  try: ws.sendRaw(encodeFrame(opcode, payload))
+  except CatchableError: discard
 
 proc recvRaw(ws: WebSocket): string =
   ## Block for the next inbound chunk ("" on EOF / peer half-close).
@@ -378,7 +386,7 @@ proc kaRecv(ws: WebSocket): string =
       ws.open = false
       try: ws.closeRaw() except CatchableError: discard
       raise newException(TimeoutError, "navi: websocket keepalive timed out")
-    ws.sendRaw(encodeFrame(opPing, ""))
+    ws.sendControl(opPing, "")
     ws.pingOutstanding = true
 
 proc failClose(ws: WebSocket, code: uint16) =
@@ -436,7 +444,7 @@ proc receive*(ws: WebSocket): WsMessage =
       raise
     case o.reply
     of wrPong:
-      ws.sendRaw(encodeFrame(opPong, o.replyPayload))
+      ws.sendControl(opPong, o.replyPayload)
     of wrCloseEcho:
       if ws.open:
         try: ws.sendRaw(encodeFrame(opClose, o.replyPayload))
@@ -520,7 +528,7 @@ proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
       ws.failClose(closeProtocolError)
       raise newException(ValueError, "navi: masked WebSocket frame received from server")
     case f.opcode
-    of opPing: ws.sendRaw(encodeFrame(opPong, f.payload)); continue
+    of opPing: ws.sendControl(opPong, f.payload); continue
     of opPong: continue
     else: return (f, false)
 

@@ -7,6 +7,7 @@
 ##   3. void form: a void sink always continues.
 ##   4. delivery rule: a 503-then-200 (retry) delivers only the final 200 body.
 ##   5. throw + non-2xx: a 404 never calls the sink and raises HttpError.
+##   6. stream() cancelled while its body producer runs sends nothing.
 
 import navi/js
 
@@ -75,12 +76,27 @@ proc throwNeverCallsSink(): Future[void] {.async.} =
   doAssert not called, "sink must not be called for a thrown non-2xx"
   echo "OK: throw + non-2xx never calls the sink"
 
+proc cancelledProducer(): Future[void] {.async.} =
+  let api = newNavi()
+  let token = newCancelToken()
+  var asked = 0
+  let body = proc(): Future[string] {.async.} =
+    inc asked
+    token.cancel()
+    return (if asked == 1: "x" else: "")
+  var cancelled = false
+  try: discard await api.stream(POST, base & "/body", body = body, cancel = token)
+  except RequestCancelledError: cancelled = true
+  doAssert cancelled, "the request went out in spite of the cancellation"
+  echo "OK: a cancelled producer sends nothing"
+
 proc main() {.async.} =
   await chunkedDelivery()
   await earlyStop()
   await voidForm()
   await retryDeliversFinalOnly()
   await throwNeverCallsSink()
+  await cancelledProducer()
   echo "ALL OK: navi/js response sink"
 
 discard main()
