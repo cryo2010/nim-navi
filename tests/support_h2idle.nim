@@ -33,7 +33,7 @@ var
   number: Atomic[int]
   requests*: Atomic[int]                 ## request heads that have arrived
   following: Atomic[int]                 ## what follows an answer and is not sent yet
-  seen: array[64, Atomic[int]]           ## times that a path with this ID was asked for
+  seen: array[4096, Atomic[int]]         ## times that a path with this ID was asked for
 
 proc settled*(): bool = following.load == 0
 
