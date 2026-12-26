@@ -257,6 +257,13 @@ var openedConnections* {.threadvar.}: int
 
 # --- fd readiness ------------------------------------------------------
 
+const nimIoselector {.strdefine.} = ""           # std/selectors' own switch
+const epollWaits = nimIoselector == "epoll" or (nimIoselector == "" and
+  ((defined(linux) and not defined(emscripten)) or defined(nuttx)))
+when epollWaits:
+  import std/epoll
+  from std/selectors import getFd
+
 when defined(windows):
   # Shutting a socket down ends every wait on it at once on POSIX. Windows does not
   # promise that: an overlapped send stays pending, and a readiness event stays silent,
@@ -420,22 +427,70 @@ when defined(windows):
     park(fd, fut)
     fut
 else:
-  template wakeable[T](fd: AsyncFD, io: Future[T]): Future[T] = io
+  when epollWaits:
+    # std asks epoll for EPOLLRDHUP with every wait, and unregisters a socket when nothing
+    # but that is reported: a write that was parked when the peer finished talking was
+    # never told that there is room again (reproduced on Nim 2.2.10). So it is taken out
+    # of std's request here whenever that covers a write. std sees no difference, for it
+    # still handles all that is asked for. A read needs no EPOLLRDHUP, as the end of the
+    # stream is readable.
+    var epollParked {.threadvar.}: Table[int, tuple[reads, writes: int]]
+      ## What std has registered for a socket, as far as navi waits for it.
+
+    proc dropRdHup(fd: AsyncFD) =
+      let parked = epollParked.getOrDefault(fd.int)
+      if parked.writes == 0: return
+      var event = EpollEvent(events: EPOLLOUT)
+      if parked.reads > 0: event.events = event.events or EPOLLIN
+      event.data.u64 = fd.uint                   # as std tells the sockets apart
+      discard epoll_ctl(getGlobalDispatcher().getIoHandler().getFd().cint,
+                        EPOLL_CTL_MOD, fd.cint, addr event)
+
+    proc waitBegan(fd: AsyncFD, forWrite: bool) =
+      ## Right after std was asked to wait.
+      let parked = addr epollParked.mgetOrPut(fd.int, (0, 0))
+      if forWrite: inc parked.writes else: inc parked.reads
+      dropRdHup(fd)
+
+    proc waitEnded(fd: AsyncFD, forWrite: bool) =
+      epollParked.withValue(fd.int, parked):
+        if forWrite: dec parked.writes else: dec parked.reads
+        if parked.reads == 0 and parked.writes == 0: epollParked.del(fd.int)
+        elif not forWrite:
+          # std renews its request for the write once its callbacks are done, and runs
+          # what is queued here after that, before it waits again.
+          callSoon(proc() {.gcsafe.} = dropRdHup(fd))
+  else:
+    template waitBegan(fd: AsyncFD, forWrite: bool) = discard
+    template waitEnded(fd: AsyncFD, forWrite: bool) = discard
+
+  proc wakeable[T](fd: AsyncFD, io: Future[T]): Future[T] =
+    ## `io`, a send or receive of std's own, which a shutdown ends by itself.
+    when epollWaits:
+      if not io.finished:
+        const forWrite = T is void
+        waitBegan(fd, forWrite)
+        io.addCallback(proc() {.gcsafe.} = waitEnded(fd, forWrite))
+    io
 
   proc waitRead(fd: AsyncFD): owned(Future[void]) =
     ## Complete once `fd` is readable. One-shot: the callback returns true so the
     ## dispatcher drops it after firing.
     let fut = newFuture[void]("navi.waitRead")
     addRead(fd, proc(f: AsyncFD): bool =
+      waitEnded(fd, forWrite = false)
       if not fut.finished: fut.complete()
       true)
+    waitBegan(fd, forWrite = false)
     fut
 
   proc waitWrite(fd: AsyncFD): owned(Future[void]) =
     let fut = newFuture[void]("navi.waitWrite")
     addWrite(fd, proc(f: AsyncFD): bool =
+      waitEnded(fd, forWrite = true)
       if not fut.finished: fut.complete()
       true)
+    waitBegan(fd, forWrite = true)
     fut
 
 proc closeFd(fd: AsyncFD) =

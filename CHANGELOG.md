@@ -143,6 +143,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   `timeouts.read` on asyncdispatch and chronos, and on all three native clients the wait
   for the response starts when the peer has taken the upload, not when it was handed to
   the system (Linux and macOS).
+- **asyncdispatch on Linux: an upload no longer hangs when the server finishes sending
+  first.** If the server closed its side of the connection while the client was waiting to
+  send more, as after an early answer, the client was never told that it could go on. The
+  upload or WebSocket send then hung for good unless a timeout was set.
 - **asyncdispatch on Windows: a read no longer stops because of a write beside it.** When
   a TLS upload or WebSocket send had to wait for the peer, a read waiting on the same
   connection, as on every h2 connection and WebSocket, was never told of data again: the

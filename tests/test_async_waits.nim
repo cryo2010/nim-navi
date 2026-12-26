@@ -4,6 +4,7 @@
 ## was closed took the registration of whatever socket had the number by then.
 import unittest
 import std/[atomics, importutils, nativesockets, net, os]
+from std/openssl import SSL_shutdown
 import navi/backend/asyncdispatch as be
 import navi/backend/openssl_ctx
 import ./support_port, ./support_tls
@@ -75,7 +76,9 @@ proc serveSteps(ctx: StepCtx) {.thread.} =
             if step == stReadAndSay and unsaid >= sayEvery:
               unsaid -= sayEvery
               discard client.send(addr byte, 1)
-        of stFin: discard shutdown(client.getFd, 1)
+        of stFin:
+          if ctx.tls: discard SSL_shutdown(client.sslHandle)      # a close_notify
+          discard shutdown(client.getFd, 1)
         of stFinish: break
     except CatchableError: discard             # the client left; the test counts bytes
     # Without a close_notify, and with bytes unread that makes it a reset.
@@ -236,26 +239,39 @@ suite "waits on a connection, asyncdispatch":
     check within(write, 1000)
     peer.finish()
 
-  test "a parked wait should not keep the event loop busy":
-    # The end of what the peer has to say does not make room for a write.
-    let peer = startSteps()
-    let conn = peer.dial()
-    let write = conn.sendAll(newString(big))
-    pause(200)
-    check not write.finished
-    check turnsWhile(300) < 100
-    peer.tell(stFin)
-    pause(100)
-    check not write.finished
-    check turnsWhile(300) < 100
-    peer.tell(stRead, big)
-    check within(write)
-    for _ in 1 .. 1000:            # a close with something unread cuts off what is left
-      if peer.got.load == big: break
-      pause(5)
-    check peer.got.load == big
-    waitFor conn.close()
-    peer.finish()
+  test "a parked wait should neither get lost nor keep the event loop busy":
+    # Nor does it get lost when the peer has nothing more to say, which makes no room
+    # for a write but is an event of its own to epoll.
+    type Reading = enum rNone, rUntilTheEnd, rBefore
+    for tls in [true, false]:
+      for reading in Reading:                  # beside the write
+        checkpoint "tls " & $tls & ", " & $reading
+        let peer = startSteps(tls)
+        let conn = peer.dial()
+        let write = conn.sendAll(newString(big))
+        pause(200)
+        check not write.finished
+        check turnsWhile(300) < 100
+        if reading == rBefore:
+          let read = conn.recvSome()
+          pause(20)
+          peer.tell(stSay)
+          check within(read, 5000)
+        let ending = if reading == rUntilTheEnd: conn.recvSome() else: nil
+        pause(20)
+        peer.tell(stFin)
+        pause(100)
+        check not write.finished
+        check turnsWhile(300) < 100
+        if reading == rUntilTheEnd: check ending.finished
+        peer.tell(stRead, big)
+        check within(write, 10_000)
+        for _ in 1 .. 1000:        # a close with something unread cuts off what is left
+          if peer.got.load == big: break
+          pause(5)
+        check peer.got.load == big
+        waitFor conn.close()
+        peer.finish()
 
   test "waits should leave nothing behind":
     proc round(tls: bool) =
