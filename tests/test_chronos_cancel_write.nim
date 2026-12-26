@@ -5,7 +5,7 @@ import std/[monotimes, strutils, times]
 import navi/chronos
 import navi/core/cancel
 import navi/core/response          # navi's TimeoutError
-import navi/backend/[chronos_write, unsent]
+import navi/backend/chronos_write
 import ./support
 
 suite "cancellation on chronos":
@@ -68,7 +68,7 @@ suite "cancellation on chronos":
       let server = createStreamServer(initTAddress("127.0.0.1:0"), serve, {ReuseAddr})
       server.start()
       let conn = await connect(server.localAddress())
-      let waits = new(SendWaits)
+      let waits = new(WriteQueue)
       proc begin(): Future[void] =
         let data = new(string)
         data[] = repeat('x', size)

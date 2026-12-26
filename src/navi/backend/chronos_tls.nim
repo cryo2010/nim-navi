@@ -15,6 +15,7 @@
 when defined(ssl):
   import pkg/chronos, pkg/chronos/transports/stream
   import std/openssl
+  from std/nativesockets import SocketHandle
   import ./openssl_ctx, ./chronos_write, ./unsent
 
   export openssl_ctx
@@ -47,9 +48,12 @@ when defined(ssl):
                             ## authenticated (see `closedCleanly`)
       stallMs*: int         ## how long the peer may take nothing of a write before it
                             ## fails with a TimeoutError; 0 waits forever
-      waits*: ref SendWaits ## the parked writes, shared with the Conn once there is one
+      waits*: ref WriteQueue ## the writes under way, shared with the Conn once there is one
 
   const tlsBufSize = 65536   # drain multiple TLS records per read (see naviReadBufSize)
+  const maxEncrypt = 1 shl 20
+    ## How much to encrypt before sending it: the memory BIO in between holds all of it
+    ## (and at most about 1.5 GB), and SSL_write takes a C int.
   const closeNotifyMs = 1000
     ## upper bound on pushing the close_notify alert out in `close`, so a peer that
     ## has stopped reading cannot stall a teardown
@@ -73,7 +77,7 @@ when defined(ssl):
     let (ssl, rbio, wbio) = newClientSslMem(ctx, host, verify, slot)
     ChronosTls(transport: transport, sslp: ssl, host: host, verify: verify,
                rbio: rbio, wbio: wbio,
-               slot: slot, writeLock: newAsyncLock(), waits: new(SendWaits),
+               slot: slot, writeLock: newAsyncLock(), waits: new(WriteQueue),
                inBuf: newStringUninit(tlsBufSize))   # overwritten by every readOnce
 
   proc stackTls*(t: ChronosTls, ctx: SslContext, host: string, verify: bool,
@@ -104,6 +108,7 @@ when defined(ssl):
       if n <= 0: break
       buf[].setLen(n)
       await t.transport.boundedWrite(buf, t.stallMs, t.waits)
+      if t.sslp.isNil: raise newException(IOError, "navi: connection closed")
 
   proc flushOut(t: ChronosTls) {.async.} =
     ## Drain the write-BIO under `writeLock`, waiting for the lock if a writer holds
@@ -224,49 +229,66 @@ when defined(ssl):
       else:
         raise tlsHandshakeError(IOError, t.sslp, t.host, t.verify)
 
-  proc write*(t: ChronosTls, data: string) {.async.} =
-    ## Encrypt and send `data`. Serialized so concurrent h2 streams (and the mux
-    ## reader's control frames) never interleave records.
-    if data.len == 0: return
+  proc encryptAndSend(t: ChronosTls, data: ref string) {.async.} =
+    ## The write itself. Never cancelled, and it owns `writeLock`, which it releases.
+    try:
+      var off = 0
+      while off < data[].len:
+        # `close` may have freed the session while the last piece was on its way.
+        if t.sslp.isNil or t.transport.closed():
+          raise newException(IOError, "navi: connection closed")
+        ErrClearError()   # see `readSome`: SSL_get_error needs an empty error queue
+        let n = SSL_write(t.sslp, cast[cstring](addr data[][off]),
+                          min(maxEncrypt, data[].len - off))
+        if n > 0:
+          off += n
+          await t.drainOut()
+        else:
+          let err = SSL_get_error(t.sslp, n)
+          case err
+          of SSL_ERROR_WANT_WRITE:
+            await t.drainOut()
+          of SSL_ERROR_WANT_READ:
+            # SSL_write wants input: post-handshake that means the peer asked for a
+            # TLS 1.2 renegotiation. This path cannot read the transport itself --
+            # chronos allows one pending read per transport and the read path (the
+            # h2 mux reader, or a ws receive) normally owns it, so a second
+            # `readOnce` raises "Read operation already pending!" at once, which
+            # used to surface as a bogus EOF and tear the connection down (#444).
+            # Renegotiation is now off (SSL_OP_NO_RENEGOTIATION on the context, as
+            # RFC 9113 9.2.1 requires for h2), so a peer that still drives us here
+            # is misbehaving: drain whatever alert OpenSSL queued and report it.
+            await t.drainOut()
+            raise newException(IOError,
+              "navi: TLS peer requested renegotiation during a write, which navi " &
+              "does not allow")
+          else:
+            raise newException(IOError, "navi: TLS write failed")
+    finally:
+      dec t.writers
+      t.writeLock.release()
+
+  proc writeBytes(t: ChronosTls, data: ref string) {.async.} =
     # `writers` tells the read path a writer owns (or is queued for) `writeLock`,
     # so it can skip its opportunistic flush instead of waiting for the lock. It
     # must cover the acquire too, and a cancelled acquire must still clear it.
     inc t.writers
-    try:
-      await t.writeLock.acquire()
-      try:
-        var off = 0
-        while off < data.len:
-          ErrClearError()   # see `readSome`: SSL_get_error needs an empty error queue
-          let n = SSL_write(t.sslp, cast[cstring](addr data[off]), data.len - off)
-          if n > 0:
-            off += n
-            await t.drainOut()
-          else:
-            let err = SSL_get_error(t.sslp, n)
-            case err
-            of SSL_ERROR_WANT_WRITE:
-              await t.drainOut()
-            of SSL_ERROR_WANT_READ:
-              # SSL_write wants input: post-handshake that means the peer asked for a
-              # TLS 1.2 renegotiation. This path cannot read the transport itself --
-              # chronos allows one pending read per transport and the read path (the
-              # h2 mux reader, or a ws receive) normally owns it, so a second
-              # `readOnce` raises "Read operation already pending!" at once, which
-              # used to surface as a bogus EOF and tear the connection down (#444).
-              # Renegotiation is now off (SSL_OP_NO_RENEGOTIATION on the context, as
-              # RFC 9113 9.2.1 requires for h2), so a peer that still drives us here
-              # is misbehaving: drain whatever alert OpenSSL queued and report it.
-              await t.drainOut()
-              raise newException(IOError,
-                "navi: TLS peer requested renegotiation during a write, which navi " &
-                "does not allow")
-            else:
-              raise newException(IOError, "navi: TLS write failed")
-      finally:
-        t.writeLock.release()
-    finally:
+    try: await t.writeLock.acquire()
+    except CancelledError as e:
       dec t.writers
+      raise e
+    let sending = t.encryptAndSend(data)
+    await sending.join()           # not `sending` itself: a cancellation would reach it
+    await sending
+
+  proc write*(t: ChronosTls, data: string): Future[void] =
+    ## Encrypt and send `data`. Serialized so concurrent h2 streams (and the mux
+    ## reader's control frames) never interleave records. A caller that is cancelled
+    ## while it waits for its turn sends nothing; after that all of it goes out, in the
+    ## background, because the other streams could not live with half a frame.
+    let bytes = new(string)
+    bytes[] = data
+    t.writeBytes(bytes)
 
   proc readSome*(t: ChronosTls): Future[string] {.async.} =
     ## Decrypt and return one chunk of application data, or "" on a clean close
@@ -364,6 +386,9 @@ when defined(ssl):
       discard SSL_shutdown(t.sslp)
       SSL_free(t.sslp); t.sslp = nil; t.hop = nil
     if not t.transport.isNil: t.transport.close()
+
+  proc takenBytes*(t: ChronosTls): int =
+    look(t.waits, SocketHandle(t.transport.fd)).taken
 
   proc shutdownTransport*(t: ChronosTls) =
     ## Initiate transport close without awaiting, to unblock a reader parked on a

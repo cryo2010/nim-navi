@@ -1,14 +1,20 @@
 ## A free port for a test peer on its own thread: the kernel picks one and the thread
 ## that starts the peer waits for it, so any number of suites can run at once.
-import std/[net, os, atomics]
+import std/[net, nativesockets, os, atomics]
+when defined(windows):
+  const SO_RCVBUF = 0x1002      # not in std/winlean
+else:
+  from std/posix import SO_RCVBUF
 
 var published: Atomic[int]     # peers are started one at a time, from the test's thread
 
-proc listenAnywhere*(): Socket =
+proc listenAnywhere*(rcvBuf = 0): Socket =
   ## On the peer's thread: an unbuffered listener on a free loopback port. (127.0.0.1
   ## because sandboxes reject the wildcard; unbuffered because a buffered recv batches
-  ## reads and stalls frame exchanges.)
+  ## reads and stalls frame exchanges.) `rcvBuf` sets the receive buffer of the
+  ## connections, for a peer that is to be seen not to read.
   result = newSocket(buffered = false)
+  if rcvBuf > 0: setSockOptInt(result.getFd, SOL_SOCKET.int, SO_RCVBUF.int, rcvBuf)
   result.bindAddr(Port(0), "127.0.0.1")
   result.listen()
   published.store(result.getLocalAddr()[1].int)

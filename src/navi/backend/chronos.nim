@@ -8,6 +8,7 @@
 ## (it links OpenSSL, exactly as the other native backends do).
 
 import std/[strutils, base64]
+from std/nativesockets import SocketHandle
 import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
@@ -71,10 +72,10 @@ type
       tls: ChronosTls          ## OpenSSL pump; nil if plaintext
     protocol*: string    ## negotiated ALPN protocol ("h2" / "http/1.1" / "")
     readMs: int          ## per-read stall timeout in ms; 0 blocks indefinitely
-    writeLock: AsyncLock ## plaintext only: a write that is watched for a stall goes in
-                         ## pieces, and another one must not land between them (TLS has
-                         ## its own lock)
-    waits: ref SendWaits ## how `recvSome` knows that an upload is still going out
+    writeLock: AsyncLock ## plaintext only: whoever has to wait for it can still be
+                         ## cancelled without its bytes going out (TLS has its own)
+    waits: ref WriteQueue ## the writes under way: `recvSome` leaves a peer that is
+                         ## still taking an upload to them
     parked: ref ParkedRead
                          ## the read a `recvWithin` started and abandoned when its
                          ## bound expired. chronos CAN cancel a read, but a cancelled
@@ -246,7 +247,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   var conn: Conn
   conn.readMs = readMs
   conn.writeLock = newAsyncLock()
-  conn.waits = new(SendWaits)
+  conn.waits = new(WriteQueue)
   conn.parked = new(ParkedRead)   # empty; filled only by an expired `recvWithin`
 
   proc establish() {.async.} =
@@ -545,8 +546,8 @@ proc startRead(c: Conn): Future[string] =
 proc recvSome*(c: Conn): Future[string] {.async.} =
   ## One chunk; "" means the peer closed. Bounded by `readMs` (the per-read stall
   ## timeout) when set; on expiry the read is cancelled and TimeoutError is raised
-  ## (terminal: the caller tears the connection down). While an upload is still going
-  ## out, its own bound applies instead (see `SendWaits`). A read parked by an earlier
+  ## (terminal: the caller tears the connection down). It does not run while the peer is
+  ## still taking an upload (see `ReadLimit`). A read parked by an earlier
   ## `recvWithin` is resumed here, so its bytes reach this caller instead of being lost.
   ##
   ## A read that completes without parking (the peer keeps the socket readable, and
@@ -558,11 +559,12 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
   let readFut = c.startRead()
   let parks = not readFut.finished()
   if c.readMs > 0 and not readFut.finished():
-    var seen = c.waits.over
+    let fd = SocketHandle(c.transport.fd)
+    var limit = unsent.startRead(c.waits, fd, c.readMs)
     try:
       # `join`, because `withTimeout` would cancel the read itself.
-      while not await withTimeout(readFut.join(), c.readMs.milliseconds):
-        if not c.waits.sending(seen):
+      while not await withTimeout(readFut.join(), limit.waitMs.milliseconds):
+        if limit.expired(c.waits, fd):
           raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
     except CatchableError as e:            # expired, or this task was cancelled
       await noCancel readFut.cancelAndWait()
@@ -637,6 +639,12 @@ proc closeSync*(c: Conn) =
   if not c.writer.isNil: c.writer.close()
   if not c.reader.isNil: c.reader.close()
   if not c.transport.isNil: c.transport.close()
+
+proc takenBytes*(c: Conn): int =
+  ## What the peer has taken of everything sent so far.
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.takenBytes
+  look(c.waits, SocketHandle(c.transport.fd)).taken
 
 proc shutdownConn*(c: Conn) =
   ## Initiate transport close without awaiting, to unblock a reader parked on a

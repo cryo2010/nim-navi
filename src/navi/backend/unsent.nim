@@ -4,9 +4,10 @@
 ## only reports that once a good part of the send buffer is free (a third of it on
 ## Linux, which can be megabytes). A peer that reads slowly but steadily can take
 ## longer than `timeouts.read` to get there, so before a wait is called a stall the
-## backends compare this count: if it went down, the peer is alive.
+## backends compare this count: if it went down, the peer is alive. The same count tells
+## a reader that the peer is still busy with an upload and owes no answer yet.
 
-import std/nativesockets
+import std/[monotimes, nativesockets, times]
 when defined(linux) or defined(macosx): import std/posix
 
 when defined(linux):
@@ -28,34 +29,111 @@ proc unsentBytes*(fd: SocketHandle): int {.raises: [].} =
     var size = SockLen(sizeof n)
     if getsockopt(fd, SOL_SOCKET, SO_NWRITE, addr n, addr size) == 0: result = n.int
 
-const stallChunk* = 64 * 1024
-  ## What the async backends hand over at a time while a stall is watched for: a
-  ## finished piece is progress wherever `unsentBytes` cannot tell.
+const
+  stallChunk* = when defined(windows): 16 * 1024 else: 64 * 1024
+    ## What an async backend hands over at a time where it cannot write to the socket
+    ## itself (Windows). A finished piece is the only progress there is to see there,
+    ## so a peer has to take one within the limit: not too large, then.
+  maxSend* {.intdefine: "naviMaxSend".} = 1 shl 30
+    ## The most to hand to one write call: SSL_write and Winsock take a C int.
+  chatter = 16 * 1024
+    ## What a peer may be about to acknowledge at any moment (pings, small requests).
+    ## Only more than this says that it is still busy with an upload.
+  quickWaitMs = when defined(windows): 50 else: 0
+    ## Overlapped writes wait for their completion packet even if there was room. One
+    ## that is over sooner than this says nothing about the peer.
 
-type SendWaits* = object
-  ## The waits of one connection's writes, for its reader (async backends). A peer that
-  ## is still taking an upload owes no answer yet, so the read limit leaves it to the
-  ## write's own. Writes that never had to wait say nothing about the peer.
-  waiting*: int        ## under way
-  queued*: int         ## chronos only: writes it has yet to finish, waited for or not
-  over*: int           ## finished so far
+proc sendLen*(left: int): int {.inline.} =
+  ## How much of `left` bytes to give to one write call.
+  min(left, maxSend)
 
-proc sending*(w: ref SendWaits, seen: var int): bool {.raises: [].} =
-  ## Whether a write is waiting, or has done so since the `over` in `seen`, which is
-  ## brought up to date.
-  if w.isNil: return false
-  result = w.waiting > 0 or w.over != seen
-  seen = w.over
+type
+  SendWaits* {.inheritable.} = object
+    ## What the writes of one connection tell its reader (async backends).
+    waiting*: int        ## callers waiting for a write that found no room
+    over*: int           ## such waits so far that have ended
+    accepted*: int       ## bytes the kernel has taken so far
+    queued*: int         ## chronos only: writes not finished yet, waited for or not
 
-type StallWatch* = object
-  ## Tells a stalled send from a slow one, over the waits between two bytes written.
-  left: int
+  Progress* = object
+    ## The state of a connection's sends at the last look, to tell a peer that has
+    ## stopped from one that is slow. The peer took `accepted` minus what is still
+    ## `left`, so that is what has to have grown: `left` alone also stays level when
+    ## the kernel takes new data as fast as the peer does.
+    left, accepted: int
 
-proc startWatch*(fd: SocketHandle): StallWatch {.raises: [].} =
-  StallWatch(left: unsentBytes(fd))
+proc look*(waits: ref SendWaits, fd: SocketHandle): Progress {.raises: [].} =
+  Progress(left: unsentBytes(fd), accepted: if waits.isNil: 0 else: waits.accepted)
 
-proc progressed*(w: var StallWatch, fd: SocketHandle): bool {.raises: [].} =
+proc taken*(p: Progress): int {.inline.} = p.accepted - max(p.left, 0)
+
+proc progressed*(p: var Progress, waits: ref SendWaits, fd: SocketHandle): bool
+    {.raises: [].} =
   ## Whether the peer has taken anything since the last look.
-  let now = unsentBytes(fd)
-  result = now >= 0 and now < w.left
-  w.left = now
+  let now = look(waits, fd)
+  result = now.taken > p.taken
+  p = now
+
+proc uploading*(p: var Progress, waits: ref SendWaits, fd: SocketHandle): bool
+    {.raises: [].} =
+  ## Whether the peer has been working through a backlog since the last look, so that it
+  ## owes no answer yet. A small write that it takes at once is none: a WebSocket peer
+  ## that hangs still acknowledges pings.
+  let before = p
+  if not p.progressed(waits, fd) or p.left < 0: return false
+  p.taken - before.taken < before.left or before.left > chatter or p.left > chatter
+
+proc backlog*(p: Progress): bool {.inline.} = p.left > chatter
+
+proc fromNow(ms: int): MonoTime {.raises: [].} =
+  getMonoTime() + initDuration(milliseconds = min(ms, high(int32).int))   # no overflow
+
+type ReadLimit* = object
+  ## When a read has waited for too long. `timeouts.read` runs from the start of the
+  ## read, from the last moment a write was waiting for room (that one has its own
+  ## limit, which ends the connection) or from the last sign that the peer was still
+  ## taking an upload out of the kernel's buffer, whichever came last. Nothing else that
+  ## is sent renews it. Windows and the BSDs do not say what is left in that buffer, so
+  ## there the limit runs from the last write that had to wait; macOS sees the peer take
+  ## data in steps only, as its receive window opens (up to a few hundred KB).
+  ms, over: int
+  sends: Progress
+  ends: MonoTime
+
+proc startRead*(waits: ref SendWaits, fd: SocketHandle, ms: int): ReadLimit
+    {.raises: [].} =
+  ReadLimit(ms: ms, over: if waits.isNil: 0 else: waits.over, sends: look(waits, fd),
+            ends: fromNow(ms))
+
+proc waitMs*(r: ReadLimit): int {.raises: [].} =
+  ## How long to wait before asking `expired` again.
+  result = max(int((r.ends - getMonoTime()).inMilliseconds) + 1, 1)
+  if r.sends.backlog: result = min(result, r.ms div 4 + 1)   # to see when it is gone
+
+proc due*(r: ReadLimit): bool {.raises: [].} =
+  ## Whether `expired` has anything new to say.
+  r.sends.backlog or getMonoTime() >= r.ends
+
+proc expired*(r: var ReadLimit, waits: ref SendWaits, fd: SocketHandle): bool
+    {.raises: [].} =
+  ## Whether the limit is up. Call it after each wait that brought nothing.
+  let over = if waits.isNil: 0 else: waits.over
+  if r.sends.uploading(waits, fd) or over != r.over or
+     (not waits.isNil and waits.waiting > 0):
+    r.over = over
+    r.ends = fromNow(r.ms)
+  getMonoTime() >= r.ends
+
+type SendWait* = object
+  ## One wait of a writer for room.
+  since: MonoTime
+
+proc beginWait*(waits: ref SendWaits): SendWait {.raises: [].} =
+  inc waits.waiting
+  when quickWaitMs > 0: result.since = getMonoTime()
+
+proc endWait*(waits: ref SendWaits, w: SendWait) {.raises: [].} =
+  dec waits.waiting
+  when quickWaitMs > 0:
+    if (getMonoTime() - w.since).inMilliseconds < quickWaitMs: return
+  inc waits.over
