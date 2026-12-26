@@ -156,6 +156,7 @@ suite "SSE shares the caller's client (" & sseBackendName & ", #466)":
     check firstStatus == 200
     check afterStream == 1
     check refused
+    waitSseRequests(addr requests, 2)   # the server counts after it has answered
     check requests == 2
     check accepts == 1
     drainSseKeepAlive(port, 4, addr accepts)
