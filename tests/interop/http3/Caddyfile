@@ -42,6 +42,13 @@ https://localhost:4433, https://127.0.0.1:4433 {
 		respond "{$SSE_BODY}" 200
 	}
 
+	# Requests that are never answered, and an event stream that falls silent after its
+	# first event (silent_origin.py), for the give-up test.
+	@silent path /silent /quiet-sse
+	handle @silent {
+		reverse_proxy 127.0.0.1:4437
+	}
+
 	# Echoes the TLS server_name the client sent, so the #451 probe can assert that
 	# an IP-literal origin sends no SNI at all (RFC 6066 3) while a DNS origin does.
 	handle /sni {

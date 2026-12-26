@@ -154,6 +154,22 @@ echo ">>> building and running the SSE-over-h3 test (#466, chronos client)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/sse_chronos_test "$DIR/sse_chronos_test.nim"
 /tmp/sse_chronos_test
 
+echo ">>> building and running the h3 give-up test (asyncdispatch and chronos)"
+export NAVI_H3_SILENT_LOG=/tmp/silent.log
+python3 "$DIR/silent_origin.py" 4437 >"$NAVI_H3_SILENT_LOG" 2>&1 &
+SILENT_PID=$!
+trap 'kill "$SILENT_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do
+  if grep -q listening "$NAVI_H3_SILENT_LOG"; then break; fi
+  sleep 0.1
+done
+for client in Async Chronos; do
+  nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -d:"naviGiveUp$client" \
+    -o:"/tmp/giveup_test_$client" "$DIR/giveup_test.nim"
+  "/tmp/giveup_test_$client"
+done
+kill "$SILENT_PID" 2>/dev/null || true
+
 echo ">>> building and running the proxy-keeps-h3-off test (#483, all three clients)"
 MODE=split python3 "$ROOT/tests/interop/http_connect_proxy.py" 4436 >/tmp/h3proxy.log 2>&1 &
 H3PROXY_PID=$!
