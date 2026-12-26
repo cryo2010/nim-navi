@@ -2,7 +2,7 @@
 import unittest
 import std/[monotimes, net, options, os, strutils]
 from std/times import inMilliseconds
-import navi/chronos
+import navi/chronos {.all.}         # guard
 import navi/backend/api             # ProxyTarget
 import navi/backend/chronos as be
 import navi/core/[cancel, request]
@@ -31,3 +31,15 @@ suite "giving up a future, chronos":
     check peer.received < big
     waitFor api.close()
     peer.stop()
+
+  test "a task that ends with a result although it was cancelled should give it":
+    # What it opened would be lost otherwise; only the caller can close it.
+    proc late(): Future[string] {.async.} =
+      try: await sleepAsync(10.seconds)
+      except CancelledError: discard
+      return "opened"
+    check waitFor(guard(20, late(), nil)) == "opened"
+    let token = newCancelToken()
+    let guarded = guard(0, late(), token)
+    token.cancel()
+    check waitFor(guarded) == "opened"
