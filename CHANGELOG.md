@@ -81,7 +81,7 @@ onward (pre-1.0, minor versions may include breaking changes).
   a sink or body producer is not called again.
 - **One request no longer takes others down with it while they share a connect.** On
   chronos, cancelling or timing out one of several requests that waited for the same h2
-  connection failed all of them. The connect now goes on while anyone waits for it, and
+  or h3 connection failed all of them. The connect now goes on while anyone waits for it, and
   is given up with the last one.
 - **A peer that takes data slowly but steadily is not mistaken for a stalled one** by
   `timeouts.read` on asyncdispatch and chronos, and on all three native clients the wait
@@ -100,6 +100,8 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **chronos: a cancelled h2 request gives its stream back at once.** It counted against
   the server's limit until the server sent something, and for good if it was cancelled
   while waiting for the response headers.
+- **asyncdispatch, chronos: an idle event stream over HTTP/3 reconnects.** The read that
+  `idleTimeoutMs` gave up on was never woken, so `next` hung.
 - **asyncdispatch, chronos: a body of more than 2 GiB can be sent over TLS.** Its length
   did not fit the C int that OpenSSL takes: the first crashed with a `RangeDefect`, the
   second failed the request.
