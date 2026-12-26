@@ -104,13 +104,15 @@ jobs:
         if: matrix.suite
         run: checkmate --bail
 
-      # Certificate verification on the OpenSSL 3 the rpaths found. macOS has no way
-      # to try a private CA in the default trust store without editing a system file,
-      # so that one case is an explicit SKIP here (Linux and Windows run it).
+      # Certificate verification on the OpenSSL 3 the rpaths found. The default-store
+      # case redirects the store inside the test client only, so it edits no system
+      # file; NAVI_TLS_REQUIRE_DEFAULT_STORE makes skipping it a failure.
       - name: Run the certificate-verification suite
         if: matrix.suite
         timeout-minutes: 15
         run: NAVI_OPENSSL="$(brew --prefix openssl@3)/bin/openssl" bash tests/interop/tls_conformance.sh
+        env:
+          NAVI_TLS_REQUIRE_DEFAULT_STORE: "1"
 
       # Installs the checkout as a package and builds consumers of every entry
       # outside the tree (so no repo config applies), with -d:naviHttp3 too on

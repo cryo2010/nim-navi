@@ -101,14 +101,20 @@ or expired intermediate, non-CA issuer, client-only EKU, altered signature and M
 signature, each refused by every native client on a direct connection with the expected
 X509 error and before any application data is sent; for a wrong DNS name and an expired
 certificate also through a CONNECT and a SOCKS5 proxy, over `wss`, after a redirect,
-without timeouts, and over a Unix socket except on Windows), including acceptance through the default trust store on Linux and Windows
-but not macOS; `tls_sabotage.sh`, nightly, which removes parts of the verification and
-requires that suite to fail; `tests/interop/http3/verify.sh` for the QUIC path;
+without timeouts, and over a Unix socket except on Windows), including acceptance through
+the default trust store on all three; the same suite's `resumed` cases, where only the
+check after the handshake (`verifyPeer`) can refuse, on each of those paths;
+`tls_sabotage.sh`, nightly, which removes parts of the verification, each of the two
+layers alone included, and requires that suite to fail; `tests/interop/http3/verify.sh` for the QUIC path;
 `ca_verify.sh` with `host_verify.nim` and `host_wildcard.nim` (SAN, CN and wildcard
 rules); `tls_pin.sh` (SPKI pins and the verify callback); `mtls.sh`
 (client-certificate handshake). TESTING.md lists what these cannot catch.
 
-**Residual risk:** SPKI/public-key pinning (`tls.pinnedKeys`) and a custom verify
+**Residual risk:** on a Mac without OpenSSL 3, navi falls back to Apple's LibreSSL. The
+copy `std/openssl` loads there cannot bind the expected name into the handshake, so a
+wrong name is refused only after it: before any request data, but after a client
+certificate, if one is configured, was shown to the peer. It also accepts MD5
+signatures, which OpenSSL 3 refuses. Install OpenSSL 3 (see README). SPKI/public-key pinning (`tls.pinnedKeys`) and a custom verify
 callback (`tls.verifyCallback`) are available but off by default; revocation is
 left to OpenSSL's defaults (no added OCSP/CRL). See
 [Application responsibilities](#application-responsibilities).

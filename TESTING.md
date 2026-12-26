@@ -337,6 +337,12 @@ intended reason before it starts.
   with no timeouts set (the sync client then runs a different, blocking handshake), and
   with a verify-off and a verify-on client in one process. Each of these is tested with
   two bad certificates, a wrong DNS name and an expired one, not with the whole list.
+- **After the handshake:** a session cached with verification off is resumed with it on,
+  over each of the ways above and with a wrong DNS name and an expired certificate (plus
+  a wrong IP address on a direct connection). A resumed handshake carries no certificate,
+  so OpenSSL checks nothing in it and only navi's own `verifyPeer` is left to refuse. The
+  server confirms that the session was resumed and that no application data followed. A
+  good certificate's session is accepted. SPKI pins are also checked over a Unix socket.
 - **Trust store:** `caFile` replaces the default roots, `SSL_CERT_FILE` and
   `SSL_CERT_DIR` are each ignored on these clients (`openssl verify` first confirms
   that what they offer would be accepted if honoured), and a private CA added to the
@@ -352,10 +358,13 @@ expected TLS alert, and not one byte of application data (the request carries an
 Set `NAVI_OPENSSL` to choose the `openssl` binary (3.0 or later; LibreSSL will not do).
 The default-store case never edits a real store. On Linux it bind-mounts a bundle over
 the system one inside a private mount namespace, which needs root or `sudo`; on
-Windows it uses a `cacert.pem` beside a copy of the test binary; macOS has no isolated
-way to do it, so the case is an explicit SKIP there and stays untested.
-`NAVI_TLS_REQUIRE_DEFAULT_STORE=1`, which the Linux and Windows jobs set, turns a skip
-into a failure. A machine without IPv6 loopback prints a SKIP for the IPv6 cases, and
+Windows it uses a `cacert.pem` beside a copy of the test binary. On macOS a small
+library, `tls_store_redirect.c`, is loaded into the client process alone
+(`DYLD_INSERT_LIBRARIES`) and opens the bundle where the client opens
+`/etc/ssl/cert.pem`; it needs no privileges, and pointing it at an unchanged copy of the
+store must change nothing. macOS repeats the case on Apple's LibreSSL, navi's fallback
+there, which reads the same file. Linux and macOS compare the store's hash afterwards.
+`NAVI_TLS_REQUIRE_DEFAULT_STORE=1`, which every CI job sets, turns a skip into a failure. A machine without IPv6 loopback prints a SKIP for the IPv6 cases, and
 fails under CI.
 
 On Windows a client's TLS alert can be lost when the connection resets, so there the
@@ -365,13 +374,14 @@ record gets that second chance: the client's own error must be right every time.
 **Sabotage.** `tls_sabotage.sh` checks the checker: it breaks one part of a temporary
 copy of `src/` at a time and requires the suite to fail in the cases that part protects.
 navi checks the certificate's name and chain twice, inside the handshake and again after
-it in `verifyPeer`. Hard-wiring only the later host check to "match" therefore changes
-nothing a server can observe, and no end-to-end suite catches it; both name checks have
-to go before a wrong host is accepted. Dropping only the in-handshake name check is
-caught, because the server then no longer sees the handshake refused. The later layer
-is covered by unit tests that call `verifyPeer` on a session whose handshake checked
-nothing. One gap remains: a client that stopped calling `verifyPeer` while its
-in-handshake check still worked would pass everything.
+it in `verifyPeer`, and each layer hides the loss of the other from a full handshake. So
+the script also removes each one alone, per backend and, on the async backends, per
+connect path (TCP and Unix socket). Without the in-handshake name check, every
+wrong name must still be refused, by `verifyPeer`, with its own message. Without
+`verifyPeer`, the `resumed` cases must accept the bad certificate, which is what gives
+its absence away. These edits exist only in the script's copy of the tree: navi has no
+option, define or environment variable that removes a layer. Unit tests also
+call `verifyPeer` on a session whose handshake checked nothing.
 
 **HTTP/3** verifies in separate C++ code, after the QUIC handshake, so the results above
 say nothing about it. `tests/interop/http3/verify.sh`, part of the `HTTP/3 interop` job,

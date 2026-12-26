@@ -101,6 +101,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   requires the exact X509 error plus a server that received no application data. A
   nightly job (`nimble tlsSabotage`) removes parts of navi's verification and requires
   the suite to notice (#481).
+- **The last gaps in the certificate-verification tests are closed** (#485). The
+  default trust store is now tested for acceptance on macOS too, on OpenSSL 3 and on
+  Apple's LibreSSL, without touching a system file. The tests in which a later address
+  stalls after a rejection now run on Windows. `TLS conformance` proves, on every
+  backend and connect path, that the certificate is still checked after the handshake,
+  and the nightly sabotage job removes each of the two checks on its own.
 - **Certificate-verification cases for HTTP/3** (`tests/interop/http3/verify.sh`), in
   the `HTTP/3 interop` job (#481).
 - **More of the existing TLS scripts run in CI.** A `TLS transport interop` job runs the

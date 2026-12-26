@@ -19,7 +19,12 @@
 ##   * with verification on the error names the exact X509 code;
 ##   * the server saw one connection, the matching TLS alert, and no application
 ##     data, so navi refused during the handshake and leaked nothing.
-import std/[net, os, strutils, tables]
+##
+## The `resumed` cases are the exception: they need the check that FOLLOWS the
+## handshake. A resumed handshake carries no certificate, so OpenSSL verifies nothing
+## in it, and a session cached with verification off gets a bad server that far. Only
+## `verifyPeer` is then left to refuse it, on every way of opening a connection.
+import std/[net, openssl, os, strutils, tables]
 when defined(useAsync):
   import navi/asyncdispatch
   const backend = "asyncdispatch"
@@ -186,8 +191,7 @@ proc attempt(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
   result = await client.attempt(url)
   await client.close()
 
-proc attemptWs(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
-  let client = newNavi(cfg)
+proc attemptWs(client: Navi, url: string): Future[Outcome] {.async.} =
   try:
     let ws = await client.websocket(url,
       headers = initHeaders({"Authorization": "Bearer " & secret}))
@@ -195,6 +199,10 @@ proc attemptWs(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
     await ws.close()
   except CatchableError as e:
     result.err = errorText(e)
+
+proc attemptWs(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
+  let client = newNavi(cfg)
+  result = await client.attemptWs(url)
   await client.close()
 
 # --- checks -------------------------------------------------------------------
@@ -229,6 +237,98 @@ proc checkRejected(s: Suite, label, record: string, b: Bad, cfg: NaviConfig,
     if round < maxTries: echo "note: alert lost to a reset, retrying ", label
   s.verdict(label, problem)
   s.verdict(label, recordProblem(records, b))
+
+type Route = object
+  ## One way of opening a TLS connection.
+  name: string
+  proxy: string         ## the server's proxy to go through, "" for none
+  ws, unix: bool
+  bounded: bool         ## with timeouts; see `config`
+
+proc attemptVia(s: Suite, route: Route, client: Navi, b: Bad): Future[Outcome] {.async.} =
+  if route.ws:
+    result = await client.attemptWs(s.url(b.name, b.host, scheme = "wss"))
+  elif route.unix:
+    result = await client.attempt("https://" & b.host & "/")
+  else:
+    result = await client.attempt(s.url(b.name, b.host))
+
+proc laterProblem(o: Outcome, b: Bad): string =
+  ## The client side of a rejection by `verifyPeer` alone.
+  if o.err.len == 0: return "ACCEPTED with status " & $o.status
+  let wanted = case b.code
+    of 62: "navi: certificate does not match host " & b.host
+    of 64: "navi: certificate does not match IP " & b.host
+    else: "navi: certificate verification failed for " & b.host &
+          ": certificate verification failed: "
+  let suffix = if b.code in [62, 64]: "" else: " (" & $b.code & ")"
+  if not o.err.startsWith(wanted) or not o.err.endsWith(suffix) or
+      (suffix.len == 0 and o.err != wanted):
+    return "expected '" & wanted & suffix & "', got '" & o.err & "'"
+
+proc checkResumed(s: Suite, route: Route, b: Bad): Future[void] {.async.} =
+  ## Get a session for `b` with verification off, then resume it with verification on.
+  ## `b.code` 0 is a good certificate, which must be accepted. Three checks.
+  let label = "resumed-" & route.name & "-" & b.name
+  let record = if route.unix: "unix-" & b.name else: b.name
+  let wantStatus = if route.ws: 101 else: 200
+  var primed, client, server: string
+  for round in 1 .. maxTries:
+    var clients: array[2, Navi]
+    for verify in [false, true]:
+      var cfg = s.config(verify = verify, ca = "", bounded = route.bounded)
+      # Not through caFile, which is not loaded with verification off: the session
+      # would then record "unknown issuer" instead of the one real defect.
+      cfg.tls.caBundle = readFile(s.pki / "ca.crt")
+      if route.proxy.len > 0:
+        cfg.proxy = (if route.proxy == "proxy": "http" else: "socks5") & "://" & bareIp &
+                    ":" & s.server[route.proxy]
+      if route.unix: cfg.unixSocket = s.server["unix." & b.name]
+      clients[ord(verify)] = newNavi(cfg)
+    # Every client gets a session cache of its own, so lend the second the first's.
+    let own = clients[1].config.tls.sessionCache
+    clients[1].config.tls.sessionCache = clients[0].config.tls.sessionCache
+
+    primed = servedProblem(await s.attemptVia(route, clients[0], b), s.take(record),
+                           wantStatus)
+    let outcome = await s.attemptVia(route, clients[1], b)
+    let records = s.take(record)
+    clients[1].config.tls.sessionCache = own
+    for c in clients: await c.close()
+    if route.proxy.len > 0:
+      let tunnels = s.take(route.proxy)
+      if tunnels.len != 2 and primed.len == 0:
+        primed = "expected two tunnels, got " & $tunnels
+
+    client = if b.code == 0: servedProblem(outcome, records, wantStatus)
+             else: laterProblem(outcome, b)
+    server =
+      if records.len != 1: "expected one server record, got " & $records
+      elif records[0].getOrDefault("hs") != "ok" or
+          records[0].getOrDefault("reused") != "true":
+        "the session was not resumed: " & $records[0]
+      elif b.code != 0 and records[0].getOrDefault("app") != "0":
+        "APPLICATION DATA SENT: " & $records[0]
+      else: ""
+    # As in `checkRejected`: only Windows, and only for what a reset took away from
+    # the server's record. The rejection evicted the session, so start over.
+    if client.len > 0 or records.len != 1 or records[0].getOrDefault("hs") != "reset":
+      break
+    if round < maxTries: echo "note: record lost to a reset, retrying ", label
+  s.verdict(label & "-control", primed)
+  s.verdict(label, client)
+  s.verdict(label, server)
+
+proc runResumed(s: Suite): Future[void] {.async.} =
+  var routes = @[Route(name: "direct", bounded: true), Route(name: "unbounded"),
+                 Route(name: "proxy", proxy: "proxy", bounded: true),
+                 Route(name: "socks5", proxy: "socks5", bounded: true),
+                 Route(name: "wss", ws: true, bounded: true)]
+  if "unix.valid" in s.server: routes.add Route(name: "unix", unix: true, bounded: true)
+  for route in routes:
+    await s.checkResumed(route, Bad(name: "valid", host: dnsName))
+    for name in pathCases: await s.checkResumed(route, bad(name))
+  await s.checkResumed(routes[0], bad("wrong-ip"))
 
 proc runCases(s: Suite): Future[void] {.async.} =
   # A chain through an intermediate, by address and by name. SNI goes out for a
@@ -359,6 +459,20 @@ proc runCases(s: Suite): Future[void] {.async.} =
       cfg = s.config()
       cfg.unixSocket = s.server["unix." & name]
       await s.checkRejected(record, record, b, cfg, target)
+    # The pins are checked there by a call of its own too, after the handshake.
+    cfg = s.config()
+    cfg.unixSocket = s.server["unix.valid"]
+    cfg.tls.pinnedKeys = @["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+    let outcome = await attempt(cfg, "https://" & dnsName & "/")
+    let records = s.take("unix-valid")
+    s.verdict("unix-pin-mismatch",
+      if outcome.err.len == 0: "ACCEPTED with status " & $outcome.status
+      elif "does not match any pin" notin outcome.err: "raised: " & outcome.err
+      elif records.len != 1 or records[0].getOrDefault("app") != "0":
+        "APPLICATION DATA SENT: " & $records
+      else: "")
+
+  await s.runResumed()
 
 proc runStoreReject(s: Suite, label: string): Future[void] {.async.} =
   ## The control for `store-accept`, and for SSL_CERT_FILE/DIR being ignored.
@@ -379,6 +493,10 @@ proc runStoreAccept(s: Suite): Future[void] {.async.} =
 
 proc main(): Future[void] {.async.} =
   let mode = paramStr(1)
+  if mode == "library":     # which one the loader found, LibreSSL being 20000000
+    {.cast(raises: [CatchableError]).}:
+      echo toLowerAscii(toHex(getOpenSSLVersion(), 8))
+    return
   let s = Suite(pki: paramStr(3))
   for line in lines(paramStr(2)):
     let eq = line.find('=')

@@ -6,7 +6,7 @@
 One process, stdlib only. Every case listens on its own ephemeral 127.0.0.1 port
 (::1 for the IPv6 cases, which are left out where there is no IPv6 loopback) and serves that case's certificate chain. For every connection it accepts it
 records what the client did: the SNI it sent, how the handshake ended, the TLS
-alert it raised, and how many application bytes it sent. A client that merely
+alert it raised, whether it resumed a session, and how many application bytes it sent. A client that merely
 "raised an error" proves little (a dead port does that too); this record is the
 evidence that navi rejected the certificate, and that it did so before sending
 anything.
@@ -211,12 +211,12 @@ def serve_tls(rec, sock, ctx):
                 # Handshake accepted, connection dropped: `finish` records it only
                 # when no request was served, or when part of one arrived.
                 fields = dict(hs="ok", ended=ended, sni=sni_seen.name, app=len(head),
-                              secret=SECRET in head)
+                              secret=SECRET in head, reused=conn.tls.session_reused)
                 rec.report(**fields) if head else rec.finish(**fields)
                 return
             path = head.split(b" ", 2)[1]
             rec.report(hs="ok", sni=sni_seen.name, app=len(head), secret=SECRET in head,
-                       path=path.decode("latin-1"))
+                       path=path.decode("latin-1"), reused=conn.tls.session_reused)
             if not respond(conn, head, path):
                 return
     except (Closed, OSError, ssl.SSLError):

@@ -27,7 +27,10 @@
 #            Takes root or passwordless sudo.
 #   Windows  std/net reads cacert.pem beside the executable, so a copy of the
 #            client gets one of its own.
-#   macOS    there is no isolated way, so acceptance is SKIPPED; rejection runs.
+#   macOS    a library loaded into the client alone (tls_store_redirect.c) opens the
+#            system bundle plus the test CA where the client opens the system bundle.
+#            Takes no privileges. The sync client repeats it on Apple's LibreSSL,
+#            which navi falls back to on a Mac without OpenSSL 3.
 set -euo pipefail
 umask 077
 
@@ -133,11 +136,18 @@ fi
 
 # --- running the client -------------------------------------------------------
 # Some cases set no timeout on purpose, so every client runs under this.
+# NAVI_TLS_PRELOAD becomes the client's DYLD_INSERT_LIBRARIES only here, because
+# macOS drops DYLD_* on the way through a system program such as `env`.
 cat > bounded.py <<'PY'
+import os
 import subprocess
 import sys
+env = dict(os.environ)
+preload = env.pop("NAVI_TLS_PRELOAD", "")
+if preload:
+    env["DYLD_INSERT_LIBRARIES"] = preload
 try:
-    sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)
+    sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1]), env=env).returncode)
 except subprocess.TimeoutExpired:
     sys.exit("the client was still running after %s s" % sys.argv[1])
 PY
@@ -163,8 +173,8 @@ run_client() { # backend mode expected-checks command...
 work_native="$(navi_path "$work")"
 client() { navi_bin "$work/bin/$1/client"; }
 
-cases_checks=114
-[ -z "$navi_on_windows" ] || cases_checks=$((cases_checks - 7))   # no Unix sockets
+cases_checks=172
+[ -z "$navi_on_windows" ] || cases_checks=$((cases_checks - 17))   # no Unix sockets
 [ -n "$has_ip6" ] || cases_checks=$((cases_checks - 5))
 reject_checks=3
 accept_checks=8
@@ -263,8 +273,57 @@ elif [ "$(uname -s)" = Linux ]; then
     store_control store-reject "after the namespace is gone"
   fi
 else
-  echo "SKIP: default-store acceptance is NOT tested on macOS, where the store cannot be" \
-       "replaced for one process and must not be modified"
+  redirect="$work/store_redirect.dylib"
+  if [ ! -f "$store" ]; then
+    skipped "$store does not exist"
+  elif ! cc -dynamiclib -O1 -Wall -Werror -o "$redirect" \
+      "$root/tests/interop/tls_store_redirect.c" >redirect.log 2>&1; then
+    cat redirect.log
+    skipped "the store redirect did not build"
+  else
+    before="$(shasum -a 256 "$store")"
+    cp "$store" plain.pem
+    redirected() { # file to read in place of the store
+      store_env=(NAVI_TLS_PRELOAD="$redirect" NAVI_TLS_STORE_FROM="$store"
+                 NAVI_TLS_STORE_TO="$1")
+    }
+    # The redirect alone must not be what makes a certificate acceptable.
+    redirected "$work/plain.pem"
+    store_control store-reject "redirected to an unchanged copy" "${store_env[@]}"
+    redirected "$work/bundle.pem"
+    echo "== default store holding the test CA (redirected inside the client only) =="
+    for b in "${backends[@]}"; do
+      run_client "$b" store-accept "$accept_checks" \
+        env "${store_env[@]}" "${bounded[@]}" "$(client "$b")"
+    done
+
+    # std/net picks the store the same way whichever library is loaded, but the
+    # library opens it. One backend will do: all three build their context alike.
+    libressl="$work/bin/libressl/client"
+    mkdir -p "$work/bin/libressl"
+    nim c --hints:off -d:ssl -d:naviTlsSync -d:naviNoOpenSSLRpath --path:"$root/src" \
+      --nimcache:"$cache/libressl" -o:"$libressl" \
+      "$root/tests/interop/tls_conformance.nim" >build-libressl.log 2>&1 </dev/null \
+      || { tail -n 40 build-libressl.log >&2; abort "the LibreSSL client did not build"; }
+    library="$("$libressl" library)"
+    if [ "$library" != 20000000 ]; then
+      library="a client without navi's rpaths loads OpenSSL 0x$library, not LibreSSL"
+      [ -z "$require_store" ] || abort "LibreSSL must be tested here, but $library"
+      echo "SKIP: the default store is NOT tested on LibreSSL: $library"
+    else
+      echo "== the same three on Apple's LibreSSL, sync only =="
+      run_client sync store-reject "$reject_checks" "${bounded[@]}" "$libressl"
+      redirected "$work/plain.pem"
+      run_client sync store-reject "$reject_checks" \
+        env "${store_env[@]}" "${bounded[@]}" "$libressl"
+      redirected "$work/bundle.pem"
+      run_client sync store-accept "$accept_checks" \
+        env "${store_env[@]}" "${bounded[@]}" "$libressl"
+    fi
+
+    [ "$before" = "$(shasum -a 256 "$store")" ] || abort "the system trust store changed"
+    store_control store-reject "after the redirect"
+  fi
 fi
 
 [ "$failed" -eq 0 ] || { echo "tls_conformance: FAILED ($total checks ran)"; exit 1; }
