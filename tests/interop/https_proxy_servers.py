@@ -61,7 +61,11 @@ def listen(name, handler):
     def loop():
         while True:
             sock, _ = srv.accept()
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:                      # macOS: the client has reset it already
+                sock.close()
+                continue
             threading.Thread(target=one, args=(sock,), daemon=True).start()
 
     threading.Thread(target=loop, daemon=True).start()
@@ -303,6 +307,8 @@ def relay(client, upstream, cut=0):
             if not data:
                 return
             if s is upstream:
+                if cut:
+                    data = data[:cut - seen]
                 client.sendall(data)
                 seen += len(data)
                 if cut and seen >= cut:
@@ -339,6 +345,8 @@ def tls_proxy(cert, mode="", ask_client_cert=False):
                     sock.unwrap()                # the proxy signs off cleanly
             except (OSError, ssl.SSLError, ValueError):
                 pass
+            if mode == "linger":                 # ... and leaves the TCP connection open
+                time.sleep(30)
             sock.close()
 
     def serve(name, sock):
@@ -375,7 +383,8 @@ def tls_proxy(cert, mode="", ask_client_cert=False):
             if mode == "stall-inner":
                 time.sleep(30)
                 return
-            relay(sock, upstream, 6000 if mode == "cut" else 0)
+            # Past the record with the response head, short of the end of the body.
+            relay(sock, upstream, 50000 if mode in ("cut", "linger") else 0)
         finally:
             upstream.close()
     return handler
@@ -458,7 +467,7 @@ def main():
     for bad in ("expired", "wrong-name", "untrusted-root", "self-signed"):
         listen(bad.upper().replace("-", "_"), tls_proxy(bad))
     for mode in ("stall-tls", "stall-connect", "stall-inner", "trickle", "junk", "eof",
-                 "deny", "cut", "rude"):
+                 "deny", "cut", "linger", "rude"):
         listen(mode.upper().replace("-", "_"), tls_proxy("proxy", mode))
     with open(ENV + ".tmp", "w", encoding="utf-8") as f:
         for name, port in ports.items():

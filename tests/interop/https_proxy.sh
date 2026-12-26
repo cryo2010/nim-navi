@@ -107,5 +107,13 @@ for backend in "${backends[@]}"; do
     echo "== https proxy, $backend ($mm) =="
     : > "$work/events.log"                 # the servers append; each backend starts fresh
     "$(navi_bin "$work/https_proxy_$backend")" || { echo "-- servers:"; cat "$work/servers.log"; exit 1; }
+    # On a Mac without OpenSSL 3 navi runs on Apple's LibreSSL, which reports the end of
+    # a nested session, and a refused certificate, in its own ways.
+    if [ "$(uname -s)" = Darwin ]; then
+      build "libressl_$backend" https_proxy.nim -d:naviNoOpenSSLRpath -d:naviHpLibre
+      echo "== https proxy, $backend ($mm), LibreSSL =="
+      : > "$work/events.log"
+      "$work/libressl_$backend" || { echo "-- servers:"; cat "$work/servers.log"; exit 1; }
+    fi
   fi
 done

@@ -5,6 +5,7 @@
 ## The proxy is `localhost` and the target `127.0.0.1`; each certificate is valid for
 ## its own name only. What a server was sent is read back from its event log.
 import std/[os, strutils, base64, monotimes, times]
+from std/openssl import getOpenSSLVersion
 when defined(useChronos):
   import navi/chronos
   const backend = "chronos"
@@ -15,6 +16,13 @@ else:
   import navi
   template await(x: untyped): untyped = x
   const backend = "sync"
+
+let libre = getOpenSSLVersion() == 0x20000000
+when defined(naviHpLibre):
+  # Built without navi's rpaths. OpenSSL may still be found, by DYLD_LIBRARY_PATH say.
+  if not libre:
+    echo "SKIP: this build does not load LibreSSL"
+    quit 0
 
 const
   creds = "us%20er:p%40ss%3Aw%2Frd@"      # "us er" / "p@ss:w/rd"
@@ -217,19 +225,84 @@ template runAll() =
     must tls == @["full", "resumed", "full", "resumed"], $tls
     true
 
+  # Without h2 neither hop offers ALPN, so only the store's key keeps their contexts apart.
+  for proxyFirst in [true, false]:
+    check "without h2 the proxy gets no client certificate, dialled first=" & $proxyFirst:
+      putEnv("NO_PROXY", if proxyFirst: "" else: "127.0.0.1")
+      var cfg = cfgFor("PROXY")
+      cfg.http = {H1}
+      cfg.tls.certFile = pki / "client.pem"
+      cfg.tls.keyFile = pki / "client.key"
+      let atProxy = events("proxy").len
+      let atOrigin = events("origin").len
+      with(cfg, api):
+        delEnv("NO_PROXY")
+        must (await api.get(origin & "/")).status == 200
+        must (await api.get("http://target.invalid/")).status == 200
+      for (server, start, want) in [("proxy", atProxy, "no-cert"),
+                                    ("origin", atOrigin, "cert")]:
+        var seen = 0
+        for e in events(server)[start .. ^1]:
+          if e.startsWith("tls "):
+            inc seen
+            must e.splitWhitespace[^2] == want, server & ": " & e
+        must seen > 0, server & " was not dialled"
+      true
+
+  check "insecureSkipVerify without h2 does not reach the proxy, dialled second":
+    putEnv("NO_PROXY", "127.0.0.1")
+    var cfg = cfgFor("SELF_SIGNED")
+    cfg.http = {H1}
+    cfg.tls.insecureSkipVerify = true
+    var msg = ""
+    let seen = events("self_signed").len
+    with(cfg, api):
+      delEnv("NO_PROXY")
+      must (await api.get(origin & "/")).status == 200
+      try: discard await api.get("http://target.invalid/")
+      except CatchableError as e: msg = e.msg
+    must "the proxy's certificate was refused" in msg, msg
+    # During the handshake, not by the second look at the finished one.
+    os.sleep(50)
+    let atProxy = events("self_signed")[seen .. ^1]
+    must "raw" in atProxy, $atProxy
+    for e in atProxy: must not e.startsWith("tls "), e
+    true
+
+  check "a session made with the proxy is not offered to the same host as a target":
+    for proxyFirst in [true, false]:
+      putEnv("NO_PROXY", "localhost")
+      var cfg = cfgFor("PROXY")
+      cfg.http = {H1}
+      let seen = events("proxy").len
+      with(cfg, api):
+        delEnv("NO_PROXY")
+        for viaProxy in [proxyFirst, not proxyFirst]:
+          discard await api.get(if viaProxy: "http://target.invalid/"
+                                else: "https://localhost:" & port("PROXY") & "/")
+      var tls: seq[string]
+      for e in events("proxy")[seen .. ^1]:
+        if e.startsWith("tls "): tls.add e.splitWhitespace[^1]
+      must tls == @["full", "full"], $tls
+    true
+
   # --- refusing the proxy --------------------------------------------------
   for (server, reason) in [("EXPIRED", "certificate has expired"),
                            ("WRONG_NAME", "ostname mismatch"),
-                           ("UNTRUSTED_ROOT", "self-signed certificate in certificate chain"),
-                           ("SELF_SIGNED", "self-signed certificate")]:
+                           ("UNTRUSTED_ROOT", "self signed certificate in certificate chain"),
+                           ("SELF_SIGNED", "self signed certificate")]:
     for target in [origin & "/", "http://target.invalid/"]:
       for insecure in [false, true]:
         check "proxy " & server & ", " & target & ", insecureSkipVerify=" & $insecure:
           var cfg = cfgFor(server)
           cfg.tls.insecureSkipVerify = insecure   # describes the target only
           let msg = failure(cfg, target)
-          must "the proxy's certificate was refused" in msg and reason in msg and
-            "localhost" in msg, msg
+          # OpenSSL 3 says "self-signed", LibreSSL and OpenSSL 1.1 "self signed". LibreSSL
+          # does not look for a certificate that is no CA among the trusted ones.
+          let worded = msg.replace("self-signed", "self signed")
+          must "the proxy's certificate was refused" in msg and "localhost" in msg, msg
+          must reason in worded or
+            libre and server == "SELF_SIGNED" and "unable to get local issuer" in msg, msg
           true
     check "proxy " & server & " never saw a request byte":
       os.sleep(50)
@@ -355,6 +428,15 @@ template runAll() =
   check "a proxy that closes its session cleanly mid-body does not complete the body":
     let msg = failure(cfgFor("CUT"), origin & "/until-close")
     must "close_notify" in msg, msg
+    true
+
+  check "a proxy that ends its session but not the TCP connection ends the body":
+    # Nothing more will arrive, so a client that waits for the socket waits for good.
+    var cfg = cfgFor("LINGER")
+    cfg.timeouts.read = 5000
+    let t0 = getMonoTime()
+    let msg = failure(cfg, origin & "/until-close")
+    must "close_notify" in msg and (getMonoTime() - t0).inMilliseconds < 4000, msg
     true
 
   check "an http target's body cut without the proxy's close_notify is rejected":
