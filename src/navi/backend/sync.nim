@@ -921,17 +921,20 @@ proc checkDeadline*(c: Conn) =
   ## go on without ever having to wait.
   discard c.readBudgetMs()
 
-proc waitEither*(c: Conn, write: bool) =
+proc startStall*(c: Conn): SendLimit = startSend(nil, c.fd, c.readMs)
+  ## The read limit for a run of `waitEither`, to start again whenever something has moved.
+
+proc waitEither*(c: Conn, limit: var SendLimit, write: bool) =
   ## Park until there is something to read or, with `write`, until the socket takes more.
-  ## Bounded like a read: by the read stall limit, which does not run while the peer is
-  ## still taking what was sent before, and by the overall deadline.
-  var limit = startSend(nil, c.fd, c.readMs)
+  ## Bounded like a read: by the read stall `limit`, which does not run while the peer is
+  ## still taking what was sent before, and by the overall deadline. What there is to read
+  ## may be no more than a part of a TLS record, so that alone does not renew the limit.
   while true:
-    var pfd = initPollFd(c.fd, if write: pollRead or pollWrite else: pollRead)
-    if pollWait(addr pfd, 1, c.withinDeadline(limit.waitMs)) > 0: return
-    if limit.stalled(nil, c.fd):
+    if limit.stalled(nil, c.fd):             # (after a last try at what was ready)
       if write: raise newException(response.TimeoutError, writeTimeoutMsg(c.readMs))
       c.readTimedOut()
+    var pfd = initPollFd(c.fd, if write: pollRead or pollWrite else: pollRead)
+    if pollWait(addr pfd, 1, c.withinDeadline(limit.waitMs)) > 0: return
 
 proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
   ## A bounded read that leaves the connection usable when it expires: waits at most

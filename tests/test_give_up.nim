@@ -72,6 +72,28 @@ suite "handles that nobody closes, sync":
       api.close()
       peer.stop()
 
+    test "an upload the server did not want should keep nothing of its handle alive":
+      proc openFds(): int =
+        for fd in 0 ..< 1024:
+          if fcntl(fd.cint, F_GETFD) != -1: inc result
+      let peer = startLate()
+      proc openAndDrop() =
+        let api = newNavi(config())
+        api.config.expectContinueMs = 3_000
+        var held: StreamResponse               # the producer refers to its own handle
+        proc body(): string =
+          doAssert held.isNil
+          "x"
+        held = api.stream(POST, peer.url("/0/part"), body = body)
+        doAssert held.status == 200
+      openAndDrop()
+      let before = openFds()
+      for _ in 1 .. 5:
+        openAndDrop()
+        check waitUntil(not peer.connected)    # with no cycle to collect first
+      check openFds() <= before + 1
+      peer.stop()
+
   test "one that is dropped should hang up":
     let peer = startLate()
     proc lose(kind: Kind) = Loop().open(peer, kind)
