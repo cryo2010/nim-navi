@@ -12,7 +12,7 @@
 ## consistent with navi's contract. An extended client with a different `proxy`
 ## string gets its own cache: `newNavi`/`extend` rebuild it after `mergeBase`.
 
-import std/[os, strutils, base64, hashes]
+import std/[os, strutils, hashes]
 from std/uri import decodeUrl
 import ./url, ./request, ./headers, ./iplit
 import ../backend/api
@@ -240,15 +240,10 @@ proc connKey*(opts: NaviConfigBase, url: Url): string =
   connKey(url, resolveProxy(opts, url))
 
 proc applyProxy*(rq: var Request, proxy: ProxyTarget) =
-  ## Set how `rq` is written for the route it takes: absolute form plus the proxy's
-  ## credentials when an HTTP proxy reads the request itself, origin form without them
-  ## everywhere else. Called on the engine's own copy for every dispatch, so a redirect
-  ## or a retry never inherits another route's credentials.
+  ## Set how `rq` is written for the route it takes: absolute form when an HTTP proxy
+  ## reads the request itself, origin form everywhere else. Called on the engine's own copy
+  ## for every dispatch, since a redirect may take another route.
   rq.absoluteForm = usesAbsoluteForm(proxy, rq.url.isTls)
-  rq.proxyAuth =
-    if rq.absoluteForm and (proxy.user.len > 0 or proxy.pass.len > 0):
-      hopSecret("Basic " & base64.encode(proxy.user & ":" & proxy.pass))
-    else: HopSecret()
 
 proc tunnelProxy*(opts: NaviConfigBase, url: Url): ProxyTarget =
   ## `resolveProxy` for a connection that must reach the target end to end whatever

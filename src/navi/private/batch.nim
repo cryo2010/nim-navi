@@ -89,7 +89,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
       transport.close()
   else:
     for k in 0 ..< members.len:
-      transport.sendAll(serializeRequest(items[members[k]].req))
+      transport.sendAll(serializeRequest(items[members[k]].req, transport.proxyAuth))
       var parser = initH1Parser()
       while not parser.finished:
         let chunk = transport.recvSome()

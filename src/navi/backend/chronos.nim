@@ -72,6 +72,8 @@ type
     when defined(ssl):
       tls: ChronosTls          ## OpenSSL pump; nil if plaintext
     protocol*: string    ## negotiated ALPN protocol ("h2" / "http/1.1" / "")
+    proxyAuth*: string   ## for the requests that this proxy reads itself: see
+                         ## `absoluteFormAuth`
     readMs: int          ## per-read stall timeout in ms; 0 blocks indefinitely
     writeLock: AsyncLock ## plaintext only: whoever has to wait for it can still be
                          ## cancelled without its bytes going out (TLS has its own)
@@ -249,6 +251,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   requireOpen(cfg.contextStore)
   var conn: Conn
   conn.readMs = readMs
+  conn.proxyAuth = proxy.absoluteFormAuth(tls)
   conn.writeLock = newAsyncLock()
   conn.waits = new(WriteQueue)
   conn.parked = new(ParkedRead)   # empty; filled only by an expired `recvWithin`

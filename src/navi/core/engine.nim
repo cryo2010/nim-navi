@@ -117,7 +117,7 @@ template h1SendHead(conn, req: typed; asyncStream: typed = nil;
   ## matching serializeHead's parameter.
   mixin await, sendAll
   let chunkedHead = h1Chunked(req, asyncStream)
-  let head = serializeHead(req, chunkedHead, expectContinue)
+  let head = serializeHead(req, chunkedHead, expectContinue, conn.proxyAuth)
   if h1PacksBody(req, asyncStream, packSmallBody):
     var whole = newStringOfCap(head.len + req.body.len)
     whole.add head

@@ -20,6 +20,8 @@
 ## TLS is negotiated inside `connect` based on the `tls` flag, so the engine
 ## stays transport- and scheme-agnostic.
 
+from std/base64 import nil
+
 const naviReadBufSize* = 65536
   ## Socket read chunk size in bytes. Draining the socket in 64 KiB reads instead of
   ## 4 KiB cuts read syscalls, per-read allocations, and framing/parse/decode passes
@@ -301,6 +303,14 @@ proc usesAbsoluteForm*(p: ProxyTarget, isTls: bool): bool =
   ## plain-http target through an HTTP proxy. A SOCKS5 proxy tunnels raw TCP, so the
   ## request uses origin form as if talking to the server directly.
   p.isSet and p.kind == pkHttp and not isTls and not p.alwaysTunnel
+
+proc absoluteFormAuth*(p: ProxyTarget, isTls: bool): string =
+  ## The `Proxy-Authorization` value for the requests that `p` reads itself, "" if there
+  ## is none. It stays with the connection to the proxy (`Conn.proxyAuth`), which adds it
+  ## to the bytes it writes. A `Request` is what a middleware sees and may log, so it
+  ## never holds the credentials.
+  if p.usesAbsoluteForm(isTls) and (p.user.len > 0 or p.pass.len > 0):
+    result = "Basic " & base64.encode(p.user & ":" & p.pass)
 
 proc usesConnect*(p: ProxyTarget, isTls: bool): bool =
   ## Whether the target is reached through a CONNECT tunnel: every https target of an

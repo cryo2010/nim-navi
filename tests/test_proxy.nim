@@ -320,13 +320,23 @@ suite "proxy credentials on the wire (#483)":
   teardown:
     clearProxyEnv()
 
-  proc routed(proxy, url: string, headers = initHeaders()): Request =
-    let cfg = resolved(proxy = proxy)
-    result = Request(verb: GET, url: parseUrl(url), headers: headers)
-    result.applyProxy(cfg.resolveProxy(result.url))
+  type Routed = object
+    rq: Request
+    auth: string        ## what the connection to the proxy keeps
 
-  proc fieldsNamed(rq: Request, name: string): seq[string] =
-    for line in serializeHead(rq).split("\r\n"):
+  proc route(r: var Routed, cfg: NaviConfigBase) =
+    let proxy = cfg.resolveProxy(r.rq.url)
+    r.rq.applyProxy(proxy)
+    r.auth = proxy.absoluteFormAuth(r.rq.url.isTls)
+
+  proc routed(proxy, url: string, headers = initHeaders()): Routed =
+    result.rq = Request(verb: GET, url: parseUrl(url), headers: headers)
+    result.route(resolved(proxy = proxy))
+
+  proc head(r: Routed): string = serializeHead(r.rq, proxyAuth = r.auth)
+
+  proc fieldsNamed(r: Routed, name: string): seq[string] =
+    for line in r.head.split("\r\n"):
       if line.toLowerAscii.startsWith(name & ":"): result.add line
 
   proc withAuth(): Headers =
@@ -335,7 +345,7 @@ suite "proxy credentials on the wire (#483)":
 
   test "an http target through an http proxy carries Basic credentials":
     let rq = routed("http://us%20er:p%40ss@proxy.test", "http://x.test/a")
-    check serializeHead(rq).startsWith("GET http://x.test/a HTTP/1.1\r\n")
+    check rq.head.startsWith("GET http://x.test/a HTTP/1.1\r\n")
     check rq.fieldsNamed("proxy-authorization") ==
       @["Proxy-Authorization: Basic " & encode("us er:p@ss")]
 
@@ -360,29 +370,30 @@ suite "proxy credentials on the wire (#483)":
       checkpoint proxy & " " & url
       let rq = routed(proxy, url, withAuth())
       check rq.fieldsNamed("proxy-authorization").len == 0
-      check serializeHead(rq).startsWith("GET / HTTP/1.1\r\n")
+      check rq.head.startsWith("GET / HTTP/1.1\r\n")
 
   test "a request moved to another route loses the previous route's credentials":
     # What a redirect from a proxied host to a NO_PROXY one does.
     putEnv("NO_PROXY", "direct.test")
     let cfg = resolved(proxy = "http://u:p@p.test")
-    var rq = Request(verb: GET, url: parseUrl("http://x.test/"), headers: initHeaders())
-    rq.applyProxy(cfg.resolveProxy(rq.url))
-    check rq.fieldsNamed("proxy-authorization").len == 1
-    rq.url = parseUrl("http://direct.test/")
-    rq.applyProxy(cfg.resolveProxy(rq.url))
-    check rq.fieldsNamed("proxy-authorization").len == 0
-    check rq.proxyAuth.reveal == ""
+    var r = Routed(rq: Request(verb: GET, url: parseUrl("http://x.test/"),
+                               headers: initHeaders()))
+    r.route(cfg)
+    check r.fieldsNamed("proxy-authorization").len == 1
+    r.rq.url = parseUrl("http://direct.test/")
+    r.route(cfg)
+    check r.fieldsNamed("proxy-authorization").len == 0
 
-  test "a printed request does not show the proxy's credentials":
-    # `Request` is what a middleware logs, and `$` works on any object.
+  test "a request does not hold the proxy's credentials":
+    # `Request` is what a middleware sees and logs, by whatever means.
     delEnv("NO_PROXY")
-    let cfg = resolved(proxy = "http://u:p@p.test")
-    var rq = Request(verb: GET, url: parseUrl("http://x.test/"), headers: initHeaders())
-    rq.applyProxy(cfg.resolveProxy(rq.url))
-    check rq.proxyAuth.reveal == "Basic dTpw"
-    check "dTpw" notin $rq
-    check "[redacted]" in $rq
+    let r = routed("http://user:hunter2@p.test", "http://x.test/")
+    check r.rq.absoluteForm
+    let secret = encode("user:hunter2")
+    check secret in r.head
+    for shown in [$r.rq, repr(r.rq)]:
+      check secret notin shown
+      check "hunter2" notin shown
 
   test "h2, h3 and the WebSocket handshakes drop a caller-set Proxy-Authorization":
     let rq = Request(verb: GET, url: parseUrl("https://x.test/"), headers: withAuth())

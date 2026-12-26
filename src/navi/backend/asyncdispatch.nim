@@ -216,6 +216,8 @@ type
                         ## retry"), and pieces of two plain sends would mix. A `ref`
                         ## for the same reason as `state`.
     protocol*: string   ## ALPN-negotiated protocol ("h2" or "", meaning http/1.1)
+    proxyAuth*: string  ## for the requests that this proxy reads itself: see
+                        ## `absoluteFormAuth`
     readMs: int         ## per-read stall timeout in ms; 0 blocks indefinitely
     parked: ref ParkedRead
                         ## the read a `recvWithin` started and abandoned when its bound
@@ -680,6 +682,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   var conn: Conn
   conn.fd = invalidFd
   conn.readMs = readMs
+  conn.proxyAuth = proxy.absoluteFormAuth(tls)
   conn.gate = (ref SendGate)(waits: new(SendWaits))
   conn.state = new(ConnectionState)   # csOpen; shared teardown state (see Conn.state)
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`

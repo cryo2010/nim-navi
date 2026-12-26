@@ -24,7 +24,8 @@ proc sendsExpectContinue*(req: Request): bool =
     if cmpIgnoreCase(v.strip(), "100-continue") == 0: return true
   not present
 
-proc serializeHead*(req: Request, chunked = false, expectContinue = false): string =
+proc serializeHead*(req: Request, chunked = false, expectContinue = false,
+                    proxyAuth = ""): string =
   ## Request line, headers, and the terminating blank line (no body). Adds Host
   ## when missing, and either Transfer-Encoding: chunked (streaming upload) or
   ## Content-Length. HTTP/1.1 keeps connections alive by default, which pooling
@@ -36,6 +37,8 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false): stri
   ## which is the very copy #244 removed from this path. Building it into the head
   ## string costs the field and nothing else, and keeps the header off `req`, so h2/h3
   ## (which build their field lists from `req`) can never pick it up.
+  ##
+  ## `proxyAuth` is the connection's `Proxy-Authorization` value (`absoluteFormAuth`).
   # navi owns transfer framing: a streamed body (`bodyStream`) or trailers select the
   # chunked path (`chunked = true`, which frames the body and adds the header). A caller
   # must not set Transfer-Encoding by hand -- on the buffered path (`chunked = false`)
@@ -64,8 +67,8 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false): stri
       if not req.absoluteForm: continue
       callerProxyAuth = true
     result.add(k & ": " & v & "\r\n")
-  if req.absoluteForm and req.proxyAuth.reveal.len > 0 and not callerProxyAuth:
-    result.add("Proxy-Authorization: " & req.proxyAuth.reveal & "\r\n")
+  if req.absoluteForm and proxyAuth.len > 0 and not callerProxyAuth:
+    result.add("Proxy-Authorization: " & proxyAuth & "\r\n")
   if chunked:
     if not req.headers.contains("transfer-encoding"):
       result.add("Transfer-Encoding: chunked\r\n")
@@ -94,9 +97,9 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false): stri
     result.add("Expect: 100-continue\r\n")
   result.add("\r\n")
 
-proc serializeRequest*(req: Request): string =
+proc serializeRequest*(req: Request, proxyAuth = ""): string =
   ## Full request with a buffered body.
-  serializeHead(req) & req.body
+  serializeHead(req, proxyAuth = proxyAuth) & req.body
 
 const chunkTerminator* = "0\r\n\r\n"
 

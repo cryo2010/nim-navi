@@ -177,6 +177,8 @@ type
   Conn* = object
     fd: SocketHandle
     protocol*: string   ## ALPN-negotiated protocol ("h2" or "", meaning http/1.1)
+    proxyAuth*: string   ## for the requests that this proxy reads itself: see
+                        ## `absoluteFormAuth`
     readMs: int         ## per-read stall timeout in ms; 0 blocks indefinitely
     deadline: MonoTime  ## absolute overall deadline; enforced when `bounded`
     bounded: bool       ## whether `deadline` is active (total timeout set)
@@ -608,6 +610,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   let budget = startBudget(establishMs)
   result.fd = osInvalidSocket
   result.readMs = readMs
+  result.proxyAuth = proxy.absoluteFormAuth(tls)
   if totalMs > 0:
     result.deadline = getMonoTime() + initDuration(milliseconds = totalMs)
     result.bounded = true
