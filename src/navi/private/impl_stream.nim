@@ -31,7 +31,7 @@ type
                                ## readChunk calls (h2 keeps its decoder in the mux)
     up: StreamUpload           ## the request body, sent by its own task while the
                                ## response is read; nil when it went out with the
-                               ## request, or the h2 mux sends it (see impl_upload)
+                               ## request (see impl_upload)
     case kind: StreamKind
     of skH1:
       transport: Conn          ## the checked-out http/1.1 connection
@@ -81,8 +81,7 @@ proc bodySent*(sr: StreamResponse): bool =
   ## closed. A complete response does not imply a complete upload, so a caller that
   ## records what it forwarded checks this once the response has ended. True for a
   ## request without a body.
-  if sr.kind == skH2: sr.mux.requestSent(sr.stream)
-  else: sr.up == nil or sr.up.sent
+  sr.up == nil or sr.up.sent
 
 # The guards that dispose of a handle's transport if it is dropped without drain/close.
 # A proc for each, so that the closure captures what it is given and not the handle. The
@@ -137,8 +136,7 @@ proc openH1(client: Navi, conn: Conn, req: Request, up: StreamUpload,
 
 proc openH2(client: Navi, mux: H2Mux, req: Request, up: StreamUpload,
             origin: string): Future[StreamResponse] {.async.} =
-  ## Run the open phase on a stream of a shared h2 connection. A body that is there
-  ## (`up` is nil) is the mux's to send.
+  ## Run the open phase on a stream of a shared h2 connection.
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
   let stream = await mux.h2OpenDuplex(req, up, cap)
@@ -161,6 +159,11 @@ proc openStreamConn(client: Navi, req: Request,
                  source.trailersAtEnd != nil
   proc upload(needed: bool): StreamUpload =
     if needed: newUpload(req, source) else: nil
+  proc h2UploadOf(): StreamUpload =
+    ## A body that is there goes to the mux whole, which sends it at its own pace.
+    if produced: newUpload(req, source)
+    elif req.body.len > 0 or req.trailers.len > 0: newUpload(req, source, onMux = true)
+    else: nil
   proc replayable(up: StreamUpload): bool =
     up == nil or isReplayable(req) or not up.pulled
   let h1Duplex = h1NeedsUpload(req, produced)
@@ -194,7 +197,7 @@ proc openStreamConn(client: Navi, req: Request,
           if sid >= 0:
             let hook = onAbort(req.abort, (stop(up); qc.freeStream(sid)))
             defer: req.abort.disarmHook(hook)
-            if up != nil: spawnTask(h3Upload(qc, sid, up))
+            if up != nil: up.launch(h3Upload(qc, sid, up))
             try:
               let (status, hdrs) = await qc.awaitHeaders(sid)
               return StreamResponse(kind: skH3, qc: qc, h3sid: sid,
@@ -237,7 +240,7 @@ proc openStreamConn(client: Navi, req: Request,
       # (as the buffered path does): `timeouts.h2KeepAlive` is live configuration, and
       # on an SSE connection -- which has no read bound at all -- the PING is the only
       # dark-peer detector, so a change has to reach a connection already up (#466).
-      let up = upload(produced)
+      let up = h2UploadOf()
       try:
         return await client.openH2(mux, req, up, origin)
       except CatchableError as e:
@@ -275,7 +278,7 @@ proc openStreamConn(client: Navi, req: Request,
 
   throwIfCancelled(req.abort)
   let (conn, mux) = await client.openFreshConn(req, origin, wantH2)
-  if mux != nil: return await client.openH2(mux, req, upload(produced), origin)
+  if mux != nil: return await client.openH2(mux, req, h2UploadOf(), origin)
   return await client.openH1(conn, req, upload(h1Duplex), origin)
 
 proc streamOpen(client: Navi, req: Request, source: StreamSource,
@@ -519,7 +522,8 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
       if result.len == 0:                 # stream ended; readChunk dropped it
         sr.phase = spDrained
         disarm(sr.guard)
-        stop(sr.up)
+        if sr.up != nil: sr.up.ending = sr.mux.requestFramed(sr.stream)
+        discard await sr.settle()
         sr.resp.trailers = initHeaders(sr.stream.trailers)
     of skH1:
       result = h1ReadChunk(sr.h1Side, sr.parser, sr.capped)

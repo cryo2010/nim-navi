@@ -99,6 +99,39 @@ suite "h2 outcome of a request, " & backendName:
       check (waitFor run()) == ("KeepAliveRaceError", true)
       joinThread(th)
 
+  test "a request should count as sent once it is written, not before":
+    # The last piece of the body is framed, but the kernel cannot take all of it. How much
+    # it takes depends on the system, so the size grows by less than one piece at a time
+    # until that is so.
+    for how in [beServe, beReset, beLate]:
+      checkpoint $how
+      var hit = false
+      for size in countup(100_000, 3_000_000, 150_000):
+        var th: Thread[BlockedPeer]
+        let port = startBlocked(th, how)
+        proc run(): Future[array[3, bool]] {.async.} =
+          let mux = await connectMux(port)
+          discard await mux.request(hdrs("GET"), "")        # the window is there by then
+          let st = mux.openRequest(hdrs("POST"), newString(size))
+          let written = mux.requestWritten(st)
+          untilStuck mux
+          result[0] = mux.requestFramed(st)
+          result[1] = written.finished
+          resume()
+          if how == beLate and not result[1]:
+            await mux.awaitHeaders(st)
+            result[1] = written.finished       # nor does the end of the stream tell
+          result[2] = await written
+          await mux.close()
+        let (framed, early, whole) = (let r = waitFor run(); (r[0], r[1], r[2]))
+        joinThread(th)
+        checkpoint $size & ": " & $(framed, early, whole)
+        if framed and not early:
+          hit = true
+          check whole == (how == beServe)
+          break
+      check hit
+
   test "an error of the producer should keep its type":
     var th: Thread[BlockedPeer]
     let port = startBlocked(th)
@@ -144,6 +177,26 @@ suite "h2 tunnel sends, " & backendName:
     joinThread(th)
     check runs.load == 123
     check tunnelBytes.load == bigBody + 2000
+
+  test "what waits should hear that the connection was closed, not the client":
+    var th: Thread[BlockedPeer]
+    let port = startBlocked(th, tunnel = true)
+    proc run(): Future[array[2, string]] {.async.} =
+      let mux = await connectTunnel(port)
+      let tunnel = await mux.openConnect(hdrs("CONNECT"))
+      proc said(work: Future[void]): Future[string] {.async.} =
+        try: await work
+        except CatchableError as e: return e.msg.splitLines[0]
+      proc receive() {.async.} = discard await mux.tunnelRecv(tunnel)
+      let sending = said(mux.tunnelSend(tunnel, repeat('a', bigBody)))
+      let receiving = said(receive())
+      untilStuck mux
+      await mux.close()
+      result = [await sending, await receiving]
+      resume()
+    let got = waitFor run()
+    joinThread(th)
+    check got == ["navi: connection closed", "navi: connection closed"]
 
   test "a send that did not go out should say so":
     var th: Thread[BlockedPeer]

@@ -18,6 +18,8 @@ type
     beServe         ## reads on after `resume`, and answers what is complete
     beReset         ## resets the connection after `resume`
     beEarly         ## answers in full when it stops reading, then as `beReset`
+    beLate          ## answers in full after `resume`, still reading nothing, and resets
+                    ## the connection 300 ms later
     beSlow          ## never stops, but reads slowly, at most 2 MB/s, and answers no PING
     beSilent        ## reads on after `resume`, and answers nothing any more
   BlockedPeer* = object
@@ -138,6 +140,9 @@ proc serve(arg: BlockedPeer) {.thread.} =
             c.send(encodeWindowUpdate(0, uint32(bigWindow)), flags = {})
           if resumed.load: break
           sleep(5)
+        if arg.how == beLate:
+          c.send(encodeHeaders(sid, "\x88", endStream = true, endHeaders = true), flags = {})
+          sleep(300)
         if arg.how notin {beServe, beSilent}:
           c.resetOnClose()
           break

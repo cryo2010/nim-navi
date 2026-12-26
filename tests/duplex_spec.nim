@@ -190,6 +190,35 @@ proc duplexSpec(leg: Leg) =
             await api.close()
           await other.close()
 
+    when not syncClient:
+      test "a request that is given up while nobody reads is not carried out":
+        scenario:
+          let other = newApi(leg)
+          for how in ["token", "timeout"]:
+            for kind in ["buffered", "produced"]:
+              checkpoint how & ", " & kind
+              let api = newApi(leg, totalMs = if how == "timeout": 500 else: 0)
+              let token = if how == "token": newCancelToken() else: nil
+              let id = fresh()
+              let sr =
+                if kind == "buffered":
+                  await api.stream(POST, "/stall/" & id, cancel = token,
+                                   body = repeat('x', 6_000_000))
+                else:
+                  await api.stream(POST, "/stall/" & id, cancel = token,
+                                   body = blobs(60, repeat('x', 100_000)))
+              await nap(200)                         # it waits for the server
+              if token != nil: token.cancel()
+              await nap(400)
+              discard await other.get("/release/" & id)
+              check other.cutShort(id)
+              check not sr.bodySent
+              let want = if how == "token": "RequestCancelledError" else: "TimeoutError"
+              for _ in 1 .. 2: check want in readError(sr)
+              await sr.close()
+              await api.close()
+          await other.close()
+
     test "a handle that was closed has nothing more to read":
       scenario:
         let api = newApi(leg)
@@ -901,6 +930,28 @@ proc duplexSpec(leg: Leg) =
           await nap(60)
           check made[] <= stoppedAt + 1
           await api.close()
+
+      if leg.version == "HTTP/1.1":          # (async twin of the one in test_give_up)
+        test "an upload that never began keeps nothing of a dropped handle alive":
+          scenario:
+            let api = newApi(leg)
+            api.config.expectContinueMs = 3_000
+            proc openAndDrop() {.async.} =
+              var held: StreamResponse           # the producer refers to its own handle
+              proc body(): Future[string] {.async.} =
+                doAssert held.isNil
+                return "x"
+              held = await api.stream(POST, "/expect/" & fresh(), body = body)
+              doAssert held.status == 417
+            for _ in 1 .. 2: await openAndDrop()
+            GC_fullCollect()
+            await nap(50)
+            let before = openFds()
+            for _ in 1 .. 12: await openAndDrop()
+            GC_fullCollect()
+            await nap(50)
+            check openFds() <= before + 4        # (it takes a moment)
+            await api.close()
 
       test "handles dropped in the middle of a write are not a crash":
         scenario:
