@@ -4,6 +4,7 @@
 ## The h3 twin of tests/give_up_spec.nim. Built by run.sh with -d:useSync, -d:useAsync or
 ## -d:useChronos, under orc and arc, against handles_origin.py on NAVI_H3_HANDLES_PORT.
 import std/[importutils, monotimes, options, os, strutils]
+from std/posix import kill, Pid, SIGCONT, SIGSTOP
 from std/times import inMilliseconds
 when defined(useAsync):
   import navi/asyncdispatch
@@ -18,6 +19,7 @@ from navi/backend/quic import QuicError, QuicSubmittedError
 const isSync = not defined(useAsync) and not defined(useChronos)
 let port = parseInt(getEnv("NAVI_H3_HANDLES_PORT"))
 let origin = "https://localhost:" & $port
+let twoWay = "https://localhost:" & $(port + 1)    # over TCP as well
 
 proc seen(what: string): int = readFile(getEnv("NAVI_H3_HANDLES_LOG")).count(what & "\n")
 
@@ -40,18 +42,20 @@ template waitUntil(cond: untyped, ms = 5000): bool =
       pause(10)
     ok
 
-proc client(total = 0, http = {H1, H2, H3}): Navi =
-  ## One that knows the origin's h3 endpoint. Nothing listens on the origin's TCP port, so
-  ## that falling back to h2 shows as an error.
+proc client(total = 0, http = {H1, H2, H3}, read = 0): Navi =
+  ## One that knows the origin's h3 endpoint. Nothing listens on the TCP port of `origin`,
+  ## so that falling back to h2 shows as an error.
   var cfg = initNaviConfig()
   cfg.tls.caFile = getEnv("NAVI_H3_CA")
   cfg.http = http
   cfg.retry.limit = 0
   cfg.timeouts = default(typeof(cfg.timeouts))
   cfg.timeouts.total = total
+  cfg.timeouts.read = read
   result = newNavi(cfg)
   privateAccess(typeof(result[]))
-  result.altSvc.record("https", "localhost", port, "h3=\":" & $port & "\"; ma=600")
+  for p in [port, port + 1]:
+    result.altSvc.record("https", "localhost", p, "h3=\":" & $port & "\"; ma=600")
 
 proc served(api: Navi, path: string) =
   let r = now api.get(origin & path)
@@ -270,6 +274,39 @@ when not isSync:
     os.sleep(150)
     doAssert waitUntil(opening.finished, 3000)
 
+  proc testGoaway() =
+    # The connection gets no new request, and is closed once the last one is done.
+    for closing in [false, true]:
+      doAssert waitUntil(seen("left") == seen("joined"))
+      let api = client()
+      api.served("/0/ok")
+      let (connections, ended) = (seen("joined"), seen("left"))
+      let running = api.post(origin & (if closing: "/silent" else: "/700/ok"), body = "x")
+      let part = waitFor api.stream.get(origin & "/0/part")
+      doAssert (waitFor part.readChunk()).len > 0
+      pause(50)
+      api.served("/0/goaway")
+      pause(100)
+      for _ in 1 .. 2: api.served("/0/ok")
+      doAssert seen("joined") == connections + 1, "not on one new connection"
+      doAssert not running.finished
+      if closing:
+        let reading = part.readChunk()
+        waitFor api.close()
+        failure(running).must(ClientClosedError, "a request on the old connection")
+        failure(reading).must(ClientClosedError, "a read on the old connection")
+        doAssert waitUntil(seen("left") == ended + 2), "a connection stays"
+      else:
+        doAssert failure(running) == nil, "the running request failed"
+        doAssert running.read.httpVersion == "HTTP/3"
+        doAssert seen("left") == ended, "closed under a stream that is being read"
+        waitFor part.close()
+        doAssert waitUntil(seen("left") == ended + 1), "the old connection stays"
+        api.served("/0/ok")
+        doAssert seen("joined") == connections + 1
+        waitFor api.close()
+    echo "a connection with a GOAWAY finished what it had"
+
   proc testBothDue() =
     for i in 1 .. 5:
       for kind in Kind:
@@ -361,22 +398,141 @@ proc testUploadGivenUp() =
       now api.close()
   echo "an upload was given up in time"
 
-when isSync:
-  proc testIdleEnd() =
-    # Nobody reads an idle connection of the sync client until the next request, which
-    # must not go to one that the server closed or gave up: a POST could not be repeated.
-    for path in ["/0/bye", "/0/goaway"]:
-      let api = client()
-      api.served("/0/ok")
-      let connections = seen("joined")
-      api.served(path)
-      pause(200)
-      doAssert api.post(origin & "/0/ok", body = "x").body == "ok"
-      doAssert seen("joined") == connections + 1, path & ": the connection was used again"
-      api.served("/0/ok")
-      doAssert seen("joined") == connections + 1
-      api.close()
-    echo "an idle connection that was over was not used"
+proc testIdleEnd() =
+  # A request must not go to a connection that the server closed or gave up, of which the
+  # sync client hears only then: a POST could not be repeated.
+  for path in ["/0/bye", "/0/goaway"]:
+    let api = client()
+    api.served("/0/ok")
+    let connections = seen("joined")
+    api.served(path)
+    pause(200)
+    let r = now api.post(origin & "/0/ok", body = "x")
+    doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok"), r.httpVersion & " " & r.body
+    doAssert seen("joined") == connections + 1, path & ": the connection was used again"
+    api.served("/0/ok")
+    doAssert seen("joined") == connections + 1
+    now api.close()
+  echo "an idle connection that was over was not used"
+
+template timed(body: untyped): int64 =
+  block:
+    let t0 = getMonoTime()
+    body
+    (getMonoTime() - t0).inMilliseconds
+
+proc testReadTimeout() =
+  ## `timeouts.read` is for a server that does nothing, not for one that has the body to
+  ## wait for.
+  const readMs = 500
+  let api = client(read = readMs)
+  api.served("/0/ok")
+  let connections = seen("joined")
+  let gone = seen("gone /silent")
+  template mustTimeOut(what: string, body: untyped) =
+    var failed = ""
+    let ms = timed:
+      try: body
+      except naviresp.TimeoutError as e: failed = e.msg
+    doAssert "read timed out" in failed, what & ": " & failed
+    doAssert ms in readMs - 10 .. 1200, what & ": " & $ms & " ms"
+  mustTimeOut("GET"): discard now api.get(origin & "/silent")
+  mustTimeOut("POST"): discard now api.post(origin & "/silent", body = "x")
+  mustTimeOut("stream()"): discard now api.stream.get(origin & "/silent")
+  let s = now api.stream.get(origin & "/0/part")
+  doAssert (now s.readChunk()).len > 0
+  pause(readMs + 200)                              # nobody waits: that is no timeout
+  mustTimeOut("a read"): discard now s.readChunk()
+  doAssert waitUntil(seen("gone /silent") == gone + 3), "a stream goes on"
+  for pauses in [@[100, 100, 100, 100, 100, 100, 100, 100, 0], @[readMs + 300, 0]]:
+    let left = new seq[int]
+    left[] = pauses
+    template next(): string =
+      if left[].len == 0: ""
+      else:
+        nap(left[].pop)
+        "chunk"
+    when isSync:
+      template nap(ms: int) = pause(ms)
+      let body = BodyProducer(proc(): string = next())
+    else:
+      template nap(ms: int) =
+        when defined(useChronos): await sleepAsync(chronos.milliseconds(ms))
+        else: await sleepAsync(ms)
+      let body = AsyncBodyProducer(proc(): Future[string] {.async.} = return next())
+    let r = now api.stream(POST, origin & "/1000/ok", body = body)
+    doAssert (r.httpVersion, now r.readChunk()) == ("HTTP/3", "ok")
+    now r.close()
+  when isSync:
+    var chunks = 8
+    let r = api.post(origin & "/300/ok", body = BodyProducer(proc(): string =
+      if chunks == 0: return ""
+      dec chunks
+      pause(100)
+      "chunk"))
+    doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
+  else:
+    doAssert seen("joined") == connections, "one silent stream cost the connection"
+  now api.close()
+  echo "a server that did nothing was given up"
+
+proc testDeadConnection() =
+  ## A connection on which not even an acknowledgement came before `timeouts.read` gets no
+  ## more requests.
+  var pid = 0
+  for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
+    if line.startsWith("pid "): pid = parseInt(line[4 .. ^1])
+  let api = client(read = 400)
+  api.served("/0/ok")
+  let connections = seen("joined")
+  doAssert kill(Pid(pid), SIGSTOP) == 0
+  var timedOut = false
+  try: discard now api.get(origin & "/silent")
+  except naviresp.TimeoutError: timedOut = true
+  finally: discard kill(Pid(pid), SIGCONT)
+  doAssert timedOut
+  pause(100)
+  api.served("/0/ok")
+  doAssert seen("joined") == connections + 1, "the dead connection was used again"
+  now api.close()
+  # The origin takes the time it was stopped for a slow network, and lingers accordingly.
+  doAssert waitUntil(seen("left") == seen("joined"), 20_000), "a connection stays"
+  echo "a dead connection was replaced"
+
+proc testNotProcessed() =
+  ## What the server promises not to have processed is sent again whatever the method, on
+  ## TCP, but never if the caller forbids that or a producer has been asked.
+  for path in ["/0/reject", "/0/drop"]:
+    let sent = seen("tcp POST " & path)
+    let api = client()
+    let r = now api.post(twoWay & path, body = "x")
+    doAssert (r.httpVersion, r.body) == ("HTTP/1.1", "tcp"), r.httpVersion
+    let s = now api.stream(POST, twoWay & path, body = "x")
+    doAssert (s.httpVersion, now s.readChunk()) == ("HTTP/1.1", "tcp"), s.httpVersion
+    now s.close()
+    doAssert seen("tcp POST " & path) == sent + 2
+    template mustRaise(what: string, body: untyped) =
+      var why = "it succeeded"
+      try: body
+      except UnprocessedError: why = ""
+      except CatchableError as e: why = $e.name & ": " & e.msg
+      doAssert why == "", what & " " & path & ": " & why
+    mustRaise("a producer"):
+      discard now api.stream(POST, twoWay & path.replace("0", "50"), body = endless())
+    api.config.retry.noReplay = true
+    mustRaise("noReplay, POST"): discard now api.post(twoWay & path, body = "x")
+    mustRaise("noReplay, GET"): discard now api.get(twoWay & path)
+    mustRaise("noReplay, stream()"): discard now api.stream(POST, twoWay & path, body = "x")
+    doAssert seen("tcp POST " & path) == sent + 2
+    now api.close()
+  let api = client()
+  try:
+    discard now api.post(twoWay & "/0/belie", body = "x")
+    doAssert false, "it succeeded"
+  except QuicSubmittedError: discard
+  doAssert seen("tcp POST /0/belie") == 0
+  now api.close()
+  echo "a request that was not processed was sent again"
 
 let all = commandLineParams()
 template run(name: untyped) =
@@ -386,12 +542,15 @@ run testDropped
 run testDroppedLate
 run testTrippedToken
 run testUploadGivenUp
-when isSync:
-  run testIdleEnd
-else:
+run testIdleEnd
+run testReadTimeout
+run testDeadConnection
+run testNotProcessed
+when not isSync:
   run testCloseClient
   run testBystanders
   run testDyingConnection
+  run testGoaway
   run testBothDue
   run testStuckSink
 echo "NAVI HTTP/3 HANDLES OK"

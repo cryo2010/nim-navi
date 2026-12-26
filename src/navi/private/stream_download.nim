@@ -154,11 +154,13 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
               capped: initCappedDecoder(decompress, cap))
           except CatchableError:
             conn.freeStream(sid); conn.close(); raise
-        except QuicError as e:
+        except QuicError, UnprocessedError:
+          let e = getCurrentException()
           # The inner handler above already freed the stream and closed the
           # connection; all that is left is whether this request may be replayed.
           if not replayable(): raise
-          if not mayFallBackFromH3(rq, e of QuicSubmittedError): raise
+          if not (if e of UnprocessedError: replayableAfterError(rq, e)
+                  else: mayFallBackFromH3(rq, e of QuicSubmittedError)): raise
           # otherwise fall back to the h2/h1 transport below
           if totalMs > 0: totalMs = max(1, remainingMs(deadline))
 

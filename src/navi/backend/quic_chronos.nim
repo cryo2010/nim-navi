@@ -15,11 +15,12 @@
 when not defined(naviHttp3):
   {.error: "navi/backend/quic_chronos is a -d:naviHttp3-only module.".}
 
-import std/[os, sets, strutils, tables]
+import std/[monotimes, os, sets, strutils, tables]
+from std/times import inMilliseconds
 import pkg/chronos
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ../core/cancel     # Request.abort
-import ./quic, ./lifetime
+import ./quic, ./lifetime, ./timing
 export quic
 
 proc sockSend(fd: cint, buf: pointer, len: csize_t, flags: cint): int
@@ -53,6 +54,10 @@ type
     readerDone: Future[void]
     unread: HashSet[int64]            ## streams whose response is still wanted
     leftover: H3Leftover              ## `c` again, once only `unread` keeps it
+    limits: Table[int64, ReadLimit]   ## the streams with a `timeouts.read`
+    heardAt: MonoTime                 ## when the last datagram came
+    silent: bool                      ## not even an acknowledgement came in time
+    retiring: bool                    ## see `retire`
   QuicConn = QuicConnChronos          ## the name the shared quic_common fragment uses
 
 include ./quic_end
@@ -126,6 +131,7 @@ proc step(qc: QuicConn): Future[bool] {.async.} =
     if r < 0: h3CheckSocket(qc.c, osLastError())
     if r <= 0: break
     moved = true
+    qc.heardAt = getMonoTime()
     let rc = navi_h3_recv(qc.c, addr buf[0], csize_t(r))
     if rc < 0:
       raise newException(QuicError, h3Reason("navi HTTP/3: read_pkt failed"))
@@ -165,7 +171,9 @@ proc reader(qc: QuicConn) {.async.} =
       # float the heap up until ORC's cycle collector (whose trigger scales with the
       # live heap) gets to them. The asyncdispatch twin is paced by real I/O; this is
       # the same pacing, arrived at from the other side.
-      if await step(qc):
+      let moved = await step(qc)
+      qc.checkReads()
+      if moved:
         for sid, fut in qc.waiters:               # buffered: wake on stream done
           if not fut.finished and navi_h3_stream_done(qc.c, sid) != 0:
             fut.complete()

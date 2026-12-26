@@ -366,21 +366,15 @@ when defined(naviHttp3):
       if not isForbiddenTrailer(lk):     # the shared h1/h2/h3 trailer filter (#296)
         fwdTrl.add((lk, v))
     # Bound the blocking drive loop with the client's own budget: what is left of the
-    # attempt (which `timeouts.total` caps too), and `timeouts.read` unless a
-    # per-attempt limit is set. Without a cap the sync h3 leg has NO timeout at all --
-    # pump waits on the ngtcp2 timer/socket, so a stalling or drip-feeding h3 server
-    # wedges the calling thread forever, beyond the reach of every configured timeout
+    # attempt (which `timeouts.total` caps too), and `timeouts.read`.
+    # Without a cap the sync h3 leg has NO timeout at all -- pump waits on the ngtcp2
+    # timer/socket, so a stalling or drip-feeding h3 server wedges the calling thread forever, beyond the reach of every configured timeout
     # (the h1/h2 sync path at least has socket-level read timeouts). 0 (no timeouts
     # configured) preserves the historical unbounded behavior.
     let budgetMs = totalMsFor(client.config, req)
     let deadline = deadlineAfter(budgetMs)
     proc leftMs(): int =
       if budgetMs > 0: max(1, remainingMs(deadline)) else: 0
-    proc capMs(): int =
-      result = leftMs()
-      if client.config.attemptMs <= 0 and client.config.readMs > 0:
-        result = if result > 0: min(result, client.config.readMs)
-                 else: client.config.readMs
     let origin = originKey(req.url)
     var retried = false
     while true:
@@ -404,13 +398,15 @@ when defined(naviHttp3):
         client.h3conns[origin] = H3Cached(conn: conn, lastUse: epochTime())
       try:
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,
-                             req.bodyStream, fwdTrl, deadlineMs = capMs())
+                             req.bodyStream, fwdTrl, deadlineMs = leftMs(),
+                             readMs = client.config.readMs)
         client.h3conns[].withValue(origin, e):
           if e.conn == conn: e.lastUse = epochTime()
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
         result.trailers = initHeaders(r.trailers)
         return
-      except QuicError as e:
+      except QuicError, UnprocessedError:
+        let e = getCurrentException()
         # The connection state is unknown after any transport failure (a half-read
         # stream, a peer that is still sending), so drop it rather than hand it to the
         # next request. A pooled connection the peer had already reclaimed fails here
@@ -419,7 +415,8 @@ when defined(naviHttp3):
         # stale-connection race into a hard failure (the same discipline the h1/h2
         # pool applies to a stale keep-alive socket).
         client.evictH3(origin, conn)
-        if reused and not retried and mayFallBackFromH3(req, e of QuicSubmittedError):
+        if reused and not retried and
+           mayFallBackFromH3(req, e of QuicSubmittedError, e of UnprocessedError):
           retried = true
           continue
         raise
@@ -461,7 +458,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
         let budgetMs = totalMsFor(client.config, req)
         let deadline = deadlineAfter(budgetMs)
         try: return h3Transport(client, req, ep.get)
-        except QuicError as e:
+        except QuicError, UnprocessedError:
+          let e = getCurrentException()
           # Same fall-back discipline as the h1/h2 fall-through (#378): a bare
           # `QuicError` is provably pre-submit (nothing reached the server) and may
           # fall back for any method, while a `QuicSubmittedError` (the request was
@@ -469,7 +467,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           # A streamed body (`bodyStream`) narrows the submitted case further (#293):
           # its producer may already have been pulled, so only a replayable (buffered)
           # body may be handed to h2/h1.
-          if not mayFallBackFromH3(req, e of QuicSubmittedError): raise
+          if not mayFallBackFromH3(req, e of QuicSubmittedError,
+                                   e of UnprocessedError): raise
           # fall through to the h2/h1 transport below, with what is left of the budget
           if budgetMs > 0: fallbackMs = max(1, remainingMs(deadline))
   result =

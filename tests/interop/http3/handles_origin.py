@@ -4,14 +4,19 @@
     /<ms>/upload  the same                    /<ms>/ws     accepts a WebSocket
     /<ms>/sse     sends one event
     /<ms>/reset   resets the stream           /<ms>/die    closes the connection
+    /<ms>/reject  resets it as not processed  /<ms>/drop   says so with a GOAWAY instead
+    /<ms>/belie   the same as reject, but the response has begun
     /<ms>/bye     answers "ok", then closes the connection
     /<ms>/goaway  answers "ok", then sends a GOAWAY and refuses every later request
 
 each after that many ms; /silent never answers. The log has `open <path>` for each
 request, `gone <path>` once the client has given its stream up or the connection is over,
 and `joined` and `left` for each connection. Requests other than GET and
-CONNECT are logged as `<method> <path>` too. Usage: handles_origin.py <port> <cert> <key>"""
+CONNECT are logged as `<method> <path>` too. The next port takes http/1.1 over TCP, answers
+"tcp" and logs `tcp <method> <path>`. Usage: handles_origin.py <port> <cert> <key>"""
 import asyncio
+import os
+import ssl
 import sys
 
 from aioquic.asyncio import QuicConnectionProtocol, serve
@@ -81,6 +86,16 @@ class Origin(QuicConnectionProtocol):
             return
         if what == "reset":
             self._quic.reset_stream(sid, 0x102)
+        elif what == "reject":
+            self._quic.reset_stream(sid, 0x10B)      # H3_REQUEST_REJECTED
+        elif what == "drop":
+            self.goaway(sid)
+        elif what == "belie":
+            self.h3.send_headers(sid, [(b":status", b"200")])
+            self.h3.send_data(sid, b"some", end_stream=False)
+            self.transmit()
+            asyncio.get_running_loop().call_later(
+                0.05, lambda: (self._quic.reset_stream(sid, 0x10B), self.transmit()))
         else:
             kind = b"text/event-stream" if what == "sse" else b"text/plain"
             self.h3.send_headers(sid, [(b":status", b"200"), (b"content-type", kind)])
@@ -97,17 +112,36 @@ class Origin(QuicConnectionProtocol):
         if what == "bye":
             self.close()
         elif what == "goaway":
-            self.last = sid + 4
-            self._quic.send_stream_data(
-                self.h3._local_control_stream_id,
-                encode_frame(0x7, encode_uint_var(self.last)))
-            self.transmit()
+            self.goaway(sid + 4)
+
+    def goaway(self, last):
+        self.last = last
+        self._quic.send_stream_data(self.h3._local_control_stream_id,
+                                    encode_frame(0x7, encode_uint_var(last)))
+        self.transmit()
+
+
+async def answer_tcp(reader, writer):
+    try:
+        head = await reader.readuntil(b"\r\n\r\n")
+        method, path, _ = head.decode().split(" ", 2)
+        say("tcp", method, path)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntcp")
+        await writer.drain()
+        await reader.read()
+    except (OSError, asyncio.IncompleteReadError):
+        pass
+    writer.close()
 
 
 async def main(port, cert, key):
     config = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN)
     config.load_cert_chain(cert, key)
     await serve("127.0.0.1", int(port), configuration=config, create_protocol=Origin)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    await asyncio.start_server(answer_tcp, "127.0.0.1", int(port) + 1, ssl=tls)
+    say("pid", os.getpid())
     say("listening")
     await asyncio.Event().wait()
 
