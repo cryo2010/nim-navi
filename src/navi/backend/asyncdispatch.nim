@@ -351,7 +351,10 @@ when defined(ssl):
       else:
         case SSL_get_error(c.ssl, n.cint)
         of SSL_ERROR_WANT_READ: await waitRead(c.fd)
-        of SSL_ERROR_WANT_WRITE: await c.boundedSend(waitWrite(c.fd))
+        of SSL_ERROR_WANT_WRITE:
+          let parked = waitWrite(c.fd)
+          if c.readMs > 0: await c.boundedSend(parked)
+          else: await parked        # nothing to bound: spare the extra future
         else: raise newException(IOError, "navi: SSL_write failed")
 
   proc markUncleanEof(c: Conn) {.inline.} =
@@ -852,45 +855,47 @@ proc endTurn(gate: ref SendGate) =
   if gate.queue.len > 0: gate.queue.popFirst().complete()
   else: gate.busy = false
 
-proc writeOut(c: Conn, data: string) {.async.} =
-  ## The write itself, for `sendAll`, which has the turn.
-  when defined(ssl):
-    if not c.ssl.isNil:
-      awaitFairVoid(sslWrite(c, data))
-      return
-  # A conn with no TLS session and no valid fd is closed/half-established (e.g. a
-  # connection whose ALPN never resolved under event-loop starvation, mis-routed
-  # onto the h1 path). Raise a typed transport error instead of writing to a dead
-  # fd, so the h1 write-time classifier tears it down and retries on a fresh conn.
-  # `freeConn` closes the fd without clearing the value copies' `fd` field, so a
-  # send that raced a close still holds a live-looking descriptor number that the
-  # process may already have handed to something else: the shared state flag, not
-  # the number, is the authority (the plaintext twin of the `sslWrite` guard).
-  if c.fd == invalidFd or (not c.state.isNil and c.state[] == csClosed):
-    raise newException(IOError, "navi: send on a closed connection")
-  if data.len > 0:
-    # The pointer overload, not `send(fd, string)`: on Windows a WSASend that
-    # completes at once finishes the pointer future in place, but the string
-    # wrapper completes its own future from a `callSoon` callback, so it looks
-    # parked and restarted the slice on every write. asyncdispatch drains its
-    # callback queue in a loop without servicing timers, so an upload whose send
-    # buffer kept draining ran back to back inside that loop and never yielded
-    # (a 1 ms ticker saw one tick in 300 ms). `data` lives in this proc's
-    # environment until the await returns, so the pointer stays valid. On POSIX
-    # both overloads park on the selector.
-    if c.readMs <= 0:
-      awaitFairVoid(send(c.fd, unsafeAddr data[0], data.len))
-    else:
-      # An abandoned piece still points into `data`: the callback `boundedSend` leaves
-      # on it does not keep that alive, so one from here has to.
-      var off = 0
-      while off < data.len:
-        let n = min(stallChunk, data.len - off)
-        let piece = send(c.fd, unsafeAddr data[off], n)
-        if not piece.finished:
-          piece.addCallback(proc() {.gcsafe.} = discard data.len)
-        awaitFairVoid(c.boundedSend(piece))
-        off += n
+template writeOut(c: Conn, data: string) =
+  ## The write itself, for `sendAll`, which has the turn. A template, since an async
+  ## proc would copy all of `data` once more.
+  block written:
+    when defined(ssl):
+      if not c.ssl.isNil:
+        awaitFairVoid(sslWrite(c, data))
+        break written
+    # A conn with no TLS session and no valid fd is closed/half-established (e.g. a
+    # connection whose ALPN never resolved under event-loop starvation, mis-routed
+    # onto the h1 path). Raise a typed transport error instead of writing to a dead
+    # fd, so the h1 write-time classifier tears it down and retries on a fresh conn.
+    # `freeConn` closes the fd without clearing the value copies' `fd` field, so a
+    # send that raced a close still holds a live-looking descriptor number that the
+    # process may already have handed to something else: the shared state flag, not
+    # the number, is the authority (the plaintext twin of the `sslWrite` guard).
+    if c.fd == invalidFd or (not c.state.isNil and c.state[] == csClosed):
+      raise newException(IOError, "navi: send on a closed connection")
+    if data.len > 0:
+      # The pointer overload, not `send(fd, string)`: on Windows a WSASend that
+      # completes at once finishes the pointer future in place, but the string
+      # wrapper completes its own future from a `callSoon` callback, so it looks
+      # parked and restarted the slice on every write. asyncdispatch drains its
+      # callback queue in a loop without servicing timers, so an upload whose send
+      # buffer kept draining ran back to back inside that loop and never yielded
+      # (a 1 ms ticker saw one tick in 300 ms). `data` lives in this proc's
+      # environment until the await returns, so the pointer stays valid. On POSIX
+      # both overloads park on the selector.
+      if c.readMs <= 0:
+        awaitFairVoid(send(c.fd, unsafeAddr data[0], data.len))
+      else:
+        # An abandoned piece still points into `data`: the callback `boundedSend` leaves
+        # on it does not keep that alive, so one from here has to.
+        var off = 0
+        while off < data.len:
+          let n = min(stallChunk, data.len - off)
+          let piece = send(c.fd, unsafeAddr data[off], n)
+          if not piece.finished:
+            piece.addCallback(proc() {.gcsafe.} = discard data.len)
+          awaitFairVoid(c.boundedSend(piece))
+          off += n
 
 proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
   ## Write all of `data`, each wait bounded by `readMs` when set (see `boundedSend`).
@@ -899,12 +904,13 @@ proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
   ## whose send buffer keeps draining never returns to the loop on its own; with `fair`
   ## (the default) the call yields once the write is done if the thread's slice is
   ## spent (#462). The write is issued first, synchronously, so concurrent un-awaited
-  ## `sendAll` calls on one Conn start writing in call order: a WebSocket's automatic pong or Close reply cannot
-  ## overtake a frame the user sent before it. The h2 mux passes `fair = false` and
-  ## runs the yield itself before it records a stream as on the wire.
+  ## `sendAll` calls on one Conn start writing in call order: a WebSocket's automatic
+  ## pong or Close reply cannot overtake a frame the user sent before it. The h2 mux
+  ## passes `fair = false` and runs the yield itself before it records a stream as on
+  ## the wire.
   let gate = c.gate
   awaitFairVoid(gate.takeTurn())
-  try: awaitFairVoid(c.writeOut(data))
+  try: c.writeOut(data)
   finally: gate.endTurn()
   if fair: yieldSlice()
 
