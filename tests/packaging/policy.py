@@ -43,6 +43,8 @@ CI_FORMS = SYSTEM_PACKAGES + (
     r"node -e 'process\.exit\(typeof WebSocket === \"function\" \? 0 : 1\)'",
     r"pip3? install( --no-cache-dir| --break-system-packages)*( -r [\w./-]*requirements\.txt)+",
     r"cargo build --release --locked",
+    r"npm ci --ignore-scripts",     # package-lock.json: exact versions with hashes, and no install scripts
+    r"npm run build",               # the documentation site (docs/package.json)
     r"git init -q /src/\w+",
     r"git fetch --depth 1 https://github\.com/[\w.-]+/[\w.-]+ \$(?P<commit>\w+)",
     r"git checkout -q FETCH_HEAD",
