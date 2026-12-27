@@ -224,6 +224,10 @@ indefinitely, or spin.
 - **CONTINUATION flood.** A peer streaming endless CONTINUATION frames to grow one
   header list is bounded by a per-stream 128 KiB accumulation cap; the stream is
   RST past it (`src/navi/proto/h2/conn.nim`).
+- **Endless HTTP/3 header sections and datagrams.** Each header or trailer section of an h3
+  response is capped at 128 KiB, those of interim (1xx) responses are dropped, and at most
+  256 datagrams are read before the timeouts are looked at again
+  (`src/navi/backend/h3client.cpp`).
 - **Oversized chunks / framing.** The HTTP/1.1 chunk size is bounded and HTTP/2
   frame/padding violations raise, as under Tampering.
 - **WebSocket frames / messages.** A single WebSocket frame is capped at 64 MiB
@@ -246,7 +250,7 @@ indefinitely, or spin.
 
 **Verified by:** `test_h2_hpack.nim` (decoded-list bomb), `test_h2_conn.nim` (DoS
 limits, flow control, padding), `test_entries.nim` and `test_stream_decompress.nim`
-(`maxResponseBytes`), `test_ws.nim` (frame/message caps, reserved opcode, oversized
+(`maxResponseBytes`), `tests/interop/http3/hostile_test.nim` (HTTP/3), `test_ws.nim` (frame/message caps, reserved opcode, oversized
 length), `retry.nim` coverage in `test_async.nim`.
 
 ### Elevation of Privilege

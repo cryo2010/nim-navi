@@ -396,7 +396,8 @@ can make every read or write complete without the event loop running in between.
 has run this long without a real wait, so one fast or hostile connection cannot
 hold every other request, timer and timeout on that loop hostage. It is checked
 when a read starts or a write ends, so a single large call (one `sendAll` of a big
-in-memory body) still runs to completion, and the HTTP/3 leg is not covered.
+in-memory body) still runs to completion. Over HTTP/3 only a streamed upload checks it; reads are
+bounded by a number of datagrams instead.
 Smaller values hand the loop back more often at the cost of an extra poll per
 slice; `0` yields at every I/O call that follows an in-place completion. There
 is no runtime setting: it is one slice per thread, shared by every client on it.

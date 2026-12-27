@@ -39,6 +39,18 @@ onward (pre-1.0, minor versions may include breaking changes).
   cancelled request and a dropped stream. The body now stays until QUIC has closed the
   stream, and the server gets a reset instead of the end. The caller has the early answer
   as before. Release 0.11.0 has this error too.
+- **HTTP/3: a hostile server can no longer hold a request beyond its limits.**
+  `maxResponseBytes` ends a buffered response at once: navi dropped what was too much, but
+  waited for the end of a response that may have none. A header or trailer section over
+  128 KiB raises `HeaderTooLargeError`, as over h1 and h2; it had no limit. A flood of
+  datagrams, which anyone who can fake the server's address can send, no longer keeps
+  the client from looking at its timeouts. Nor does a body producer, once the server has
+  refused the rest of the body.
+- **HTTP/3: the fields of an interim (1xx) response are dropped**, as over h1 and h2. They
+  were taken for fields of the final response, cookies included, and piled up without end.
+- **asyncdispatch, chronos: an HTTP/3 server that sends a GOAWAY after every handshake
+  costs one connection for all the requests that wait for it**, which then go over h2 or
+  h1, and not one for each of them.
 - **chronos: a cancelled upload no longer puts foreign memory on the wire.** chronos goes
   on sending a write it had queued when that write is cancelled, but frees its bytes, so
   the peer could be sent whatever the heap held there next, in the clear even on a TLS
@@ -89,6 +101,14 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
+  than that for it, so the request hung until a timeout.
+- **An error from a body producer is reported as such over HTTP/3** when `request()` sends
+  the body: it was a QUIC error, for which the request could be sent again without the
+  part of the body that had been taken. `timeouts.attempt` is looked at after each chunk.
+- **sync: a WebSocket over HTTP/3 whose messages piled up is read on at once.** When more
+  than 256 chunks had arrived between two calls of `receive`, the rest was only fetched when
+  something else happened on the connection, up to 15 s later, or `receive` timed out.
 - **An idle HTTP/1.1 connection is reused only if it is quiet.** Bytes that a server sends
   beyond a response (a second response, a body in answer to a `HEAD`) could be taken for
   the answer to the next request on the connection. Such a connection is now closed. So
