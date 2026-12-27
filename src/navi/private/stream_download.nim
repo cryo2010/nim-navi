@@ -104,7 +104,8 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
   let key = connKey(rq.url, proxy)
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
-  var totalMs = client.config.totalMs    # less what a failed h3 attempt has used
+  # What the hops before this one, and then a failed h3 attempt, have left of the budget.
+  var totalMs = if bounded: max(1, remainingMs(deadline)) else: 0
 
   when defined(naviHttp3):
     # Stream over HTTP/3 when the origin has advertised h3 (Alt-Svc). Blocking twin
@@ -121,7 +122,6 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
        client.config.tls.h3TlsUsable and not proxy.isSet:   # see `allowsH3`
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
       if ep.isSome:
-        let deadline = deadlineAfter(totalMs)
         try:
           # RFC 7838 2.4: stop dialling an alternative that will not connect (#432);
           # the mark-broken/mark-working pair is shared with the other h3 openers (#453).
@@ -145,21 +145,23 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
             else: conn.submitUpload($rq.verb, rq.url.requestTarget, fwd)
           if sid < 0:
             conn.close()
-          else:
-            try:
-              let turn = conn.h3Turn(sid, up, cancel, deadline, bounded)
-              let (status, hdrs) = conn.awaitHeaders(sid, turn)
-              return StreamResponse(kind: skH3, qc: conn, h3sid: sid, turn: turn, up: up,
-                resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
-                client: client, key: key, decompress: decompress, cap: cap,
-                 capped: initCappedDecoder(decompress, cap))
-            except CatchableError:
-              conn.freeStream(sid); conn.close(); raise
-        except QuicError as e:
+            raise newException(QuicError, "navi HTTP/3: the server allows no stream")
+          try:
+            let turn = conn.h3Turn(sid, up, cancel, deadline, bounded)
+            let (status, hdrs) = conn.awaitHeaders(sid, turn)
+            return StreamResponse(kind: skH3, qc: conn, h3sid: sid, turn: turn, up: up,
+              resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
+              client: client, key: key, decompress: decompress, cap: cap,
+              capped: initCappedDecoder(decompress, cap))
+          except CatchableError:
+            conn.freeStream(sid); conn.close(); raise
+        except QuicError, UnprocessedError:
+          let e = getCurrentException()
           # The inner handler above already freed the stream and closed the
           # connection; all that is left is whether this request may be replayed.
           if not replayable(): raise
-          if not mayFallBackFromH3(rq, e of QuicSubmittedError): raise
+          if not (if e of UnprocessedError: replayableAfterError(rq, e)
+                  else: mayFallBackFromH3(rq, e of QuicSubmittedError)): raise
           # otherwise fall back to the h2/h1 transport below
           if totalMs > 0: totalMs = max(1, remainingMs(deadline))
 

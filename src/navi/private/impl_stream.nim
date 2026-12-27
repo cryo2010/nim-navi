@@ -194,6 +194,7 @@ proc openStreamConn(client: Navi, req: Request,
             if up == nil:
               qc.submitStream($req.verb, req.url.requestTarget, fwd, "")
             else: qc.submitUpload($req.verb, req.url.requestTarget, fwd)
+          qc.limitReads(sid, client.config.readMs)
           if sid >= 0:
             let hook = onAbort(req.abort, (stop(up); qc.freeStream(sid)))
             defer: req.abort.disarmHook(hook)
@@ -212,7 +213,8 @@ proc openStreamConn(client: Navi, req: Request,
               stop(up)                             # (e.g. timeout): free the submitted
               qc.freeStream(sid)                   # stream so it isn't left on the wire
               raiseUpload(up, e)
-        except QuicError as e:
+        except CatchableError as e:
+          if not (e of QuicError or e of UnprocessedError): raise
           throwIfCancelled(req.abort)
           if client.h3conns.getOrDefault(origin, nil) != nil and
              not client.h3conns[origin].alive:
@@ -221,7 +223,8 @@ proc openStreamConn(client: Navi, req: Request,
           # eviction above is connection hygiene and has to happen even when the
           # error propagates.
           if not replayable(up): raise
-          if not mayFallBackFromH3(req, e of QuicSubmittedError): raise
+          if not (if e of UnprocessedError: replayableAfterError(req, e)
+                  else: mayFallBackFromH3(req, e of QuicSubmittedError)): raise
 
   if wantH2:
     # A reused mux can be torn down before headers arrive (keep-alive race /

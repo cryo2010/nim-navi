@@ -64,7 +64,7 @@ proc replayableAfterError*(req: Request, e: ref Exception): bool =
   ## Never with `retry.noReplay`.
   not req.noReplay and (isIdempotent(req.verb) or replayableAnyMethod(req, e))
 
-proc mayFallBackFromH3*(req: Request, submitted: bool): bool =
+proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): bool =
   ## Whether an HTTP/3 attempt that failed with a `QuicError` may be re-sent over
   ## h2/h1. `submitted` is false when the failure is provably pre-submit (the QUIC
   ## connection was never established or was found closed, or the stream could not be
@@ -81,6 +81,10 @@ proc mayFallBackFromH3*(req: Request, submitted: bool): bool =
   ## case, exactly as it does in the retry loop, `maybeDigest` and `followRedirects`;
   ## a pre-submit failure never invoked the producer, so it still falls back freely.
   ## `retry.noReplay` rules out the submitted case only: before it nothing was sent.
+  ##
+  ## `unprocessed` is a submitted request that the server refused with the promise not to
+  ## have processed it (an `UnprocessedError`): the method does not matter then.
+  if unprocessed: return not req.noReplay and isReplayable(req)
   if not submitted: return true
   not req.noReplay and isReplayable(req) and isIdempotent(req.verb)
 

@@ -184,7 +184,7 @@ proc navi_h3_recv*(c: pointer, pkt: pointer, len: csize_t): cint {.importc, cdec
   ## 0 ok, 1 the peer closed the connection gracefully, -1 a transport error.
 proc navi_h3_draining*(c: pointer): cint {.importc, cdecl.}
   ## 1 once the peer has gracefully closed the connection (CONNECTION_CLOSE / draining).
-proc navi_h3_accepts(c: pointer): cint {.importc, cdecl.}
+proc navi_h3_accepts*(c: pointer): cint {.importc, cdecl.}
   ## 0 once the peer has closed the connection or sent a GOAWAY
 proc navi_h3_timeout_ms*(c: pointer): uint64 {.importc, cdecl.}
 proc navi_h3_handle_timeout*(c: pointer): cint {.importc, cdecl.}
@@ -210,6 +210,12 @@ proc navi_h3_submit*(c: pointer, verb, path, reqHeaders: cstring, body: ptr char
   ## on this stream's buffered body (0 for a streaming read, which caps navi-side).
 proc navi_h3_stream_done*(c: pointer, sid: int64): cint {.importc, cdecl.}
 proc navi_h3_stream_reset*(c: pointer, sid: int64): cint {.importc, cdecl.}
+proc navi_h3_stream_rejected*(c: pointer, sid: int64): cint {.importc, cdecl.}
+  ## 1 if it ended with the promise that the server did not process the request
+proc navi_h3_stream_moved*(c: pointer, sid: int64): uint64 {.importc, cdecl.}
+  ## changes whenever something happens on the stream
+proc navi_h3_in_flight*(c: pointer): cint {.importc, cdecl.}
+  ## 1 while something that was sent has not been acknowledged
   ## 1 if the stream ended by reset/abort rather than a normal response.
 proc navi_h3_stream_length_mismatch*(c: pointer, sid: int64): cint {.importc, cdecl.}
   ## 1 if the stream ended cleanly but its body length disagreed with Content-Length.
@@ -675,6 +681,19 @@ proc `=copy`(a: var H3Leftover, b: H3Leftover) {.error.}
 proc `=destroy`(x: H3Leftover) =
   if x.c != nil: navi_h3_close(x.c)
 
+type H3ReadLimit* = object
+  ## `timeouts.read` of one stream on the async clients, whose reader looks after it
+  ## (`checkReads`): a timer for every read would outlive it on both event loops.
+  ms*: int
+  waiting*: bool          ## somebody waits for the response
+  held*: bool             ## for the producer of the request body, not for the server
+  expired*: bool
+  since*: MonoTime        ## the start of the wait, or the last sign of life
+  moved*: uint64          ## `navi_h3_stream_moved` at that time
+
+proc rejectedError*(): ref UnprocessedError =
+  newException(UnprocessedError, "navi: http/3 request not processed: the server refused it")
+
 type ControlBacklog* = object
   ## The pings and pongs of a WebSocket tunnel that no send waited for. `receive` answers
   ## pings, and has to go on reading while the peer has no room for the pongs, but not
@@ -718,7 +737,7 @@ proc request*(c: QuicConn, verb: string, path = "/",
               headers: openArray[(string, string)] = [], body = "",
               producer: proc(): string {.closure, raises: [CatchableError].} = nil,
               trailers: openArray[(string, string)] = [],
-              deadlineMs = 0):
+              deadlineMs = 0, readMs = 0):
               Http3Response =
   ## Issue an HTTP/3 request on an open connection and return status, body, and
   ## response headers and trailers. `verb` is the method (GET/POST/PUT/...), `headers`
@@ -738,7 +757,10 @@ proc request*(c: QuicConn, verb: string, path = "/",
   ## deadlines (awaitHeaders/readStreamBody); this closes the same gap for the
   ## buffered path. On expiry the stream is freed and navi's `TimeoutError` raised,
   ## matching the timeout taxonomy of the h1/h2 backends. The check runs between pump
-  ## cycles, and no cycle waits past the deadline.
+  ## cycles, and no cycle waits past the deadline. `readMs` (0 = unbounded) is how long
+  ## the server may do nothing at all for the request, neither answer nor take the body.
+  ##
+  ## Raises `UnprocessedError` if the server promised that it did not process it.
   if c.handle == nil:
     raise newException(QuicError, "navi HTTP/3: connection is closed")
   let reqHdr = encodeH3Fields(headers)
@@ -754,6 +776,8 @@ proc request*(c: QuicConn, verb: string, path = "/",
   if sid < 0:
     raise newException(QuicError, "navi HTTP/3 submit failed")
   let deadline = deadlineAfter(deadlineMs)         # meaningful only if deadlineMs > 0
+  var stalled = deadlineAfter(readMs)
+  var moved = navi_h3_stream_moved(c.handle, sid)
   var broken = false
   defer:
     if broken:
@@ -761,11 +785,21 @@ proc request*(c: QuicConn, verb: string, path = "/",
       c.handle = nil
   while navi_h3_stream_done(c.handle, sid) == 0:   # drive until this stream completes
     if navi_h3_draining(c.handle) != 0: break      # peer closed gracefully (#278)
-    let leftMs = if deadlineMs > 0: remainingMs(deadline) else: maxBudgetMs
+    var leftMs = if deadlineMs > 0: remainingMs(deadline) else: maxBudgetMs
     if leftMs <= 0:
       navi_h3_stream_free(c.handle, sid)
       raise newException(TimeoutError,
         "navi: HTTP/3 request timed out after " & $deadlineMs & " ms")
+    if readMs > 0:
+      let now = navi_h3_stream_moved(c.handle, sid)
+      if now != moved:
+        moved = now
+        stalled = deadlineAfter(readMs)
+      let ms = remainingMs(stalled)
+      if ms <= 0:
+        navi_h3_stream_free(c.handle, sid)
+        raise newException(TimeoutError, readTimeoutMsg(readMs))
+      leftMs = min(leftMs, ms)
     if navi_h3_pump(c.handle, cint(leftMs)) != 0:
       if navi_h3_stream_done(c.handle, sid) != 0:    # the answer came before the failure
         broken = true
@@ -776,7 +810,9 @@ proc request*(c: QuicConn, verb: string, path = "/",
     navi_h3_stream_free(c.handle, sid)
     raise newException(QuicSubmittedError, "navi HTTP/3 connection closed before response")
   if navi_h3_stream_reset(c.handle, sid) != 0:
+    let rejected = navi_h3_stream_rejected(c.handle, sid) != 0
     navi_h3_stream_free(c.handle, sid)
+    if rejected: raise rejectedError()
     raise newException(QuicSubmittedError,
                        "navi HTTP/3 " & verb & " " & path & " was reset")
   if navi_h3_stream_too_large(c.handle, sid) != 0:
@@ -947,6 +983,7 @@ proc awaitHeaders*(c: QuicConn, sid: int64, turn: H3Turn = nil):
       while i + 1 < parts.len: hs.add((parts[i], parts[i + 1])); i += 2
       return (int(status), hs)
     if navi_h3_stream_done(c.handle, sid) != 0:   # ended before any headers => reset
+      if navi_h3_stream_rejected(c.handle, sid) != 0: raise rejectedError()
       raise newException(QuicSubmittedError, "navi HTTP/3 stream ended before headers")
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully (#278)
       raise newException(QuicSubmittedError,

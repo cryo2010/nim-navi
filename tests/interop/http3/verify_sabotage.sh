@@ -5,7 +5,9 @@
 # in exactly the cases that depend on what was broken, on every backend that has it. Runs
 # in the toolchain image:
 #   docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify_sabotage.sh
-# With an argument, only the mutants whose description contains it.
+# With an argument, only the mutants whose description contains it. With `--check` it only
+# looks whether every edit still finds its text, which needs nothing but python3: CI does
+# that on every push, since the whole run is left to the night.
 #
 # Each mutant is a copy of the whole tree, not of src/ alone: the repository's nim.cfg
 # puts the src/ beside it ahead of any --path, so a mutated src/ elsewhere would never
@@ -40,6 +42,7 @@ ALTSVC = "src/navi/core/altsvc.nim"
 SYNC_CLIENT = "src/navi.nim"
 ASYNC_WS = "src/navi/private/impl_ws.nim"
 SYNC_STREAM = "src/navi/private/stream_download.nim"
+UPLOAD = "src/navi/private/stream_upload.nim"
 ASYNC_CLIENT = "src/navi/private/impl_common.nim"
 
 
@@ -67,6 +70,7 @@ STREAM = {limit: "h3 origin that never answers, timeouts.%s: stream() gives up i
 ONE_ATTEMPT = "h3 origin that never answers, timeouts.attempt: one attempt is one budget"
 FALLBACK = {how: "silent h3 origin, then no answer over TCP: the %s has one budget" % how
             for how in ("request", "stream")}
+FULL = "h3 origin without room for a stream, then no answer over TCP: one budget"
 WS_BUDGET = "WebSocket to a slow server without SETTINGS: one connect budget for it all"
 WS_RESET = "ws-reset: the WebSocket open fails, at once"
 WS_HANGUP = "ws-hangup: the WebSocket open fails, at once"
@@ -135,7 +139,8 @@ WS_CONNECTED = "    let h = h3Connect(dial, port, name, authority, tls, 0)\n"
 LOSERS = "    for a in live: await a.abandon()\n"
 
 # (what is broken, file, text, replacement, the checks that must fail: on every backend,
-# or per backend)
+# or per backend). What two places guard is broken in both: text and replacement are then
+# lists, and the file is one too if they differ.
 MUTANTS = [
     ("TlsConfig never asks for verification", API,
      WANTS + "not tls.insecureSkipVerify", WANTS + "false", ALL),
@@ -223,17 +228,18 @@ MUTANTS = [
      "                                         totalMsFor(client.config, req)), 0,",
      "client.config.connectMs, 0,", where(IN_TIME, backends=("asyncdispatch", "chronos"))),
     ("the request gets a budget of its own after the handshake", SYNC_CLIENT,
-     "max(1, remainingMs(deadline)) else: 0\n    proc capMs",
-     "budgetMs else: 0\n    proc capMs", {"sync": [ONE_ATTEMPT]}),
+     "max(1, remainingMs(deadline)) else: 0\n    let origin",
+     "budgetMs else: 0\n    let origin", {"sync": [ONE_ATTEMPT]}),
     ("the h2 fallback gets a budget of its own", SYNC_CLIENT,
      "    if fallbackMs > 0:\n", "    if false:\n", {"sync": [FALLBACK["request"]]}),
     ("the h2 fallback of a stream gets a budget of its own", SYNC_STREAM,
      "          if totalMs > 0: totalMs = max(1, remainingMs(deadline))\n", "",
-     {"sync": [FALLBACK["stream"]]}),
+     {"sync": [FALLBACK["stream"], FULL]}),
     ("a streamed read ignores timeouts.read", QUIC,
-     "  if c.readMs > 0:\n    leftMs", "  if false:\n    leftMs", {"sync": [STREAM["read"]]}),
-    ("a streamed read ignores timeouts.total", QUIC,
-     "  if c.bounded:\n", "  if false:\n", {"sync": [STREAM["total"]]}),
+     "  if c.readMs > 0:\n    let ms", "  if false:\n    let ms", {"sync": [STREAM["read"]]}),
+    ("a streamed read ignores timeouts.total", [QUIC, UPLOAD],
+     ["  if c.bounded:\n", "      if bounded:\n"], ["  if false:\n", "      if false:\n"],
+     {"sync": [STREAM["total"]]}),
     ("a WebSocket gets a second budget after the handshake", QUIC, WS_CONNECTED,
      WS_CONNECTED + "    dial.deadline = deadlineAfter(dial.budgetMs)\n",
      {"sync": [WS_BUDGET]}),
@@ -244,7 +250,7 @@ MUTANTS = [
     ("a stream the server reset is waited for", CPP,
      "    cb.stream_reset = on_stream_reset;\n", "", {"sync": [WS_RESET]}),
     ("a closed connection is waited for", QUIC,
-     "      if navi_h3_draining(h) != 0:\n", "      if false:\n", {"sync": [WS_HANGUP]}),
+     "      elif navi_h3_draining(h) != 0:\n", "      elif false:\n", {"sync": [WS_HANGUP]}),
     ("a closed client goes on connecting", LIFETIME,
      "not store.isNil and cast[ClientLifetime](store).closed", "false",
      where(CLOSED + [CLOSED_BY_CALLBACK], [], CLOSE_ENDS + [CLOSE_STOPS, CLOSE_RACE])),
@@ -276,26 +282,47 @@ MUTANTS = [
                   FDS, CLOSE_RACE] + CLOSE_ENDS}),
 ]
 
+
+
+def edits(names, olds, news):
+    """The (file, text, replacement) of each edit of a mutant."""
+    if isinstance(olds, str):
+        olds, news = [olds], [news]
+    if isinstance(names, str):
+        names = [names] * len(olds)
+    return list(zip(names, olds, news, strict=True))
+
+
+# Before anything runs: the whole run takes hours, and one stale edit used to end it.
+stale = []
+for what, names, olds, news, _ in MUTANTS:
+    for name, old, new in edits(names, olds, news):
+        found = (ROOT / name).read_text().count(old)
+        if found != 1 or old == new:
+            stale.append("%s: expected exactly one match in %s, found %d, for:\n%s"
+                         % (what, name, found, old))
+if stale:
+    sys.exit("h3 sabotage: %d edits do not fit the source any more:\n%s"
+             % (len(stale), "\n".join(stale)))
+if sys.argv[2:] == ["--check"]:
+    print("NAVI HTTP/3 VERIFY SABOTAGE: the edits of all %d mutants fit" % len(MUTANTS))
+    sys.exit()
+
 if len(sys.argv) > 2:
     MUTANTS = [m for m in MUTANTS if sys.argv[2] in m[0]]
     if not MUTANTS:
         sys.exit("h3 sabotage: no mutant matches " + sys.argv[2])
 
 
-def run_suite(edit=None, backends=BACKENDS):
+def run_suite(edit=(), backends=BACKENDS):
     """Run verify.sh on `backends` from a fresh, optionally edited copy of the tree.
     Returns its exit code, a Counter of how many checks passed per backend, a Counter of
     (check, backend) failures, the output."""
     with tempfile.TemporaryDirectory(prefix="navi-h3-sabotage-") as tmp:
         tree = pathlib.Path(tmp, "navi")
         shutil.copytree(ROOT, tree, ignore=shutil.ignore_patterns(".git", "nimcache"))
-        if edit is not None:
-            name, old, new = edit
-            source = (tree / name).read_text()
-            if source.count(old) != 1:
-                sys.exit("h3 sabotage: expected exactly one match in %s, found %d, for:\n%s"
-                         % (name, source.count(old), old))
-            (tree / name).write_text(source.replace(old, new))
+        for name, old, new in edit:
+            (tree / name).write_text((tree / name).read_text().replace(old, new))
         env = dict(os.environ, NAVI_H3V_BACKENDS=" ".join(BACKENDS[b] for b in backends))
         r = subprocess.run(["bash", str(tree / "tests/interop/http3/verify.sh")], env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -314,10 +341,10 @@ if code != 0 or failed or not re.search(r"^NAVI HTTP/3 VERIFY OK ", out, re.M):
 print("baseline: %d checks pass" % total.total(), flush=True)
 
 survived = 0
-for what, name, old, new, checks in MUTANTS:
+for what, names, olds, news, checks in MUTANTS:
     if isinstance(checks, list):
         checks = where(checks)
-    code, passed, failed, out = run_suite((name, old, new), checks)
+    code, passed, failed, out = run_suite(edits(names, olds, news), checks)
     ran = passed + collections.Counter(b for _, b in failed.elements())
     expected = collections.Counter((c, b) for b in checks for c in checks[b])
     if code != 0 and failed == expected and all(ran[b] == total[b] for b in checks):

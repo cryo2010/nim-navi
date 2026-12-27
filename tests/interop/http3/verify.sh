@@ -132,6 +132,7 @@ add_origin mtls-expired 127.0.0.1 4471 mtlsexpired mtlsexpired mtls
 add_origin mute         127.0.0.1 4472 valid valid slow+mute
 add_origin ws-reset     127.0.0.1 4473 valid valid reset
 add_origin ws-hangup    127.0.0.1 4474 valid valid hangup
+add_origin full         127.0.0.1 4475 valid valid slow+full
 # One port for the host whose addresses differ; verify_test.nim adds the dead ones.
 add_origin addr-expired 127.0.0.2 4467 expired expired
 add_origin addr-valid   127.0.0.3 4467 valid valid
@@ -232,12 +233,12 @@ done
 # A probe that quietly ran less than it should must not pass. Each backend: 11 cases with
 # verification off and on, 6 other refusals, 4 with a client certificate, 4 trust-store
 # steps, 29 steps with several addresses or a failing socket, 6 fallback steps and 3 with
-# a closed client. Sync also: the cap on addresses, 5 timeouts, 3 WebSockets. The others:
+# a closed client. Sync also: the cap on addresses, 6 timeouts, 3 WebSockets. The others:
 # giving up early twice, and 5 connects under way when the client closes.
 EXPECTED=0
 for PROBE in $PROBES; do
   EXPECTED=$((EXPECTED + 11 * 2 + 6 + 4 + 4 + 29 + 6 + 3))
-  if [ "$PROBE" = sync ]; then more=$((1 + 5 + 3)); else more=$((2 + 5)); fi
+  if [ "$PROBE" = sync ]; then more=$((1 + 6 + 3)); else more=$((2 + 5)); fi
   EXPECTED=$((EXPECTED + more))
 done
 RAN=$(sed -n 's/^checks=//p' "$WORK/results" | awk '{ n += $1 } END { print n + 0 }')

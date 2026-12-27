@@ -110,6 +110,23 @@ onward (pre-1.0, minor versions may include breaking changes).
   that a proc has assigned to `result` when it then raises, so every timed-out read lost
   one. Truncated compressed bodies, invalid Huffman strings in an h2 header and refused
   WebSocket headers leaked in the same way on all three native clients.
+- **asyncdispatch, chronos: `timeouts.read` works over HTTP/3.** It had no effect there, so
+  a request to a server that had gone silent took until `timeouts.total` or for ever. It
+  runs only while the server is the one waited for, not while the request body is still
+  being made or taken. On the sync client it was a limit on the whole of a buffered h3
+  request, a slow upload included, and is now one on the server's silence as well.
+- **asyncdispatch, chronos: an HTTP/3 connection whose server is leaving gets no new
+  requests.** After a GOAWAY every request on it failed, or fell back to h2, until the
+  server hung up. The next one now opens a new connection, and the old one is closed when
+  the requests on it are done. The same goes for a connection on which not even an
+  acknowledgement came before `timeouts.read`.
+- **A request that an HTTP/3 server refused unprocessed is sent again**, over h2 or h1 and
+  whatever its method: one reset with `H3_REQUEST_REJECTED`, or left out by a GOAWAY, which
+  used to wait for an answer that never came. If it cannot be, because of `retry.noReplay`
+  or a body that is already spent, it raises `UnprocessedError`, as over h2.
+- **sync: `timeouts.total` bounds `stream()` with its redirects and its fallback from
+  HTTP/3.** Every redirect or digest hop started with the whole budget, and so did the TCP
+  connection that followed an h3 connection on which the server allowed no request.
 - **asyncdispatch: a connect that was under way when the client was closed no longer
   leaks a TLS context** (about 850 KB), and no longer goes on to shake hands.
 - **A request that outlives `close` closes its connection** instead of returning it to a

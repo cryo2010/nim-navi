@@ -237,6 +237,8 @@ struct Stream {
   bool write_shut = false;   // the peer refuses the rest of what we send
   bool is_upload = false;
   bool fin_sent = false;   // the end of our send side has been written to the wire
+  bool rejected = false;   // the server said that it did not process the request
+  std::uint64_t moved = 0;   // grows with everything that happens on the stream
 };
 
 // Stream bytes that reached us before the nghttp3 session existed. The session is
@@ -398,6 +400,7 @@ int on_recv_stream_data(ngtcp2_conn *conn, std::uint32_t flags,
     c->prebind_bytes += datalen;
     return 0;   // the flow-control offsets are extended when it is replayed
   }
+  if (auto it = c->streams.find(stream_id); it != c->streams.end()) ++it->second.moved;
   nghttp3_ssize n = nghttp3_conn_read_stream(c->h3, stream_id, data, datalen, fin);
   if (n < 0) {
     // Recorded here, where the reason exists: all ngtcp2 passes back out is
@@ -415,6 +418,7 @@ int on_recv_stream_data(ngtcp2_conn *conn, std::uint32_t flags,
 int on_acked(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, std::uint64_t datalen,
              void *ud, void *) {
   auto *c = static_cast<H3Conn *>(ud);
+  if (auto it = c->streams.find(stream_id); it != c->streams.end()) ++it->second.moved;
   if (c->h3) nghttp3_conn_add_ack_offset(c->h3, stream_id, datalen);
   return 0;
 }
@@ -430,6 +434,15 @@ int on_extend_max_stream_data(ngtcp2_conn *, std::int64_t stream_id, std::uint64
   return 0;
 }
 
+// End a stream whose response is not complete. H3_REQUEST_REJECTED promises that nothing
+// was done for the request (RFC 9114 4.1.1), which a response that has begun belies.
+void end_stream(Stream &s, std::uint64_t app_error_code) {
+  if (s.done) return;
+  s.reset = true;
+  s.done = true;
+  s.rejected = app_error_code == NGHTTP3_H3_REQUEST_REJECTED && !s.headers_done;
+}
+
 int on_stream_close(ngtcp2_conn *, std::uint32_t, std::int64_t stream_id,
                     std::uint64_t app_error_code, void *ud, void *) {
   auto *c = static_cast<H3Conn *>(ud);
@@ -441,26 +454,20 @@ int on_stream_close(ngtcp2_conn *, std::uint32_t, std::int64_t stream_id,
   // returning a bogus empty response. A normally-ended stream already has done set
   // (on_end_stream runs first), so this never mislabels a successful response.
   auto it = c->streams.find(stream_id);
-  if (it != c->streams.end() && !it->second.done) {
-    it->second.reset = true;
-    it->second.done = true;
-  }
+  if (it != c->streams.end()) end_stream(it->second, app_error_code);
   return 0;
 }
 
 // The server gave up on its half of a stream. on_stream_close comes only once our half
 // is over as well, which for a tunnel or an upload may be never, so end the stream here.
-int on_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, std::uint64_t,
-                    void *ud, void *) {
+int on_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
+                    std::uint64_t app_error_code, void *ud, void *) {
   auto *c = static_cast<H3Conn *>(ud);
   auto it = c->streams.find(stream_id);
   if (it == c->streams.end()) return 0;
   if (c->h3 && nghttp3_conn_shutdown_stream_read(c->h3, stream_id) != 0)
     return NGTCP2_ERR_CALLBACK_FAILURE;
-  if (!it->second.done) {
-    it->second.reset = true;
-    it->second.done = true;
-  }
+  end_stream(it->second, app_error_code);
   return 0;
 }
 
@@ -628,9 +635,13 @@ int on_recv_settings(nghttp3_conn *, const nghttp3_settings *settings, void *cud
   return 0;
 }
 
-// The peer sent a GOAWAY (RFC 9114 5.2). Requests below its id are still answered.
-int on_shutdown(nghttp3_conn *, int64_t, void *cud) {
-  static_cast<H3Conn *>(cud)->goaway = true;
+// The peer sent a GOAWAY (RFC 9114 5.2). Requests below its id are still answered. The
+// others never will be, and the server need not reset them.
+int on_shutdown(nghttp3_conn *, int64_t id, void *cud) {
+  auto *c = static_cast<H3Conn *>(cud);
+  c->goaway = true;
+  for (auto &[sid, s] : c->streams)
+    if (sid >= id) end_stream(s, NGHTTP3_H3_REQUEST_REJECTED);
   return 0;
 }
 
@@ -712,6 +723,7 @@ nghttp3_ssize read_body_stream(nghttp3_conn *, std::int64_t stream_id, nghttp3_v
     c->has_abort = true;
     return NGHTTP3_ERR_WOULDBLOCK;
   }
+  ++s.moved;   // however long the producer took
   if (n == 0) { s.out_eof = true; return finishBody(pflags); }
   try {
     s.out.push_back(BodyChunk{std::string(p, static_cast<std::size_t>(n)), 0});
@@ -2272,6 +2284,7 @@ int navi_h3_tunnel_send(H3Conn *c, std::int64_t sid, const char *data, std::size
     return -1;
   }
   it->second.tunnel_queued += len;
+  ++it->second.moved;
   nghttp3_conn_resume_stream(c->h3, sid);
   return 0;
 }
@@ -2319,6 +2332,7 @@ std::int64_t navi_h3_upload_open(H3Conn *c, const char *method, const char *path
     nghttp3_data_reader dr{};
     dr.read_data = read_tunnel;
     if (nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(), &dr, nullptr) != 0) {
+      ngtcp2_conn_shutdown_stream(c->conn, 0, sid, 0);   // as in navi_h3_submit
       c->streams.erase(sid);
       return -1;
     }
@@ -2371,6 +2385,27 @@ int navi_h3_stream_done(H3Conn *c, std::int64_t sid) {
 int navi_h3_stream_reset(H3Conn *c, std::int64_t sid) {
   auto it = c->streams.find(sid);
   return (it != c->streams.end() && it->second.reset) ? 1 : 0;
+}
+
+// 1 if the server promised that it did not process the request of stream `sid`, which has
+// ended (navi_h3_stream_reset): it may be sent again whatever its method.
+int navi_h3_stream_rejected(H3Conn *c, std::int64_t sid) {
+  auto it = c->streams.find(sid);
+  return (it != c->streams.end() && it->second.rejected) ? 1 : 0;
+}
+
+// A number that changes whenever something arrives on stream `sid`, or the server takes,
+// or navi supplies, some of its request.
+std::uint64_t navi_h3_stream_moved(H3Conn *c, std::int64_t sid) {
+  auto it = c->streams.find(sid);
+  return it != c->streams.end() ? it->second.moved : 0;
+}
+
+// 1 while something that we sent has not been acknowledged.
+int navi_h3_in_flight(H3Conn *c) {
+  ngtcp2_conn_info info;
+  ngtcp2_conn_get_conn_info(c->conn, &info);
+  return info.bytes_in_flight > 0 ? 1 : 0;
 }
 
 // 1 if stream `sid` ended cleanly but its body length disagreed with a declared

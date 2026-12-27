@@ -816,13 +816,17 @@ when defined(naviHttp3):
     ## origin each opens -- and leaks -- its own QUIC connection, since the plain
     ## open-then-recheck races (both see an empty cache and both cache a survivor).
     while true:
-      if client.h3conns.hasKey(origin) and client.h3conns[origin].alive:
-        return client.h3conns[origin]
+      let pooled = client.h3conns.getOrDefault(origin, nil)
+      if pooled != nil:
+        if pooled.usable: return pooled
+        if pooled.alive:          # no more requests on it; those under way may finish
+          client.h3conns.del(origin)
+          client.trackOrphan(pooled.retire(client.config.tls.contextStore))
       if client.pendingH3.hasKey(origin):
         let shared = client.pendingH3[origin]
         await sharedWait(shared, req.abort)
         let qc = shared.read
-        if qc != nil and qc.alive: return qc
+        if qc != nil and qc.usable: return qc
         continue          # that connect resolved dead (rare race): re-check from top
       # Register the in-flight connect synchronously (no await before this) so racing
       # callers await it instead of opening a second connection.
@@ -885,7 +889,8 @@ when defined(naviHttp3):
     let qc = await client.getH3Conn(origin, ep, req)
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
-                                     req.bodyStream, fwdTrl, req.abort)
+                                     req.bodyStream, fwdTrl, req.abort,
+                                     client.config.readMs)
       result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
       result.trailers = initHeaders(r.trailers)
     except QuicError:
@@ -938,7 +943,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           producer = nil   # already drained: the fallback sends h3rq's buffered body
           rq = h3rq
         try: return await h3Transport(client, h3rq, ep.get)
-        except QuicError as e:
+        except CatchableError as e:
+          if not (e of QuicError or e of UnprocessedError): raise
           # A QUIC failure only falls back to h2/h1 under the same discipline the
           # h1/h2 fall-through uses (#378). A bare `QuicError` is provably pre-submit
           # (never connected / stream never opened), so nothing reached the server and
@@ -947,7 +953,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           # idempotent method may be re-sent. A streamed body narrows that further
           # (#293): once the stream is submitted the producer may have been pulled, so
           # only a replayable (buffered) body may go to h2/h1. Anything else propagates.
-          if not mayFallBackFromH3(rq, e of QuicSubmittedError): raise
+          if not mayFallBackFromH3(rq, e of QuicSubmittedError,
+                                   e of UnprocessedError): raise
           # fall through to h2/h1 below (rq is buffered by now)
   # Here, ahead of the pooled, the shared and the fresh connection alike: a request on
   # a reused connection to an http proxy needs the absolute form just as much (#483).
