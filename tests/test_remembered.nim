@@ -35,11 +35,44 @@ suite "a remembered error":
     check kept.up == nil
     check getCurrentException() == nil
 
-  test "an error of the caller's own type should keep it":
-    let kept: ref CatchableError = newException(Unknown, "mine")
-    var seen = 0
+  test "an error of the caller's own type should keep it, but be linked in no cycle":
+    # One that is raised while it is handled, with another between them, was its own
+    # grandparent. It stayed the current exception, and the next look never ended.
+    privateAccess(Exception)
+    let system = newException(OSError, "no route")
+    system.errorCode = 65
+    for kept in [(ref CatchableError)(newException(Unknown, "mine")), system]:
+      let name = $kept.name
+      for nested in [false, true]:
+        var seen: seq[string]
+        proc again() =
+          try: kept.fail()
+          except CatchableError as e:
+            seen.add $e.name & " " & e.msg
+            check e.parent == kept
+            if e of OSError: check (ref OSError)(e).errorCode == 65
+        try: kept.fail()
+        except CatchableError as e:
+          check e == kept
+          if nested:
+            try: raise newException(ValueError, "the fallback failed")
+            except ValueError: again()
+          else: again()
+        check seen == @[(if name == "OSError": name else: "IOError") & " " & kept.msg]
+        check getCurrentException() == nil
+        try: (ref CatchableError)(newException(IOError, "another")).fail()
+        except IOError as e: check e.msg == "another"
+
+  test "a cycle that the caller has made should not hang it":
+    let kept: ref CatchableError = newException(IOError, "gone")
+    let other: ref CatchableError = newException(IOError, "another")
+    var got = ""
     try: kept.fail()
-    except CatchableError:
-      try: kept.fail()
-      except Unknown: inc seen
-    check seen == 1
+    except IOError:
+      try: raise newException(ValueError, "the fallback failed")
+      except ValueError:
+        try: raise kept
+        except IOError:
+          try: other.fail()
+          except IOError as e: got = e.msg
+    check got == "another"

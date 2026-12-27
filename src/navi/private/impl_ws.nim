@@ -52,6 +52,7 @@ type
     reading: Future[string]   ## the read under way. It is kept until its result is
                               ## taken, so neither a keepalive interval nor a cancelled
                               ## `receive` loses what it brings
+    waiting: Future[bool]     ## see `arrives`
     eof: bool                 ## the transport ended without a close frame
     over: bool                ## nothing more may be received: the caller has closed the
                               ## WebSocket, or its end has been reported
@@ -237,20 +238,18 @@ proc awaitData(ws: WebSocket): Future[void] {.async.} =
     if not limited and ws.keepAlive <= 0:
       await sharedWait(ws.reading)
       continue
-    if await(ws.reading.arrives(ms)) or ws.over: break
+    if await(ws.reading.arrives(ms, ws.waiting)) or ws.over: break
     if ws.reading == nil: continue             # another `receive` was given the data
     if limited and expired():
       raise newException(TimeoutError, readTimeoutMsg(readMs))
     if ws.keepAlive <= 0 or remainingMs(ping) > 0: continue
     ping = deadlineAfter(ws.keepAlive)
-    if ws.peerBusy(taken):                     # the ping, or its answer, has to wait
-      ws.pingOutstanding = false
-    elif ws.pingOutstanding:                   # pinged last interval, still nothing back
+    case ws.pingOutstanding.quietInterval(ws.peerBusy(taken))
+    of qsWait: discard                         # the ping, or its answer, has to wait
+    of qsDead:                                 # pinged last interval, still nothing back
       ws.failure = newException(TimeoutError, "navi: websocket keepalive timed out")
       await ws.abort()
-    else:
-      ws.sendControl(opPing)
-      ws.pingOutstanding = true
+    of qsPing: ws.sendControl(opPing)
 
 proc checkReceivable(ws: WebSocket) =
   ## Raise if there is nothing more to receive. For every frame, also one that has been

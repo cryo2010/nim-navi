@@ -135,7 +135,8 @@ proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} 
   ## Send a text (default) or binary message. Returns a (resolved) Future so the
   ## call site matches the native async backends (`await ws.send(...)`). Raises `IOError`
   ## once the WebSocket is closed (or closing); the runtime would drop the message.
-  if not ws.open: raise newException(IOError, "navi: send on a closed WebSocket")
+  if not ws.open or jsReadyState(ws.raw) != 1:
+    raise newException(IOError, "navi: send on a closed WebSocket")
   if binary: ws.raw.jsSendBin(toU8(data))
   else: ws.raw.jsSendText(cstring(data))
 
@@ -175,15 +176,22 @@ proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.asyn
   ## which is 1005 or 1006 after a codeless close or an abrupt EOF) is a safe no-op.
   ## Same rule as the native clients; without it the runtime would throw its own
   ## `InvalidAccessError` instead.
+  ##
+  ## The runtime lets a script send only 1000 and 3000 to 4999. With any other code, such
+  ## as `closeGoingAway`, the close frame has none, and the peer sees 1005.
   if not ws.open:
     ws.finish()
     return
   if code == closeNoStatus or code == closeAbnormal or code == 1015'u16:
     raise newException(ValueError, "navi: WebSocket close code " & $code &
       " is reserved and must never be sent (RFC 6455 7.4.1)")
+  if reason.len > 123:               # as on the native clients (RFC 6455 5.5)
+    raise newException(ValueError, "navi: WebSocket control frame over 125 bytes")
   ws.open = false
   ws.finish()
-  ws.raw.jsClose(int(code), cstring(reason))
+  if code == closeNormal or code in 3000'u16 .. 4999'u16:
+    ws.raw.jsClose(int(code), cstring(reason))
+  else: ws.raw.jsCloseCodeless()
 
 # --- WebSocket streaming (whole-message on js) ---
 # The runtime's WebSocket delivers whole messages and fragments outbound internally,

@@ -250,8 +250,9 @@ proc duplexSpec(leg: Leg) =
       # To the server a part of the body would be the whole of it.
       scenario:
         let other = newApi(leg)
-        for how in ["token", "timeout"]:
-          checkpoint how
+        for (how, route) in [("token", "/echo/"), ("timeout", "/echo/"),
+                             ("token", "/hold/"), ("timeout", "/hold/")]:   # (no answer)
+          checkpoint how & " " & route
           let api = newApi(leg, totalMs = if how == "timeout": 500 else: 0)
           let token = newCancelToken()
           let id = fresh()
@@ -275,12 +276,30 @@ proc duplexSpec(leg: Leg) =
               if how == "token": token.cancel()
             let tripping = trip()
           let why = failureOf:
-            let sr = await api.stream(POST, "/echo/" & id, cancel = token, body = body)
+            let sr = await api.stream(POST, route & id, cancel = token, body = body)
             when not syncClient: await nap(1200)      # nobody reads meanwhile
             check not sr.bodySent
             discard readAll(sr)
           check (if how == "timeout": "TimeoutError" else: "RequestCancelledError") in why
           when not syncClient: await tripping
+          check other.cutShort(id)
+          await api.close()
+        await other.close()
+
+    test "a request that is given up by its late trailers does not end the body":
+      scenario:
+        let other = newApi(leg)
+        for how in ["token", "timeout"]:
+          checkpoint how
+          let api = newApi(leg, totalMs = if how == "timeout": 400 else: 0)
+          let token = newCancelToken()
+          let id = fresh()
+          let why = failureOf:
+            let sr = await api.stream(POST, "/hold/" & id, cancel = token, body = chunks(2),
+              trailersAtEnd = proc(): Headers =
+                if how == "token": token.cancel() else: os.sleep(600))
+            discard readAll(sr)
+          check (if how == "timeout": "TimeoutError" else: "RequestCancelledError") in why
           check other.cutShort(id)
           await api.close()
         await other.close()

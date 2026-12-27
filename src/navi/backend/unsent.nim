@@ -57,6 +57,7 @@ type
     waiting*: int        ## callers waiting for a write that found no room
     over*: int           ## such waits so far that have ended
     accepted*: int       ## bytes the kernel has taken so far
+    behind: bool         ## the last `busyPeer` found a backlog
     small: int           ## bytes in slow small writes that have not counted yet
     queued*: int         ## chronos only: writes not finished yet, waited for or not
 
@@ -91,13 +92,31 @@ proc uploading*(p: var Progress, waits: ref SendWaits, fd: SocketHandle): bool
 proc busyPeer*(last: var int, waits: ref SendWaits, fd: SocketHandle,
                writing: bool): bool {.raises: [].} =
   ## Whether the peer has taken anything since the look that left `last`, with more still
-  ## on its way to it, or a good deal that it may only just be getting round to. For the
-  ## keepalives: a ping is behind that, so it cannot have been answered yet. A peer that
-  ## hangs but still acknowledges the ping itself, or small messages, is not busy.
+  ## on its way to it, or the rest of a backlog that it may only just be getting round to.
+  ## For the keepalives: a ping is behind that, so it cannot have been answered yet. The
+  ## system of a peer that hangs goes on to acknowledge what fits into its buffer, the ping
+  ## itself or messages, so without a backlog that says nothing.
   let now = look(waits, fd)
-  result = now.taken > last and
-    (writing or now.left > 0 or (last > low(int) and now.taken - last > chatter))
+  let rest = if waits.isNil: last > low(int) and now.taken - last > chatter
+             else: waits.behind
+  result = now.taken > last and (writing or now.left > 0 or rest)
   last = now.taken
+  if not waits.isNil: waits.behind = now.left > chatter
+
+type QuietStep* = enum
+  qsWait, qsPing, qsDead
+
+proc quietInterval*(pinged: var bool, busy: bool): QuietStep =
+  ## What a keepalive has to do after an interval in which nothing came from the peer:
+  ## ping it, and give it up after a second such interval in a row (`pinged`). One that is
+  ## `busy` (see `busyPeer`) gets both again.
+  if busy:
+    pinged = false
+    qsWait
+  elif pinged: qsDead
+  else:
+    pinged = true
+    qsPing
 
 proc backlog*(p: Progress): bool {.inline.} = p.left > chatter
 

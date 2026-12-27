@@ -99,6 +99,15 @@ proc failureOf(ws: WebSocket): Future[string] {.async.} =
   try: discard await ws.receive()
   except CatchableError as e: return e.msg
 
+{.emit: """
+const sockets = [];
+globalThis.WebSocket = class extends globalThis.WebSocket {
+  constructor(url) { super(url); sockets.push(this); }
+};
+""".}
+proc lastState(): int {.importjs: "sockets[sockets.length - 1].readyState@".}
+  ## Of the WebSocket opened last; 3 is closed.
+
 proc pause(ms: int): Future[void] {.importjs: "new Promise(r => setTimeout(r, #))".}
 
 proc closedRound(api: Navi) {.async.} =
@@ -133,6 +142,23 @@ proc closedRound(api: Navi) {.async.} =
   await bye.send("go")
   doAssert (await bye.receive()).kind == wmClose
   doAssert (await failureOf(bye)) == closedErr
+
+  # Codes that the runtime refuses used to leave the connection open for good.
+  for code in [closeGoingAway, closeProtocolError]:
+    let refused = await api.websocket(base & "/chat")
+    await refused.close(code)
+    await pause(200)
+    doAssert lastState() == 3, "close(" & $code & ") left the connection open"
+  let wordy = await api.websocket(base & "/chat")
+  why = ""
+  try: await wordy.close(closeNormal, repeat('x', 124))
+  except ValueError as e: why = e.msg
+  doAssert "over 125 bytes" in why, why
+  await wordy.send("still open")
+  doAssert (await wordy.receive()).data == "still open"
+  await wordy.close(closeNormal, repeat('x', 123))
+  await pause(200)
+  doAssert lastState() == 3
 
   let small = await api.websocket(base & "/chat", maxMessageBytes = 5)
   for i in 1 .. 3: await small.send("more than five")

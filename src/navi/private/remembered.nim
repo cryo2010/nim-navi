@@ -20,14 +20,15 @@ proc handling(e: ref CatchableError): bool =
   ## Whether an `except` that is under way has caught `e`.
   privateAccess(Exception)
   var at = getCurrentException()
-  while at != nil:
+  for _ in 0 ..< 1000:         # the caller may have made a cycle with a `raise` of its own
+    if at == nil: break
     if at == e: return true
-    if at.up == at: break
     at = at.up
 
 proc again*(e: ref CatchableError): ref CatchableError {.gcsafe, raises: [].} =
   ## What to raise for the remembered error `e`: itself with nothing but its first trace,
-  ## or an equal one while the caller is still handling it.
+  ## or an equal one while the caller is still handling it. One of a type that is not
+  ## known here can only be an `IOError` then, with `e` as its `parent`.
   when defined(js): e        # there each `raise` replaces the trace, and links nothing
   else:
     if handling(e):
@@ -42,7 +43,9 @@ proc again*(e: ref CatchableError): ref CatchableError {.gcsafe, raises: [].} =
       equal ProtocolError
       equal IOError
       equal ValueError
-      return e                 # any other type matters more than the cycle
+      if e of OSError and e.name == "OSError":
+        return (ref OSError)(msg: e.msg, parent: e, errorCode: (ref OSError)(e).errorCode)
+      return (ref IOError)(msg: e.msg, parent: e)
     var first = 0
     while first < min(e.trace.len, keptTrace) and e.trace[first].line != reraisedFromBegin:
       inc first

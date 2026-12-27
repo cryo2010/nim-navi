@@ -1305,7 +1305,8 @@ its values never appear on the wire:
 The same codes surface on the streaming path (`WsReader.closeCode`) and on `navi/js`.
 Because 1005 and 1006 are reserved for local use they are never written into a close
 frame: navi's echo of a codeless close is itself a close frame with an empty body, and
-`close(code)` rejects 1005/1006/1015 while a frame would still go out. Mirroring a
+`close(code)` rejects 1005/1006/1015 while a frame would still go out. (On `navi/js` the
+runtime sends no code but 1000 and 3000 to 4999: with any other the frame has none.) Mirroring a
 received code back on teardown (`ws.close(msg.closeCode)`) is a safe no-op: the socket
 is already closed by then, so nothing is sent.
 

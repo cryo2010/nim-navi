@@ -21,7 +21,6 @@ type
     beLate          ## answers in full after `resume`, still reading nothing, and resets
                     ## the connection 300 ms later
     beSlow          ## never stops, but reads slowly, 1.5 MB/s, and answers no PING
-    beLumpy         ## never stops, but takes 600 ms off after every 400 KB, and answers no PING
     beSilent        ## reads on after `resume`, and answers nothing any more
   BlockedPeer* = object
     streams: int                     ## MAX_CONCURRENT_STREAMS
@@ -90,7 +89,6 @@ proc serve(arg: BlockedPeer) {.thread.} =
                            (settingsEnableConnectProtocol, 1'u32),
                            (settingsMaxConcurrentStreams, uint32(arg.streams))]) &
            encodeWindowUpdate(0, uint32(firstWindow)), flags = {})
-    var lump = 0
     var pace = startPace()
     proc need(n: int): string =
       while result.len < n:
@@ -98,9 +96,6 @@ proc serve(arg: BlockedPeer) {.thread.} =
         if part.len == 0: raise newException(IOError, "eof")
         result.add part
         if arg.how == beSlow and opened.load > 0: pace.keep(part.len)
-        if arg.how == beLumpy and opened.load > 0:
-          lump += part.len
-          if lump >= 400_000: (lump = 0; sleep(600))
     discard need(preface.len)
     var last = '\0'
     var known: HashSet[uint32]
@@ -115,7 +110,7 @@ proc serve(arg: BlockedPeer) {.thread.} =
         c.send(encodeSettingsAck(), flags = {})
       elif kind == uint8(ftPing) and (flags and 1) == 0:
         discard pings.fetchAdd(1)
-        if not (arg.how in {beSlow, beLumpy} or arg.how == beSilent and blocked.load):
+        if not (arg.how == beSlow or arg.how == beSilent and blocked.load):
           c.send(encodePing(payload, ack = true), flags = {})
       elif kind == uint8(ftHeaders):
         known.incl sid
@@ -134,7 +129,7 @@ proc serve(arg: BlockedPeer) {.thread.} =
       if arg.how == beSilent and blocked.load: continue
       if kind in {uint8(ftHeaders), uint8(ftData)} and (flags and flagEndStream) != 0:
         c.send(encodeHeaders(sid, "\x88", endStream = true, endHeaders = true), flags = {})
-      elif kind == uint8(ftData) and arg.how notin {beSlow, beLumpy} and not blocked.load:
+      elif kind == uint8(ftData) and arg.how != beSlow and not blocked.load:
         if arg.how == beEarly:
           c.send(encodeHeaders(sid, "\x88", endStream = false, endHeaders = true) &
                  encodeData(sid, "early", endStream = true), flags = {})

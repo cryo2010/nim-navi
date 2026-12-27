@@ -542,16 +542,17 @@ proc keepAlive(mux: H2Mux) {.async.} =
         # (openConnect parks on settingsSeen with zero active streams), so keep probing
         # while settingsSeen is unfinished: a peer that completes ALPN=h2 then goes dark
         # before its SETTINGS would otherwise never be torn down (issue #265).
-      elif busy: mux.pingOutstanding = false  # its answer is due only behind that upload
-      elif mux.pingOutstanding:               # pinged last interval, still silent: dead
-        mux.alive = false
-        be.shutdownConn(mux.transport)        # wake the reader; it fails streams + closes
-        break
       else:
+        case mux.pingOutstanding.quietInterval(busy)
+        of qsWait: continue                   # its answer is due only behind that upload
+        of qsDead:                            # pinged last interval, still silent
+          mux.alive = false
+          be.shutdownConn(mux.transport)      # wake the reader; it fails streams + closes
+          break
+        of qsPing: discard
         # Not waited for: on a network partition with a request body in flight the pump
         # is stuck, and this loop has to go on ticking to notice (issue #264).
         mux.control.add encodePing(h2KeepAlivePayload)
-        mux.pingOutstanding = true
         mux.kick()
   except CatchableError:
     discard   # a failed transport tears down via the reader; nothing to do here

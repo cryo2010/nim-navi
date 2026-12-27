@@ -16,7 +16,7 @@ import navi/backend/[asyncdispatch, h2mux]
 from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
   maxBudgetMs, naviTimerSliceMs
 from navi/backend/lifetime import isClosed
-from navi/backend/unsent import ReadLimit, waitMs
+from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
 from std/monotimes import getMonoTime, MonoTime, ticks, `+`, `-`, `<`  # stream whole-exchange
 from std/times import Duration, initDuration, inMilliseconds  # deadline (sync parity)
@@ -170,15 +170,17 @@ template dropTask(fut: Future[void]) =
   ## Leave a task behind that will end by itself, its connection being gone.
   retireFailure(fut)
 
-proc arrives(reading: Future[string]; ms: int): Future[bool] =
+proc arrives(reading: Future[string]; ms: int; wait: var Future[bool]): Future[bool] =
   ## Whether the read a WebSocket keeps has ended, with data or an error, within `ms` or
   ## `naviTimerSliceMs`, if that is less: the timer of a wait that ends sooner stays with
   ## the dispatcher until it is due, and there is one for every message. It never fails.
   ##
   ## Not `withinMs`: the same read is waited for again and again, and that would add a
   ## callback each time, where this replaces the last one. Nor `withTimeout`, which fails
-  ## with the read.
+  ## with the read. `wait` is the one under way, which a second `receive` shares.
+  if wait != nil and not wait.finished: return wait
   let res = newFuture[bool]("navi.arrives")
+  wait = res
   if reading.finished:
     res.complete(true)
     return res

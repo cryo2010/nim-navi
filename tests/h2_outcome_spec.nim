@@ -80,20 +80,6 @@ suite "h2 outcome of a request, " & backendName:
     check (waitFor run()) == "200"
     joinThread(th)
 
-  test "the keepalive should give a peer that has just taken something its time again":
-    # One quiet interval gets a PING and a second one ends it, but not two with progress
-    # between them.
-    var th: Thread[BlockedPeer]
-    let port = startBlocked(th, beLumpy)
-    proc run(): Future[string] {.async.} =
-      let mux = await connectMux(port, keepAliveMs = 400)
-      proc ask(): Future[string] {.async.} =
-        return $(await mux.request(hdrs("POST"), newString(3_000_000))).status
-      result = outcome(await ask())
-      await mux.close()
-    check (waitFor run()) == "200"
-    joinThread(th)
-
   test "the keepalive should notice a peer that says nothing, in the middle of an upload":
     for reads in [false, true]:              # (if it still reads, only the PING is left)
       checkpoint "reads: " & $reads

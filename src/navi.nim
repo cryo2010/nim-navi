@@ -20,7 +20,7 @@ from navi/proto/h2/frame import dataFrameLens
 import navi/proto/ws
 import navi/backend/[sync, timing]
 from navi/backend/lifetime import isClosed
-from navi/backend/unsent import ReadLimit, waitMs
+from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
 from std/monotimes import getMonoTime, MonoTime, `+`, `-`
 from std/times import initDuration, inMilliseconds
 from std/strutils import startsWith, find, splitLines, strip, cmpIgnoreCase,

@@ -16,7 +16,7 @@ import navi/backend/[chronos, chronos_timers, h2mux_chronos]
 from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
   maxBudgetMs, naviTimerSliceMs
 from navi/backend/lifetime import isClosed
-from navi/backend/unsent import ReadLimit, waitMs
+from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
 from std/monotimes import getMonoTime, MonoTime, ticks, `+`, `-`, `<`  # stream whole-exchange
 from std/times import Duration, initDuration, inMilliseconds  # deadline (sync parity)
@@ -128,10 +128,15 @@ proc runSoon(work: proc() {.gcsafe, raises: [].}) {.gcsafe, raises: [].} =
 template dropTask(fut: Future[void]) =
   if not fut.finished: fut.cancelSoon()
 
-proc arrives(reading: Future[string]; ms: int): Future[bool] {.async.} =
+proc arrivesWithin(reading: Future[string]; ms: int): Future[bool] {.async.} =
   ## Whether the read a WebSocket keeps has ended, with data or an error, within `ms` or
   ## `naviTimerSliceMs`, if that is less (see the asyncdispatch twin). `join`, since
   ## cancelling the read could lose the bytes it has already taken.
   return await withTimeout(reading.join(), min(ms, naviTimerSliceMs).milliseconds)
+
+proc arrives(reading: Future[string]; ms: int; wait: var Future[bool]): Future[bool] =
+  ## (`wait` is for the asyncdispatch twin. Here a cancelled `receive` would end the wait
+  ## of another one that shared it.)
+  arrivesWithin(reading, ms)
 
 include navi/private/impl_common

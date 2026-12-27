@@ -10,6 +10,7 @@ from ../proto/h2/frame import encodePing   # keepalive PING (a non-stream contro
 import ../core/response          # for ResponseTooLargeError
 import ../core/request           # for BodyProducer
 import ./lifetime                # closedError
+from ./unsent import QuietStep, quietInterval
 import ../core/cancel            # for giving a request up
 import ../core/decompress        # for streaming response decompression
 import ./chronos as be           # for Conn / BodySink

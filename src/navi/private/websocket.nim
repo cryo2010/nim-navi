@@ -508,15 +508,13 @@ proc kaRecv(ws: WebSocket): string =
       elif expired(): raise newException(TimeoutError, readTimeoutMsg(ws.readMs))
     if remainingMs(ping) > 0: continue
     ping = deadlineAfter(ws.keepAlive)
-    if ws.peerBusy(taken):                 # the ping, or its answer, has to wait
-      ws.pingOutstanding = false
-      continue
-    if ws.pingOutstanding:                 # pinged last interval, still nothing back
+    case ws.pingOutstanding.quietInterval(ws.peerBusy(taken))
+    of qsWait: discard                     # the ping, or its answer, has to wait
+    of qsPing: ws.sendControl(opPing, "")
+    of qsDead:                             # pinged last interval, still nothing back
       ws.failure = newException(TimeoutError, "navi: websocket keepalive timed out")
       ws.abort()
       raise ws.failure
-    ws.sendControl(opPing, "")
-    ws.pingOutstanding = true
 
 proc checkReceivable(ws: WebSocket) =
   ## Raise if there is nothing more to receive. For every frame, also one that has been

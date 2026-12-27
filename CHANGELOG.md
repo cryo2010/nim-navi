@@ -137,6 +137,11 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A host with very many addresses is tried on 16 of them** over TCP, as it was over QUIC.
 - **A timeout near `high(int)` no longer raises an `OverflowDefect`.** All are cut to about
   24 days.
+- **js: `ws.close(code)` always closes the connection.** With a code that the runtime does not
+  let a script send, `closeGoingAway` for example, or a reason of more than 123 bytes, it
+  raised something that is no `CatchableError` and left the connection open for good. Such a
+  code is left out of the close frame now, and such a reason raises a `ValueError`, as on the
+  native clients. `send` raises as soon as the peer has begun to close.
 - **`clearTlsSecrets` works on a closed client that had HTTP/3 enabled.**
 - **An answer that arrives after its request was reported as timed out or cancelled leaves
   no cookies behind** (asyncdispatch).
