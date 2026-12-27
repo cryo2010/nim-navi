@@ -21,8 +21,9 @@
 #                 connection
 #   /send/talk    the server goes on talking: a message and a ping every 20 ms
 #   /send/count   600 messages, "0" to "599", 2 ms apart, and then nothing
+#   /send/frozen  after 200 ms the server does nothing at all for 2 s
 #   /send/pings   200,000 pings of 100 bytes as fast as they go out, and never any room
-import asyncio, os, struct
+import asyncio, os, struct, time
 from aioquic.asyncio import serve
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.quic.configuration import QuicConfiguration
@@ -164,6 +165,8 @@ class WsH3Protocol(QuicConnectionProtocol):
             end(self.close)
         elif what == "talk":
             every(0.02, talk)
+        elif what == "frozen":
+            loop.call_later(0.2, time.sleep, 2)
         elif what == "count":
             count = iter(range(600))
 

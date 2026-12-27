@@ -74,6 +74,21 @@ scenario "a small message goes out at once":
   await ws.close()
   await api.close()
 
+scenario "a send is over when it is out, not when the peer has said something":
+  let api = newApi(read = 5_000)
+  let ws = await api.websocket(base() & "frozen")
+  await nap(400)
+  var sending = 0
+  for i in 1 .. 10:
+    await nap(50)                              # (the connection is to be idle)
+    let t0 = getMonoTime()
+    await ws.send("hello")
+    sending += t0.msSince
+  doAssert sending < 100, $sending & " ms for 10 messages"
+  for i in 1 .. 10: doAssert (await ws.receive()).data == "got 5"
+  await ws.close()
+  await api.close()
+
 scenario "timeouts.read ends a send that the peer takes nothing of":
   let api = newApi(read = 400)
   let ws = await api.websocket(base() & "deaf")
