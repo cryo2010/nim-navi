@@ -165,7 +165,10 @@ proc nextChunk(up: StreamUpload): Future[string] {.async.} =
       # (`substr` copies in bulk, a slice byte by byte)
       result = up.body.substr(up.off, up.off + uploadSliceSize - 1)
       up.off += result.len
+    # Once more: a producer may answer its cancellation with "", or have run past the
+    # deadline, and that is not the end of the body.
     up.checkStopped()
+    up.checkGivenUp()
   except CatchableError as e:
     up.pulling = nil
     if not up.unwanted:
@@ -214,6 +217,7 @@ proc lastTrailers(up: StreamUpload): Headers {.gcsafe, raises: [CatchableError].
     var late: Headers
     {.cast(gcsafe).}: late = up.trailersAtEnd()
     validateTrailers(late)             # CR/LF injection: `validateRequest` ran long ago
+    up.checkGivenUp()                  # the body must not be ended after that
     for (k, v) in late.pairs: result.add(k, v)
   except CatchableError as e:
     up.err = e

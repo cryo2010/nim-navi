@@ -60,16 +60,17 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A request is not sent again once its h2 response has begun**, whatever the server says
   afterwards. A GOAWAY or REFUSED_STREAM that came after the headers made it count as
   unprocessed, so that a POST could be processed several times.
-- **asyncdispatch, chronos: a streamed upload that is given up can no longer look complete.**
-  If the request was cancelled in the moment between the response headers and the handle, the
-  body, or its late trailers, could be ended in an orderly way, so that the server took the
-  part it had for all of it.
+- **A streamed upload that is given up can no longer look complete.** If the producer
+  reported the end of the body after the token had tripped or `timeouts.total` was up (one
+  that answers its cancellation with `""`, for example), or if an async request was cancelled
+  in the moment between the response headers and the handle, the body was ended in an orderly
+  way, so that the server took the part it had for all of it.
 - **asyncdispatch, chronos: a `stream()` given up while nobody reads it sends no more of its
   body.** After a cancelled token or `timeouts.total` the upload went on as soon as the
   server took data again, and was completed: always over h2 if the body was a string, and
   otherwise by what had been handed to the connection.
-- **A server can no longer crash the client with a huge `Alt-Svc` lifetime.** `ma=` near
-  2^63 raised an `OverflowDefect`. It is cut to ten years.
+- **A server can no longer crash the client with a huge lifetime.** `Max-Age` of a cookie or
+  `ma=` of an `Alt-Svc` near 2^63 raised an `OverflowDefect`. Both are cut to ten years.
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).

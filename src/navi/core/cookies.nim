@@ -73,6 +73,10 @@ const dateFormats = [
   "ddd MMM d HH:mm:ss yyyy",           # asctime
 ]
 
+const maxCookieAge = 315_360_000
+  ## Ten years. The server picks `Max-Age`, and one near `high(int)` would overflow the
+  ## clock arithmetic, which is a Defect.
+
 proc parseHttpDate(s: string): Option[Time] =
   ## Parse an Expires value, trying the formats seen in Set-Cookie in practice.
   let t = s.strip.replace("  ", " ")   # asctime pads single-digit days with two
@@ -152,7 +156,7 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
   var verdict = scStore
   if maxAge.isSome:
     if maxAge.get <= 0: verdict = scDelete
-    else: c.expires = some(now + initDuration(seconds = maxAge.get))
+    else: c.expires = some(now + initDuration(seconds = min(maxAge.get, maxCookieAge)))
   elif expiresAt.isSome:
     if expiresAt.get <= now: verdict = scDelete
     else: c.expires = expiresAt

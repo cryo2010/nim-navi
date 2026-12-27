@@ -246,6 +246,45 @@ proc duplexSpec(leg: Leg) =
             check "complete" notin got
           await api.close()
 
+    test "a producer that answers a give-up with the end of the body does not end it":
+      # To the server a part of the body would be the whole of it.
+      scenario:
+        let other = newApi(leg)
+        for how in ["token", "timeout"]:
+          checkpoint how
+          let api = newApi(leg, totalMs = if how == "timeout": 500 else: 0)
+          let token = newCancelToken()
+          let id = fresh()
+          var pulls = 0
+          when syncClient:
+            let body: BodyProducer = proc(): string {.closure, raises: [CatchableError].} =
+              inc pulls
+              if pulls == 1: return "a part"
+              {.cast(gcsafe).}:
+                if how == "token": token.cancel()
+                else: nap(700)
+          else:
+            let body = proc(): Future[string] {.async.} =
+              inc pulls
+              if pulls == 1: return "a part"
+              try: await nap(900)
+              except CatchableError: discard
+              return ""
+            proc trip() {.async.} =
+              await nap(300)
+              if how == "token": token.cancel()
+            let tripping = trip()
+          let why = failureOf:
+            let sr = await api.stream(POST, "/echo/" & id, cancel = token, body = body)
+            when not syncClient: await nap(1200)      # nobody reads meanwhile
+            check not sr.bodySent
+            discard readAll(sr)
+          check (if how == "timeout": "TimeoutError" else: "RequestCancelledError") in why
+          when not syncClient: await tripping
+          check other.cutShort(id)
+          await api.close()
+        await other.close()
+
     test "a handle that was closed has nothing more to read":
       scenario:
         let api = newApi(leg)

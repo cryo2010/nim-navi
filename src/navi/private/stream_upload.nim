@@ -60,6 +60,7 @@ proc nextChunk(up: UploadBody): string =
     result = up.body.substr(up.off, up.off + uploadSliceSize - 1)   # (a slice copies
                                                                      # byte by byte)
     up.off += result.len
+  throwIfCancelled(up.cancel)          # not the end of the body, if the producer did it
 
 proc lastTrailers(up: UploadBody): Headers =
   ## The trailers to send, now that the body has ended.
@@ -67,6 +68,7 @@ proc lastTrailers(up: UploadBody): Headers =
   if up.trailersAtEnd == nil: return
   let late = up.trailersAtEnd()
   validateTrailers(late)               # CR/LF injection: `validateRequest` ran long ago
+  throwIfCancelled(up.cancel)
   for (k, v) in late.pairs: result.add(k, v)
 
 proc release(up: UploadBody) =
@@ -112,7 +114,9 @@ proc queueNext(d: Duplex) =
         break
       chunk.add more
   let trailers = if last: d.up.lastTrailers() else: Headers()
-  if last: d.up.release()
+  if last:
+    d.conn.checkDeadline()             # the producer may have run past it
+    d.up.release()
   if d.h2 != nil:
     if chunk.len > 0: d.wire.add d.h2.queueSend(d.sid, chunk)
     if last:
@@ -258,20 +262,24 @@ when defined(naviHttp3):
               deadline: MonoTime, bounded: bool): H3Turn =
     ## One step of an h3 exchange before each wait for the network: the next body chunk
     ## while there is room for it, and the bounds the driver does not know about.
-    proc turn(): int =
-      throwIfCancelled(cancel)
+    proc left(): int =
       result = -1
       if bounded:
         result = int((deadline - getMonoTime()).inMilliseconds)
         if result <= 0:
           raise newException(response.TimeoutError, "navi: request timed out")
+    proc turn(): int =
+      throwIfCancelled(cancel)
+      result = left()
       if up == nil or up.ended or up.stopped: return
       let queued = qc.uploadPending(sid)
       if queued < 0 or queued >= h3UploadWindow: return
       let chunk = up.nextChunk()
       if chunk.len > 0: qc.uploadSend(sid, chunk)
       else:
-        qc.uploadFinish(sid, h2TrailerList(up.lastTrailers()))
+        let trailers = up.lastTrailers()
+        discard left()                 # the producer may have run past the deadline
+        qc.uploadFinish(sid, h2TrailerList(trailers))
         up.release()
         up.ended = true
       return 0
