@@ -220,6 +220,15 @@ proc testProducerFails() =
   now api.close()
   echo "a producer that failed ended its request"
 
+proc testLargeAnswer() =
+  ## A buffered response larger than the stream's flow-control window (8 MiB).
+  let api = client(read = 3000)
+  const size = 20_000_000
+  let r = now api.get(origin & "/give/" & $size)
+  doAssert (r.httpVersion, r.body.len) == ("HTTP/3", size)
+  now api.close()
+  echo "a large response arrived"
+
 let all = commandLineParams()
 template run(name: untyped) =
   if all == ["--list"]: echo astToStr(name)
@@ -230,3 +239,4 @@ run testLostTail
 run testHoard
 run testBusyProducer
 run testProducerFails
+run testLargeAnswer

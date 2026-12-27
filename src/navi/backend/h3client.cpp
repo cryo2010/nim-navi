@@ -213,9 +213,9 @@ struct Stream {
   long long content_length = -1;  // declared Content-Length, or -1 if absent
   unsigned long long body_total = 0;  // total DATA bytes received
   bool length_mismatch = false;   // set at end_stream when body_total != content_length
-  bool cap_body = false;          // enforce the connection's max_body cap on this stream
-                                  // (buffered requests only; a streaming read drains the
-                                  // body incrementally and caps it navi-side instead)
+  bool cap_body = false;          // a buffered request: max_body applies to its response,
+                                  // which is taken as a whole (a streaming read drains
+                                  // the body incrementally and caps it navi-side)
   bool too_large = false;         // body exceeded the connection's max_body cap; the
                                   // driver stops buffering and navi raises TooLarge
   // Streaming request body (navi bodyStream): chunks pulled from Nim on demand and
@@ -699,6 +699,10 @@ int on_recv_data(nghttp3_conn *, std::int64_t stream_id, const std::uint8_t *dat
   // sink-mode gated window). Without the connection credit the shared window
   // (initial_max_data) would still leak ~body-size per stream.
   ngtcp2_conn_extend_max_offset(c->conn, datalen);
+  // A buffered response is read only once it is complete, so its credit cannot wait for
+  // that: past the first 8 MiB it never would be. max_body is what bounds it.
+  if (sp->cap_body && !sp->too_large)
+    ngtcp2_conn_extend_max_stream_offset(c->conn, stream_id, datalen);
   return 0;
 }
 

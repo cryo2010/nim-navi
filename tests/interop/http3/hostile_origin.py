@@ -6,6 +6,7 @@ not, and logs what it gets.
     /stop         the same, and refuses the rest of the body (STOP_SENDING)
     /cut          the same, and resets its half of the stream 20 ms later
     /hole         answers after 50 ms, and loses all that the client sends for 300 ms
+    /give/<bytes> answers with a body of that size
 
 The log has `open <path>` for each request, then `complete <path> <bytes>` or
 `reset <path>`, and `foreign <path>` if a request body has a byte in it that is no "b".
@@ -90,6 +91,11 @@ class Origin(QuicConnectionProtocol):
                 self._quic.stop_stream(sid, 0x100)
             elif what == "cut":
                 after(0.02, self.cut, sid)
+            self.transmit()
+
+        elif what == "give":
+            self.h3.send_headers(sid, [(b":status", b"200")])
+            self.h3.send_data(sid, b"x" * int(arg), end_stream=True)
             self.transmit()
 
     def cut(self, sid):
