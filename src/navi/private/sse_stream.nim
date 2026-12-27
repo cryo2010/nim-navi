@@ -242,7 +242,7 @@ proc next*(s: SseStream): Option[SseEvent] =
   ## timeout with `reconnect` off, an event over `maxSseEventBytes`, and
   ## `RequestCancelledError` once the stream's `cancel` token is tripped (which is noticed
   ## before each read).
-  if s.failed != nil: raise s.failed
+  if s.failed != nil: raise s.failed.again
   if s.closed: return none(SseEvent)
   while true:
     let ev = s.parser.next()

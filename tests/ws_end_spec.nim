@@ -1,7 +1,7 @@
 ## Shared spec: what a WebSocket loses, and what it says afterwards, when a read fails, is
 ## cancelled or has to wait, and when a write is stuck meanwhile. Instantiated by
-## test_ws_end_async.nim and test_ws_end_chronos.nim, which define `backendName`
-## and `within(fut, ms)` (its value, or fails).
+## test_ws_end_async.nim and test_ws_end_chronos.nim, which define `backendName`,
+## `within(fut, ms)` (its value, or fails) and `pendingTimers()` of the event loop.
 
 proc errorOf(fut: Future[void]): Future[string] {.async.} =
   try: await fut
@@ -15,7 +15,72 @@ proc open(port: int, read = 0, keepAlive = 0): Future[WebSocket] =
 proc takeOne(ws: WebSocket) {.async.} = discard await ws.receive()
 proc takeOne(r: WsReader) {.async.} = discard await r.readChunk()
 
+proc outcome(ws: WebSocket): Future[string] {.async.} =
+  try:
+    let m = await ws.receive()
+    return $m.kind & " " & $m.closeCode
+  except CatchableError as e: return $e.name & " " & e.msg.splitLines[0]
+
 suite "the end of a WebSocket, " & backendName:
+  test "a read that fails should end it, whatever limits are set":
+    let ca = testPki().path("ca")
+    for tls in [false, true]:
+      var wanted: seq[string]
+      for (read, keepAlive) in [(0, 0), (20_000, 0), (0, 20_000), (20_000, 15_000)]:
+        checkpoint "tls " & $tls & ", read " & $read & ", keepAlive " & $keepAlive
+        var th: Thread[WsSrv]
+        var port: int
+        var gone = false
+        if tls: startWsBreak(th, port, gone, testPki().path("valid"),
+                             testPki().dir / "leaf.key")
+        else: startWsBreak(th, port, gone)
+        proc run(ca: string): Future[seq[string]] {.async.} =
+          var cfg = initNaviConfig()
+          cfg.timeouts.read = read
+          cfg.tls.caFile = ca
+          let ws = await newNavi(cfg).websocket(
+            (if tls: "wss" else: "ws") & "://127.0.0.1:" & $port & "/",
+            keepAlive = keepAlive)
+          doAssert (await ws.receive()).data == "one"
+          let next = ws.outcome()                # parked before the noise comes
+          await ws.send("go")
+          result.add await next.within(5000)
+          var turns = 0
+          while not gone and turns < 100:        # before another receive
+            await pause(20)
+            inc turns
+          result.add $gone
+          for _ in 1 .. 2: result.add await ws.outcome().within(5000)
+        let got = waitFor run(ca)
+        joinThread(th)
+        check got[1] == "true"                   # the connection was dropped at once
+        check got[0].len > 0 and got[0] == got[2] and got[2] == got[3]
+        if wanted.len == 0: wanted = got
+        check got == wanted
+
+  test "a long limit should not leave a timer behind for every message":
+    var th: Thread[WsSrv]
+    var port: int
+    startWsEcho(th, port)
+    proc run(): Future[int] {.async.} =
+      var cfg = initNaviConfig()
+      cfg.timeouts.read = 600_000
+      cfg.timeouts.total = 600_000
+      let ws = await newNavi(cfg).websocket("ws://127.0.0.1:" & $port & "/",
+                                            keepAlive = 500_000)
+      # chronos clears out what was cancelled, but only up to the first timer that was not.
+      let waiting = pause(300_000)
+      let before = pendingTimers()
+      for i in 1 .. 200:
+        await ws.send($i)
+        doAssert (await ws.receive()).data == $i
+      await pause(1500)
+      result = pendingTimers() - before
+      doAssert not waiting.finished
+      await ws.close()
+    check (waitFor run()) < 10
+    joinThread(th)
+
   test "an error should be raised by every later receive":
     var th: Thread[WsSrv]
     var port: int
@@ -31,6 +96,27 @@ suite "the end of a WebSocket, " & backendName:
     joinThread(th)
     check got[0].len > 0
     check got == @[got[0], got[0], got[0], got[0]]
+
+  test "an error that is raised again and again should not grow":
+    var th: Thread[WsSrv]
+    var port: int
+    var sawEof = false
+    startWsMisbehave(th, port, sawEof)
+    proc run(): Future[seq[int]] {.async.} =
+      let ws = await open(port)
+      await ws.send("splitbad")
+      let r = await ws.stream()
+      doAssert (await r.readChunk()).len > 0
+      for i in 1 .. 400:
+        try:
+          if i mod 2 == 0: await r.takeOne()
+          else: await ws.takeOne()
+        except CatchableError as e:
+          if i in [20, 399, 400]: result.add e.getStackTraceEntries.len + e.msg.len
+    let got = waitFor run()
+    joinThread(th)
+    check got.len == 3
+    check max(got) < 2 * got[0] + 500
 
   test "an error in the middle of a streamed message should be raised by every later read":
     for cmd in ["datamid", "splitbad"]:

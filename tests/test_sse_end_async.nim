@@ -2,6 +2,7 @@
 import unittest
 import std/options
 import navi/asyncdispatch
+import ./support_heirs
 import ./support_ssecut
 
 const
@@ -11,5 +12,6 @@ template scenario(body: untyped) =
   proc run() {.async.} =
     {.cast(gcsafe).}: body
   waitFor run()
+proc nap(ms: int) {.async.} = await sleepAsync(ms)
 
 include ./sse_end_spec

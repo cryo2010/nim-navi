@@ -668,12 +668,6 @@ proc waitReadable(c: Conn, ms: int): bool =
   var pfd = initPollFd(c.fd, pollRead)
   pollWait(addr pfd, 1, ms) > 0
 
-proc dataWaiting*(c: Conn, ms: int): bool =
-  ## True when the socket has data ready within `ms` (the WebSocket keepalive poll
-  ## reads only once this says so, so it never blocks past the interval). Also sees
-  ## bytes already buffered inside OpenSSL, which a raw `select` would miss.
-  c.waitReadable(ms)
-
 proc closedCleanly*(c: Conn): bool =
   ## Whether the end of this connection was authenticated. True until a TLS read
   ## sees the transport die without a close_notify, and always true for plain http,
@@ -985,6 +979,11 @@ proc recvWithin*(c: Conn, ms: int): tuple[timedOut: bool, data: string] =
     if (clamped and bounded.readMs == left) or
        (c.bounded and remainingMs(c.deadline) <= 0): raise   # the whole-request deadline
     result = (true, "")
+
+proc readLimit*(c: Conn): ReadLimit = startRead(nil, c.fd, c.readMs)
+  ## The read limit for a caller that waits in several steps (`recvWithin`).
+
+proc readExpired*(c: Conn, limit: var ReadLimit): bool = limit.expired(nil, c.fd)
 
 proc peerBusy*(c: Conn, last: var int): bool =
   ## See `busyPeer`. Nothing is being written while this is asked.

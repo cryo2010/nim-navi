@@ -71,6 +71,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   otherwise by what had been handed to the connection.
 - **A server can no longer crash the client with a huge lifetime.** `Max-Age` of a cookie or
   `ma=` of an `Alt-Svc` near 2^63 raised an `OverflowDefect`. Both are cut to ten years.
+- **sync: nothing is written to a WebSocket's connection after `close`.** A `receive` after
+  your own `close` still worked through what had arrived before, and answered a ping among
+  it. The pong went to the closed descriptor, which may have been another socket of the
+  program by then, or into a freed TLS session or h3 connection.
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
@@ -229,6 +233,29 @@ onward (pre-1.0, minor versions may include breaking changes).
   application keeps sending**, pings for example.
 - **chronos: a send on a connection that the peer has reset fails** instead of
   reporting success.
+- **After your own `close` of a WebSocket, `receive` raises an `IOError`**, on all four
+  clients, also if a message had already arrived, and also if it was waiting at the time.
+  It could return the message, report a close by the peer, or on `navi/js` never return.
+- **A streamed WebSocket message no longer ends at a frame that carries nothing.** A server
+  may send such a frame at any place in a message. `each` and `readChunk` took it for the
+  end, so the message looked complete and the rest of it was lost.
+- **asyncdispatch, chronos: `idleTimeoutMs` of an event stream counts the silence of the
+  server only.** A handler that took longer than that, or anything else that held the event
+  loop up, had the stream taken for dead, though events were waiting in the socket: they
+  were lost, or the stream ended with a `TimeoutError`.
+- **sync: `timeouts.read` bounds a `receive` on a WebSocket with a longer `keepAlive`**,
+  which made it ineffective.
+- **sync: the `keepAlive` of a WebSocket no longer waits for good.** Anything that made the
+  socket readable passed for data: over h2 a PING or another frame of the connection, over
+  `wss` a part of a TLS record. The read that followed had no limit. A server that still
+  answers for the connection while its WebSocket is dead is now noticed.
+- **`navi/js`: a message over `maxMessageBytes` raises `WsMessageTooLarge`.** The runtime
+  refused the close code 1009, and its error was raised instead. `ws.send` on a closed
+  WebSocket now raises an `IOError`, as elsewhere, instead of dropping the message.
+- **asyncdispatch, chronos: a long timeout costs no memory per message.** Every message of
+  a WebSocket with `keepAlive`, and on chronos every request and read, left a small timer
+  behind until its timeout would have been up. With thousands of messages a second and a
+  timeout of minutes that was hundreds of thousands of them.
 - **asyncdispatch, chronos: `ws.close()` does not wait for a send that the peer does not
   take.** After a second without progress the connection is closed.
 - **A cancel token covers the body of a `stream()` and the life of an `sse()`**, which it

@@ -13,6 +13,7 @@ import ./lifetime                # closedError
 import ../core/cancel            # for giving a request up
 import ../core/decompress        # for streaming response decompression
 import ./chronos as be           # for Conn / BodySink
+from ./chronos_timers import withinMs
 import ./api as beapi            # naviReadBufSize (the mux turn budget)
 
 proc yieldTurn(): Future[void] {.async: (raw: true, raises: [CancelledError]).} =
@@ -32,7 +33,7 @@ template detach(task: untyped) = asyncSpawn task
 
 proc settles(fut: Future[void], ms: int): Future[bool] =
   ## Whether `fut` finishes within `ms`. It is left running if not.
-  withTimeout(fut.join(), ms.milliseconds)
+  withinMs(fut, ms)
 
 template outlasting(fut: Future[void]): untyped = fut.join()
   ## `fut`, which goes on if the one who waits for it is cancelled.
@@ -43,9 +44,10 @@ proc firstOf(ms: int, fut: Future[void]) {.async.} =
   discard await race(timer, fut)
   if not timer.finished: await timer.cancelAndWait()
 
-proc readInGrace(conn: be.Conn, read: Future[string], ms: int): Future[bool] =
+proc readInGrace(conn: be.Conn, read: Future[string], ms: int): Future[bool] {.async.} =
   ## Whether `read` finishes within `ms`. If not, the connection is over.
-  withTimeout(read, ms.milliseconds)
+  result = await withinMs(read, ms)
+  if not result: await read.cancelAndWait()
 
 template hangUp(mux: untyped) =
   ## End the reader's parked read by closing the transport, which sends what is still

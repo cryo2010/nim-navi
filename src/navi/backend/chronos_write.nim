@@ -16,7 +16,7 @@ when not defined(windows):
   import std/oserrors
   from std/posix import EAGAIN, EWOULDBLOCK, EINTR, MSG_NOSIGNAL
 import ../core/response  # for navi's TimeoutError
-import ./timing, ./unsent
+import ./timing, ./chronos_timers, ./unsent
 
 type WriteQueue* = object of SendWaits
   ## The writes of one transport, in the order they were started.
@@ -81,7 +81,7 @@ proc boundedWrite*(transport: StreamTransport, data: ref string, stallMs: int,
       # `join`, because a cancellation would otherwise reach the pump.
       if stallMs <= 0: await sending.join()
       else:
-        while not await withTimeout(sending.join(), limit.waitMs.milliseconds):
+        while not await sending.withinMs(limit.waitMs):
           if limit.stalled(queue, fd):
             transport.close()
             raise newException(response.TimeoutError, writeTimeoutMsg(stallMs))

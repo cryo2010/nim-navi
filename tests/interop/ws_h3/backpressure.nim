@@ -1,5 +1,6 @@
 ## What becomes of a WebSocket send over h3 when the peer grants no room for it: it waits
 ## as it does over h1 and h2, bounded by the timeouts, and nothing piles up in memory.
+## Also what bounds a `receive`, and that nothing is received or answered after a close.
 ## Against the /send/ paths of server.py, whose window is WS_WINDOW bytes. Built with
 ## -d:client=sync, =async and =chronos.
 import std/[importutils, monotimes, os, strutils]
@@ -93,7 +94,40 @@ scenario "and a receive that nothing arrives for, with the WebSocket left open":
   await ws.close()
   await api.close()
 
-scenario "so does timeouts.total":
+scenario "a receive has that limit with a longer keepAlive as well":
+  let api = newApi(read = 300)
+  let ws = await api.websocket(base() & "deaf", keepAlive = 10_000)
+  for _ in 1 .. 2:
+    let e = ends((discard await ws.receive()), 250, 2_000)
+    doAssert e of resp.TimeoutError and "read timed out" in e.msg, e.msg
+  await ws.send("hello")
+  doAssert (await ws.receive()).data == "got 5"
+  await ws.close()
+  await api.close()
+
+scenario "what keeps the connection alive says nothing of the WebSocket":
+  putEnv("NAVI_H3_KEEPALIVE_MS", "50")         # a QUIC PING, and its ACK
+  let api = newApi()
+  let ws = await api.websocket(base() & "deaf", keepAlive = 300)
+  let e = ends((discard await ws.receive()), 500, 3_000)
+  doAssert e of resp.TimeoutError and "keepalive timed out" in e.msg, e.msg
+  await api.close()
+  delEnv("NAVI_H3_KEEPALIVE_MS")
+
+scenario "after a close nothing that had arrived is received or answered":
+  let api = newApi(read = 5_000)
+  let ws = await api.websocket(base() & "talk")
+  doAssert (await ws.receive()).data == "news"
+  await nap(300)
+  await ws.close()
+  for _ in 1 .. 2:
+    let e = failure((discard await ws.receive()))
+    doAssert e of IOError and "closed WebSocket" in e.msg, $e.name & " " & e.msg
+  doAssert failure(await ws.send("x")) of IOError
+  await ws.close()
+  await api.close()
+
+scenario "timeouts.total ends a send too":
   let api = newApi(total = 700)
   let ws = await api.websocket(base() & "deaf")
   doAssert ends(await ws.send(big), 600, 2_500) of resp.TimeoutError

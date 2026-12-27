@@ -131,7 +131,7 @@ proc raiseUpload(up: StreamUpload, e: ref CatchableError) {.noreturn,
   ## cancellation of the caller's own await always goes through untouched.
   when declared(CancelledError):
     if e of CancelledError: raise e
-  if up.failure != nil: raise up.failure
+  if up.failure != nil: raise up.failure.again
   raise e
 
 proc checkStopped(up: StreamUpload) =
@@ -320,7 +320,7 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int,
     parser.feed(chunk)
   if sendErr != nil or (up != nil and up.stopped): parser.markBodySkipped()
   if not parser.headersReady and not parser.finished:
-    if up.failure != nil: raise up.failure
+    if up.failure != nil: raise up.failure.again
     raiseUnanswered(parser, sendErr)
   return parser
 

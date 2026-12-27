@@ -9,7 +9,7 @@
 ## one entry module per program).
 
 import std/[tables, options]
-import navi/private/[entryguard, streamguard]
+import navi/private/[entryguard, streamguard, remembered]
 import navi/proto/sse
 import navi/core/public
 import navi/core/[engine, pool, session, decompress, redirect, retry, proxy, h2glue]
@@ -20,6 +20,7 @@ from navi/proto/h2/frame import dataFrameLens
 import navi/proto/ws
 import navi/backend/[sync, timing]
 from navi/backend/lifetime import isClosed
+from navi/backend/unsent import ReadLimit, waitMs
 from std/monotimes import getMonoTime, MonoTime, `+`, `-`
 from std/times import initDuration, inMilliseconds
 from std/strutils import startsWith, find, splitLines, strip, cmpIgnoreCase,

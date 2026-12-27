@@ -757,7 +757,7 @@ proc websocket*(client: Navi, url: string,
   ## handshake headers, and the runtime handles ping/pong.
   ##
   ## `maxMessageBytes` (0 = unlimited) rejects an oversized message on delivery
-  ## (closing with 1009), for parity with the native backends; the runtime has
+  ## (closing without a code: the runtime does not let a script send 1009), for parity with the native backends; the runtime has
   ## already buffered it and enforces its own limit, so this is not a memory guard.
   ## `keepAlive` is accepted for API parity but ignored: the runtime manages its own
   ## WebSocket keepalive and does not expose ping/pong.

@@ -6,7 +6,7 @@
 ## does not treat it as a suite.
 
 import std/[net, strutils, os]
-from std/nativesockets import setSockOptInt
+from std/nativesockets import setSockOptInt, send
 when defined(posix): from std/posix import SO_RCVBUF, SOL_SOCKET
 else:
   from std/winlean import SOL_SOCKET
@@ -32,6 +32,7 @@ type WsSrv* = object
   echoBody: ptr string ## optional: set to the body of the client's close echo
   rcvBuf: int          ## the receive buffer of the connection; 0 for the default
   closeBody: ptr string  ## optional: the payload of the close frame the client sent back
+  cert, key: string    ## PEM files, for a server that speaks TLS
 
 proc wsBind(ctx: WsSrv): Socket =
   ## Ephemeral loopback listener; report the bound port, then mark ready.
@@ -74,6 +75,10 @@ template wsAcceptOne(ctx: WsSrv, server, c: untyped; body: untyped) =
   let server = wsBind(ctx)
   var c: Socket
   server.accept(c)
+  var tls: SslContext
+  if ctx.cert.len > 0:
+    tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert, keyFile = ctx.key)
+    tls.wrapConnectedSocket(c, handshakeAsServer)
   body
   c.close(); server.close()
 
@@ -406,12 +411,85 @@ proc serveWsSlow(ctx: WsSrv) {.thread.} =
         discard c.recv(4096)
       except CatchableError: discard
 
+proc serveWsBreak(ctx: WsSrv) {.thread.} =
+  ## Handshake and one message, then nothing but noise on the connection, below TLS if
+  ## that is in use, and wait until the client is gone: `sawEof`.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      try:
+        c.send(encodeFrame(opText, "one", masked = false), flags = {})
+        discard c.recv(1)                    # the client's go-ahead
+        var noise = repeat('\xff', 64)
+        discard c.getFd.send(addr noise[0], noise.len.cint, 0'i32)
+        while c.recv(4096, timeout = 3000).len > 0: discard
+        ctx.sawEof[] = true
+      except TimeoutError: discard
+      except CatchableError: ctx.sawEof[] = true
+
+proc serveWsBurst(ctx: WsSrv) {.thread.} =
+  ## Handshake, then all of this in one write: a text, a ping, another text, a text in
+  ## two fragments with a ping in between. `closeBody` is all that the client sends.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      try:
+        c.send(encodeFrame(opText, "one", masked = false) &
+               encodeFrame(opPing, "?", masked = false) &
+               encodeFrame(opText, "two", masked = false) &
+               encodeFrame(opText, "a", masked = false, fin = false) &
+               encodeFrame(opPing, "?", masked = false) &
+               encodeFrame(opContinuation, "b", masked = false), flags = {})
+        while true:
+          let b = c.recv(4096)
+          if b.len == 0: break
+          ctx.closeBody[].add b
+      except CatchableError: discard
+
+proc serveWsEmpty(ctx: WsSrv) {.thread.} =
+  ## Handshake, then what the client's text names. "gaps": a message with many frames that
+  ## carry nothing, and a second message. "flood" and "drip": a message that never gets
+  ## beyond "x", as fast as it goes and one frame every 50 ms, until the client is gone.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      proc part(op: Opcode, data: string, fin = false): string =
+        encodeFrame(op, data, masked = false, fin = fin)
+      try:
+        var dec: WsDecoder
+        var f: Frame
+        while not dec.next(f): dec.feed(c.recv(4096))
+        let nothing = part(opContinuation, "")
+        if f.payload == "gaps":
+          c.send(part(opText, "") & part(opContinuation, "a") & nothing.repeat(1000) &
+                 part(opContinuation, "b") & part(opPing, "", fin = true) & nothing &
+                 part(opContinuation, "", fin = true) &
+                 part(opText, "", fin = true) & part(opText, "next", fin = true), flags = {})
+          while c.recv(4096).len > 0: discard
+        else:
+          c.send(part(opText, "x"), flags = {})
+          let flood = f.payload == "flood"
+          let more = if flood: nothing.repeat(8000) else: nothing
+          for _ in 1 .. (if flood: 1_000_000 else: 400):
+            c.send(more, flags = {})
+            if not flood: sleep(50)
+      except CatchableError: discard
+
+proc serveWsTorn(ctx: WsSrv) {.thread.} =
+  ## Over TLS: handshake and one message, then no more than the first bytes of a record.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      try:
+        c.send(encodeFrame(opText, "one", masked = false), flags = {})
+        var torn = "\x17\x03\x03\x00\x40abc"
+        discard c.getFd.send(addr torn[0], torn.len.cint, 0'i32)
+        while c.recv(4096, timeout = 8000).len > 0: discard
+      except CatchableError: discard
+
 proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var int,
-             rcvBuf = 0) =
+             rcvBuf = 0, cert = "", key = "") =
   ## Launch a WS server on an ephemeral port, write it to `port` (a mutable `var`),
   ## and block until it is listening.
   var ready = false
-  createThread(th, run, WsSrv(ready: addr ready, portOut: addr port, rcvBuf: rcvBuf))
+  createThread(th, run, WsSrv(ready: addr ready, portOut: addr port, rcvBuf: rcvBuf,
+                             cert: cert, key: key))
   while not ready: sleep(1)
 
 proc startWsEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsEcho, port)
@@ -419,14 +497,39 @@ proc startWsSilent*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsS
 proc startWsStall*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStall, port)
 proc startWsLate*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLate, port)
 proc startWsHalves*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsHalves, port)
-proc startWsDeaf*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsDeaf, port)
+proc startWsDeaf*(th: var Thread[WsSrv], port: var int, cert = "", key = "") =
+  startWs(th, serveWsDeaf, port, cert = cert, key = key)
 proc startWsSlow*(th: var Thread[WsSrv], port: var int) =
   # The small buffer because what the server's system has taken counts as taken.
   startWs(th, serveWsSlow, port, rcvBuf = 8192)
+proc startWsEmpty*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsEmpty, port)
+proc startWsTorn*(th: var Thread[WsSrv], port: var int, cert, key: string) =
+  startWs(th, serveWsTorn, port, cert = cert, key = key)
 proc startWsPingCounter*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsPingCounter, port)
 proc startWsStreamEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStreamEcho, port)
 proc startWsLastWords*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLastWords, port)
 proc startWsHeaderFlood*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsHeaderFlood, port)
+
+proc startWsBreak*(th: var Thread[WsSrv], port: var int, sawEof: var bool,
+                   cert = "", key = "") =
+  var ready = false
+  createThread(th, serveWsBreak, WsSrv(ready: addr ready, portOut: addr port,
+                                       sawEof: addr sawEof, cert: cert, key: key))
+  while not ready: sleep(1)
+
+proc startWsBurst*(th: var Thread[WsSrv], port: var int, sent: var string,
+                   cert = "", key = "") =
+  var ready = false
+  createThread(th, serveWsBurst, WsSrv(ready: addr ready, portOut: addr port,
+                                       closeBody: addr sent, cert: cert, key: key))
+  while not ready: sleep(1)
+
+proc opcodes*(sent: string): seq[Opcode] =
+  ## Of the frames that a client has sent.
+  var dec: WsDecoder
+  dec.feed(sent)
+  var f: Frame
+  while dec.next(f): result.add f.opcode
 
 proc startWsCodelessClose*(th: var Thread[WsSrv], port: var int, echoBody: var string) =
   ## The codeless-close server, plus the string it records the client's close echo

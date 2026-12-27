@@ -92,10 +92,6 @@ type
 #      instead of in `totalMs`, and retention stops scaling with the timeout. This
 #      is the half that applies to every bound, however it was previously written.
 const
-  naviTimerSliceMs = 1000
-    ## Longest single `sleepAsync` a bounded wait arms; longer bounds are re-armed
-    ## in slices (see above). A wait at or under this is armed exactly once, so
-    ## every sub-second timeout behaves identically to a plain `withTimeout`.
   naviTimerMaxMs = 2_000_000_000
     ## Clamp on a bound before it becomes a `Duration`: `initDuration(milliseconds
     ## = int.high)` overflows its nanosecond conversion. Also a 32-bit-safe literal
@@ -125,7 +121,7 @@ proc withinMs*[T](fut: Future[T]; ms: int;
   ## never drops a callback the caller installed -- but for the same reason the same
   ## future must not be raced through it over and over (each lost race leaves one
   ## spent, reference-free callback behind on it); a future that is re-raced per
-  ## interval, like `kaRecv`'s parked read, stays on `withTimeout`.
+  ## interval, like the read a WebSocket keeps, has a race of its own (`arrives`).
   var res = newFuture[bool]("navi.withinMs")
   result = res
   if fut.finished or (alt != nil and alt.finished):

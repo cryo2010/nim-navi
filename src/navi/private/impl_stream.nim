@@ -453,7 +453,7 @@ proc checkUpload(sr: StreamResponse) =
   ## Raise the upload's error once the response has ended. Its connection was shut down
   ## to cut the request short, which a response delimited by the end of the connection
   ## takes for its regular end.
-  if sr.up.failure != nil: raise sr.up.failure
+  if sr.up.failure != nil: raise sr.up.failure.again
 
 proc h1Side(sr: StreamResponse): H1Side =
   H1Side(conn: sr.transport, up: sr.up, readMs: sr.client.config.readMs)
@@ -506,7 +506,7 @@ proc failWith(sr: StreamResponse, e: ref CatchableError) {.async.} =
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
-  if sr.failed != nil: sr.failed
+  if sr.failed != nil: sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
 proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
@@ -583,7 +583,7 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
   ## body forever -- matching the sync backend, whose `Conn` deadline persists from
   ## connect across every body read. Unbounded (totalMs == 0) reads plainly.
   if sr.phase != spOpen:
-    if sr.failed != nil: raise sr.failed
+    if sr.failed != nil: raise sr.failed.again
     return ""
   try:
     let budget = if sr.bounded: sr.remainingMs() else: 0

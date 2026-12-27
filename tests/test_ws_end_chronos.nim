@@ -1,14 +1,18 @@
 ## The end of a WebSocket, on chronos; see ws_end_spec.nim.
 import unittest
-import std/strutils
+import std/[heapqueue, os, strutils]
 import pkg/chronos
 import navi/chronos as navic
+import ./support_tls
 import ./support_ws
 
 const backendName = "chronos"
 proc within[T](fut: Future[T], ms: int): Future[T] {.async.} =
   doAssert await withTimeout(fut, ms.milliseconds)
   return fut.read()
+
+proc pause(ms: int): Future[void] {.async.} = await sleepAsync(ms.milliseconds)
+proc pendingTimers(): int = getThreadDispatcher().timers.len
 
 include ./ws_end_spec
 
