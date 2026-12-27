@@ -23,7 +23,7 @@
 ## The bound is per I/O call: the slice is checked when a read starts or a write
 ## ends, so a single call that does a lot of work (one `sendAll` of a large in-memory body,
 ## encrypted in one SSL_write) still runs to completion. HTTP/3 does not go through
-## `recvSome`/`sendAll` and is not covered.
+## `recvSome`/`sendAll`; only its uploads run the check, themselves.
 ##
 ## The fix is a time slice shared by every connection on the thread. `sliceSpent`
 ## reports that the loop has gone `naviFairSliceUs` without regaining control,

@@ -392,11 +392,13 @@ when defined(naviHttp3):
       if qc.uploadPending(sid) >= h3UploadWindow:
         await qc.awaitUploadProgress(sid)
         continue
+      await fairYield()                # nothing else here parks if the producer does not
+      if up.stopped or not qc.uploading(sid): return
       let pull = up.nextChunk()
       if not pull.finished: qc.holdReads(sid, true)
       let chunk = await pull
-      if up.stopped or not qc.uploading(sid): return
       qc.holdReads(sid, false)
+      if up.stopped or not qc.uploading(sid): return
       if chunk.len > 0:
         qc.uploadSend(sid, chunk)
         continue

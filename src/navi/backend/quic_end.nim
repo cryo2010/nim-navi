@@ -50,7 +50,8 @@ proc checkReads(qc: QuicConn) =
   for sid, l in qc.limits.mpairs:
     if not l.waiting or l.expired: continue
     let moved = navi_h3_stream_moved(qc.c, sid)
-    if l.held or moved != l.moved:
+    # A producer is not waited for either once the server has refused the rest of the body.
+    if l.held and navi_h3_upload_pending(qc.c, sid) >= 0 or moved != l.moved:
       l.moved = moved
       l.since = now
     elif (now - l.since).inMilliseconds >= l.ms:
