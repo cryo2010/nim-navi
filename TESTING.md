@@ -21,6 +21,10 @@ distro images, 1 TLS conformance, 1 HTTP/3, 1 packaging, 1 macOS) plus the 15
 from `windows.yml`; `nightly.yml` and
 `stress-chaos.yml` run on a schedule only.
 
+The Linux unit test jobs run every test three times in one process, to notice tests that
+fail now and then. The nightly `repeated tests` jobs do it 30 times:
+`checkmate --loop=30 --loop-in-process`.
+
 ## Running at a glance
 
 ```sh
