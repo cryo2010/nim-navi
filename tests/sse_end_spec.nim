@@ -85,6 +85,30 @@ suite "the end of an event stream (" & sseBackend & ")":
       check (await shut.next()).isNone
       await api.close()
 
+  test "a handle that the caller has closed writes nothing more":
+    scenario:
+      let api = newNavi()
+      let events = await api.sse(sseBase & "/silent", reconnect = false)
+      var pulled = 0
+      let more: BodyProducer = proc(): string =    # the server never reads the body
+        inc pulled
+        if pulled < 5: "more" else: ""
+      let body = await api.stream(POST, sseBase & "/silent", body = more)
+      check (await body.readChunk()).len > 0
+      await events.close()
+      await body.close()
+      let heirs = startHeirs()
+      for _ in 1 .. 2:
+        check (await events.next()).isNone
+        check (await body.readChunk()).len == 0
+        await events.close()
+        await body.close()
+      let why = failureOf:
+        body.each(c): discard c.len
+      check why.len > 0
+      check heirs.strayBytes == 0
+      await api.close()
+
   when sseBackend == "chronos":
     test "a next that is cancelled takes no event with it":
       scenario:

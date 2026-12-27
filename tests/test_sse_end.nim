@@ -2,6 +2,7 @@
 import unittest
 import std/options
 import navi
+import ./support_heirs
 import ./support_ssecut
 
 const

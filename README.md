@@ -1334,7 +1334,8 @@ you accept needs for one step. The same goes for `timeouts.h2KeepAlive`.
 
 Once a WebSocket has failed, every later `receive` raises that error again. A close by the
 peer is reported once, as `wmClose`; a `receive` after that, or after your own `close`,
-raises an `IOError`.
+raises an `IOError`. So does one that is waiting while you close, and messages that had
+arrived but not been received are dropped.
 
 ```nim
 let ws = api.websocket("wss://example.com/socket",

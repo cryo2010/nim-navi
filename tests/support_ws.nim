@@ -426,12 +426,31 @@ proc serveWsBreak(ctx: WsSrv) {.thread.} =
       except TimeoutError: discard
       except CatchableError: ctx.sawEof[] = true
 
+proc serveWsBurst(ctx: WsSrv) {.thread.} =
+  ## Handshake, then all of this in one write: a text, a ping, another text, a text in
+  ## two fragments with a ping in between. `closeBody` is all that the client sends.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      try:
+        c.send(encodeFrame(opText, "one", masked = false) &
+               encodeFrame(opPing, "?", masked = false) &
+               encodeFrame(opText, "two", masked = false) &
+               encodeFrame(opText, "a", masked = false, fin = false) &
+               encodeFrame(opPing, "?", masked = false) &
+               encodeFrame(opContinuation, "b", masked = false), flags = {})
+        while true:
+          let b = c.recv(4096)
+          if b.len == 0: break
+          ctx.closeBody[].add b
+      except CatchableError: discard
+
 proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var int,
-             rcvBuf = 0) =
+             rcvBuf = 0, cert = "", key = "") =
   ## Launch a WS server on an ephemeral port, write it to `port` (a mutable `var`),
   ## and block until it is listening.
   var ready = false
-  createThread(th, run, WsSrv(ready: addr ready, portOut: addr port, rcvBuf: rcvBuf))
+  createThread(th, run, WsSrv(ready: addr ready, portOut: addr port, rcvBuf: rcvBuf,
+                             cert: cert, key: key))
   while not ready: sleep(1)
 
 proc startWsEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsEcho, port)
@@ -439,7 +458,8 @@ proc startWsSilent*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsS
 proc startWsStall*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStall, port)
 proc startWsLate*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLate, port)
 proc startWsHalves*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsHalves, port)
-proc startWsDeaf*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsDeaf, port)
+proc startWsDeaf*(th: var Thread[WsSrv], port: var int, cert = "", key = "") =
+  startWs(th, serveWsDeaf, port, cert = cert, key = key)
 proc startWsSlow*(th: var Thread[WsSrv], port: var int) =
   # The small buffer because what the server's system has taken counts as taken.
   startWs(th, serveWsSlow, port, rcvBuf = 8192)
@@ -454,6 +474,20 @@ proc startWsBreak*(th: var Thread[WsSrv], port: var int, sawEof: var bool,
   createThread(th, serveWsBreak, WsSrv(ready: addr ready, portOut: addr port,
                                        sawEof: addr sawEof, cert: cert, key: key))
   while not ready: sleep(1)
+
+proc startWsBurst*(th: var Thread[WsSrv], port: var int, sent: var string,
+                   cert = "", key = "") =
+  var ready = false
+  createThread(th, serveWsBurst, WsSrv(ready: addr ready, portOut: addr port,
+                                       closeBody: addr sent, cert: cert, key: key))
+  while not ready: sleep(1)
+
+proc opcodes*(sent: string): seq[Opcode] =
+  ## Of the frames that a client has sent.
+  var dec: WsDecoder
+  dec.feed(sent)
+  var f: Frame
+  while dec.next(f): result.add f.opcode
 
 proc startWsCodelessClose*(th: var Thread[WsSrv], port: var int, echoBody: var string) =
   ## The codeless-close server, plus the string it records the client's close echo
