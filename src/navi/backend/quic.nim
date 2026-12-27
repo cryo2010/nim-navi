@@ -159,6 +159,10 @@ proc navi_h3_peer_spki_pin(c: pointer, outBuf: ptr char, cap: csize_t): clong
 # caller's stack / async frame) for the whole request -- the reader borrows it.
 type H3PullEnv* = ref object
   producer*: proc(): string {.closure, raises: [CatchableError].}
+  givenUp*: proc() {.closure, raises: [CatchableError].}
+    ## Raises if the request was given up. Called after each pull: what a producer returns
+    ## then, "" above all, is not to be taken for a part of the body, or its end.
+  failure: ref CatchableError     ## what either raised; the driver resets the stream then
   current: string                 ## holds the current chunk alive across the C call
 
 proc h3PullThunk*(env: pointer, outPtr: ptr cstring): int {.cdecl.} =
@@ -168,13 +172,24 @@ proc h3PullThunk*(env: pointer, outPtr: ptr cstring): int {.cdecl.} =
   {.cast(gcsafe).}:               # single-threaded stress/driver; producer touches the GC
     try:
       pe.current = pe.producer()
-    except CatchableError:
+      pe.givenUp()
+    except CatchableError as e:
+      pe.failure = e
       return -1
   if pe.current.len == 0:
     outPtr[] = nil
     return 0
   outPtr[] = cast[cstring](addr pe.current[0])
   pe.current.len
+
+proc raiseFailure*(pe: H3PullEnv) =
+  ## Raise what ended the request body, if anything did. If that came from another h3
+  ## request it must not pass for a failure of this one, which could then be sent again:
+  ## the producer cannot be asked a second time.
+  if pe == nil or pe.failure == nil: return
+  if pe.failure of QuicError or pe.failure of UnprocessedError:
+    raise newException(QuicSubmittedError, pe.failure.msg, pe.failure)
+  raise pe.failure
 
 # Non-blocking step functions (exported for the asyncdispatch driver in
 # quic_async.nim): create without driving the handshake, then pump send/recv/timer
@@ -762,6 +777,14 @@ proc freeStream*(c: QuicConn, sid: int64) =
   navi_h3_stream_free(c.handle, sid)
   c.sendResets()
 
+proc givenUp(c: QuicConn, deadlineMs: int, deadline: MonoTime):
+    proc() {.closure, raises: [CatchableError].} =
+  result = proc() =
+    if c.closing: raise closedError()
+    if deadlineMs > 0 and remainingMs(deadline) <= 0:
+      raise newException(TimeoutError,
+        "navi: HTTP/3 request timed out after " & $deadlineMs & " ms")
+
 proc request*(c: QuicConn, verb: string, path = "/",
               headers: openArray[(string, string)] = [], body = "",
               producer: proc(): string {.closure, raises: [CatchableError].} = nil,
@@ -801,15 +824,17 @@ proc request*(c: QuicConn, verb: string, path = "/",
   let reqTrl = encodeH3Fields(trailers)
   var b = body
   let streamed = producer != nil
-  let pe = if streamed: H3PullEnv(producer: producer) else: nil  # lives on this frame,
-  let pull = if streamed: h3PullThunk else: nil                  # borrowed by the drive
+  let deadline = deadlineAfter(deadlineMs)         # meaningful only if deadlineMs > 0
+  let check = c.givenUp(deadlineMs, deadline)
+  let pe = if streamed: H3PullEnv(producer: producer, givenUp: check) else: nil
+                                                   # lives on this frame, borrowed by
+  let pull = if streamed: h3PullThunk else: nil    # the drive
   let bp = if not streamed and b.len > 0: cast[ptr char](addr b[0]) else: nil
   let sid = navi_h3_submit(c.handle, verb.cstring, path.cstring, reqHdr.cstring, bp,
                            csize_t(if streamed: 0 else: b.len), pull, cast[pointer](pe),
                            reqTrl.cstring, 1)   # buffered: enforce maxResponseBytes
   if sid < 0:
     raise newException(QuicError, "navi HTTP/3 submit failed")
-  let deadline = deadlineAfter(deadlineMs)         # meaningful only if deadlineMs > 0
   var stalled = deadlineAfter(readMs)
   var moved = navi_h3_stream_moved(c.handle, sid)
   var broken = false
@@ -818,15 +843,12 @@ proc request*(c: QuicConn, verb: string, path = "/",
       navi_h3_close(c.handle)
       c.handle = nil
   while navi_h3_stream_done(c.handle, sid) == 0:   # drive until this stream completes
-    if c.closing:                                  # by the producer
-      c.freeStream(sid)
-      raise closedError()
     if navi_h3_draining(c.handle) != 0: break      # peer closed gracefully (#278)
-    var leftMs = if deadlineMs > 0: remainingMs(deadline) else: maxBudgetMs
-    if leftMs <= 0:
+    try: check()
+    except CatchableError:
       c.freeStream(sid)
-      raise newException(TimeoutError,
-        "navi: HTTP/3 request timed out after " & $deadlineMs & " ms")
+      raise
+    var leftMs = if deadlineMs > 0: max(1, remainingMs(deadline)) else: maxBudgetMs
     if readMs > 0:
       let now = navi_h3_stream_moved(c.handle, sid)
       if now != moved:
@@ -847,6 +869,9 @@ proc request*(c: QuicConn, verb: string, path = "/",
     c.freeStream(sid)
     raise newException(QuicSubmittedError, "navi HTTP/3 connection closed before response")
   if navi_h3_stream_reset(c.handle, sid) != 0:
+    if pe != nil and pe.failure != nil:
+      c.freeStream(sid)
+      pe.raiseFailure()
     let rejected = navi_h3_stream_rejected(c.handle, sid) != 0
     c.freeStream(sid)
     if rejected: raise rejectedError()

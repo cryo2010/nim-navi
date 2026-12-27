@@ -1,6 +1,7 @@
-## What an h3 server can do to a client at the wrong moment, or over and over. Built by
-## run.sh with -d:useSync, -d:useAsync or -d:useChronos, under orc, arc and ASan, against
-## hostile_origin.py on NAVI_H3_HANDLES_PORT.
+## What an h3 server can do to a client at the wrong moment, or over and over. Built and
+## run by hostile.sh with -d:useSync, -d:useAsync or -d:useChronos, against
+## hostile_origin.py on NAVI_H3_HANDLES_PORT. `--list` prints the names of the tests, any
+## of which may be given as arguments.
 include ./clients
 
 let relayed = port + 2         # hostile_origin.py's relay, which loses what /hole wants lost
@@ -141,7 +142,7 @@ proc testBusyProducer() =
         api.close()
         "bbb"))
     except ClientClosedError: why = "closed"
-    doAssert why == "closed"
+    doAssert why == "closed" and asked == 1, why & " " & $asked
   else:
     var inner: seq[Future[Response]]
     var asked = 0
@@ -168,6 +169,7 @@ proc testBusyProducer() =
       else:
         failure(api.stream(POST, origin & "/never", body = given, cancel = token)).must(
           RequestCancelledError, "stream()")
+      doAssert asked == 2, $asked
       doAssert waitUntil(seen("reset /never") == seen("open /never")), $body & ": no reset"
       doAssert logged("complete /never") == 0
       pause(100)
@@ -176,12 +178,55 @@ proc testBusyProducer() =
   now api.close()
   echo "a producer that used its own client did no harm"
 
+type Failing = enum
+  fOwn = "IOError: the producer broke"
+  fQuic = "QuicSubmittedError: the producer broke"
+  fLate = "TimeoutError: "
+
+proc failing(how: Failing): BodyProducer =
+  ## Gives one part of a body and then fails, with `fLate` by nothing but its silence.
+  var asked = 0
+  result = proc(): string {.closure, raises: [CatchableError].} =
+    inc asked
+    if asked == 1: return "bbb"
+    case how
+    of fOwn: raise newException(IOError, "the producer broke")
+    of fQuic: raise newException(QuicError, "the producer broke")
+    of fLate: os.sleep(400)
+
+proc testProducerFails() =
+  ## The end of a body whose producer gives up is a reset, and the caller hears why at
+  ## once, though the server says nothing.
+  let api = client()
+  api.served("/ok")
+  let connections = seen("joined")
+  for how in Failing:
+    let (opened, resets) = (logged("open /never"), seen("reset /never"))
+    api.config.timeouts.attempt = if how == fLate: 300 else: 0
+    var why = ""
+    let ms = timed:
+      try: discard now api.post(twoWay & "/never", body = failing(how))
+      except CatchableError as e: why = $e.name & ": " & e.msg
+    doAssert why.startsWith($how), $how & ": " & why
+    doAssert ms < 1000, $ms
+    pause(100)
+    doAssert waitUntil(seen("reset /never") - resets == logged("open /never") - opened)
+    doAssert logged("complete /never") == 0, $how & ": taken for a whole request"
+    doAssert logged("tcp POST /never") == 0, $how & ": sent again without its body"
+  api.config.timeouts.attempt = 0
+  let r = now api.get(twoWay & "/ok")
+  doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
+  when not isSync: doAssert seen("joined") == connections + 1, "the connection was lost"
+  now api.close()
+  echo "a producer that failed ended its request"
+
 let all = commandLineParams()
 template run(name: untyped) =
-  if all.len == 0 or astToStr(name) in all: name()
+  if all == ["--list"]: echo astToStr(name)
+  elif all.len == 0 or astToStr(name) in all: name()
 
 run testEarlyAnswer
 run testLostTail
 run testHoard
 run testBusyProducer
-echo "NAVI HTTP/3 HOSTILE OK"
+run testProducerFails

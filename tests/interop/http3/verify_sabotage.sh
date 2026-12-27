@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Proves that verify.sh can fail: breaks the h3 leg's certificate verification, the alert
-# it sends, its use of a host's other addresses, its time limits and its handling of
-# socket errors and of a closed client, one way at a time, and requires verify.sh to fail
-# in exactly the cases that depend on what was broken, on every backend that has it. Runs
-# in the toolchain image:
+# Proves that verify.sh and hostile.sh can fail: breaks the h3 leg's certificate
+# verification, the alert it sends, its use of a host's other addresses, its time limits,
+# its handling of socket errors and of a closed client, and what it does about a hostile
+# server, one way at a time, and requires the suite to fail in exactly the cases that
+# depend on what was broken, on every backend that has it. Runs in the toolchain image:
 #   docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify_sabotage.sh
 # With an argument, only the mutants whose description contains it. With `--check` it only
 # looks whether every edit still finds its text, which needs nothing but python3: CI does
@@ -44,6 +44,7 @@ ASYNC_WS = "src/navi/private/impl_ws.nim"
 SYNC_STREAM = "src/navi/private/stream_download.nim"
 UPLOAD = "src/navi/private/stream_upload.nim"
 ASYNC_CLIENT = "src/navi/private/impl_common.nim"
+COMMON = "src/navi/backend/quic_common.nim"
 
 
 def refused(what, code):
@@ -282,6 +283,18 @@ MUTANTS = [
                   FDS, CLOSE_RACE] + CLOSE_ENDS}),
 ]
 
+# The same for hostile.sh, whose checks are the names of its tests.
+HOSTILE = [
+    ("an early answer erases the stream that is still sent from", CPP,
+     "  s.released = !s.closed;\n", "  s.released = false;\n",
+     ["testLostTail", "testHoard"]),
+    ("the server is not told that it gets no more of a request", CPP,
+     "  if (!s.closed && !(s.done && !s.reset && s.fin_sent)) {\n", "  if (false) {\n",
+     ["testEarlyAnswer"]),
+    ("a producer that fails late ends the body", QUIC,
+     "      pe.givenUp()\n", "", {"sync": ["testBusyProducer", "testProducerFails"]}),
+]
+SUITES = {"verify.sh": MUTANTS, "hostile.sh": HOSTILE}
 
 
 def edits(names, olds, news):
@@ -295,7 +308,7 @@ def edits(names, olds, news):
 
 # Before anything runs: the whole run takes hours, and one stale edit used to end it.
 stale = []
-for what, names, olds, news, _ in MUTANTS:
+for what, names, olds, news, _ in MUTANTS + HOSTILE:
     for name, old, new in edits(names, olds, news):
         found = (ROOT / name).read_text().count(old)
         if found != 1 or old == new:
@@ -305,17 +318,18 @@ if stale:
     sys.exit("h3 sabotage: %d edits do not fit the source any more:\n%s"
              % (len(stale), "\n".join(stale)))
 if sys.argv[2:] == ["--check"]:
-    print("NAVI HTTP/3 VERIFY SABOTAGE: the edits of all %d mutants fit" % len(MUTANTS))
+    print("NAVI HTTP/3 VERIFY SABOTAGE: the edits of all %d mutants fit" % len(MUTANTS + HOSTILE))
     sys.exit()
 
 if len(sys.argv) > 2:
-    MUTANTS = [m for m in MUTANTS if sys.argv[2] in m[0]]
-    if not MUTANTS:
+    SUITES = {suite: [m for m in mutants if sys.argv[2] in m[0]]
+              for suite, mutants in SUITES.items()}
+    if not any(SUITES.values()):
         sys.exit("h3 sabotage: no mutant matches " + sys.argv[2])
 
 
-def run_suite(edit=(), backends=BACKENDS):
-    """Run verify.sh on `backends` from a fresh, optionally edited copy of the tree.
+def run_suite(suite, edit=(), backends=BACKENDS):
+    """Run `suite` on `backends` from a fresh, optionally edited copy of the tree.
     Returns its exit code, a Counter of how many checks passed per backend, a Counter of
     (check, backend) failures, the output."""
     with tempfile.TemporaryDirectory(prefix="navi-h3-sabotage-") as tmp:
@@ -324,7 +338,7 @@ def run_suite(edit=(), backends=BACKENDS):
         for name, old, new in edit:
             (tree / name).write_text((tree / name).read_text().replace(old, new))
         env = dict(os.environ, NAVI_H3V_BACKENDS=" ".join(BACKENDS[b] for b in backends))
-        r = subprocess.run(["bash", str(tree / "tests/interop/http3/verify.sh")], env=env,
+        r = subprocess.run(["bash", str(tree / "tests/interop/http3" / suite)], env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, errors="replace")
     failed = collections.Counter(
@@ -335,31 +349,34 @@ def run_suite(edit=(), backends=BACKENDS):
 
 
 start = time.monotonic()
-code, total, failed, out = run_suite()
-if code != 0 or failed or not re.search(r"^NAVI HTTP/3 VERIFY OK ", out, re.M):
-    sys.exit("%s\nh3 sabotage: the unmodified tree does not pass verify.sh" % out)
-print("baseline: %d checks pass" % total.total(), flush=True)
-
-survived = 0
-for what, names, olds, news, checks in MUTANTS:
-    if isinstance(checks, list):
-        checks = where(checks)
-    code, passed, failed, out = run_suite(edits(names, olds, news), checks)
-    ran = passed + collections.Counter(b for _, b in failed.elements())
-    expected = collections.Counter((c, b) for b in checks for c in checks[b])
-    if code != 0 and failed == expected and all(ran[b] == total[b] for b in checks):
-        print("caught: %s (%d checks failed)" % (what, failed.total()), flush=True)
+ran_mutants = survived = 0
+for suite, mutants in SUITES.items():
+    if not mutants:
         continue
-    survived += 1
-    print(out)
-    print("NOT CAUGHT: %s: exit %d, %d passed, %d failed, of %d" % (
-        what, code, passed.total(), failed.total(), sum(total[b] for b in checks)))
-    for check, backend in sorted((expected - failed).elements()):
-        print("  should have failed: %s (%s)" % (check, backend))
-    for check, backend in sorted((failed - expected).elements()):
-        print("  should have passed: %s (%s)" % (check, backend), flush=True)
+    code, total, failed, out = run_suite(suite)
+    if code != 0 or failed or not re.search(r"^NAVI HTTP/3 (VERIFY|HOSTILE) OK\b", out, re.M):
+        sys.exit("%s\nh3 sabotage: the unmodified tree does not pass %s" % (out, suite))
+    print("%s: %d checks pass" % (suite, total.total()), flush=True)
+    for what, names, olds, news, checks in mutants:
+        if isinstance(checks, list):
+            checks = where(checks)
+        code, passed, failed, out = run_suite(suite, edits(names, olds, news), checks)
+        ran_mutants += 1
+        ran = passed + collections.Counter(b for _, b in failed.elements())
+        expected = collections.Counter((c, b) for b in checks for c in checks[b])
+        if code != 0 and failed == expected and all(ran[b] == total[b] for b in checks):
+            print("caught: %s (%d checks failed)" % (what, failed.total()), flush=True)
+            continue
+        survived += 1
+        print(out)
+        print("NOT CAUGHT: %s: exit %d, %d passed, %d failed, of %d" % (
+            what, code, passed.total(), failed.total(), sum(total[b] for b in checks)))
+        for check, backend in sorted((expected - failed).elements()):
+            print("  should have failed: %s (%s)" % (check, backend))
+        for check, backend in sorted((failed - expected).elements()):
+            print("  should have passed: %s (%s)" % (check, backend), flush=True)
 
 if survived:
-    sys.exit("h3 sabotage: %d of %d mutants not caught as expected" % (survived, len(MUTANTS)))
-print("NAVI HTTP/3 VERIFY SABOTAGE OK (%d mutants, %ds)" % (len(MUTANTS), time.monotonic() - start))
+    sys.exit("h3 sabotage: %d of %d mutants not caught as expected" % (survived, ran_mutants))
+print("NAVI HTTP/3 VERIFY SABOTAGE OK (%d mutants, %ds)" % (ran_mutants, time.monotonic() - start))
 PY

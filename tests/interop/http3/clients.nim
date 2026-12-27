@@ -14,7 +14,7 @@ import navi/core/response as naviresp
 from navi/backend/quic import QuicError, QuicSubmittedError
 
 const isSync = not defined(useAsync) and not defined(useChronos)
-let port = parseInt(getEnv("NAVI_H3_HANDLES_PORT"))
+let port = parseInt(getEnv("NAVI_H3_HANDLES_PORT", "0"))
 let origin = "https://localhost:" & $port
 let twoWay = "https://localhost:" & $(port + 1)    # over TCP as well
 

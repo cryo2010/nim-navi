@@ -72,6 +72,12 @@ proc retire*(qc: QuicConn, store: RootRef): Future[void] {.async.} =
   forget(store, hook)
   if qc.clientClosed: qc.freeDriver()
 
+proc givenUp(qc: QuicConn): proc() {.closure, gcsafe, raises: [CatchableError].} =
+  ## For `H3PullEnv`. The token and the timeouts are seen to by the caller's producer (see
+  ## `GiveUp`). Made here, so that it does not hold the frame of the request.
+  result = proc() {.gcsafe, raises: [CatchableError].} =
+    if not qc.alive: raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
+
 proc requestOnConn*(qc: QuicConn, verb, path: string,
                     headers: seq[(string, string)], body: string,
                     producer: proc(): string {.closure, raises: [CatchableError].} = nil,
@@ -99,7 +105,8 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   let reqTrl = encodeH3Fields(trailers)
   var b = body
   let streamed = producer != nil
-  let pe = if streamed: H3PullEnv(producer: producer) else: nil  # kept alive by this
+  let pe = if streamed: H3PullEnv(producer: producer, givenUp: qc.givenUp)
+           else: nil                                             # kept alive by this
   let pull = if streamed: h3PullThunk else: nil                  # async frame until done
   let bp = if not streamed and b.len > 0: cast[ptr char](addr b[0]) else: nil
   # The reader calls the pull env from a background task, long after this proc's last
@@ -150,6 +157,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
 
   if qc.c == nil:                          # `closeConn` came between
     raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
+  pe.raiseFailure()
   if navi_h3_stream_done(qc.c, sid) == 0: qc.checkExpired(sid)
   if navi_h3_stream_rejected(qc.c, sid) != 0: raise rejectedError()
   if navi_h3_stream_reset(qc.c, sid) != 0:
