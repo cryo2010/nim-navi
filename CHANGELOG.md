@@ -68,7 +68,8 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A request is not sent again once its h2 response has begun**, whatever the server says
   afterwards. A GOAWAY or REFUSED_STREAM that came after the headers made it count as
   unprocessed, so that a POST could be processed several times.
-- **A streamed upload that is given up can no longer look complete.** If the producer
+- **A streamed upload that is given up can no longer look complete**, with `request()` as with
+  `stream()`. If the producer
   reported the end of the body after the token had tripped or `timeouts.total` was up (one
   that answers its cancellation with `""`, for example), or if an async request was cancelled
   in the moment between the response headers and the handle, the body was ended in an orderly
