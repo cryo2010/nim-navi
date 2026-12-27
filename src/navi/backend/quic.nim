@@ -681,7 +681,7 @@ proc `=copy`(a: var H3Leftover, b: H3Leftover) {.error.}
 proc `=destroy`(x: H3Leftover) =
   if x.c != nil: navi_h3_close(x.c)
 
-type ReadLimit* = object
+type H3ReadLimit* = object
   ## `timeouts.read` of one stream on the async clients, whose reader looks after it
   ## (`checkReads`): a timer for every read would outlive it on both event loops.
   ms*: int

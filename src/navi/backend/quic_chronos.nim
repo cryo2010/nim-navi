@@ -54,7 +54,7 @@ type
     readerDone: Future[void]
     unread: HashSet[int64]            ## streams whose response is still wanted
     leftover: H3Leftover              ## `c` again, once only `unread` keeps it
-    limits: Table[int64, ReadLimit]   ## the streams with a `timeouts.read`
+    limits: Table[int64, H3ReadLimit] ## the streams with a `timeouts.read`
     heardAt: MonoTime                 ## when the last datagram came
     silent: bool                      ## not even an acknowledgement came in time
     retiring: bool                    ## see `retire`

@@ -18,7 +18,7 @@ proc lost(qc: QuicConn, E: typedesc, msg: string): ref CatchableError =
 
 proc limitReads*(qc: QuicConn, sid: int64, readMs: int) =
   ## Bound every wait for the response of `sid` by `readMs`, 0 for not at all.
-  if readMs > 0 and sid >= 0: qc.limits[sid] = ReadLimit(ms: readMs)
+  if readMs > 0 and sid >= 0: qc.limits[sid] = H3ReadLimit(ms: readMs)
 
 proc startWait(qc: QuicConn, sid: int64) =
   if qc.limits.len == 0: return
