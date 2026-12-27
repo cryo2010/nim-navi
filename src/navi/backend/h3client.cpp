@@ -187,7 +187,17 @@ struct BodyChunk {
 
 // One in-flight request/response on the connection. Many can be live at once
 // (multiplexing): each is keyed by its QUIC stream id.
+//
+// Who owns what is sent: ngtcp2 and nghttp3 copy none of the body. They keep pointers into
+// `req_body` and the chunks of `out`, and read through them until the bytes are
+// acknowledged, since a lost packet is written again. So a Stream lives in H3Conn::streams,
+// where nothing moves it, until ngtcp2 has closed the stream (on_stream_close), whatever
+// navi has done with it by then (release_stream), and a buffer that was handed out is never
+// changed or moved. The fields of a request, its trailers too, are copied by nghttp3.
 struct Stream {
+  bool closed = false;    // ngtcp2 has closed it: nothing points into it any more
+  bool released = false;  // navi is done with it, and it waits to be closed
+  std::size_t held = 0;   // what a released stream adds to H3Conn::held
   long status = 0;
   std::string body;
   std::string resp_headers;                  // response fields as "name\nvalue\n"
@@ -296,7 +306,10 @@ struct H3Conn {
   bool peer_connect_protocol = false;
   std::deque<PendingStreamData> prebind;   // see PendingStreamData
   std::size_t prebind_bytes = 0;
-  std::unordered_map<int64_t, Stream> streams;   // live streams by id
+  std::unordered_map<int64_t, Stream> streams;   // by id; see Stream for how long
+  std::size_t held = 0;     // request bytes that are kept for released streams only
+  bool writing = false;     // in send_step, where a body producer may call back into navi
+  bool reset_waiting = false;   // a reset has not been written yet
   // Self-pipe (RAII: closed with the connection) so another thread can interrupt the
   // pump's poll() to flush an outbound frame promptly -- the sync WebSocket's pump
   // thread. navi_h3_wake writes the write end; navi_h3_pump polls the read end. Made by
@@ -321,6 +334,92 @@ struct H3Conn {
     if (ssl) SSL_free(ssl);
     if (ssl_ctx) SSL_CTX_free(ssl_ctx);
     if (fd >= 0) ::close(fd);
+  }
+};
+
+// Released streams may keep this much of their requests before the connection gets no new
+// ones: a server that acknowledges nothing must not make a client hoard bodies.
+constexpr std::size_t kMaxHeld = 64 * 1024 * 1024;
+
+// The stream `sid` as long as navi has not released it, or null.
+Stream *find_stream(H3Conn *c, std::int64_t sid) {
+  auto it = c->streams.find(sid);
+  return it == c->streams.end() || it->second.released ? nullptr : &it->second;
+}
+
+void end_stream(Stream &s, std::uint64_t app_error_code);
+
+// Reset our half of a stream, and ask the peer to stop the other. ngtcp2 sends nothing of
+// the body after this, and nghttp3 offers none.
+void shut_stream(H3Conn *c, std::int64_t sid, std::uint64_t app_error_code) {
+  ngtcp2_conn_shutdown_stream(c->conn, 0, sid, app_error_code);
+  if (c->h3) nghttp3_conn_shutdown_stream_write(c->h3, sid);
+  c->reset_waiting = true;
+}
+
+// Reset the streams marked with `abort`: those whose body producer raised, and those that
+// were released from within a producer, and only those: the connection and every other
+// multiplexed stream stay intact. A caller that still waits is told here, as the server
+// may never answer the reset.
+void flush_aborts(H3Conn *c) {
+  if (!c->has_abort) return;
+  c->has_abort = false;
+  for (auto it = c->streams.begin(); it != c->streams.end();) {
+    auto &[sid, s] = *it++;
+    if (!s.abort || s.abort_sent) continue;
+    s.abort_sent = true;
+    end_stream(s, NGHTTP3_H3_INTERNAL_ERROR);
+    shut_stream(c, sid, s.released ? NGHTTP3_H3_REQUEST_CANCELLED : NGHTTP3_H3_INTERNAL_ERROR);
+  }
+}
+
+// navi is done with a stream: it was answered, or given up. Unless both directions ended
+// well the server gets a reset, never the end of a request of which a part is missing. A
+// request that is out in full is left alone, for ngtcp2 to repeat what gets lost of it.
+// What the libraries may still read stays until on_stream_close.
+void release_stream(H3Conn *c, std::int64_t sid) {
+  Stream *sp = find_stream(c, sid);
+  if (!sp) return;
+  Stream &s = *sp;
+  if (!s.closed && !(s.done && !s.reset && s.fin_sent)) {
+    s.abort = true;
+    c->has_abort = true;
+  }
+  s.released = !s.closed;
+  if (!c->writing) flush_aborts(c);   // else send_step does it, once nghttp3 has returned
+  auto it = c->streams.find(sid);
+  if (it == c->streams.end()) return;
+  if (!s.released) {
+    c->streams.erase(it);
+    return;
+  }
+  s.pull = nullptr;       // the producer goes with the caller
+  s.pull_env = nullptr;
+  std::string().swap(s.body);
+  std::string().swap(s.resp_headers);
+  std::string().swap(s.resp_trailers);
+  std::deque<std::string>().swap(s.tunnel_tx);   // (nobody has been given these)
+  s.held = s.req_body.size();
+  for (const auto &b : s.out) s.held += b.data.size();
+  c->held += s.held;
+}
+
+// A bidirectional stream for a request, which is taken back unless `submitted`: ngtcp2 has
+// to reset it, or its place among the peer's streams is lost. nghttp3 has not asked for
+// any of its body by then.
+struct NewStream {
+  H3Conn *c;
+  std::int64_t sid = -1;
+  bool submitted = false;
+  explicit NewStream(H3Conn *conn) : c(conn) {
+    if (ngtcp2_conn_open_bidi_stream(c->conn, &sid, nullptr) != 0) sid = -1;
+  }
+  NewStream(const NewStream &) = delete;
+  NewStream &operator=(const NewStream &) = delete;
+  ~NewStream() {
+    if (sid < 0 || submitted) return;
+    shut_stream(c, sid, NGHTTP3_H3_REQUEST_CANCELLED);
+    c->streams.erase(sid);
   }
 };
 
@@ -429,6 +528,9 @@ int on_acked(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, std::uint64_t
 int on_extend_max_stream_data(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
                               void *ud, void *) {
   auto *c = static_cast<H3Conn *>(ud);
+  if (auto it = c->streams.find(stream_id);
+      it != c->streams.end() && (it->second.abort || it->second.write_shut))
+    return 0;   // nghttp3 would ask for more of a body that nobody takes
   if (c->h3 && nghttp3_conn_unblock_stream(c->h3, stream_id) != 0)
     return NGTCP2_ERR_CALLBACK_FAILURE;
   return 0;
@@ -454,7 +556,18 @@ int on_stream_close(ngtcp2_conn *, std::uint32_t, std::int64_t stream_id,
   // returning a bogus empty response. A normally-ended stream already has done set
   // (on_end_stream runs first), so this never mislabels a successful response.
   auto it = c->streams.find(stream_id);
-  if (it != c->streams.end()) end_stream(it->second, app_error_code);
+  if (it == c->streams.end()) return 0;
+  Stream &s = it->second;
+  if (s.released) {
+    c->held -= s.held;
+    c->streams.erase(it);
+    return 0;
+  }
+  end_stream(s, app_error_code);
+  s.closed = true;
+  std::string().swap(s.req_body);
+  std::deque<BodyChunk>().swap(s.out);
+  s.next_chunk = s.next_at = 0;
   return 0;
 }
 
@@ -486,8 +599,8 @@ int on_recv_header(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
                    nghttp3_rcbuf *name, nghttp3_rcbuf *value, std::uint8_t, void *cud,
                    void *) {
   auto *c = static_cast<H3Conn *>(cud);
-  auto it = c->streams.find(stream_id);
-  if (it == c->streams.end()) return 0;
+  Stream *s = find_stream(c, stream_id);
+  if (!s) return 0;
   nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
   nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
   std::string_view nm{reinterpret_cast<char *>(n.base), n.len};
@@ -499,18 +612,18 @@ int on_recv_header(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
       if (val.size() != 3 || val[0] < '0' || val[0] > '9' || val[1] < '0' ||
           val[1] > '9' || val[2] < '0' || val[2] > '9')
         return NGHTTP3_ERR_CALLBACK_FAILURE;
-      it->second.status = (val[0] - '0') * 100 + (val[1] - '0') * 10 + (val[2] - '0');
+      s->status = (val[0] - '0') * 100 + (val[1] - '0') * 10 + (val[2] - '0');
     } else if (!nm.empty() && nm.front() != ':') {  // a regular response field
-      it->second.resp_headers.append(nm).append("\n").append(val).append("\n");
+      s->resp_headers.append(nm).append("\n").append(val).append("\n");
       // Only trust a Content-Length from the final (>= 200) header section: recording
       // one from a 1xx interim section could flag a false length mismatch on the final
       // response (which may legitimately omit it) (#279).
-      if (nm == "content-length" && it->second.status >= 200) {
+      if (nm == "content-length" && s->status >= 200) {
         std::string vs(val);
         char *end = nullptr;
         long long cl = std::strtoll(vs.c_str(), &end, 10);
         if (!vs.empty() && end && *end == '\0' && cl >= 0)
-          it->second.content_length = cl;   // ignore a malformed value (stays -1)
+          s->content_length = cl;   // ignore a malformed value (stays -1)
       }
     }
   } catch (...) {
@@ -526,15 +639,15 @@ int on_recv_trailer(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
                     nghttp3_rcbuf *name, nghttp3_rcbuf *value, std::uint8_t, void *cud,
                     void *) {
   auto *c = static_cast<H3Conn *>(cud);
-  auto it = c->streams.find(stream_id);
-  if (it == c->streams.end()) return 0;
+  Stream *s = find_stream(c, stream_id);
+  if (!s) return 0;
   nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
   nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
   std::string_view nm{reinterpret_cast<char *>(n.base), n.len};
   std::string_view val{reinterpret_cast<char *>(v.base), v.len};
   try {
     if (!nm.empty() && nm.front() != ':')      // pseudo-headers are invalid in trailers
-      it->second.resp_trailers.append(nm).append("\n").append(val).append("\n");
+      s->resp_trailers.append(nm).append("\n").append(val).append("\n");
   } catch (...) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
   }
@@ -557,10 +670,13 @@ int on_end_headers(nghttp3_conn *, std::int64_t stream_id, int, void *cud, void 
 int on_recv_data(nghttp3_conn *, std::int64_t stream_id, const std::uint8_t *data,
                  std::size_t datalen, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
-  auto it = c->streams.find(stream_id);
-  if (it == c->streams.end()) return 0;
+  Stream *sp = find_stream(c, stream_id);
+  if (!sp) {   // (the room it took on the connection is the others' too)
+    ngtcp2_conn_extend_max_offset(c->conn, datalen);
+    return 0;
+  }
   try {
-    auto &s = it->second;
+    Stream &s = *sp;
     s.headers_done = true;  // nghttp3 delivers all headers before any body
     s.body_total += datalen;   // total received (body is drained on streaming)
     // Enforce navi's maxResponseBytes at the source: once the cap is exceeded, stop
@@ -669,15 +785,18 @@ int submit_stream_trailers(H3Conn *c, std::int64_t stream_id, Stream &s) {
 }
 
 // Hand nghttp3 the whole buffered request body for `stream_id` in one vec, with EOF,
-// on the first call. The body is borrowed for the request's duration. When the request
-// carries trailers, keep the stream open past the DATA (NO_END_STREAM) and submit them.
+// on the first call. When the request carries trailers, keep the stream open past the DATA
+// (NO_END_STREAM) and submit them.
+//
+// Neither this nor the other readers may say EOF for a stream that is gone or released:
+// that would make a complete request of the part that is out.
 nghttp3_ssize read_body(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec,
                         std::size_t, std::uint32_t *pflags, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
-  auto it = c->streams.find(stream_id);
+  Stream *sp = find_stream(c, stream_id);
+  if (!sp) return NGHTTP3_ERR_WOULDBLOCK;
+  Stream &s = *sp;
   *pflags |= NGHTTP3_DATA_FLAG_EOF;
-  if (it == c->streams.end()) return 0;
-  Stream &s = it->second;
   nghttp3_ssize nv = 0;
   if (!s.req_body.empty()) {
     vec[0].base = reinterpret_cast<std::uint8_t *>(s.req_body.data());
@@ -694,14 +813,14 @@ nghttp3_ssize read_body(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec
 // Streaming request body: pull the next chunk from navi (via the stream's `pull`
 // callback) and hand it to nghttp3, keeping it alive in `out` until acked. Setting
 // EOF one call after the last non-empty chunk (when the producer returns 0) matches
-// nghttp3's read-until-EOF loop. Returning WOULDBLOCK is never needed: navi's
-// producer is synchronous and always returns immediately (a chunk, or 0 at end).
+// nghttp3's read-until-EOF loop. navi's producer is synchronous and always returns a
+// chunk, or 0 at the end, so WOULDBLOCK only means that nobody wants the rest.
 nghttp3_ssize read_body_stream(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec,
                                std::size_t, std::uint32_t *pflags, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
-  auto it = c->streams.find(stream_id);
-  if (it == c->streams.end()) { *pflags |= NGHTTP3_DATA_FLAG_EOF; return 0; }
-  Stream &s = it->second;
+  Stream *sp = find_stream(c, stream_id);
+  if (!sp || sp->done || sp->write_shut || sp->abort) return NGHTTP3_ERR_WOULDBLOCK;
+  Stream &s = *sp;
   // End of body: EOF, plus (if the request carries trailers) keep the stream open for
   // a trailing HEADERS section (NO_END_STREAM) and submit it.
   auto finishBody = [&](std::uint32_t *pf) -> nghttp3_ssize {
@@ -715,6 +834,7 @@ nghttp3_ssize read_body_stream(nghttp3_conn *, std::int64_t stream_id, nghttp3_v
   if (s.out_eof || !s.pull) return finishBody(pflags);
   const char *p = nullptr;
   std::ptrdiff_t n = s.pull(s.pull_env, &p);
+  if (s.released) return NGHTTP3_ERR_WOULDBLOCK;   // from within the producer: `p` is gone
   if (n < 0) {
     // Producer raised. Reset just THIS stream (send_step flushes RESET_STREAM) rather
     // than failing the whole session, which would take down every other multiplexed
@@ -783,10 +903,9 @@ void count_written(Stream &s, std::span<const nghttp3_vec> vec, std::size_t n) {
 nghttp3_ssize read_tunnel(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec,
                           std::size_t, std::uint32_t *pflags, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
-  auto it = c->streams.find(stream_id);
-  if (it == c->streams.end()) { *pflags |= NGHTTP3_DATA_FLAG_EOF; return 0; }
-  Stream &s = it->second;
-  if (s.abort) return NGHTTP3_ERR_WOULDBLOCK;
+  Stream *sp = find_stream(c, stream_id);
+  if (!sp || sp->abort || sp->write_shut) return NGHTTP3_ERR_WOULDBLOCK;
+  Stream &s = *sp;
   if (s.tunnel_tx.empty()) {
     if (s.tunnel_fin) {
       *pflags |= NGHTTP3_DATA_FLAG_EOF;
@@ -916,18 +1035,16 @@ int verify_alert(long verify_result) noexcept {
 
 // Fill buf with the next datagram to send: its length, 0 = nothing, <0 = error.
 ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
-  // Flush RESET_STREAM for any stream whose body producer raised (read_body_stream
-  // marked it). Resets just that stream (STOP_SENDING + RESET_STREAM); on_stream_close
-  // then surfaces it to the caller as a reset, leaving the connection and every other
-  // multiplexed stream intact.
-  if (c->has_abort) {
-    for (auto &kv : c->streams)
-      if (kv.second.abort && !kv.second.abort_sent) {
-        ngtcp2_conn_shutdown_stream(c->conn, 0, kv.first, NGHTTP3_H3_INTERNAL_ERROR);
-        kv.second.abort_sent = true;
-      }
-    c->has_abort = false;
-  }
+  // What a producer calls in turn must not come back in here: nghttp3 and ngtcp2 are in the
+  // middle of a packet. Whatever it left to be sent follows in this same loop.
+  if (c->writing) return 0;
+  struct Writing {
+    H3Conn *c;
+    explicit Writing(H3Conn *conn) : c(conn) { c->writing = true; }
+    ~Writing() { c->writing = false; }
+  } writing{c};
+  flush_aborts(c);
+  c->reset_waiting = false;
   for (;;) {
     std::int64_t stream_id = -1;
     int fin = 0;
@@ -940,6 +1057,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
                   nghttp3_strerror(static_cast<int>(sveccnt)));
         return -1;
       }
+      flush_aborts(c);   // a producer has just raised: its reset goes out right here
     }
     ngtcp2_ssize ndatalen = 0;
     std::uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
@@ -1593,8 +1711,18 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
 // 1 once the peer has gracefully closed the connection (see navi_h3_recv).
 int navi_h3_draining(H3Conn *c) { return c->draining ? 1 : 0; }
 
-// 1 if a new request may start, as far as is known: not closed, and no GOAWAY.
-int navi_h3_accepts(H3Conn *c) { return c->draining || c->goaway ? 0 : 1; }
+// 1 if a new request may start, as far as is known: not closed, no GOAWAY, and not too much
+// kept for old ones (kMaxHeld).
+int navi_h3_accepts(H3Conn *c) {
+  return c->draining || c->goaway || c->held > kMaxHeld ? 0 : 1;
+}
+
+// 1 if a stream was reset and navi_h3_flush has not been called since.
+int navi_h3_reset_waiting(H3Conn *c) { return c->reset_waiting ? 1 : 0; }
+
+// 1 while a body producer runs. What it calls in turn must open no stream: ngtcp2 forbids
+// that in the middle of a packet.
+int navi_h3_writing(H3Conn *c) { return c->writing ? 1 : 0; }
 
 std::uint64_t navi_h3_timeout_ms(H3Conn *c) {
   ngtcp2_tstamp e = ngtcp2_conn_get_expiry(c->conn);
@@ -1650,6 +1778,7 @@ int navi_h3_flush(H3Conn *c) {
 // if that is due. Never waits and never sends. Returns 0, or -1 with the reason recorded.
 int navi_h3_service(H3Conn *c) {
   clear_error();   // see navi_h3_new
+  if (c->writing) return 0;   // (see send_step)
   std::array<std::uint8_t, 1500> buf{};
   // EVERY queued datagram, not just one: a streamed upload otherwise advances one
   // MAX_STREAM_DATA per cycle and crawls.
@@ -2155,7 +2284,7 @@ long navi_h3_peer_spki_pin(H3Conn *c, char *out, size_t cap) {
 // on error. Many streams may be in flight at once. The caller pumps the step
 // functions until navi_h3_stream_done(sid), then reads with navi_h3_take_response.
 // req_headers: extra fields as "name\nvalue\n..." or nullptr/"" for none; body may
-// be null (borrowed until the stream completes).
+// be null (it is copied).
 // `pull` (with `pull_env`) streams the request body from navi on demand; if null,
 // `body`/`body_len` is a buffered body (or none). The two are mutually exclusive.
 // Append a "name\nvalue\n..." header blob (navi's h3 wire format for extra request
@@ -2177,8 +2306,9 @@ std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
                             std::size_t body_len, NaviBodyPull pull, void *pull_env,
                             const char *req_trailers, int cap_body) {
   try {
-    std::int64_t sid;
-    if (ngtcp2_conn_open_bidi_stream(c->conn, &sid, nullptr) != 0) return -1;
+    NewStream opened{c};
+    const std::int64_t sid = opened.sid;
+    if (sid < 0) return -1;
     Stream &s = c->streams[sid];
     s.is_head = std::strcmp(method, "HEAD") == 0;   // its Content-Length has no body
     s.cap_body = (cap_body != 0);   // buffered request: enforce max_body on the body
@@ -2204,11 +2334,9 @@ std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
       dr.read_data = read_body; drp = &dr;
     }
     // nghttp3 copies the header data during submit, so nva may be freed after.
-    if (nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(), drp, nullptr) != 0) {
-      ngtcp2_conn_shutdown_stream(c->conn, 0, sid, 0);   // gives its place back
-      c->streams.erase(sid);
+    if (nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(), drp, nullptr) != 0)
       return -1;
-    }
+    opened.submitted = true;
     return sid;
   } catch (...) {
     return -1;
@@ -2234,10 +2362,11 @@ std::int64_t navi_h3_open_connect(H3Conn *c, const char *path_, const char *req_
                                   const char *protocol) {
   clear_error();   // see navi_h3_new
   try {
-    std::int64_t sid;
+    NewStream opened{c};
+    const std::int64_t sid = opened.sid;
     // Each arm records its reason: quic.nim reports this failure with h3Reason, and a
     // bare -1 left it raising "h3 Extended CONNECT failed" and nothing else.
-    if (ngtcp2_conn_open_bidi_stream(c->conn, &sid, nullptr) != 0) {
+    if (sid < 0) {
       set_error(NAVI_H3_ERR_PROTOCOL,
                 "the peer's stream limit left no bidirectional stream for CONNECT");
       return -1;
@@ -2259,11 +2388,11 @@ std::int64_t navi_h3_open_connect(H3Conn *c, const char *path_, const char *req_
     const int rv = nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(),
                                               &dr, nullptr);
     if (rv != 0) {
-      c->streams.erase(sid);
       set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 submit_request (CONNECT): %s",
                 nghttp3_strerror(rv));
       return -1;
     }
+    opened.submitted = true;
     return sid;
   } catch (...) {
     set_error(NAVI_H3_ERR_INTERNAL, "out of memory opening the CONNECT stream");
@@ -2275,16 +2404,16 @@ std::int64_t navi_h3_open_connect(H3Conn *c, const char *path_, const char *req_
 // it on the next send cycle (navi pumps the socket afterwards). Returns 0, or -1 on
 // an unknown stream / allocation failure.
 int navi_h3_tunnel_send(H3Conn *c, std::int64_t sid, const char *data, std::size_t len) {
-  auto it = c->streams.find(sid);
-  if (it == c->streams.end()) return -1;
+  Stream *s = find_stream(c, sid);
+  if (!s) return -1;
   if (len == 0) return 0;
   try {
-    it->second.tunnel_tx.emplace_back(data, len);
+    s->tunnel_tx.emplace_back(data, len);
   } catch (...) {
     return -1;
   }
-  it->second.tunnel_queued += len;
-  ++it->second.moved;
+  s->tunnel_queued += len;
+  ++s->moved;
   nghttp3_conn_resume_stream(c->h3, sid);
   return 0;
 }
@@ -2295,19 +2424,19 @@ int navi_h3_tunnel_send(H3Conn *c, std::int64_t sid, const char *data, std::size
 int navi_h3_tunnel_progress(H3Conn *c, std::int64_t sid, std::uint64_t *queued,
                             std::uint64_t *written) {
   *queued = *written = 0;
-  auto it = c->streams.find(sid);
-  if (it == c->streams.end()) return -1;
-  *queued = it->second.tunnel_queued;
-  *written = it->second.tunnel_written;
-  return it->second.done || it->second.write_shut ? -1 : 0;
+  Stream *s = find_stream(c, sid);
+  if (!s) return -1;
+  *queued = s->tunnel_queued;
+  *written = s->tunnel_written;
+  return s->done || s->write_shut ? -1 : 0;
 }
 
 // Half-close the tunnel send side: the reader flushes EOF once the outbound queue
 // drains. Returns 0, or -1 on an unknown stream.
 int navi_h3_tunnel_close(H3Conn *c, std::int64_t sid) {
-  auto it = c->streams.find(sid);
-  if (it == c->streams.end()) return -1;
-  it->second.tunnel_fin = true;
+  Stream *s = find_stream(c, sid);
+  if (!s) return -1;
+  s->tunnel_fin = true;
   nghttp3_conn_resume_stream(c->h3, sid);
   return 0;
 }
@@ -2317,8 +2446,9 @@ int navi_h3_tunnel_close(H3Conn *c, std::int64_t sid) {
 std::int64_t navi_h3_upload_open(H3Conn *c, const char *method, const char *path_,
                                  const char *req_headers) {
   try {
-    std::int64_t sid;
-    if (ngtcp2_conn_open_bidi_stream(c->conn, &sid, nullptr) != 0) return -1;
+    NewStream opened{c};
+    const std::int64_t sid = opened.sid;
+    if (sid < 0) return -1;
     Stream &s = c->streams[sid];
     s.is_head = std::strcmp(method, "HEAD") == 0;
     s.is_upload = true;
@@ -2331,11 +2461,9 @@ std::int64_t navi_h3_upload_open(H3Conn *c, const char *method, const char *path
     append_header_blob(req_headers, nva);
     nghttp3_data_reader dr{};
     dr.read_data = read_tunnel;
-    if (nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(), &dr, nullptr) != 0) {
-      ngtcp2_conn_shutdown_stream(c->conn, 0, sid, 0);   // as in navi_h3_submit
-      c->streams.erase(sid);
+    if (nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(), &dr, nullptr) != 0)
       return -1;
-    }
+    opened.submitted = true;
     return sid;
   } catch (...) {
     return -1;
@@ -2345,14 +2473,14 @@ std::int64_t navi_h3_upload_open(H3Conn *c, const char *method, const char *path
 // The queued body is complete; `trailers` ("name\nvalue\n...", may be empty) follow it.
 // Returns 0, or -1 on an unknown stream / allocation failure.
 int navi_h3_upload_finish(H3Conn *c, std::int64_t sid, const char *trailers) {
-  auto it = c->streams.find(sid);
-  if (it == c->streams.end()) return -1;
+  Stream *s = find_stream(c, sid);
+  if (!s) return -1;
   try {
-    if (trailers) it->second.req_trailers.assign(trailers);
+    if (trailers) s->req_trailers.assign(trailers);
   } catch (...) {
     return -1;
   }
-  it->second.tunnel_fin = true;
+  s->tunnel_fin = true;
   nghttp3_conn_resume_stream(c->h3, sid);
   return 0;
 }
@@ -2361,44 +2489,44 @@ int navi_h3_upload_finish(H3Conn *c, std::int64_t sid, const char *trailers) {
 // driver holds in memory for it. -1 once the stream is gone or its response has ended
 // (nobody wants the rest of the body then).
 std::int64_t navi_h3_upload_pending(H3Conn *c, std::int64_t sid) {
-  auto it = c->streams.find(sid);
-  if (it == c->streams.end() || !it->second.is_upload || it->second.done) return -1;
+  const Stream *s = find_stream(c, sid);
+  if (!s || !s->is_upload || s->done) return -1;
   std::size_t n = 0;
-  for (const auto &q : it->second.tunnel_tx) n += q.size();
-  for (const auto &b : it->second.out) n += b.data.size() - b.acked;
+  for (const auto &q : s->tunnel_tx) n += q.size();
+  for (const auto &b : s->out) n += b.data.size() - b.acked;
   return static_cast<std::int64_t>(n);
 }
 
 // 1 once the end of stream `sid`'s request (body, trailers, FIN) has been written.
 int navi_h3_upload_sent(H3Conn *c, std::int64_t sid) {
-  auto it = c->streams.find(sid);
-  return (it != c->streams.end() && it->second.fin_sent) ? 1 : 0;
+  const Stream *s = find_stream(c, sid);
+  return (s && s->fin_sent) ? 1 : 0;
 }
 
 int navi_h3_stream_done(H3Conn *c, std::int64_t sid) {
-  auto it = c->streams.find(sid);
-  return (it != c->streams.end() && it->second.done) ? 1 : 0;
+  const Stream *s = find_stream(c, sid);
+  return (s && s->done) ? 1 : 0;
 }
 
 // 1 if stream `sid` finished by a reset/abort rather than a normal response, else
 // 0. Valid once navi_h3_stream_done(sid) is true and before take_response.
 int navi_h3_stream_reset(H3Conn *c, std::int64_t sid) {
-  auto it = c->streams.find(sid);
-  return (it != c->streams.end() && it->second.reset) ? 1 : 0;
+  const Stream *s = find_stream(c, sid);
+  return (s && s->reset) ? 1 : 0;
 }
 
 // 1 if the server promised that it did not process the request of stream `sid`, which has
 // ended (navi_h3_stream_reset): it may be sent again whatever its method.
 int navi_h3_stream_rejected(H3Conn *c, std::int64_t sid) {
-  auto it = c->streams.find(sid);
-  return (it != c->streams.end() && it->second.rejected) ? 1 : 0;
+  const Stream *s = find_stream(c, sid);
+  return (s && s->rejected) ? 1 : 0;
 }
 
 // A number that changes whenever something arrives on stream `sid`, or the server takes,
 // or navi supplies, some of its request.
 std::uint64_t navi_h3_stream_moved(H3Conn *c, std::int64_t sid) {
-  auto it = c->streams.find(sid);
-  return it != c->streams.end() ? it->second.moved : 0;
+  const Stream *s = find_stream(c, sid);
+  return s ? s->moved : 0;
 }
 
 // 1 while something that we sent has not been acknowledged.
@@ -2411,15 +2539,15 @@ int navi_h3_in_flight(H3Conn *c) {
 // 1 if stream `sid` ended cleanly but its body length disagreed with a declared
 // Content-Length (malformed, RFC 9114 4.1.2). Valid once done and before free.
 int navi_h3_stream_length_mismatch(H3Conn *c, std::int64_t sid) {
-  auto it = c->streams.find(sid);
-  return (it != c->streams.end() && it->second.length_mismatch) ? 1 : 0;
+  const Stream *s = find_stream(c, sid);
+  return (s && s->length_mismatch) ? 1 : 0;
 }
 
 // 1 if stream `sid`'s response body exceeded the connection's max_body cap (navi
 // maxResponseBytes). The driver stopped buffering; navi raises ResponseTooLargeError.
 int navi_h3_stream_too_large(H3Conn *c, std::int64_t sid) {
-  auto it = c->streams.find(sid);
-  return (it != c->streams.end() && it->second.too_large) ? 1 : 0;
+  const Stream *s = find_stream(c, sid);
+  return (s && s->too_large) ? 1 : 0;
 }
 
 // Copy stream `sid`'s completed response into the caller's buffers and drop it.
@@ -2429,9 +2557,9 @@ int navi_h3_take_response(H3Conn *c, std::int64_t sid, long *out_status, char *o
                           char *out_headers, std::size_t hdr_cap, std::size_t *hdr_len,
                           char *out_trailers, std::size_t trl_cap, std::size_t *trl_len) {
   try {
-    auto it = c->streams.find(sid);
-    if (it == c->streams.end()) return -1;
-    Stream &s = it->second;
+    Stream *sp = find_stream(c, sid);
+    if (!sp) return -1;
+    Stream &s = *sp;
     *out_status = s.status;
     // Report the TRUE sizes so a caller whose fixed buffers are too small can grow and
     // retry -- never silently truncate a response (#275, #276). If ANY buffer is too
@@ -2446,7 +2574,7 @@ int navi_h3_take_response(H3Conn *c, std::int64_t sid, long *out_status, char *o
     std::memcpy(out_body, s.body.data(), s.body.size());
     std::memcpy(out_headers, s.resp_headers.data(), s.resp_headers.size());
     std::memcpy(out_trailers, s.resp_trailers.data(), s.resp_trailers.size());
-    c->streams.erase(it);
+    release_stream(c, sid);
     return 0;
   } catch (...) {
     return -1;
@@ -2458,14 +2586,14 @@ int navi_h3_take_response(H3Conn *c, std::int64_t sid, long *out_status, char *o
 int navi_h3_response_trailers(H3Conn *c, std::int64_t sid, char *out_trailers,
                               std::size_t trl_cap, std::size_t *trl_len) {
   try {
-    auto it = c->streams.find(sid);
-    if (it == c->streams.end()) return -1;
+    Stream *s = find_stream(c, sid);
+    if (!s) return -1;
     // Report the true size; if the buffer is too small, copy nothing so the caller can
     // grow and retry rather than get a truncated, parser-desyncing field block (#276).
-    *trl_len = it->second.resp_trailers.size();
-    if (it->second.resp_trailers.size() > trl_cap) return 0;
-    std::memcpy(out_trailers, it->second.resp_trailers.data(),
-                it->second.resp_trailers.size());
+    *trl_len = s->resp_trailers.size();
+    if (s->resp_trailers.size() > trl_cap) return 0;
+    std::memcpy(out_trailers, s->resp_trailers.data(),
+                s->resp_trailers.size());
     return 0;
   } catch (...) {
     return -1;
@@ -2485,9 +2613,9 @@ int navi_h3_response_headers(H3Conn *c, std::int64_t sid, long *out_status,
                             char *out_headers, std::size_t hdr_cap,
                             std::size_t *hdr_len, int *out_ready) {
   try {
-    auto it = c->streams.find(sid);
-    if (it == c->streams.end()) return -1;
-    Stream &s = it->second;
+    Stream *sp = find_stream(c, sid);
+    if (!sp) return -1;
+    Stream &s = *sp;
     if (!s.headers_done) { *out_ready = 0; return 0; }
     *out_status = s.status;
     *out_ready = 1;
@@ -2511,9 +2639,9 @@ int navi_h3_response_headers(H3Conn *c, std::int64_t sid, long *out_status,
 ngtcp2_ssize navi_h3_read_body(H3Conn *c, std::int64_t sid, char *buf,
                                std::size_t cap, int *out_eof) {
   try {
-    auto it = c->streams.find(sid);
-    if (it == c->streams.end()) return -1;
-    Stream &s = it->second;
+    Stream *sp = find_stream(c, sid);
+    if (!sp) return -1;
+    Stream &s = *sp;
     std::size_t k = std::min(s.body.size(), cap);
     if (k > 0) {
       std::memcpy(buf, s.body.data(), k);
@@ -2533,15 +2661,9 @@ ngtcp2_ssize navi_h3_read_body(H3Conn *c, std::int64_t sid, char *buf,
   }
 }
 
-// Drop stream `sid` without fully reading it (an abandoned streaming handle).
-// Tells the peer to stop sending and abandons our send side (STOP_SENDING +
-// RESET_STREAM, flushed by the reader's next send cycle), so an abandoned SSE
-// stream doesn't leave the server streaming into a dropped buffer. Idempotent.
-void navi_h3_stream_free(H3Conn *c, std::int64_t sid) {
-  if (c->conn && c->streams.find(sid) != c->streams.end())
-    ngtcp2_conn_shutdown_stream(c->conn, 0, sid, 0);
-  c->streams.erase(sid);
-}
+// Drop stream `sid`: abandon it, if it has not been read to its end (release_stream). The
+// reset is written by the next navi_h3_flush. Idempotent.
+void navi_h3_stream_free(H3Conn *c, std::int64_t sid) { release_stream(c, sid); }
 
 // (The old all-in-one navi_h3_request was removed: the sync driver now submits, drives
 // with a pump loop, and reads via the size-safe navi_h3_take_response grow/retry path,

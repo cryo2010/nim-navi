@@ -31,6 +31,14 @@ onward (pre-1.0, minor versions may include breaking changes).
   accepted certificates signed with MD5 or SHA-1, or with 1024-bit keys. navi now checks
   all of that itself, inside the handshake, on every LibreSSL and on any library without
   these functions, for proxies as well as targets.
+- **HTTP/3: an answer that comes before the request is out no longer frees its body.** The
+  QUIC libraries went on reading the body from memory that navi had given back: a crash,
+  or the bytes of another request, to whatever server, sent to this one. The rest of a
+  body from a producer was dropped, but its end was sent, so that the server took the part
+  for the whole. The same went for what had to be sent again after a packet loss, for a
+  cancelled request and a dropped stream. The body now stays until QUIC has closed the
+  stream, and the server gets a reset instead of the end. The caller has the early answer
+  as before. All releases with h3 are affected.
 - **chronos: a cancelled upload no longer puts foreign memory on the wire.** chronos goes
   on sending a write it had queued when that write is cancelled, but frees its bytes, so
   the peer could be sent whatever the heap held there next, in the clear even on a TLS

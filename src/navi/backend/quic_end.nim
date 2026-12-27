@@ -23,6 +23,9 @@ proc wasRead(qc: QuicConn, sid: int64) =
   ## the last one on a connection that is being retired ends it.
   qc.unread.excl sid
   qc.limits.del sid
+  if qc.alive and navi_h3_reset_waiting(qc.c) != 0:   # the server is to know at once
+    {.cast(gcsafe).}:
+      {.cast(raises: []).}: wake(qc)
   if qc.retiring and qc.alive and qc.unread.len == 0:
     qc.alive = false
     {.cast(gcsafe).}:

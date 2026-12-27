@@ -337,11 +337,12 @@ when defined(naviHttp3):
     except CatchableError: discard
 
   proc liveH3Conn(client: Navi, origin: string): QuicConn =
-    ## The pooled connection for `origin` when it is still usable, else nil (having
-    ## closed and dropped the unusable one). "Usable" is `alive` -- the handle is open
+    ## The pooled connection for `origin` when it is free and still usable, else nil
+    ## (having closed and dropped an unusable one). "Usable" is `alive` -- the handle is open
     ## and the peer has not closed it or sent a GOAWAY -- plus recently used: see `h3MaxIdleSec` for why
     ## a long-idle connection is retired rather than probed.
     client.h3conns[].withValue(origin, e):
+      if e.conn.busy: return nil     # by a request whose body producer asks for this one
       if e.conn.alive and epochTime() - e.lastUse < h3MaxIdleSec:
         return e.conn
       let dead = e.conn
@@ -385,6 +386,7 @@ when defined(naviHttp3):
       # raises `QuicError` before anything is submitted, so `transport` may fall back
       # to h2/h1 for any method.
       var reused = true
+      var spare = false
       var conn = client.liveH3Conn(origin)
       if conn == nil:
         reused = false
@@ -398,7 +400,11 @@ when defined(naviHttp3):
                  maxBody = uint64(max(0, client.config.maxResponseBytes)),
                  connectMs = h3ConnectMs(client.config.connectMs, leftMs()),
                  authority = req.url.authority))
-        client.h3conns[origin] = H3Cached(conn: conn, lastUse: epochTime())
+        spare = origin in client.h3conns    # (that one is busy)
+        if not spare:
+          client.h3conns[origin] = H3Cached(conn: conn, lastUse: epochTime())
+      defer:
+        if spare: conn.close()
       try:
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,
                              req.bodyStream, fwdTrl, deadlineMs = leftMs(),

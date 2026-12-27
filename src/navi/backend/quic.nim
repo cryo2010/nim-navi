@@ -102,6 +102,8 @@ type
     ## multiple `get` requests, then `close`. One request in flight at a time
     ## (blocking); the handle owns the UDP socket and the ngtcp2/nghttp3 state.
     handle: pointer
+    busy: bool             ## in `request`, whose producer may do anything with this
+    closing: bool          ## `close` came meanwhile
     readMs: int            ## streaming reads: see `limitReads`
     bounded: bool
     deadline: MonoTime
@@ -161,6 +163,8 @@ type H3PullEnv* = ref object
 
 proc h3PullThunk*(env: pointer, outPtr: ptr cstring): int {.cdecl.} =
   let pe = cast[H3PullEnv](env)
+  GC_ref(pe)                      # a producer may end its own request, and with it `env`
+  defer: GC_unref(pe)
   {.cast(gcsafe).}:               # single-threaded stress/driver; producer touches the GC
     try:
       pe.current = pe.producer()
@@ -185,6 +189,8 @@ proc navi_h3_recv*(c: pointer, pkt: pointer, len: csize_t): cint {.importc, cdec
 proc navi_h3_draining*(c: pointer): cint {.importc, cdecl.}
   ## 1 once the peer has gracefully closed the connection (CONNECTION_CLOSE / draining).
 proc navi_h3_accepts*(c: pointer): cint {.importc, cdecl.}
+proc navi_h3_reset_waiting*(c: pointer): cint {.importc, cdecl.}
+proc navi_h3_writing*(c: pointer): cint {.importc, cdecl.}
   ## 0 once the peer has closed the connection or sent a GOAWAY
 proc navi_h3_timeout_ms*(c: pointer): uint64 {.importc, cdecl.}
 proc navi_h3_handle_timeout*(c: pointer): cint {.importc, cdecl.}
@@ -733,6 +739,29 @@ proc parseH3Fields*(buf: string): seq[(string, string)] =
     result.add((parts[i], parts[i + 1]))
     i += 2
 
+proc close*(c: QuicConn) =
+  ## Close the connection and release its socket and library state, at the end of the
+  ## request if one is under way. Idempotent.
+  if c.busy: c.closing = true
+  elif c.handle != nil:
+    navi_h3_close(c.handle)
+    c.handle = nil
+
+proc busy*(c: QuicConn): bool = c.busy
+  ## Whether a request is under way, as its body producer sees it.
+
+proc sendResets(c: QuicConn) =
+  ## Send the reset of a stream that was let go. There is no background task to do it, and
+  ## the server would wait for the rest of the request until the next one. An error shows
+  ## when the connection is used again.
+  if navi_h3_reset_waiting(c.handle) != 0: discard navi_h3_flush(c.handle)
+
+proc freeStream*(c: QuicConn, sid: int64) =
+  ## Drop `sid`, which resets it (STOP_SENDING + RESET_STREAM) if it is not over.
+  if c.handle == nil: return
+  navi_h3_stream_free(c.handle, sid)
+  c.sendResets()
+
 proc request*(c: QuicConn, verb: string, path = "/",
               headers: openArray[(string, string)] = [], body = "",
               producer: proc(): string {.closure, raises: [CatchableError].} = nil,
@@ -763,6 +792,11 @@ proc request*(c: QuicConn, verb: string, path = "/",
   ## Raises `UnprocessedError` if the server promised that it did not process it.
   if c.handle == nil:
     raise newException(QuicError, "navi HTTP/3: connection is closed")
+  if c.busy: raise newException(QuicError, "navi HTTP/3: the connection is in use")
+  c.busy = true
+  defer:
+    c.busy = false
+    if c.closing: c.close()
   let reqHdr = encodeH3Fields(headers)
   let reqTrl = encodeH3Fields(trailers)
   var b = body
@@ -784,10 +818,13 @@ proc request*(c: QuicConn, verb: string, path = "/",
       navi_h3_close(c.handle)
       c.handle = nil
   while navi_h3_stream_done(c.handle, sid) == 0:   # drive until this stream completes
+    if c.closing:                                  # by the producer
+      c.freeStream(sid)
+      raise closedError()
     if navi_h3_draining(c.handle) != 0: break      # peer closed gracefully (#278)
     var leftMs = if deadlineMs > 0: remainingMs(deadline) else: maxBudgetMs
     if leftMs <= 0:
-      navi_h3_stream_free(c.handle, sid)
+      c.freeStream(sid)
       raise newException(TimeoutError,
         "navi: HTTP/3 request timed out after " & $deadlineMs & " ms")
     if readMs > 0:
@@ -797,29 +834,29 @@ proc request*(c: QuicConn, verb: string, path = "/",
         stalled = deadlineAfter(readMs)
       let ms = remainingMs(stalled)
       if ms <= 0:
-        navi_h3_stream_free(c.handle, sid)
+        c.freeStream(sid)
         raise newException(TimeoutError, readTimeoutMsg(readMs))
       leftMs = min(leftMs, ms)
     if navi_h3_pump(c.handle, cint(leftMs)) != 0:
       if navi_h3_stream_done(c.handle, sid) != 0:    # the answer came before the failure
         broken = true
         break
-      navi_h3_stream_free(c.handle, sid)
+      c.freeStream(sid)
       raise newException(QuicSubmittedError, h3Reason("navi HTTP/3 pump failed"))
   if navi_h3_stream_done(c.handle, sid) == 0:      # connection drained before the response
-    navi_h3_stream_free(c.handle, sid)
+    c.freeStream(sid)
     raise newException(QuicSubmittedError, "navi HTTP/3 connection closed before response")
   if navi_h3_stream_reset(c.handle, sid) != 0:
     let rejected = navi_h3_stream_rejected(c.handle, sid) != 0
-    navi_h3_stream_free(c.handle, sid)
+    c.freeStream(sid)
     if rejected: raise rejectedError()
     raise newException(QuicSubmittedError,
                        "navi HTTP/3 " & verb & " " & path & " was reset")
   if navi_h3_stream_too_large(c.handle, sid) != 0:
-    navi_h3_stream_free(c.handle, sid)
+    c.freeStream(sid)
     raise newException(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
   if navi_h3_stream_length_mismatch(c.handle, sid) != 0:
-    navi_h3_stream_free(c.handle, sid)
+    c.freeStream(sid)
     raise newException(IOError, h3BodyLengthErr)
   var status: clong
   var blen, hlen, tlen: csize_t
@@ -834,13 +871,14 @@ proc request*(c: QuicConn, verb: string, path = "/",
         cast[ptr char](addr rbody[0]), csize_t(rbody.len), addr blen,
         cast[ptr char](addr hbuf[0]), csize_t(hbuf.len), addr hlen,
         cast[ptr char](addr tbuf[0]), csize_t(tbuf.len), addr tlen) != 0:
-      navi_h3_stream_free(c.handle, sid)
+      c.freeStream(sid)
       raise newException(QuicSubmittedError, "navi HTTP/3 take_response failed")
     if int(blen) <= rbody.len and int(hlen) <= hbuf.len and int(tlen) <= tbuf.len:
       break
     if int(blen) > rbody.len: rbody = newString(int(blen))
     if int(hlen) > hbuf.len: hbuf = newString(int(hlen))
     if int(tlen) > tbuf.len: tbuf = newString(int(tlen))
+  c.sendResets()
   rbody.setLen(int(blen))
   hbuf.setLen(int(hlen))
   tbuf.setLen(int(tlen))
@@ -851,12 +889,6 @@ proc get*(c: QuicConn, path = "/",
           headers: openArray[(string, string)] = []): Http3Response =
   ## Issue an HTTP/3 GET (convenience over `request`).
   c.request("GET", path, headers)
-
-proc close*(c: QuicConn) =
-  ## Close the connection and release its socket and library state. Idempotent.
-  if c.handle != nil:
-    navi_h3_close(c.handle)
-    c.handle = nil
 
 # --- blocking streaming read (stream()/SSE over h3, sync backend) -----------
 # The sync twin of quic_async's submitStream/awaitHeaders/readStreamBody: submit a
@@ -909,13 +941,13 @@ proc uploadSent*(c: QuicConn, sid: int64): bool =
   c.handle != nil and navi_h3_upload_sent(c.handle, sid) != 0
 
 proc uploadSend*(c: QuicConn, sid: int64, data: string) =
-  if data.len > 0 and
+  if c.handle == nil or data.len > 0 and
      navi_h3_tunnel_send(c.handle, sid, unsafeAddr data[0], csize_t(data.len)) != 0:
     raise newException(QuicSubmittedError, "navi HTTP/3 upload failed")
 
 proc uploadFinish*(c: QuicConn, sid: int64, trailers: openArray[(string, string)] = []) =
   ## End the request body, followed by `trailers`.
-  if navi_h3_upload_finish(c.handle, sid, encodeH3Fields(trailers).cstring) != 0:
+  if c.handle == nil or navi_h3_upload_finish(c.handle, sid, encodeH3Fields(trailers).cstring) != 0:
     raise newException(QuicSubmittedError, "navi HTTP/3 upload failed")
 
 type StreamWait = object
@@ -933,6 +965,7 @@ proc pump(c: QuicConn, sid: int64, turn: H3Turn, wait: var StreamWait) =
   if wait.failure.len > 0: raise newException(QuicSubmittedError, wait.failure)
   let queued = c.uploadPending(sid)
   let turnMs = if turn == nil: -1 else: turn()
+  if c.handle == nil: raise closedError()          # by the producer
   if c.uploadPending(sid) != queued: wait.stalled = deadlineAfter(c.readMs)
   var leftMs = if turnMs < 0: maxBudgetMs else: turnMs
   if c.bounded:
@@ -1038,10 +1071,6 @@ proc streamTooLarge*(c: QuicConn, sid: int64): bool =
   ## Whether `sid`'s body exceeded maxResponseBytes (the driver stopped buffering and
   ## flagged it; read_body then reports EOF). Check at EOF, before freeStream.
   c.handle != nil and navi_h3_stream_too_large(c.handle, sid) != 0
-
-proc freeStream*(c: QuicConn, sid: int64) =
-  ## Drop `sid` (STOP_SENDING + RESET_STREAM), abandoning an undrained handle.
-  if c.handle != nil: navi_h3_stream_free(c.handle, sid)
 
 proc h3Get*(host: string, port: int, sni = "", path = "/", caFile = "",
             verify = true, pinnedKeys: seq[string] = @[]): Http3Response =

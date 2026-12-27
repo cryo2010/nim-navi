@@ -818,7 +818,10 @@ when defined(naviHttp3):
     while true:
       let pooled = client.h3conns.getOrDefault(origin, nil)
       if pooled != nil:
-        if pooled.usable: return pooled
+        if pooled.usable:
+          await pooled.settled
+          if pooled.usable: return pooled
+          continue
         if pooled.alive:          # no more requests on it; those under way may finish
           client.h3conns.del(origin)
           client.trackOrphan(pooled.retire(client.config.tls.contextStore))

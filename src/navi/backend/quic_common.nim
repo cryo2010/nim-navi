@@ -48,6 +48,13 @@ proc usable*(qc: QuicConn): bool =
   ## GOAWAY, and it is not `silent`.
   qc.alive and not qc.silent and navi_h3_accepts(qc.c) != 0
 
+proc settled*(qc: QuicConn): Future[void] {.async.} =
+  ## Wait until no body producer of this connection runs. One that starts a request in turn
+  ## would open its stream in the middle of a packet, which ngtcp2 forbids.
+  while qc.alive and navi_h3_writing(qc.c) != 0:
+    dec qc.sendKey
+    await qc.waitProgress(sendKeys + qc.sendKey)
+
 proc retire*(qc: QuicConn, store: RootRef): Future[void] {.async.} =
   ## Let the requests on a connection that gets no new ones finish, then close it, or
   ## close it with the client that `store` belongs to. Ends when it is closed.
