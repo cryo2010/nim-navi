@@ -3,7 +3,7 @@
 ## `parallel()` never returns a response that did not arrive. (The async clients read
 ## their h2 connections all the time: see test_h2_close_drain.nim.)
 import unittest
-import std/[atomics, os, strutils, times]
+import std/[atomics, monotimes, os, strutils, times]
 import navi
 import ./support_h2idle
 from ./support_idle import startOrigin, proxied, proxyIdle
@@ -67,14 +67,12 @@ for viaProxy in [false, true]:
                 (if p == "/news": 2 else: 1)
         api.close()
 
-    for p in ["/bye", "/cut", "/goaway", "/broken", "/shut", "/pings"]:
-      if viaProxy and p == "/pings": continue    # the test's proxy is too slow for these
+    for p in ["/bye", "/cut", "/goaway", "/broken", "/shut"]:
       test "a connection that is over or unusable is not used: " & p:
         let api = newApi(viaProxy = viaProxy)
         proc spent(): string =
           result = api.get(p).body.conn
           settle()
-          if p == "/pings": sleep(200)     # until they have filled the buffers
         # noReplay is on: a request that meets the dead connection fails.
         var last = spent()
         check api.post("/ok", body = "x").body.conn != last
@@ -86,6 +84,29 @@ for viaProxy in [false, true]:
         last = spent()
         check api.batch("/ok", "/ok")[0].body.conn != last
         api.close()
+
+suite "an idle h2 connection that never falls silent (sync)":
+  test "it does not hold up the next request":
+    # Whether that finds more waiting than it is ready to take, and goes elsewhere, or finds
+    # a moment of silence, and fails on a server that only talks, is up to the scheduler.
+    for how in ["request", "stream", "parallel"]:
+      checkpoint how
+      let api = newApi()
+      api.config.timeouts.total = 2000
+      discard api.get("/pings")
+      sleep(100)
+      let t0 = getMonoTime()
+      try:
+        case how
+        of "request": check api.post("/ok", body = "x").status == 200
+        of "stream":
+          let sr = api.stream(POST, "/ok", body = "x")
+          sr.drain(proc(c: string) = discard)
+          check sr.status == 200
+        else: check api.batch("/ok", "/ok").len == 2
+      except IOError as e: checkpoint e.msg     # `TimeoutError` as well
+      check (getMonoTime() - t0).inSeconds < 5
+      api.close()
 
 suite "parallel() over h2 (sync)":
   test "a pooled connection that ended while idle":

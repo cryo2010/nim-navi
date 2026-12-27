@@ -11,7 +11,7 @@
 ##   /news        50 ms after the answer, a SETTINGS and a PING
 ##   /shut        the same, with a SETTINGS that allows no stream at all
 ##   /half        after the answer, the first half of a PING; the rest comes 50 ms later
-##   /pings       after the answer, far more PINGs than anyone needs
+##   /pings       after the answer, PING answers that nobody asked for, without end; nothing is read
 ##   /die/ID      the end of the connection instead of an answer, the first time
 ##   /never       the end of the connection instead of an answer, every time
 ##   /begun       the end of the connection behind the head of the answer
@@ -139,11 +139,10 @@ proc serve(c: Socket, arg: Conn) =
           sleep(50)
           c.put(ping[10 .. ^1])
         of "pings":
-          let some = repeat(encodePing("12345678"), 900)
+          let some = repeat(encodePing("12345678", ack = true), 900)
           following.atomicDec            # nobody waits for the end of these
           defer: following.atomicInc
-          for _ in 0 ..< 300: c.put(some)
-          return
+          while true: c.put(some)          # until the client has left
         else: discard
 
 proc connection(arg: Conn) {.thread.} =
