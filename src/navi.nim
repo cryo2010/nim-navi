@@ -61,7 +61,6 @@ type
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call);
                              ## forwarded to the request core once the chain is spent
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
-    givenUp: GiveUp          ## when the request counts as given up
   NaviMiddleware* = proc(ctx: NaviContext) {.closure.}
     ## A middleware step: read/modify `ctx.req`, call `ctx.next()` to proceed --
     ## or skip it to short-circuit -- then read/modify `ctx.res`. Run in order;
@@ -487,12 +486,13 @@ proc transport(client: Navi, req: Request, sink: BodySink,
       # (#434); the cache is keyed on the https origin either way.
       client.altSvc.recordFrom(req.url, alt)
 
-proc runCore(client: Navi, req0: Request, cancel: CancelToken, givenUp: GiveUp,
+proc runCore(client: Navi, req0: Request, cancel: CancelToken,
              userSink: BodySink = nil, gate: SinkGate = nil): Response =
   ## The innermost `next`: the full policy layer for one buffered request. `userSink`
   ## / `gate` (when set) stream the final response body to the caller's gated sink.
   var req = req0
-  req.bodyStream = req.bodyStream.within(givenUp)     # maybe a middleware's own
+  # It may be a middleware's own by now. `performRequest` starts the total timeout anew.
+  req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
   performRequest(client, req, cancel, nil, userSink, gate)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
@@ -511,7 +511,7 @@ proc next*(ctx: NaviContext) =
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
-    ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.givenUp, ctx.userSink, ctx.gate)
+    ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate)
   else:
     let m = mws[ctx.idx]
     inc ctx.idx
@@ -543,13 +543,14 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      cancel: CancelToken,
                      trailers: Headers,
                      userSink: BodySink = nil, gate: SinkGate = nil): Response =
-  let req = buildRequest(client.config, verb, target, headers, body,
+  var req = buildRequest(client.config, verb, target, headers, body,
                          form, params, trailers)
-  let givenUp = initGiveUp(client.config.totalMs, cancel)
   if client.config.middleware.len == 0:
-    return runCore(client, req, cancel, givenUp, userSink, gate)
+    return runCore(client, req, cancel, userSink, gate)
+  # Here, and not only in `runCore`: a middleware may read the body itself.
+  req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
-                        userSink: userSink, gate: gate, givenUp: givenUp)
+                        userSink: userSink, gate: gate)
   ctx.next()
   ctx.res
 

@@ -1,6 +1,7 @@
-/* nghttp3_conn_submit_request() for hostile_test.nim, which links this file: it stands in
- * front of the library's, so that a check can make a request fail between the opening of
- * its stream and its first byte. Otherwise only a lack of memory does that. */
+/* nghttp3_conn_submit_request() and nghttp3_conn_writev_stream() for hostile_test.nim, which
+ * links this file: they stand in front of the library's, so that a check can make a request
+ * fail between the opening of its stream and its first byte, or a connection in the middle
+ * of a packet. Otherwise only a lack of memory does that. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <nghttp3/nghttp3.h>
@@ -17,4 +18,19 @@ int nghttp3_conn_submit_request(nghttp3_conn *conn, int64_t sid, const nghttp3_n
   }
   *(void **)&real = dlsym(RTLD_NEXT, "nghttp3_conn_submit_request");
   return real(conn, sid, nva, nvlen, dr, user);
+}
+
+int navi_failing_writes = 0;    /* after how many calls one fails, 0 = never */
+int navi_writes_afterwards = 0; /* the calls since then */
+
+nghttp3_ssize nghttp3_conn_writev_stream(nghttp3_conn *conn, int64_t *sid, int *fin,
+                                         nghttp3_vec *vec, size_t veccnt) {
+  nghttp3_ssize (*real)(nghttp3_conn *, int64_t *, int *, nghttp3_vec *, size_t);
+  if (navi_failing_writes > 0 && --navi_failing_writes == 0) {
+    navi_writes_afterwards = 0;
+    return NGHTTP3_ERR_NOMEM;
+  }
+  ++navi_writes_afterwards;
+  *(void **)&real = dlsym(RTLD_NEXT, "nghttp3_conn_writev_stream");
+  return real(conn, sid, fin, vec, veccnt);
 }

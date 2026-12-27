@@ -50,7 +50,7 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **asyncdispatch, chronos: an HTTP/3 server that never ends the requests that were given
   up costs a bounded amount of memory.** They were kept for as long as the connection, and
   once the server allowed no more of them each later request failed or went over h2 or
-  h1. Such a connection is now replaced.
+  h1. Such a connection now gets no new ones, and is closed when the others are done.
 - **HTTP/3: the fields of an interim (1xx) response are dropped**, as over h1 and h2. They
   were taken for fields of the final response, cookies included, and piled up without end.
 - **asyncdispatch, chronos: an HTTP/3 server that sends a GOAWAY after every handshake
@@ -90,7 +90,7 @@ onward (pre-1.0, minor versions may include breaking changes).
   `timeouts.total` was up (one that answers its cancellation with `""`, for example), or if
   an async request was cancelled in the moment between the response headers and the handle,
   the body was ended in an orderly way, so that the server took the part it had for all of it.
-  The same goes for `timeouts.attempt`, for a producer that a middleware puts in, and on
+  The same goes for a producer that a middleware puts in or reads itself, and on
   chronos for cancelling the future of a request over HTTP/3.
 - **asyncdispatch, chronos: a `stream()` given up while nobody reads it sends no more of its
   body.** After a cancelled token or `timeouts.total` the upload went on as soon as the
@@ -299,7 +299,7 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **asyncdispatch, chronos: `idleTimeoutMs` of an event stream counts the silence of the
   server only.** A handler that took longer than that, or anything else that held the event
   loop up, had the stream taken for dead, though events were waiting in the socket: they
-  were lost, or the stream ended with a `TimeoutError`.
+  were lost, or the stream ended with a `TimeoutError`, also at its regular end.
 - **sync: `timeouts.read` bounds a `receive` on a WebSocket with a longer `keepAlive`**,
   which made it ineffective.
 - **sync: the `keepAlive` of a WebSocket no longer waits for good.** Anything that made the

@@ -869,8 +869,9 @@ proc request*(c: QuicConn, verb: string, path = "/",
       if navi_h3_stream_done(c.handle, sid) != 0:    # the answer came before the failure
         broken = true
         break
+      let why = h3Reason("navi HTTP/3 pump failed")    # `freeStream` clears it
       c.freeStream(sid)
-      raise newException(QuicSubmittedError, h3Reason("navi HTTP/3 pump failed"))
+      raise newException(QuicSubmittedError, why)
   if navi_h3_stream_done(c.handle, sid) == 0:      # connection drained before the response
     c.freeStream(sid)
     raise newException(QuicSubmittedError, "navi HTTP/3 connection closed before response")

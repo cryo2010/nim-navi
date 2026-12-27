@@ -1024,8 +1024,7 @@ proc doRequest(client: Navi, req0: Request, givenUp: GiveUp,
                userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
   var req = req0
   req.bodyStream = req.bodyStream.within(givenUp)     # maybe a middleware's own
-  let source = asyncStream.within(givenUp)
-  result = performRequest(client, req, nil, source, userSink, gate)
+  result = performRequest(client, req, nil, asyncStream, userSink, gate)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -1110,6 +1109,9 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
   if asyncStream != nil:
     req.hasStreamedBody = true   # non-replayable: pulled once, cannot rewind
   let givenUp = initGiveUp(client.config.totalMs, cancel)
+  # Here, and not only in `doRequest`: a middleware may read the body itself.
+  req.bodyStream = req.bodyStream.within(givenUp)
+  let asyncStream = asyncStream.within(givenUp)
   let abort = newAbort(client.config.totalMs, cancel)
   req.abort = abort
   if gate != nil: gate.abort = abort

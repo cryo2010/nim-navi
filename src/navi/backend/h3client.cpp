@@ -311,7 +311,7 @@ struct H3Conn {
   std::size_t prebind_bytes = 0;
   std::unordered_map<int64_t, Stream> streams;   // by id; see Stream for how long
   std::size_t held = 0;     // memory that is kept for released streams only
-  bool opened = false;      // a stream was opened on it
+  std::uint64_t opened = 0;   // when the last stream was opened on it, 0 = none was
   bool failed = false;      // send_step failed: see there
   bool writing = false;     // in send_step, where a body producer may call back into navi
   bool reset_waiting = false;   // a reset has not been written yet
@@ -436,6 +436,12 @@ void release_stream(H3Conn *c, std::int64_t sid) {
   c->held += s.held;
 }
 
+std::uint64_t now_ns() {
+  timespec t{};
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return static_cast<std::uint64_t>(t.tv_sec) * NGTCP2_SECONDS + t.tv_nsec;
+}
+
 // A bidirectional stream for a request, which is taken back unless `submitted`: ngtcp2 has
 // to reset it, or its place among the peer's streams is lost. nghttp3 has not asked for
 // any of its body by then.
@@ -445,7 +451,7 @@ struct NewStream {
   bool submitted = false;
   explicit NewStream(H3Conn *conn) : c(conn) {
     if (ngtcp2_conn_open_bidi_stream(c->conn, &sid, nullptr) != 0) sid = -1;
-    else c->opened = true;
+    else c->opened = now_ns();
   }
   NewStream(const NewStream &) = delete;
   NewStream &operator=(const NewStream &) = delete;
@@ -455,12 +461,6 @@ struct NewStream {
     c->streams.erase(sid);
   }
 };
-
-std::uint64_t now_ns() {
-  timespec t{};
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return static_cast<std::uint64_t>(t.tv_sec) * NGTCP2_SECONDS + t.tv_nsec;
-}
 
 nghttp3_nv make_nv(std::string_view name, std::string_view value) {
   return nghttp3_nv{reinterpret_cast<std::uint8_t *>(const_cast<char *>(name.data())),
@@ -1774,13 +1774,14 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
 // 1 once the peer has gracefully closed the connection (see navi_h3_recv).
 int navi_h3_draining(H3Conn *c) { return c->draining ? 1 : 0; }
 
-// Whether the server allows no more streams and has none to answer that navi waits for. It
-// may never allow more, for example because it does not end those that were given up.
+// Whether the server allows no more streams, and none that navi waits for can give one back.
+// While there is one, those that navi is done with count, which the server should have ended
+// soon: some servers never do.
 static bool used_up(H3Conn *c) {
   if (!c->opened || ngtcp2_conn_get_streams_bidi_left(c->conn) > 0) return false;
-  for (const auto &[sid, s] : c->streams)
-    if (!s.released) return false;
-  return true;
+  bool wanted = false, unended = false;
+  for (const auto &[sid, s] : c->streams) (s.released ? unended : wanted) = true;
+  return !wanted || (unended && now_ns() - c->opened > NGTCP2_SECONDS);
 }
 
 // 1 if a new request may start, as far as is known: not closed, no GOAWAY, not too much

@@ -13,11 +13,15 @@ var flood {.importc: "navi_flood", nodecl.}: cint
 {.passL: "-ldl".}
 var failingSubmits {.importc: "navi_failing_submits", nodecl.}: cint
 {.emit: "/*VARSECTION*/ extern int navi_failing_submits;".}
+var failingWrites {.importc: "navi_failing_writes", nodecl.}: cint
+var writesAfterwards {.importc: "navi_writes_afterwards", nodecl.}: cint
+{.emit: "/*VARSECTION*/ extern int navi_failing_writes, navi_writes_afterwards;".}
 
 let relayed = port + 2         # hostile_origin.py's relay, which loses what /hole wants lost
 let lossy = port + 3           # and the one that loses every eighth datagram
 let unwilling = port + 4       # sends a GOAWAY after each handshake
 let stingy = port + 6          # allows five requests, and ends none that is given up
+let careless = port + 7        # allows any number, and ends none that is given up either
 let slow = port + 5            # a relay that lets about 1 MB a second through
 
 proc logged(start: string): int =
@@ -419,8 +423,44 @@ proc testUsedUp() =
       try: discard now api.get(origin & "/never")
       except naviresp.TimeoutError: why = "timeout"
       doAssert why == "timeout"
+  when not isSync:
+    # Also while something else goes on there, which is left to finish.
+    api.config.timeouts.total = 0
+    let s = now api.stream.get(origin & "/drip")
+    for _ in 1 .. 4:
+      let token = newCancelToken()
+      let request = api.request(GET, origin & "/never", cancel = token)
+      pause(20)
+      token.cancel()
+      doAssert request.failure of RequestCancelledError
+    pause(1100)
+    let connections = seen("joined")
+    api.served("/ok")
+    doAssert seen("joined") == connections + 1
+    doAssert (now s.readChunk()).len > 0
+    now s.close()
   now api.close()
   echo "a used up connection was replaced"
+
+proc testAbandoned() =
+  ## What the server does not end stays in our memory. That is bounded for requests without
+  ## a body too, here by their headers.
+  when not isSync:                              # which closes the connection
+    let api = client(via = careless)
+    let headers = initHeaders({"x-pad": repeat('p', 60_000)})
+    for round in 1 .. 24:
+      if round == 20: doAssert seen("joined") == 1
+      var requests: seq[Future[Response]]
+      let token = newCancelToken()
+      for _ in 1 .. 50:
+        requests.add api.request(GET, origin & "/never", headers = headers, cancel = token)
+      pause(5)
+      token.cancel()
+      for request in requests: doAssert request.failure of RequestCancelledError
+      api.served("/ok")
+    doAssert seen("joined") == 2, $seen("joined")
+    now api.close()
+  echo "abandoned requests did not pile up"
 
 proc testSlowUpload() =
   ## A body that the network takes slowly outlives `timeouts.read`: each acknowledgement
@@ -455,6 +495,24 @@ proc testFailedSubmits() =
   now api.close()
   echo "failed requests gave their streams back"
 
+proc testFailedWrite() =
+  ## When a packet cannot be finished, nothing more is written on the connection: the
+  ## library may still hold a pointer to the buffer of the call that failed.
+  let api = client()
+  for body in Body:
+    api.served("/ok")
+    let connections = seen("joined")
+    failingWrites = if isSync: 3 else: 2         # (it looks after an idle connection first)
+    var why = ""
+    try: discard api.send("/ok", body, 1)
+    except CatchableError as e: why = e.msg
+    doAssert (if isSync: "nghttp3 writev_stream" else: "closed") in why, $body & ": " & why
+    doAssert failingWrites == 0 and writesAfterwards == 0, $writesAfterwards & " writes"
+    api.served("/ok")
+    doAssert seen("joined") == connections + 1
+  now api.close()
+  echo "a failed connection was not written to"
+
 proc testLargeAnswer() =
   ## A buffered response larger than the stream's flow-control window (8 MiB).
   let api = client(read = 3000)
@@ -486,8 +544,10 @@ run testLargeAnswer
 run testFlood
 run testUnwilling
 run testUsedUp
+run testAbandoned
 run testSlowUpload
 run testFailedSubmits
+run testFailedWrite
 run testInterim
 run testFatFields
 run testCappedDrip

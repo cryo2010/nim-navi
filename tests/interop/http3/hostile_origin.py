@@ -21,8 +21,9 @@ no more of an answer.
 The origin is on <port>. A relay that loses datagrams is in front of it on <port> + 2 (only
 what /hole wants lost) and <port> + 3 (every eighth, in both directions). The one on <port>
 + 5 loses nothing, but takes a millisecond for each datagram of the client. The origin on
-<port> + 4 sends a GOAWAY after each handshake. That on <port> + 6 allows five requests on
-a connection, never more, and ignores that the client gives one up. <port> + 1 is http/1.1 over TCP, which
+<port> + 4 sends a GOAWAY after each handshake. Those on <port> + 6 and + 7
+ignore that the client gives a request up. The first allows five on a connection, never more,
+the other as many as one likes. <port> + 1 is http/1.1 over TCP, which
 answers "tcp".
 Usage: hostile_origin.py <port> <cert> <key>"""
 import asyncio
@@ -185,14 +186,20 @@ class Unwilling(Origin):
 
 class Stingy(Origin):
     """Allows five requests, and does not end those that were given up."""
+    allowed = 5
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         limit = self._quic._local_max_streams_bidi
-        limit.value = 5
+        limit.value = self.allowed
         limit.__class__ = type("Fixed", (type(limit),),
-                               {"value": property(lambda _: 5, lambda _, more: None)})
+                               {"value": property(lambda _: self.allowed, lambda _, more: None)})
         self._quic.stingy = True
+
+
+class Careless(Stingy):
+    """Does not end the requests that were given up, and allows any number of them."""
+    allowed = 1 << 20
 
 
 handle_stop_sending = QuicConnection._handle_stop_sending_frame
@@ -290,6 +297,7 @@ async def main(port, cert, key):
             lambda share=share: Relay(("127.0.0.1", port), share), local_addr=("127.0.0.1", at))
     await serve("127.0.0.1", port + 4, configuration=config, create_protocol=Unwilling)
     await serve("127.0.0.1", port + 6, configuration=config, create_protocol=Stingy)
+    await serve("127.0.0.1", port + 7, configuration=config, create_protocol=Careless)
     await loop.create_datagram_endpoint(lambda: SlowRelay(("127.0.0.1", port)),
                                         local_addr=("127.0.0.1", port + 5))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

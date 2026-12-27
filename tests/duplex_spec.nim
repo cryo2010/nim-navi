@@ -322,11 +322,12 @@ proc duplexSpec(leg: Leg) =
             await api.close()
         await other.close()
 
-    test "nor does one that a middleware brought along":
+    test "nor does one that a middleware brought along or reads":
       scenario:
         let other = newApi(leg)
-        for how in ["token", "timeout"]:
-          checkpoint how
+        for (how, reads) in [("token", false), ("timeout", false), ("token", true),
+                             ("timeout", true)]:
+          checkpoint how & " reads=" & $reads
           let api = newApi(leg, totalMs = if how == "timeout": 500 else: 0)
           let token = newCancelToken()
           let id = fresh()
@@ -336,18 +337,31 @@ proc duplexSpec(leg: Leg) =
             if pulls == 1: return "a part"
             {.cast(gcsafe).}:
               if how == "token": token.cancel() else: os.sleep(700)
+          proc change(ctx: NaviContext) =
+            if not reads:
+              ctx.req.bodyStream = own
+              return
+            var all = ""                 # as one that signs the body
+            while true:
+              let chunk = ctx.req.bodyStream()
+              if chunk.len == 0: break
+              all.add chunk
+            ctx.req.bodyStream = nil
+            ctx.req.body = all
           when syncClient:
             proc bring(ctx: NaviContext) =
-              ctx.req.bodyStream = own
+              change(ctx)
               ctx.next()
           else:
             proc bring(ctx: NaviContext) {.async.} =
-              ctx.req.bodyStream = own
+              {.cast(gcsafe).}:
+                {.cast(raises: [CatchableError]).}: change(ctx)
               await ctx.next()
           api.config.middleware = @[NaviMiddleware(bring)]
           let none: BodyProducer = proc(): string = ""
           let why = failureOf:
-            discard await api.request(POST, "/echo/" & id, body = none, cancel = token)
+            discard await api.request(POST, "/echo/" & id, body = (if reads: own else: none),
+                                      cancel = token)
           check (if how == "timeout": "TimeoutError" else: "RequestCancelledError") in why
           check other.cutShort(id)
           await api.close()
