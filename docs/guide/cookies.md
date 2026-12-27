@@ -1,0 +1,47 @@
+---
+description: "The per-client cookie jar: how cookies are stored, inspected and turned off."
+---
+
+# Cookies
+
+Each client has its own in-memory cookie jar. navi stores the cookies a server sets and sends them with
+later requests that match their domain, path and `Secure` attribute.
+
+```nim
+let api = newNavi()
+
+discard api.get("https://example.com/login")     # the response sets a cookie
+discard api.get("https://example.com/account")   # which is sent here
+```
+
+A `Cookie` header you pass yourself is sent as it is, and the jar stays out of that request.
+
+## Inspecting the jar
+
+`api.cookies` is a read-only snapshot:
+
+```nim
+for c in api.cookies:
+  echo c.name, "=", c.value, " domain=", c.domain, " path=", c.path
+  if c.secure: echo "  secure"
+  if c.expires.isSome: echo "  expires ", c.expires.get
+```
+
+For a quick look on the native clients, `echo api.jar` prints one cookie per line.
+
+## Turning cookies off
+
+A client that acts for several users, as a proxy does, must not mix up their cookies. Without a jar it
+neither keeps nor sends any of its own. A `Cookie` header you pass still goes out.
+
+```nim
+api.jar = nil   # native clients only
+```
+
+## Rules
+
+- `Max-Age` wins over `Expires`, and longer paths are sent first (RFC 6265).
+- `__Host-` and `__Secure-` cookies are enforced per RFC 6265bis: they are rejected unless they are Secure
+  and set over https. `__Host-` cookies must also be host-only with `Path=/`.
+- The jar is not saved between runs.
+- In a browser, `navi/js` leaves cookies to the browser's own store.

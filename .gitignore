@@ -100,3 +100,8 @@ tests/bench/clients/rust_client/target/
 # Python bytecode caches (disposable)
 __pycache__/
 *.pyc
+
+# VitePress site (docs/)
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/

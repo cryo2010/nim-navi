@@ -1,0 +1,92 @@
+---
+description: "The sync, asyncdispatch, chronos and JavaScript clients, and where they differ."
+---
+
+# Choosing a client
+
+All four clients share the same API. The import decides which one you get:
+
+| Import | Style | Call site | Engine |
+| --- | --- | --- | --- |
+| `import navi` | sync | `let r = api.get(url)` | blocking sockets |
+| `import navi/asyncdispatch` | async | `let r = await api.get(url)` | `std/asyncdispatch` |
+| `import navi/chronos` | async | `let r = await api.get(url)` | `chronos` |
+| `import navi/js` | async | `let r = await api.get(url)` | `fetch` (browser or Node) |
+
+Import exactly one of them per program.
+
+::: tip Sharing code with JavaScript
+When compiled with `nim js`, `navi/asyncdispatch` and `navi/chronos` fall back to the `navi/js` client,
+so the same source builds for both targets.
+:::
+
+## Capability matrix
+
+| Capability | `navi` | `navi/asyncdispatch` | `navi/chronos` | `navi/js` |
+| --- | :---: | :---: | :---: | :---: |
+| HTTP/2 | ✓ | ✓ | ✓ | runtime |
+| HTTP/3 | opt-in | opt-in | opt-in | runtime |
+| Concurrent multiplexing | `parallel()` | transparent | transparent | runtime |
+| TLS engine | OpenSSL | OpenSSL | OpenSSL | runtime |
+| Custom CA (`caFile`) | ✓ | ✓ | ✓ | runtime |
+| Client certificate (mTLS) | ✓ | ✓ | ✓ | ✗ |
+| Max TLS version | system | system | system | runtime |
+| Keep-alive and connection pool | ✓ | ✓ | ✓ | ✗ |
+| Streaming upload | ✓ | ✓ | ✓ | buffered |
+| `Expect: 100-continue` | ✓ | ✓ | ✓ | ✗ |
+| Streaming download, pull | ✓ | ✓ | ✓ | ✓ |
+| Streaming download, push (`sink =`) | ✓ | ✓ | ✓ | ✓ |
+| Full-duplex upload | ✓ (one thread) | ✓ | ✓ | buffered |
+| Cookie jar | ✓ | ✓ | ✓ | ✓ |
+| Proxy (HTTP, HTTPS, SOCKS5) | ✓ | ✓ | ✓ | ✗ |
+| Unix domain sockets | ✓ | ✓ | ✓ | ✗ |
+
+- **opt-in**: needs a [`-d:naviHttp3`](/guide/installation#http-3) build, then used transparently
+  through `Alt-Svc`.
+- **runtime**: provided by the browser or Node rather than by navi.
+- **buffered**: a streamed request body is accepted, but drained and sent as one body, because `fetch`
+  cannot reliably stream one.
+
+## Sync
+
+The sync client blocks the calling thread. One client belongs to one thread at a time. It cannot have
+several requests in flight, but [`parallel()`](/guide/http2-and-http3#parallel-on-the-sync-client) sends
+a batch over one HTTP/2 connection.
+
+## asyncdispatch and chronos
+
+Requests that run concurrently to the same origin share one HTTP/2 connection without any extra code.
+
+`navi/chronos` runs OpenSSL over its transport rather than its bundled BearSSL, so `https` needs
+`-d:ssl` there too. That gives it full TLS parity with the other native clients: ALPN and HTTP/2, TLS 1.3,
+cipher selection, mTLS and session resumption.
+
+## JavaScript
+
+`import navi/js` compiles with `nim js` and runs over the runtime's `fetch` and `WebSocket`:
+
+```nim
+import navi/js
+
+proc main() {.async.} =
+  let api = newNavi()
+  api.config.prefixUrl = "https://api.example.com"
+  let user = await api.get("users/42")
+  echo user.data["name"].getStr
+
+discard main()   # a browser or Node runs the returned Promise
+```
+
+The platform owns TLS, protocol negotiation, redirects and decompression. navi keeps request building,
+[retries](/guide/retries), errors on non-2xx and [middleware](/guide/middleware). That has some
+consequences:
+
+- There is no connection pool, and `res.httpVersion` is empty because `fetch` does not expose it. Treat
+  `""` as "unknown".
+- Streamed chunks are `seq[byte]` instead of `string`, since they come from a JS `Uint8Array`.
+- Streamed request bodies are buffered before they are sent.
+- Cookies persist without any configuration. In a browser its store handles them. On a runtime without
+  one (Node, Deno, Bun, Workers) navi keeps its own jar.
+- A WebSocket wraps the native one, so custom handshake headers are ignored and the runtime handles
+  ping/pong.
+- `config.proxy` and `config.unixSocket` raise a `ValueError`. Configure a proxy in the runtime.

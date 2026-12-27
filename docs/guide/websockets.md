@@ -1,0 +1,180 @@
+---
+description: "Open WebSockets, send and receive messages, stream large ones and detect dead peers."
+---
+
+# WebSockets
+
+Open a WebSocket with `websocket()`, then `send`, `receive` and `close`:
+
+::: code-group
+
+```nim [sync]
+let ws = api.websocket("wss://example.com/socket")
+
+ws.send("hello")
+let msg = ws.receive()   # blocks until a whole message has arrived
+case msg.kind
+of wmText, wmBinary: echo msg.data
+of wmClose: echo "closed: ", msg.closeCode
+
+ws.close()
+```
+
+```nim [async]
+let ws = await api.websocket("wss://example.com/socket")
+
+await ws.send("hello")
+let msg = await ws.receive()
+case msg.kind
+of wmText, wmBinary: echo msg.data
+of wmClose: echo "closed: ", msg.closeCode
+
+await ws.close()
+```
+
+:::
+
+It works on all four clients and takes `ws://` and `wss://` URLs. `http` and `https` are mapped to them.
+
+- `send` sends text. Pass `binary = true` to send bytes.
+- `receive` always returns a whole message. navi reassembles fragments and answers pings for you.
+- [Middleware](/guide/middleware) does not apply to `websocket()`.
+
+## Closing
+
+`close()` sends a close frame with code 1000, or the `code` and `reason` you pass. It waits about a second at most
+for a peer that does not take it. `abort()` drops the connection without a close frame, which the server sees as
+1006 (native clients only).
+
+When the peer closes, `receive` returns a message of kind `wmClose`. Its `data` is the reason, and its `closeCode`
+says what happened:
+
+| `closeCode` | Meaning |
+| --- | --- |
+| The peer's code | The close frame had one, such as `closeNormal` (1000) or `closeGoingAway` (1001) |
+| `closeNoStatus` (1005) | The close frame had no code, which is legal and not the same as 1000 |
+| `closeAbnormal` (1006) | The connection ended without a close frame |
+
+A close is reported once. A `receive` after it, or after your own `close`, raises an `IOError`. So does one that is
+waiting while you close, and messages that had arrived but not been received are dropped. Once a WebSocket has
+failed, every later `receive` raises that error again.
+
+::: details Reserved codes
+1005, 1006 and 1015 never appear on the wire (RFC 6455, 7.4.1), so `close(code)` raises a `ValueError` for them
+while a frame would still go out. After the peer has closed, passing its code back with `ws.close(msg.closeCode)`
+is a safe no-op.
+
+On `navi/js` the runtime sends no code but 1000 and 3000 to 4999. With any other, the frame has none.
+:::
+
+## Subprotocols and handshakes
+
+Offer subprotocols in the headers, and read the server's choice from `ws.protocol`, which is `""` for none.
+`ws.headers` has the whole handshake response.
+
+```nim
+try:
+  let ws = api.websocket("wss://example.com/socket",
+    headers = initHeaders({"sec-websocket-protocol": "chat.v2, chat.v1"}))
+  echo ws.protocol
+except WsHandshakeError as e:
+  echo "refused with ", e.status
+```
+
+A server that refuses the handshake raises `WsHandshakeError`, an `IOError` with its `status` and `headers`. This
+section applies to the native clients: on `navi/js` the runtime does the handshake and ignores custom headers.
+
+## Limits
+
+Pass `maxMessageBytes` to bound a message. A larger one closes the connection with code 1009 and raises
+`WsMessageTooLarge`.
+
+```nim
+let ws = api.websocket("wss://example.com/socket", maxMessageBytes = 8 * 1024 * 1024)
+```
+
+::: warning Set it for servers you do not trust
+It is `0`, unlimited, by default, and a peer can grow one message forever with continuation frames. It is the only
+size limit on a WebSocket: `maxResponseBytes` does not apply.
+:::
+
+## Detecting a dead peer
+
+With `keepAlive`, navi sends a ping when a `receive` has waited that many milliseconds without any data. If another
+interval passes with nothing back, it closes the connection and raises `TimeoutError`.
+
+```nim
+let ws = api.websocket("wss://example.com/socket", keepAlive = 30_000)
+```
+
+It is off by default, and does nothing on `navi/js`, whose runtime manages its own keepalive.
+
+::: details Large sends to slow peers
+A peer that is still taking a large send is not dead: its answer to the ping is waiting behind that data, and each
+time it takes some it gets both intervals again. navi sees that in steps only (on macOS some 400 KB each), so choose
+an interval longer than half of what the slowest peer you accept needs for one step.
+:::
+
+To stop waiting for a message without closing the socket, set [`timeouts.read`](/guide/timeouts#read-timeouts-in-detail).
+
+## Streaming large messages
+
+A message can be streamed frame by frame instead of being held in memory. `ws.stream()` reads the next inbound
+message, and `ws.stream(writer)` sends one:
+
+::: code-group
+
+```nim [sync]
+let reader = ws.stream()
+reader.each(chunk):
+  output.write(chunk)
+
+ws.stream(writer):
+  for chunk in chunks:
+    writer.write(chunk)
+```
+
+```nim [async]
+let reader = await ws.stream()
+reader.each(chunk):       # `each` awaits for you
+  output.write(chunk)
+
+ws.stream(writer):
+  for chunk in chunks:
+    await writer.write(chunk)
+```
+
+:::
+
+**Reading.** `reader.kind` tells text from binary. If a close came instead of a message, it is `wmClose` and
+`reader.closeCode` has the code. `maxMessageBytes` does not apply here, so bound what you store. As with
+[downloads](/guide/downloads#pull-with-a-handle), `break` cannot leave `each`. Raise to stop early, which closes the
+connection.
+
+**Writing.** Leaving the block sends the final frame. Use `ws.streamBinary(writer)` for a binary message. An
+exception inside the block closes the connection, since half a message cannot be completed.
+
+On `navi/js` the runtime owns the framing: a streamed read gives you the message as one chunk, and a streamed write
+is buffered until the block ends.
+
+## Over HTTP/2 and HTTP/3
+
+navi opens WebSockets with an HTTP/1.1 upgrade whenever `config.http` allows HTTP/1.1, which it does by default. To
+tunnel one through HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220) instead, leave `H1` out:
+
+```nim
+var config = initNaviConfig()
+config.http = {H2}   # or {H3} in a -d:naviHttp3 build
+let api = newNavi(config)
+
+let ws = api.websocket("wss://example.com/socket")
+```
+
+All three native clients support both, and the API is the same. If no allowed protocol works, because the URL has no
+TLS or the server does not accept Extended CONNECT, `websocket()` raises `ProtocolError` rather than silently
+downgrading.
+
+::: info Sync WebSockets over HTTP/3
+A background thread keeps the QUIC connection alive between your calls, so this needs a `--threads:on` build, which
+is Nim's default.
+:::
