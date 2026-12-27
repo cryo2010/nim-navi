@@ -36,12 +36,13 @@ for backend in $BACKENDS; do
   if [ "$name" = async ]; then name=asyncdispatch; fi
   for name_of_test in ${*:-$("$TMP/hostile_$backend" --list)}; do
     export NAVI_H3_HANDLES_PORT=$port NAVI_H3_HANDLES_LOG="$TMP/log"
+    rm -f "$TMP/log"       # the one before must not be taken for this origin's
     python3 "$DIR/hostile_origin.py" "$port" "$TMP/cert.pem" "$TMP/key.pem" \
       >"$TMP/log" 2>"$TMP/errors" &
     ORIGIN=$!
-    for _ in $(seq 1 200); do
-      if grep -q listening "$TMP/log"; then break; fi
-      sleep 0.05
+    for _ in $(seq 1 300); do
+      if grep -qs listening "$TMP/log"; then break; fi
+      sleep 0.1
     done
     if timeout 150 "$TMP/hostile_$backend" "$name_of_test" >"$TMP/out" 2>&1; then
       echo "ok: $name_of_test ($name)"

@@ -374,11 +374,11 @@ proc testUnwilling() =
 proc testSlowUpload() =
   ## A body that the network takes slowly outlives `timeouts.read`: each acknowledgement
   ## is progress, also when nothing else is left to do but to wait for them.
-  let api = client(read = 400, via = slow)
+  let api = client(read = 700, via = slow)
   api.served("/ok")
   for body in [bBuffered, bUpload]:
-    let ms = timed: doAssert api.send("/ok", body, 40) == (200, "ok")
-    doAssert ms > 1200, "it took only " & $ms & " ms"
+    let ms = timed: doAssert api.send("/ok", body, 60) == (200, "ok")
+    doAssert ms > 2100, "it took only " & $ms & " ms"
   now api.close()
   echo "a slow upload was let finish"
 
