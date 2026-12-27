@@ -815,6 +815,10 @@ when defined(naviHttp3):
     ## future (mirrors pendingMux for h2): without it, a burst of streams to a new
     ## origin each opens -- and leaks -- its own QUIC connection, since the plain
     ## open-then-recheck races (both see an empty cache and both cache a survivor).
+    ##
+    ## If the new connection takes no requests, all who waited for it go on over h2 or
+    ## http/1.1: with a connect for each, a server that sends a GOAWAY right after every
+    ## handshake would cost as many handshakes as there are requests.
     while true:
       let pooled = client.h3conns.getOrDefault(origin, nil)
       if pooled != nil:
@@ -829,8 +833,9 @@ when defined(naviHttp3):
         let shared = client.pendingH3[origin]
         await sharedWait(shared, req.abort)
         let qc = shared.read
-        if qc != nil and qc.usable: return qc
-        continue          # that connect resolved dead (rare race): re-check from top
+        if qc == nil or not qc.usable:
+          raise newException(QuicError, "navi: the new HTTP/3 connection takes no requests")
+        continue                       # it is in the pool
       # Register the in-flight connect synchronously (no await before this) so racing
       # callers await it instead of opening a second connection.
       let pending = newFuture[QuicConn]("navi.pendingH3")
