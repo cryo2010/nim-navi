@@ -187,10 +187,10 @@ suite "the end of a WebSocket, " & backendName:
     var port: int
     startWsSlow(th, port)
     proc run(): Future[string] {.async.} =
-      let ws = await open(port, keepAlive = 700)
-      let sending = ws.send(newString(4_000_000))
+      let ws = await open(port, keepAlive = 1200)     # (it takes over 5 s)
+      let sending = ws.send(newString(8_000_000))
       result = (await ws.receive().within(30_000)).data
       await sending
       await ws.close()
-    check (waitFor run()) == "4000000"
+    check (waitFor run()) == "8000000"
     joinThread(th)

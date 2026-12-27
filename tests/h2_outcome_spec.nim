@@ -72,9 +72,9 @@ suite "h2 outcome of a request, " & backendName:
     var th: Thread[BlockedPeer]
     let port = startBlocked(th, beSlow)
     proc run(): Future[string] {.async.} =
-      let mux = await connectMux(port, keepAliveMs = 700)
+      let mux = await connectMux(port, keepAliveMs = 1200)     # (it takes over 5 s)
       proc ask(): Future[string] {.async.} =
-        return $(await mux.request(hdrs("POST"), newString(4_000_000))).status
+        return $(await mux.request(hdrs("POST"), newString(8_000_000))).status
       result = outcome(await ask())
       await mux.close()
     check (waitFor run()) == "200"

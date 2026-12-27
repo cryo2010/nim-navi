@@ -20,7 +20,7 @@ type
     beEarly         ## answers in full when it stops reading, then as `beReset`
     beLate          ## answers in full after `resume`, still reading nothing, and resets
                     ## the connection 300 ms later
-    beSlow          ## never stops, but reads slowly, at most 2 MB/s, and answers no PING
+    beSlow          ## never stops, but reads slowly, 1.5 MB/s, and answers no PING
     beLumpy         ## never stops, but takes 600 ms off after every 400 KB, and answers no PING
     beSilent        ## reads on after `resume`, and answers nothing any more
   BlockedPeer* = object
@@ -91,12 +91,13 @@ proc serve(arg: BlockedPeer) {.thread.} =
                            (settingsMaxConcurrentStreams, uint32(arg.streams))]) &
            encodeWindowUpdate(0, uint32(firstWindow)), flags = {})
     var lump = 0
+    var pace = startPace()
     proc need(n: int): string =
       while result.len < n:
         let part = c.recv(min(n - result.len, 4096))
         if part.len == 0: raise newException(IOError, "eof")
         result.add part
-        if arg.how == beSlow and opened.load > 0: sleep(1 + part.len div 2000)
+        if arg.how == beSlow and opened.load > 0: pace.keep(part.len)
         if arg.how == beLumpy and opened.load > 0:
           lump += part.len
           if lump >= 400_000: (lump = 0; sleep(600))

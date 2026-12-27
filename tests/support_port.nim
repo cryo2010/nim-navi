@@ -1,6 +1,6 @@
 ## A free port for a test peer on its own thread: the kernel picks one and the thread
 ## that starts the peer waits for it, so any number of suites can run at once.
-import std/[net, nativesockets, os, atomics]
+import std/[net, nativesockets, os, atomics, monotimes, times]
 when defined(windows):
   from std/winlean import shutdown
   const SO_RCVBUF = 0x1002      # not in std/winlean
@@ -39,3 +39,17 @@ proc hangUp*(fd: SocketHandle, patienceMs = 10_000) =
     if selectRead(fds, patienceMs) <= 0: break
     if recv(fd, addr buf[0], buf.len.cint, 0) <= 0: break
   fd.close()
+
+type Pace* = object
+  ## Reads at a steady rate by the clock. A `sleep` after each piece would not do: on a busy
+  ## machine each can take many times as long as it was asked to.
+  start: MonoTime
+  bytes: int
+
+proc startPace*(): Pace = Pace(start: getMonoTime())
+
+proc keep*(p: var Pace, n: int, perMs = 1500) =
+  ## Having read `n` more bytes, wait for as long as that is ahead of `perMs`.
+  p.bytes += n
+  let ahead = p.bytes div perMs - (getMonoTime() - p.start).inMilliseconds.int
+  if ahead > 0: sleep(ahead)

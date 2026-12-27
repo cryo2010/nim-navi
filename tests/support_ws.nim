@@ -11,6 +11,7 @@ when defined(posix): from std/posix import SO_RCVBUF, SOL_SOCKET
 else:
   from std/winlean import SOL_SOCKET
   const SO_RCVBUF = 0x1002           # winlean lacks it
+import ./support_port
 import navi/proto/ws   # sans-io WS core (handshake + frame codec)
 import navi/core/headers   # maxHeaderListBytes: the head cap the flood server passes
 
@@ -392,13 +393,14 @@ proc serveWsDeaf(ctx: WsSrv) {.thread.} =
       except CatchableError: discard
 
 proc serveWsSlow(ctx: WsSrv) {.thread.} =
-  ## Handshake, read one message at 1 to 2 MB/s, and answer its length only then. Pings
+  ## Handshake, read one message at 1.5 MB/s, and answer its length only then. Pings
   ## that come with it are not answered.
   wsAcceptOne(ctx, server, c):
     if wsHandshake(c):
       try:
         var dec: WsDecoder
         var f: Frame
+        var pace = startPace()
         while true:
           if dec.next(f):
             if f.opcode == opText: break
@@ -406,7 +408,7 @@ proc serveWsSlow(ctx: WsSrv) {.thread.} =
           let chunk = c.recv(4096)
           if chunk.len == 0: break
           dec.feed(chunk)
-          sleep(1 + chunk.len div 2000)
+          pace.keep(chunk.len)
         c.send(encodeFrame(opText, $f.payload.len, masked = false), flags = {})
         discard c.recv(4096)
       except CatchableError: discard
