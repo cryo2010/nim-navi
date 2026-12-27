@@ -32,6 +32,27 @@ suite "the end of a WebSocket, " & backendName:
     check got[0].len > 0
     check got == @[got[0], got[0], got[0], got[0]]
 
+  test "an error that is raised again and again should not grow":
+    var th: Thread[WsSrv]
+    var port: int
+    var sawEof = false
+    startWsMisbehave(th, port, sawEof)
+    proc run(): Future[seq[int]] {.async.} =
+      let ws = await open(port)
+      await ws.send("splitbad")
+      let r = await ws.stream()
+      doAssert (await r.readChunk()).len > 0
+      for i in 1 .. 400:
+        try:
+          if i mod 2 == 0: await r.takeOne()
+          else: await ws.takeOne()
+        except CatchableError as e:
+          if i in [20, 399, 400]: result.add e.getStackTraceEntries.len + e.msg.len
+    let got = waitFor run()
+    joinThread(th)
+    check got.len == 3
+    check max(got) < 2 * got[0] + 500
+
   test "an error in the middle of a streamed message should be raised by every later read":
     for cmd in ["datamid", "splitbad"]:
       checkpoint cmd

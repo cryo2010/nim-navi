@@ -267,7 +267,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## On chronos a `next` that is cancelled takes no event with it: the one after it goes on
   ## where it was. Have only one `next` pending at a time.
   while true:
-    if s.failed != nil: raise s.failed
+    if s.failed != nil: raise s.failed.again
     if s.closed: return none(SseEvent)   # also catches a close during a parked read
     # A server that floods events lets the read complete synchronously every time,
     # so this loop can run the whole soak without the underlying read ever parking.

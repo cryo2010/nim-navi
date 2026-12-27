@@ -9,7 +9,7 @@
 ## one entry module per program).
 
 import std/[tables, options]
-import navi/private/[entryguard, streamguard]
+import navi/private/[entryguard, streamguard, remembered]
 import navi/proto/sse
 import navi/core/public
 import navi/core/[engine, pool, session, decompress, redirect, retry, proxy, h2glue]

@@ -254,7 +254,7 @@ proc takeData(ws: WebSocket): bool =
     except CatchableError as e:
       if ws.failure == nil: ws.failure = if ws.link.failure != nil: ws.link.failure else: e
   if ws.link.failure != nil and ws.failure == nil: ws.failure = ws.link.failure
-  if ws.failure != nil: raise ws.failure
+  if ws.failure != nil: raise ws.failure.again
   if ws.eof: return false
   if ws.closed: raise newException(IOError, "navi: receive on a closed WebSocket")
   true
@@ -706,7 +706,7 @@ proc readChunk*(r: WsReader): Future[string] {.async.} =
   ## when a close cut it short: `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
   ## on.
-  if r.failed != nil: raise r.failed
+  if r.failed != nil: raise r.failed.again
   if r.done and not r.hasFirst: return ""
   try:
     if r.hasFirst:

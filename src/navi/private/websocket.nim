@@ -472,7 +472,7 @@ proc nextData(ws: WebSocket): bool =
   ## the connection is dropped now, so that it is not leaked when the caller's `close`
   ## no-ops. So it is on an error, which every later call raises as well. Only
   ## `timeouts.read` leaves everything as it was.
-  if ws.failure != nil: raise ws.failure
+  if ws.failure != nil: raise ws.failure.again
   if not ws.eof:
     if ws.closed: raise newException(IOError, "navi: receive on a closed WebSocket")
     var chunk: string
@@ -716,7 +716,7 @@ proc readChunk*(r: WsReader): string =
   ## when a close cut it short: `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
   ## on.
-  if r.failed != nil: raise r.failed
+  if r.failed != nil: raise r.failed.again
   if r.done and not r.hasFirst: return ""
   try:
     if r.hasFirst:

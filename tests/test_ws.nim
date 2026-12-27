@@ -1406,6 +1406,26 @@ suite "the end of a sync WebSocket":
       check got[0].len > 0
       for msg in got: check msg == got[0]
 
+  test "an error that is raised again and again should not grow":
+    var th: Thread[WsSrv]
+    var port: int
+    var sawEof = false
+    startWsMisbehave(th, port, sawEof)
+    let ws = open(port)
+    ws.send("splitbad")
+    let r = ws.stream()
+    check r.readChunk().len > 0
+    var sizes: seq[int]
+    for i in 1 .. 400:
+      try:
+        if i mod 2 == 0: discard r.readChunk()
+        else: discard ws.receive()
+      except CatchableError as e:
+        if i in [20, 399, 400]: sizes.add e.getStackTraceEntries.len + e.msg.len
+    joinThread(th)
+    check sizes.len == 3
+    check max(sizes) < 2 * sizes[0]
+
   test "after a close there is nothing more to receive":
     var th: Thread[WsSrv]
     var port: int

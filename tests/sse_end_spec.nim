@@ -31,6 +31,25 @@ suite "the end of an event stream (" & sseBackend & ")":
         await s.close()
         await api.close()
 
+  test "an error that is raised again and again does not grow":
+    scenario:
+      let api = newNavi()
+      let events = await api.sse(sseBase & "/cut", reconnect = false)
+      let body = await api.stream.get(sseBase & "/cut")
+      check (await events.next()).get.data == "one"
+      var sizes: seq[int]
+      for i in 1 .. 400:
+        try:
+          if i mod 2 == 0: discard await events.next()
+          else: discard await body.readChunk()
+        except CatchableError as e:
+          if i in [20, 21, 399, 400]: sizes.add e.getStackTraceEntries.len + e.msg.len
+      check sizes.len == 4
+      check max(sizes) < 2 * max(sizes[0], sizes[1]) + 500
+      await events.close()
+      await body.close()
+      await api.close()
+
   test "a tripped token ends the stream for good, reconnecting or not":
     scenario:
       for reconnect in [false, true]:

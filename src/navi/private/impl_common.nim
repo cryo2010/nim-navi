@@ -522,7 +522,7 @@ proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
       h1DrainBody(side, parser, sink, keep,
                   client.config.wantsDecompress, client.config.maxResponseBytes)
       result = parser.toResponse()
-    if up.failure != nil: raise up.failure   # it shut the connection down, which a
+    if up.failure != nil: raise up.failure.again   # it shut the connection down, which a
                                              # response without a length takes for its end
     keep = await(settle(up)) and keep
   except CatchableError as e:

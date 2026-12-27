@@ -3,7 +3,7 @@
 # `nim js` without pulling in std/asyncdispatch (which has no JS backend).
 
 import std/[options, tables]
-import navi/private/[entryguard, streamguard, guard_common]
+import navi/private/[entryguard, streamguard, guard_common, remembered]
 import navi/proto/sse
 import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs

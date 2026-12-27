@@ -356,7 +356,7 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
-  if sr.failed != nil: sr.failed
+  if sr.failed != nil: sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
 proc fail(sr: StreamResponse, e: ref CatchableError) =
@@ -379,7 +379,7 @@ proc readChunk*(sr: StreamResponse): string =
   ## timeout, a cancellation. So "" is only ever the real end of the body: a read after an
   ## error raises that error again. A handle that the caller has closed gives "".
   if sr.phase != spOpen:
-    if sr.failed != nil: raise sr.failed
+    if sr.failed != nil: raise sr.failed.again
     return ""
   try:
     throwIfCancelled(sr.cancel)
