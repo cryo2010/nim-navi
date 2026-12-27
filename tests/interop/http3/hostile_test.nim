@@ -502,7 +502,7 @@ proc testFailedWrite() =
   for body in Body:
     api.served("/ok")
     let connections = seen("joined")
-    failingWrites = if isSync: 3 else: 2         # (it looks after an idle connection first)
+    failingWrites = 2                            # the first has begun a packet
     var why = ""
     try: discard api.send("/ok", body, 1)
     except CatchableError as e: why = e.msg
