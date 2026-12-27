@@ -289,7 +289,7 @@ MUTANTS = [
 HOSTILE = [
     ("an early answer erases the stream that is still sent from", CPP,
      "  s.released = !s.closed;\n", "  s.released = false;\n",
-     ["testLostTail", "testHoard"]),
+     where(["testLostTail", "testHoard"], only_async=["testUsedUp", "testAbandoned"])),
     ("the server is not told that it gets no more of a request", CPP,
      "  if (!s.closed && !(s.done && !s.reset && s.fin_sent)) {\n", "  if (false) {\n",
      where(["testEarlyAnswer", "testCappedDrip"], only_async=["testBusyProducer"])),
