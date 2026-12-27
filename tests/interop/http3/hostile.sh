@@ -24,7 +24,7 @@ BACKENDS=${NAVI_H3V_BACKENDS:-sync async chronos}
 for backend in $BACKENDS; do
   # shellcheck disable=SC2086
   nim c --hints:off --warnings:off --path:"$ROOT/src" --nimcache:"$TMP/cache_$backend" \
-    -d:ssl -d:naviHttp3 "-d:use${backend^}" -d:naviH3Faults ${NAVI_H3V_NIMFLAGS:-} \
+    -d:ssl -d:naviHttp3 "-d:use${backend^}" ${NAVI_H3V_NIMFLAGS:-} \
     -o:"$TMP/hostile_$backend" "$DIR/hostile_test.nim" >"$TMP/build_$backend" 2>&1 &
 done
 wait

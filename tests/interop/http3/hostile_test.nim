@@ -3,9 +3,21 @@
 ## hostile_origin.py on NAVI_H3_HANDLES_PORT. `--list` prints the names of the tests, any
 ## of which may be given as arguments.
 include ./clients
+from navi/core/headers as naviheaders import nil
+
+{.compile: "endless_recv.c".}
+var flood {.importc: "navi_flood", nodecl.}: cint
+{.emit: "/*VARSECTION*/ extern int navi_flood;".}
+
+{.compile: "failed_submit.c".}
+{.passL: "-ldl".}
+var failingSubmits {.importc: "navi_failing_submits", nodecl.}: cint
+{.emit: "/*VARSECTION*/ extern int navi_failing_submits;".}
 
 let relayed = port + 2         # hostile_origin.py's relay, which loses what /hole wants lost
 let lossy = port + 3           # and the one that loses every eighth datagram
+let unwilling = port + 4       # sends a GOAWAY after each handshake
+let slow = port + 5            # a relay that lets about 1 MB a second through
 
 proc logged(start: string): int =
   for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
@@ -214,11 +226,183 @@ proc testProducerFails() =
     doAssert logged("complete /never") == 0, $how & ": taken for a whole request"
     doAssert logged("tcp POST /never") == 0, $how & ": sent again without its body"
   api.config.timeouts.attempt = 0
+  api.config.timeouts.total = 300
+  for lateTrailers in [false, true]:
+    var left = 2
+    let parts: BodyProducer = proc(): string =
+      dec left
+      if left > 0: return "bbb"
+      if not lateTrailers: os.sleep(400)
+    let trailers: TrailerProducer = proc(): naviheaders.Headers =
+      if lateTrailers: os.sleep(400)
+    var why = ""
+    try: discard now api.stream(POST, origin & "/never", body = parts, trailersAtEnd = trailers)
+    except naviresp.TimeoutError: why = "timed out"
+    doAssert why == "timed out", "lateTrailers=" & $lateTrailers
+    pause(100)
+    doAssert logged("complete /never") == 0, "ended late, but taken for a whole request"
+  api.config.timeouts.total = 0
   let r = now api.get(twoWay & "/ok")
   doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
   when not isSync: doAssert seen("joined") == connections + 1, "the connection was lost"
   now api.close()
   echo "a producer that failed ended its request"
+
+proc testFlood() =
+  ## More datagrams than one can read keep no request from its limits, nor from its answer.
+  for (total, read) in [(500, 0), (0, 500)]:
+    let api = client(total = total, read = read)
+    api.served("/ok")
+    flood = 1
+    var why = ""
+    let ms = timed:
+      try: discard now api.get(origin & "/never")
+      except naviresp.TimeoutError: why = "timed out"
+    doAssert why == "timed out" and ms in 490 .. 1500, why & " after " & $ms & " ms"
+    api.served("/ok")
+    let s = now api.stream(POST, origin & "/ok", body = producer(3))
+    doAssert (now s.readChunk()) == "ok"
+    now s.close()
+    now api.close()
+    flood = 0
+  echo "a flood of datagrams outran nothing"
+
+proc testInterim() =
+  ## Nothing of an interim response gets into the final one, however many there are.
+  let api = client()
+  for path in ["/hints/1", "/hints/2000"]:
+    let r = now api.get(origin & path)
+    doAssert (r.status, r.body) == (200, "ok")
+    doAssert "x-early" notin r.headers and "set-cookie" notin r.headers, $r.headers
+    doAssert api.jar.len == 0, "a cookie of an interim response was kept"
+    let s = now api.stream.get(origin & path)
+    doAssert s.status == 200 and "x-early" notin s.headers
+    now s.close()
+  now api.close()
+  echo "interim responses left no trace"
+
+proc testFatFields() =
+  ## A header section is bounded, as on http/1.1 and h2, whichever it is.
+  let api = client()
+  api.served("/ok")
+  let connections = seen("joined")
+  for where in ["head", "interim", "tail"]:
+    for streamed in [false, true]:
+      var why = ""
+      try:
+        if streamed:
+          let s = now api.stream.get(origin & "/fat/" & where)
+          while (now s.readChunk()).len > 0: discard
+        else: discard now api.get(origin & "/fat/" & where)
+      except naviresp.HeaderTooLargeError: why = "too large"
+      doAssert why == "too large", where & " streamed=" & $streamed
+  api.served("/ok")
+  when not isSync: doAssert seen("joined") == connections, "the connection was lost"
+  now api.close()
+  echo "a header section without end was refused"
+
+proc testCappedDrip() =
+  ## `maxResponseBytes` ends a response that never does.
+  let api = client(read = 1000)
+  api.config.maxResponseBytes = 5000
+  api.served("/ok")
+  let gone = seen("gone /drip")
+  var why = ""
+  let ms = timed:
+    try: discard now api.get(origin & "/drip")
+    except naviresp.ResponseTooLargeError: why = "too large"
+  doAssert why == "too large" and ms < 1000, why & " after " & $ms & " ms"
+  doAssert waitUntil(seen("gone /drip") == gone + 1), "the server was not told"
+  now api.close()
+  echo "a response was cut off at maxResponseBytes"
+
+proc testRefusedBody() =
+  ## A producer keeps nothing alive once the server has refused the rest of the body.
+  proc mustTimeOut(what: string, open: proc(api: Navi)) =
+    let api = client(read = 500)
+    var why = "it succeeded"
+    let ms = timed:
+      try: open(api)
+      except CatchableError as e: why = e.msg
+    doAssert "read timed out" in why and ms < 1500, what & ": " & why & " after " & $ms & " ms"
+    now api.close()
+  var asked = 0
+  let slow: BodyProducer = proc(): string {.closure, raises: [CatchableError].} =
+    inc asked
+    os.sleep(60)
+    "b"
+  mustTimeOut("request()", proc(api: Navi) = discard now api.post(origin & "/refuse", body = slow))
+  doAssert asked < 12, "asked " & $asked & " times"
+  mustTimeOut("stream()", proc(api: Navi) =
+    discard now api.stream(POST, origin & "/refuse", body = slow))
+  when not isSync:
+    let never = newFuture[string]("never")
+    var pulls = 0
+    let stuck: AsyncBodyProducer = proc(): Future[string] =
+      inc pulls
+      if pulls > 1: return never
+      result = newFuture[string]("first")
+      result.complete("b")
+    mustTimeOut("a producer that waits", proc(api: Navi) =
+      discard now api.stream(POST, origin & "/refuse", body = stuck))
+  echo "a refused body kept no request alive"
+
+proc testUnwilling() =
+  ## A server that sends a GOAWAY after every handshake costs one connection for all who
+  ## wait for it, not one for each. The connection is closed once nobody can use it.
+  let api = client(via = unwilling)
+  proc overTcp(): string =
+    let r = now api.post(twoWay & "/x", body = "b")
+    r.httpVersion & " " & r.body
+  when isSync: doAssert overTcp() == "HTTP/1.1 tcp"
+  else:
+    var all: seq[Future[Response]]
+    for i in 1 .. 30: all.add api.post(twoWay & "/x", body = "b")
+    for fut in all:
+      doAssert waitUntil(fut.finished)
+      let r = now fut
+      doAssert (r.httpVersion, r.body) == ("HTTP/1.1", "tcp")
+    doAssert seen("joined") <= 2, $seen("joined") & " connections"
+  for _ in 1 .. 3:
+    let left = seen("left")
+    doAssert overTcp() == "HTTP/1.1 tcp"        # finds that the last one is of no use
+    doAssert waitUntil(seen("left") > left), "a useless connection stays"
+  now api.close()
+  doAssert waitUntil(seen("left") == seen("joined"))
+  echo "an unwilling server was left alone"
+
+proc testSlowUpload() =
+  ## A body that the network takes slowly outlives `timeouts.read`: each acknowledgement
+  ## is progress, also when nothing else is left to do but to wait for them.
+  let api = client(read = 400, via = slow)
+  api.served("/ok")
+  for body in [bBuffered, bUpload]:
+    let ms = timed: doAssert api.send("/ok", body, 40) == (200, "ok")
+    doAssert ms > 1200, "it took only " & $ms & " ms"
+  now api.close()
+  echo "a slow upload was let finish"
+
+proc testFailedSubmits() =
+  ## Requests that fail before their first byte use up nothing of what the server grants.
+  let api = client()
+  api.served("/ok")
+  when isSync:                                  # it takes a new connection after that
+    failingSubmits = 1
+    api.served("/ok")
+    doAssert seen("joined") == 2
+  else:
+    for body in Body:
+      for _ in 1 .. 150:                        # the origin allows 128 at a time
+        failingSubmits = 1
+        var failed = false
+        try: discard api.send("/ok", body, 1)
+        except CatchableError: failed = true
+        doAssert failed and failingSubmits == 0, $body
+        pause(1)
+      api.served("/ok")
+    doAssert seen("joined") == 1
+  now api.close()
+  echo "failed requests gave their streams back"
 
 proc testLargeAnswer() =
   ## A buffered response larger than the stream's flow-control window (8 MiB).
@@ -226,6 +410,14 @@ proc testLargeAnswer() =
   const size = 20_000_000
   let r = now api.get(origin & "/give/" & $size)
   doAssert (r.httpVersion, r.body.len) == ("HTTP/3", size)
+  let s = now api.stream.get(origin & "/give/" & $size)
+  var got = 0
+  while true:
+    let part = now s.readChunk()
+    if part.len == 0: break
+    if got < size div 2 and got + part.len >= size div 2: pause(1000)
+    got += part.len
+  doAssert got == size
   now api.close()
   echo "a large response arrived"
 
@@ -240,3 +432,11 @@ run testHoard
 run testBusyProducer
 run testProducerFails
 run testLargeAnswer
+run testFlood
+run testUnwilling
+run testSlowUpload
+run testFailedSubmits
+run testInterim
+run testFatFields
+run testCappedDrip
+run testRefusedBody

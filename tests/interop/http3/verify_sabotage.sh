@@ -45,6 +45,8 @@ SYNC_STREAM = "src/navi/private/stream_download.nim"
 UPLOAD = "src/navi/private/stream_upload.nim"
 ASYNC_CLIENT = "src/navi/private/impl_common.nim"
 COMMON = "src/navi/backend/quic_common.nim"
+ENDING = "src/navi/backend/quic_end.nim"
+ASYNC_UPLOAD = "src/navi/private/impl_upload.nim"
 
 
 def refused(what, code):
@@ -293,6 +295,45 @@ HOSTILE = [
      ["testEarlyAnswer"]),
     ("a producer that fails late ends the body", QUIC,
      "      pe.givenUp()\n", "", {"sync": ["testBusyProducer", "testProducerFails"]}),
+    ("a buffered response gets no more window", CPP,
+     "  if (sp->cap_body && !sp->too_large)\n", "  if (false)\n", ["testLargeAnswer"]),
+    ("the fields of an interim response are kept", CPP,
+     "    s.status = 0;\n    s.resp_headers.clear();\n", "    s.status = 0;\n", ["testInterim"]),
+    ("a header section has no limit", CPP,
+     "  if (s.fields <= kMaxFields) return true;\n", "  return true;\n", ["testFatFields"]),
+    ("a response that is too large is read to its end", CPP,
+     "{ return s.done || s.too_large; }", "{ return s.done; }", ["testCappedDrip"]),
+    ("a producer is asked again although the server refused the rest", CPP,
+     "over(*s) || s->write_shut) return -1;", "over(*s)) return -1;", ["testRefusedBody"]),
+    ("a producer that takes its time keeps the connection from being read", CPP,
+     "  if (now - c->pulling_since >= kPullBudget) {\n", "  if (false) {\n", ["testRefusedBody"]),
+    ("a producer is waited for although the server refused the rest", ENDING,
+     "l.held and navi_h3_upload_pending(qc.c, sid) >= 0 or", "l.held or",
+     where(["testRefusedBody"], backends=("asyncdispatch", "chronos"))),
+    ("an upload never gives the event loop a turn", ASYNC_UPLOAD,
+     "      await fairYield()                #", "      #",
+     where(["testRefusedBody"], backends=("asyncdispatch", "chronos"))),
+    ("datagrams are read for as long as there are any", CPP,
+     "constexpr int kMaxDatagrams = 256;", "constexpr int kMaxDatagrams = 2147483647;",
+     ["testFlood"]),
+    ("everyone who waits for a connection opens another if it is of no use", ASYNC_CLIENT,
+     """        if qc == nil or not qc.usable:
+          raise newException(QuicError, "navi: the new HTTP/3 connection takes no requests")
+""", "", where(["testUnwilling"], backends=("asyncdispatch", "chronos"))),
+    ("a connection that nobody can use is left open", COMMON,
+     "  if qc.unread.len == 0:\n    qc.alive = false\n    wake(qc)\n", "",
+     where(["testUnwilling"], backends=("asyncdispatch", "chronos"))),
+    ("an acknowledgement is no progress", CPP,
+     "  if (auto it = c->streams.find(stream_id); it != c->streams.end()) ++it->second.moved;\n"
+     "  if (c->h3) nghttp3_conn_add_ack_offset",
+     "  if (c->h3) nghttp3_conn_add_ack_offset", ["testSlowUpload"]),
+    ("a request that could not be submitted keeps its stream", CPP,
+     "    shut_stream(c, sid, NGHTTP3_H3_REQUEST_CANCELLED);\n    c->streams.erase(sid);\n",
+     "    c->streams.erase(sid);\n",
+     where(["testFailedSubmits"], backends=("asyncdispatch", "chronos"))),
+    ("a body whose trailers come after the deadline is ended", UPLOAD,
+     "        discard left()                 #", "        #",
+     {"sync": ["testProducerFails"]}),
 ]
 SUITES = {"verify.sh": MUTANTS, "hostile.sh": HOSTILE}
 
