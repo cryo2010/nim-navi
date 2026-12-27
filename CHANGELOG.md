@@ -81,11 +81,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   afterwards. A GOAWAY or REFUSED_STREAM that came after the headers made it count as
   unprocessed, so that a POST could be processed several times.
 - **A streamed upload that is given up can no longer look complete**, with `request()` as with
-  `stream()`. If the producer
-  reported the end of the body after the token had tripped or `timeouts.total` was up (one
-  that answers its cancellation with `""`, for example), or if an async request was cancelled
-  in the moment between the response headers and the handle, the body was ended in an orderly
-  way, so that the server took the part it had for all of it.
+  `stream()`. If the producer reported the end of the body after the token had tripped or
+  `timeouts.total` was up (one that answers its cancellation with `""`, for example), or if
+  an async request was cancelled in the moment between the response headers and the handle,
+  the body was ended in an orderly way, so that the server took the part it had for all of it.
 - **asyncdispatch, chronos: a `stream()` given up while nobody reads it sends no more of its
   body.** After a cancelled token or `timeouts.total` the upload went on as soon as the
   server took data again, and was completed: always over h2 if the body was a string, and
