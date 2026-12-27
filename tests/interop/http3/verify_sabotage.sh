@@ -331,8 +331,8 @@ HOSTILE = [
      "    shut_stream(c, sid, NGHTTP3_H3_REQUEST_CANCELLED);\n    c->streams.erase(sid);\n",
      "    c->streams.erase(sid);\n",
      where(["testFailedSubmits"], backends=("asyncdispatch", "chronos"))),
-    ("a body whose trailers come after the deadline is ended", UPLOAD,
-     "        discard left()                 #", "        #",
+    ("a body whose trailers come after the deadline is ended", QUIC,
+     "    let ms = remainingMs(c.deadline)\n", "    let ms = max(1, remainingMs(c.deadline))\n",
      {"sync": ["testProducerFails"]}),
 ]
 SUITES = {"verify.sh": MUTANTS, "hostile.sh": HOSTILE}

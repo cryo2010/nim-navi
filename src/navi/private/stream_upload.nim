@@ -277,9 +277,8 @@ when defined(naviHttp3):
       let chunk = up.nextChunk()
       if chunk.len > 0: qc.uploadSend(sid, chunk)
       else:
-        let trailers = up.lastTrailers()
-        discard left()                 # the producer may have run past the deadline
-        qc.uploadFinish(sid, h2TrailerList(trailers))
+        # (If the producer has run past the deadline, `pump` raises before this goes out.)
+        qc.uploadFinish(sid, h2TrailerList(up.lastTrailers()))
         up.release()
         up.ended = true
       return 0
