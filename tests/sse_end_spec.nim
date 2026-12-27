@@ -1,7 +1,7 @@
 ## Shared spec: how an event stream ends, on every native client. Instantiated by
 ## test_sse_end.nim, test_sse_end_async.nim and test_sse_end_chronos.nim, which import
 ## their client and define `sseBackend` and the shims `scenario` and, on chronos, `nap`.
-import std/[strutils, times]
+import std/[os, strutils, times]
 
 let sseBase = startSseServer()
 
@@ -85,6 +85,25 @@ suite "the end of an event stream (" & sseBackend & ")":
       check (await shut.next()).isNone
       await api.close()
 
+  test "the time that the caller takes is no silence of the server":
+    scenario:
+      let api = newNavi()
+      for how in ["awaits", "blocks", "blocks a next"]:
+        checkpoint how
+        let s = await api.sse(sseBase & "/paced", reconnect = false, idleTimeoutMs = 400)
+        var got: seq[string]
+        while true:
+          let pending = s.next()
+          if how == "blocks a next": os.sleep(600)   # what comes meanwhile is there in time
+          let ev = await pending
+          if ev.isNone: break
+          got.add ev.get.data
+          if how == "awaits": await nap(600)
+          elif how == "blocks": os.sleep(600)
+        check got == @["one", "0", "1", "2", "3"]
+        await s.close()
+      await api.close()
+
   test "a handle that the caller has closed writes nothing more":
     scenario:
       let api = newNavi()
@@ -110,6 +129,23 @@ suite "the end of an event stream (" & sseBackend & ")":
       await api.close()
 
   when sseBackend == "chronos":
+    test "the waiting of cancelled nexts adds up":
+      scenario:
+        let api = newNavi()
+        let s = await api.sse(sseBase & "/silent", reconnect = false, idleTimeoutMs = 400)
+        check (await s.next()).get.data == "one"
+        let start = epochTime()
+        var why = ""
+        while why.len == 0 and epochTime() - start < 5:
+          let pending = s.next()
+          await nap(50)
+          if not pending.finished: await pending.cancelAndWait()
+          if not pending.cancelled:
+            why = failureOf: discard await pending
+        check "TimeoutError" in why
+        check epochTime() - start in 0.35 .. 2.0
+        await api.close()
+
     test "a next that is cancelled takes no event with it":
       scenario:
         for idle in [0, 5000]:

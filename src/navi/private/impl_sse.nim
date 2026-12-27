@@ -28,7 +28,9 @@ type
     sawEvent: bool        ## the current connection delivered at least one event
     idleTimeoutMs: int    ## bound on a single read / (re)open wait; 0 = unbounded
     idleDeadline: Future[void]  ## the stream's ONE re-armed idle bound (see `awaitRead`)
-    lastByteAt: MonoTime  ## when the last chunk (any byte) landed; the bound slides off it
+    silence: int64        ## ns that reads have waited since the last chunk (any byte).
+                          ## Not the time since then: the caller's own work between two
+                          ## `next` says nothing about the server
     handle: StreamResponse
     reading: Future[string]     ## the read that is under way on `handle`; see `next`
     failed: ref CatchableError  ## what ended the stream, if it was an error
@@ -65,7 +67,7 @@ proc openConn(s: SseStream): Future[void] {.async.} =
     raise newException(IOError,
       "navi: SSE expected Content-Type text/event-stream, got '" & ct & "'")
   s.handle = handle
-  s.lastByteAt = getMonoTime()     # a fresh connection gets a full idle window
+  s.silence = 0                    # a fresh connection gets a full idle window
 
 proc sse*(client: Navi, target: string, verb = GET,
           headers = initHeaders(), body = "",
@@ -125,7 +127,8 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## stream is treated as wedged and reconnected (resending Last-Event-ID), so a
   ## parked read cannot hang forever -- the failure mode when all timeouts are off
   ## and reconnect only runs after a read returns (over a stalled HTTP/2 mux). Any
-  ## byte -- including a keep-alive `:` comment -- resets it, so a live-but-quiet
+  ## byte -- including a keep-alive `:` comment -- resets it, and only the time in which
+  ## `next` waits counts, not that of your own code between two calls. So a live-but-quiet
   ## stream is not disturbed; set 0 to disable (only for a server known to go silent
   ## for long stretches without sending keep-alives).
   ##
@@ -237,14 +240,25 @@ proc awaitRead(s: SseStream, readFut: Future[string]): Future[bool] {.async.} =
   ## per read: a sliding window of them that no collection can reclaim, since they are
   ## reachable from the dispatcher.
   while true:
-    let idleMs = int((getMonoTime() - s.lastByteAt).inMilliseconds)
-    if idleMs >= s.idleTimeoutMs: return false    # a whole window without a byte
+    let idleMs = int(s.silence div 1_000_000)
+    if idleMs >= s.idleTimeoutMs: break           # a whole window without a byte
+    # A pending one is never due too late: since it was set, `silence` has grown by no
+    # more than the time that has passed.
     if s.idleDeadline == nil or s.idleDeadline.finished:
       s.idleDeadline = sleepAsync(msOf(s.idleTimeoutMs - idleMs))
-    if await awaitWithin(readFut, s.idleDeadline): return true
+    let since = getMonoTime().ticks
+    try:
+      if await awaitWithin(readFut, s.idleDeadline): return true
+    finally: s.silence += getMonoTime().ticks - since     # also if cancelled
     # The deadline elapsed, but it may have been armed before this read started (a
     # window that began at an earlier chunk): re-arm for what is left and keep waiting
-    # on the same read. Only a full window with no byte at all returns false above.
+    # on the same read. Only a full window with no byte at all ends the loop.
+  # Something else in the program may have held the event loop up all this time, with the
+  # data waiting in the socket: let it have some turns first.
+  for _ in 1 .. 3:
+    if readFut.finished: return true
+    await sleepAsync(msOf(1))
+  return readFut.finished
 
 proc giveUp(s: SseStream, e: ref CatchableError) {.async.} =
   ## The stream is over with an error, which every later `next` raises as well: "none"
@@ -326,7 +340,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
     # Bound it so a wedged mux (a parked read that never returns or raises)
     # is caught here and driven back through reconnect+backoff, instead of hanging
     # forever. Any byte, incl. a keep-alive comment, completes it and resets
-    # the bound (`lastByteAt`), so a live-but-quiet stream is untouched.
+    # the bound (`silence`), so a live-but-quiet stream is untouched.
     #
     # A read that completed synchronously needs no bound at all -- under a server that
     # floods events that is most of them -- and one that parks is bounded by the
@@ -361,7 +375,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
     var failure: ref CatchableError
     try:
       chunk = readFut.read()
-      s.lastByteAt = getMonoTime()      # a byte landed: the idle window starts over
+      s.silence = 0                     # a byte landed: the idle window starts over
       if chunk.len > 0:
         # A maxSseEventBytes breach leaves a parse state that is of no use, so it ends the
         # stream, and the handle must not leak a socket (on h2, a mux slot).

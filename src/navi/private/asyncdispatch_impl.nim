@@ -18,7 +18,7 @@ from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
 from navi/backend/lifetime import isClosed
 from navi/backend/unsent import ReadLimit, waitMs
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
-from std/monotimes import getMonoTime, MonoTime, `+`, `-`, `<`  # stream whole-exchange
+from std/monotimes import getMonoTime, MonoTime, ticks, `+`, `-`, `<`  # stream whole-exchange
 from std/times import Duration, initDuration, inMilliseconds  # deadline (sync parity)
 when defined(naviHttp3):
   import navi/core/altsvc

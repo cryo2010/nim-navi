@@ -239,6 +239,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A streamed WebSocket message no longer ends at a frame that carries nothing.** A server
   may send such a frame at any place in a message. `each` and `readChunk` took it for the
   end, so the message looked complete and the rest of it was lost.
+- **asyncdispatch, chronos: `idleTimeoutMs` of an event stream counts the silence of the
+  server only.** A handler that took longer than that, or anything else that held the event
+  loop up, had the stream taken for dead, though events were waiting in the socket: they
+  were lost, or the stream ended with a `TimeoutError`.
 - **sync: `timeouts.read` bounds a `receive` on a WebSocket with a longer `keepAlive`**,
   which made it ineffective.
 - **sync: the `keepAlive` of a WebSocket no longer waits for good.** Anything that made the
