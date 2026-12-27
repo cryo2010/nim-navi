@@ -1813,15 +1813,21 @@ int navi_h3_flush(H3Conn *c) {
   return n < 0 ? -1 : 0;
 }
 
-// Feed every datagram that has already arrived to the connection, then run its timer
-// if that is due. Never waits and never sends. Returns 0, or -1 with the reason recorded.
+// The most datagrams that are read in one go. Whoever can send to the socket can send
+// faster than we read, and would keep us from ever looking at a timeout again.
+constexpr int kMaxDatagrams = 256;
+
+int navi_h3_max_datagrams(void) { return kMaxDatagrams; }
+
+// Feed the datagrams that have already arrived to the connection, then run its timer if
+// that is due. Never waits and never sends. Returns 0, or -1 with the reason recorded.
 int navi_h3_service(H3Conn *c) {
   clear_error();   // see navi_h3_new
   if (c->writing) return 0;   // (see send_step)
   std::array<std::uint8_t, 1500> buf{};
-  // EVERY queued datagram, not just one: a streamed upload otherwise advances one
-  // MAX_STREAM_DATA per cycle and crawls.
-  for (;;) {
+  // As many as there are, not just one: a streamed upload otherwise advances one
+  // MAX_STREAM_DATA per cycle and crawls. What is left makes the next wait a short one.
+  for (int i = 0; i < kMaxDatagrams; ++i) {
     ssize_t r = recv(c->fd, buf.data(), buf.size(), 0);
     if (r < 0 && navi_h3_io_error(c, errno) != 0) return -1;
     if (r <= 0) break;

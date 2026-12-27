@@ -208,6 +208,7 @@ proc navi_h3_accepts*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_reset_waiting*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_writing*(c: pointer): cint {.importc, cdecl.}
   ## 0 once the peer has closed the connection or sent a GOAWAY
+proc navi_h3_max_datagrams*(): cint {.importc, cdecl.}
 proc navi_h3_timeout_ms*(c: pointer): uint64 {.importc, cdecl.}
 proc navi_h3_handle_timeout*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_handshake_done*(c: pointer): cint {.importc, cdecl.}

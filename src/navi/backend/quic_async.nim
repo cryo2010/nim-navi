@@ -97,7 +97,7 @@ proc step(qc: QuicConn) {.async.} =
   await signal
   qc.wakeup = nil
 
-  while true:                                   # drain incoming datagrams
+  for _ in 1 .. navi_h3_max_datagrams():        # drain incoming datagrams
     let r = sockRecv(rawFd(qc.fd), addr buf[0], csize_t(buf.len), 0)
     if r < 0: h3CheckSocket(qc.c, osLastError())
     if r <= 0: break
