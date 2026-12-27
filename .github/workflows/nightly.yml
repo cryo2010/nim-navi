@@ -9,9 +9,9 @@ name: nightly
 # failing on a genuine navi protocol/parse bug, on a rejected certificate, and when
 # not one site answered.
 #
-# The sabotage job needs no network; it is here because it rebuilds the TLS
-# conformance suite once per deliberately broken copy of navi, which is too slow for
-# a PR.
+# The other jobs need no network; they are here because they are too slow for a PR: the
+# unit tests 30 times over, and the sabotage jobs, which rebuild a suite once per
+# deliberately broken copy of navi.
 on:
   schedule:
     - cron: "0 6 * * *"     # 06:00 UTC nightly
@@ -52,6 +52,32 @@ jobs:
       - name: Run the live interop test
         shell: bash
         run: nim c -r --path:src -d:ssl --hints:off tests/interop/live.nim
+
+  # ci.yml's `tests` jobs with 30 repeats instead of 3, to find tests that fail now and
+  # then. Without --bail, so that one of them does not hide the others.
+  repeated-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mm: [orc, arc]
+    name: repeated tests (--mm:${{ matrix.mm }})
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-nim
+        with:
+          packages: checksums chronos checkmate
+
+      # Runtime libs for the br/zstd decompression tests (loaded via dynlib).
+      - name: Install brotli/zstd
+        run: sudo apt-get update && sudo apt-get install -y libbrotli1 libzstd1
+
+      - name: Run tests
+        run: checkmate --loop=30 --loop-in-process --nimflags:"--mm:${{ matrix.mm }}"
 
   # Proves the TLS conformance suite can fail: it must pass against navi's own
   # source, and fail in the expected cases against each copy with one part of the
