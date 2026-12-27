@@ -444,6 +444,34 @@ proc serveWsBurst(ctx: WsSrv) {.thread.} =
           ctx.closeBody[].add b
       except CatchableError: discard
 
+proc serveWsEmpty(ctx: WsSrv) {.thread.} =
+  ## Handshake, then what the client's text names. "gaps": a message with many frames that
+  ## carry nothing, and a second message. "flood" and "drip": a message that never gets
+  ## beyond "x", as fast as it goes and one frame every 50 ms, until the client is gone.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      proc part(op: Opcode, data: string, fin = false): string =
+        encodeFrame(op, data, masked = false, fin = fin)
+      try:
+        var dec: WsDecoder
+        var f: Frame
+        while not dec.next(f): dec.feed(c.recv(4096))
+        let nothing = part(opContinuation, "")
+        if f.payload == "gaps":
+          c.send(part(opText, "") & part(opContinuation, "a") & nothing.repeat(1000) &
+                 part(opContinuation, "b") & part(opPing, "", fin = true) & nothing &
+                 part(opContinuation, "", fin = true) &
+                 part(opText, "", fin = true) & part(opText, "next", fin = true), flags = {})
+          while c.recv(4096).len > 0: discard
+        else:
+          c.send(part(opText, "x"), flags = {})
+          let flood = f.payload == "flood"
+          let more = if flood: nothing.repeat(8000) else: nothing
+          for _ in 1 .. (if flood: 1_000_000 else: 400):
+            c.send(more, flags = {})
+            if not flood: sleep(50)
+      except CatchableError: discard
+
 proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var int,
              rcvBuf = 0, cert = "", key = "") =
   ## Launch a WS server on an ephemeral port, write it to `port` (a mutable `var`),
@@ -463,6 +491,7 @@ proc startWsDeaf*(th: var Thread[WsSrv], port: var int, cert = "", key = "") =
 proc startWsSlow*(th: var Thread[WsSrv], port: var int) =
   # The small buffer because what the server's system has taken counts as taken.
   startWs(th, serveWsSlow, port, rcvBuf = 8192)
+proc startWsEmpty*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsEmpty, port)
 proc startWsPingCounter*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsPingCounter, port)
 proc startWsStreamEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStreamEcho, port)
 proc startWsLastWords*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLastWords, port)

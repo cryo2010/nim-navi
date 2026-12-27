@@ -1,8 +1,10 @@
 ## The asyncdispatch client after its own close: ws_closed_spec.nim.
 import unittest
-import std/[os, strutils]
+import std/[monotimes, os, strutils]
+from std/times import inMilliseconds
 import std/asyncdispatch
 import navi/asyncdispatch
+from navi/core/response import nil
 from navi/proto/ws import Opcode
 import ./support_heirs
 import ./support_tls
@@ -21,3 +23,4 @@ template scenario(body: untyped) =
   waitFor run()
 
 include ./ws_closed_spec
+include ./ws_empty_spec

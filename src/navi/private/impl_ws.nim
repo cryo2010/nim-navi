@@ -46,6 +46,7 @@ type
                               ## teardown idempotent (h2/h3 own a dedicated connection)
     headers*: Headers         ## of the server's handshake response; see `protocol`
     maxMessageBytes: int      ## cap on a reassembled message; 0 = unlimited
+    readMs: int               ## `timeouts.read` at the open
     keepAlive: int            ## ms between keepalive pings while receiving; 0 = off
     pingOutstanding: bool      ## a keepalive ping is awaiting any inbound byte
     reading: Future[string]   ## the read under way. It is kept until its result is
@@ -65,7 +66,7 @@ proc newWebSocket(client: Navi, tr: WsTransport, guard: StreamGuard, headers: He
                   maxMessageBytes, keepAlive: int): WebSocket =
   WebSocket(link: WsLink(tr: tr, sendMs: client.config.totalMs, open: true),
             guard: guard, headers: headers, maxMessageBytes: maxMessageBytes,
-            keepAlive: min(keepAlive, maxBudgetMs))
+            readMs: client.config.readMs, keepAlive: min(keepAlive, maxBudgetMs))
 
 proc takenBytes(tr: WsTransport): int =
   ## What the peer has taken so far.
@@ -737,33 +738,43 @@ proc readChunk*(r: WsReader): Future[string] {.async.} =
   ## when a close cut it short: `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
   ## on.
+  ##
+  ## Frames without a payload are skipped, since "" would tell of the end. The server may
+  ## send nothing else for `timeouts.read` at most, or it could keep this going for good.
   if r.failed != nil: raise r.failed.again
   if r.done and not r.hasFirst: return ""
   try:
     r.ws.checkReceivable()
-    if r.hasFirst:
-      r.hasFirst = false
-      await r.checkTextUtf8(r.first)
-      # Hand the buffered frame over instead of copying it: the reader kept a live
-      # copy of the first frame for its whole lifetime otherwise (#411).
-      return move(r.first)
-    var f: Frame
-    var eof = false
-    r.ws.readDataFrame(f, eof)
-    case f.opcode
-    of opContinuation:
-      r.done = f.fin
-      await r.checkTextUtf8(f.payload)
-      return move(f.payload)
-    of opClose:                # a close interrupted the message: truncate and drop
-      r.done = true
-      r.closeCode = closeAbnormal                     # if the goodbye is cancelled
-      r.closeCode = await r.ws.closeFromPeer(f, eof)  # validated, as in `receive`
-      return ""
-    else:
-      let e = newException(IOError, "navi: expected a continuation frame mid-message")
-      await r.ws.failClose(closeProtocolError, e)   # tear down, don't just raise (#284)
-      raise e
+    let ends = deadlineAfter(r.ws.readMs)
+    while true:
+      var chunk: string
+      if r.hasFirst:
+        r.hasFirst = false
+        # Hand the buffered frame over instead of copying it: the reader kept a live
+        # copy of the first frame for its whole lifetime otherwise (#411).
+        chunk = move(r.first)
+      else:
+        var f: Frame
+        var eof = false
+        r.ws.readDataFrame(f, eof)
+        case f.opcode
+        of opContinuation:
+          r.done = f.fin
+          chunk = move(f.payload)
+        of opClose:            # a close interrupted the message: truncate and drop
+          r.done = true
+          r.closeCode = closeAbnormal                     # if the goodbye is cancelled
+          r.closeCode = await r.ws.closeFromPeer(f, eof)  # validated, as in `receive`
+          return ""
+        else:
+          let e = newException(IOError, "navi: expected a continuation frame mid-message")
+          await r.ws.failClose(closeProtocolError, e) # tear down, don't just raise (#284)
+          raise e
+      await r.checkTextUtf8(chunk)
+      if chunk.len > 0 or r.done: return chunk
+      if r.ws.readMs > 0 and remainingMs(ends) <= 0:
+        raise newException(TimeoutError, readTimeoutMsg(r.ws.readMs))
+      await fairYield()        # one read can bring tens of thousands of these
   except CatchableError as e:
     raiseCancellation(e)
     if r.ws.failure != nil: r.failed = r.ws.failure

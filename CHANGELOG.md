@@ -236,6 +236,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **After your own `close` of a WebSocket, `receive` raises an `IOError`**, on all four
   clients, also if a message had already arrived, and also if it was waiting at the time.
   It could return the message, report a close by the peer, or on `navi/js` never return.
+- **A streamed WebSocket message no longer ends at a frame that carries nothing.** A server
+  may send such a frame at any place in a message. `each` and `readChunk` took it for the
+  end, so the message looked complete and the rest of it was lost.
 - **`navi/js`: a message over `maxMessageBytes` raises `WsMessageTooLarge`.** The runtime
   refused the close code 1009, and its error was raised instead. `ws.send` on a closed
   WebSocket now raises an `IOError`, as elsewhere, instead of dropping the message.

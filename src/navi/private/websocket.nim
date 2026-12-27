@@ -52,6 +52,7 @@ type
     maxMessageBytes: int      ## cap on a reassembled message; 0 = unlimited
     keepAlive: int            ## ms between keepalive pings while receiving; 0 = off
     pingOutstanding: bool      ## a keepalive ping is awaiting any inbound byte
+    readMs: int               ## `timeouts.read` at the open
     sendMs: int               ## `timeouts.total` at the open: the bound on one send
     over: bool                ## nothing more may be received: the caller has closed the
                               ## WebSocket, or its end has been reported
@@ -274,6 +275,7 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
       buf[0 ..< headEnd].splitLines[0])
   rearm(conn, client.config.readMs)     # `total` was for the open (see `sendRaw`)
   result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
+                     readMs: client.config.readMs,
                      sendMs: client.config.totalMs, headers: answer.headers,
                      maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
   if buf.len > headEnd:                 # server frames already buffered
@@ -359,6 +361,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   let w = WsH2(sock: conn, h2: h2, sid: sid)
   w.inbuf.add h2.takeBody(sid)           # any DATA already buffered behind the 2xx
   result = WebSocket(tr: WsTransport(kind: wkH2, h2c: w), open: true,
+                     readMs: client.config.readMs,
                      sendMs: client.config.totalMs,
                      headers: initHeaders(answer.headers),
                      maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
@@ -392,6 +395,7 @@ when defined(naviHttp3):
         raise rejected(status, initHeaders(fields),
           "WebSocket over h3 rejected with :status " & $status)
       result = WebSocket(tr: WsTransport(kind: wkH3, pump: pump), open: true,
+                         readMs: client.config.readMs,
                          sendMs: client.config.totalMs, headers: initHeaders(fields),
                          maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
       result.guard = transportGuard(result.tr)
@@ -735,30 +739,39 @@ proc readChunk*(r: WsReader): string =
   ## when a close cut it short: `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
   ## on.
+  ##
+  ## Frames without a payload are skipped, since "" would tell of the end. The server may
+  ## send nothing else for `timeouts.read` at most, or it could keep this going for good.
   if r.failed != nil: raise r.failed.again
   if r.done and not r.hasFirst: return ""
   try:
     r.ws.checkReceivable()
-    if r.hasFirst:
-      r.hasFirst = false
-      r.checkTextUtf8(r.first)
-      # Hand the buffered frame over instead of copying it: the reader kept a live
-      # copy of the first frame for its whole lifetime otherwise (#411).
-      return move(r.first)
-    var (f, eof) = r.ws.readDataFrame()
-    case f.opcode
-    of opContinuation:
-      r.done = f.fin
-      r.checkTextUtf8(f.payload)
-      return move(f.payload)
-    of opClose:                # a close interrupted the message: truncate and drop
-      r.done = true
-      r.closeCode = r.ws.closeFromPeer(f, eof) # validated, 1005/1006 as in `receive`
-      return ""
-    else:
-      let e = newException(IOError, "navi: expected a continuation frame mid-message")
-      r.ws.failClose(closeProtocolError, e)         # tear down, don't just raise (#284)
-      raise e
+    let ends = deadlineAfter(r.ws.readMs)
+    while true:
+      var chunk: string
+      if r.hasFirst:
+        r.hasFirst = false
+        # Hand the buffered frame over instead of copying it: the reader kept a live
+        # copy of the first frame for its whole lifetime otherwise (#411).
+        chunk = move(r.first)
+      else:
+        var (f, eof) = r.ws.readDataFrame()
+        case f.opcode
+        of opContinuation:
+          r.done = f.fin
+          chunk = move(f.payload)
+        of opClose:            # a close interrupted the message: truncate and drop
+          r.done = true
+          r.closeCode = r.ws.closeFromPeer(f, eof) # validated, 1005/1006 as in `receive`
+          return ""
+        else:
+          let e = newException(IOError, "navi: expected a continuation frame mid-message")
+          r.ws.failClose(closeProtocolError, e)     # tear down, don't just raise (#284)
+          raise e
+      r.checkTextUtf8(chunk)
+      if chunk.len > 0 or r.done: return chunk
+      if r.ws.readMs > 0 and remainingMs(ends) <= 0:
+        raise newException(TimeoutError, readTimeoutMsg(r.ws.readMs))
   except CatchableError as e:
     if r.ws.failure != nil: r.failed = r.ws.failure
     # A masked or otherwise malformed frame: failed with 1002.
