@@ -20,6 +20,7 @@
 #                 after 300 ms a RESET_STREAM, a STOP_SENDING, a FIN, or the end of the
 #                 connection
 #   /send/talk    the server goes on talking: a message and a ping every 20 ms
+#   /send/count   600 messages, "0" to "599", 2 ms apart, and then nothing
 #   /send/pings   200,000 pings of 100 bytes as fast as they go out, and never any room
 import asyncio, os, struct
 from aioquic.asyncio import serve
@@ -163,6 +164,15 @@ class WsH3Protocol(QuicConnectionProtocol):
             end(self.close)
         elif what == "talk":
             every(0.02, talk)
+        elif what == "count":
+            count = iter(range(600))
+
+            def tell():
+                n = next(count, None)
+                if n is not None:
+                    self._http.send_data(sid, encode_frame(1, b"%d" % n), False)
+                    self.transmit()
+            every(0.002, tell)
         elif what == "pings":
             self._http.send_data(sid, encode_frame(9, b"?" * 100) * 200_000, False)
 

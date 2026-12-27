@@ -1129,6 +1129,7 @@ when compileOption("threads"):
       sid: int64
       readMs: int                    ## per-read stall bound for wsRecv; 0 = block indefinitely
       toApp: Channel[string]         ## inbound frame bytes; "" signals peer-close / error
+      full: Atomic[bool]             ## the pump waits for the app to take some of `toApp`
       toNet: Channel[string]         ## outbound frame bytes queued by the app thread
       control: ControlBacklog        ## (used by the app thread only)
       sent: int64                    ## bytes given to `toNet` (used by the app thread only)
@@ -1168,7 +1169,13 @@ when compileOption("threads"):
     var eof: cint
     proc deliver(limit: int) =
       ## Hand what has arrived to the app, while fewer than `limit` chunks wait for it.
-      while eof == 0 and p.toApp.peek() < limit:
+      ## `wsRecv` wakes the pump for the rest, so `full` is set before the last look.
+      p.full.store(false)
+      while eof == 0:
+        if p.toApp.peek() >= limit:
+          if p.full.load(): return
+          p.full.store(true)
+          continue
         let n = navi_h3_read_body(p.conn, p.sid, cast[ptr char](addr buf[0]),
                                   csize_t(buf.len), addr eof)
         if n > 0: p.toApp.send(buf[0 ..< n.int])
@@ -1328,6 +1335,13 @@ when compileOption("threads"):
       sleep(step)
       left -= step
 
+  proc wsTake(p: WsH3Pump): string =
+    ## The next chunk. The pump goes on once half of what it had queued is taken.
+    result = p.toApp.recv()
+    if p.full.load() and p.toApp.peek() < wsInboundHighWater div 2:
+      p.full.store(false)
+      navi_h3_wake(p.conn)
+
   proc wsRecv*(p: WsH3Pump): string =
     ## Block for the next inbound chunk; "" once the connection has closed. With
     ## `readMs` set, the block is bounded by that per-read stall limit: the pump thread
@@ -1335,10 +1349,10 @@ when compileOption("threads"):
     ## to a deadline instead of parking on a blocking `recv()`, and raise navi's
     ## TimeoutError once it lapses with nothing delivered -- matching h1/h2, where each
     ## read is bounded by readMs. With `readMs` 0 this is the original blocking recv.
-    if p.readMs <= 0: return p.toApp.recv()
+    if p.readMs <= 0: return p.wsTake()
     if not p.wsDataWaiting(p.readMs):
       raise newException(response.TimeoutError, readTimeoutMsg(p.readMs))
-    p.toApp.recv()
+    p.wsTake()
 
   proc wsClose*(p: WsH3Pump) =
     ## Stop the pump, join it, then free the connection and shared state. Idempotent

@@ -127,6 +127,16 @@ scenario "after a close nothing that had arrived is received or answered":
   await ws.close()
   await api.close()
 
+scenario "what arrived while nobody received is there at once":
+  let api = newApi(read = 1_000)
+  let ws = await api.websocket(base() & "count")
+  await nap(3_000)
+  let t0 = getMonoTime()
+  for i in 0 ..< 600: doAssert (await ws.receive()).data == $i
+  doAssert t0.msSince < 900, $t0.msSince & " ms"
+  await ws.close()
+  await api.close()
+
 scenario "timeouts.total ends a send too":
   let api = newApi(total = 700)
   let ws = await api.websocket(base() & "deaf")
