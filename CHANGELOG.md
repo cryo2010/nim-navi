@@ -38,7 +38,7 @@ onward (pre-1.0, minor versions may include breaking changes).
   for the whole. The same went for what had to be sent again after a packet loss, for a
   cancelled request and a dropped stream. The body now stays until QUIC has closed the
   stream, and the server gets a reset instead of the end. The caller has the early answer
-  as before. All releases with h3 are affected.
+  as before. Release 0.11.0 has this error too.
 - **chronos: a cancelled upload no longer puts foreign memory on the wire.** chronos goes
   on sending a write it had queued when that write is cancelled, but frees its bytes, so
   the peer could be sent whatever the heap held there next, in the clear even on a TLS
