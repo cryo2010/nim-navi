@@ -58,6 +58,23 @@ suite "the end of a WebSocket, " & backendName:
         if wanted.len == 0: wanted = got
         check got == wanted
 
+  test "a close should wake every receive at once, whatever limits are set":
+    for (read, keepAlive) in [(0, 0), (20_000, 0), (0, 20_000)]:
+      checkpoint "read " & $read & ", keepAlive " & $keepAlive
+      var th: Thread[WsSrv]
+      var port: int
+      startWsEcho(th, port)
+      proc run() {.async.} =
+        let ws = await open(port, read, keepAlive)
+        let first = ws.outcome()
+        let second = ws.outcome()
+        await pause(50)
+        await ws.close()
+        doAssert "closed WebSocket" in await first.within(500)
+        doAssert "closed WebSocket" in await second.within(500)
+      waitFor run()
+      joinThread(th)
+
   test "a long limit should not leave a timer behind for every message":
     var th: Thread[WsSrv]
     var port: int
