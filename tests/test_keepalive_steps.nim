@@ -48,7 +48,10 @@ suite "keepalive":
         check push(20_000) == 20_000
         check unsentBytes(client.getFd) == 0
         check not busy()
-      let sent = push(50_000_000)
+      var sent = 0
+      for _ in 1 .. 50:                        # (the peer's buffer may grow)
+        sent += push(50_000_000)
+        if unsentBytes(client.getFd) > 64 * 1024: break
       discard busy()
       check unsentBytes(client.getFd) > 16 * 1024
       check not busy()                         # nothing has moved since
