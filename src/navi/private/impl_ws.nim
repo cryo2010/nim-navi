@@ -231,7 +231,8 @@ proc awaitData(ws: WebSocket): Future[void] {.async.} =
       raise newException(TimeoutError, readTimeoutMsg(readMs))
     if ws.keepAlive <= 0 or remainingMs(ping) > 0: continue
     ping = deadlineAfter(ws.keepAlive)
-    if ws.peerBusy(taken): discard             # the ping, or its answer, has to wait
+    if ws.peerBusy(taken):                     # the ping, or its answer, has to wait
+      ws.pingOutstanding = false
     elif ws.pingOutstanding:                   # pinged last interval, still nothing back
       ws.failure = newException(TimeoutError, "navi: websocket keepalive timed out")
       await ws.abort()

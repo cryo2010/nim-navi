@@ -1328,9 +1328,9 @@ sends a ping after that long with no data and, if another interval passes with s
 nothing back, closes the connection and raises `TimeoutError`. It is `0` (off) by
 default, and is a no-op on `navi/js` (the runtime manages its own keepalive). A peer that
 is still taking a large send is not dead: its answer to the ping is waiting behind that
-data. navi sees the peer take data in steps only (on macOS some 400 KB each), so choose an
-interval longer than the slowest peer you accept needs for one step. The same goes for
-`timeouts.h2KeepAlive`.
+data, and each time it takes some it gets both intervals again. navi sees that in steps only
+(on macOS some 400 KB each), so choose an interval longer than half of what the slowest peer
+you accept needs for one step. The same goes for `timeouts.h2KeepAlive`.
 
 Once a WebSocket has failed, every later `receive` raises that error again. A close by the
 peer is reported once, as `wmClose`; a `receive` after that, or after your own `close`,

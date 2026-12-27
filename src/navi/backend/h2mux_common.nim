@@ -542,7 +542,7 @@ proc keepAlive(mux: H2Mux) {.async.} =
         # (openConnect parks on settingsSeen with zero active streams), so keep probing
         # while settingsSeen is unfinished: a peer that completes ALPN=h2 then goes dark
         # before its SETTINGS would otherwise never be torn down (issue #265).
-      elif busy: discard
+      elif busy: mux.pingOutstanding = false  # its answer is due only behind that upload
       elif mux.pingOutstanding:               # pinged last interval, still silent: dead
         mux.alive = false
         be.shutdownConn(mux.transport)        # wake the reader; it fails streams + closes

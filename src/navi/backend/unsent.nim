@@ -90,10 +90,12 @@ proc uploading*(p: var Progress, waits: ref SendWaits, fd: SocketHandle): bool
 proc busyPeer*(last: var int, waits: ref SendWaits, fd: SocketHandle,
                writing: bool): bool {.raises: [].} =
   ## Whether the peer has taken anything since the look that left `last`, with more still
-  ## on its way to it. For the keepalives: a ping is behind that, so it cannot have been
-  ## answered yet. A peer that hangs but still acknowledges the ping itself is not busy.
+  ## on its way to it, or a good deal that it may only just be getting round to. For the
+  ## keepalives: a ping is behind that, so it cannot have been answered yet. A peer that
+  ## hangs but still acknowledges the ping itself, or small messages, is not busy.
   let now = look(waits, fd)
-  result = now.taken > last and (writing or now.left > 0)
+  result = now.taken > last and
+    (writing or now.left > 0 or (last > low(int) and now.taken - last > chatter))
   last = now.taken
 
 proc backlog*(p: Progress): bool {.inline.} = p.left > chatter

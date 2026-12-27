@@ -457,7 +457,9 @@ proc kaRecv(ws: WebSocket): string =
     if ws.dataWaitingRaw(ws.keepAlive):
       ws.pingOutstanding = false          # any inbound byte proves liveness
       return ws.recvRaw()
-    if ws.peerBusy(taken): continue        # the ping, or its answer, has to wait
+    if ws.peerBusy(taken):                 # the ping, or its answer, has to wait
+      ws.pingOutstanding = false
+      continue
     if ws.pingOutstanding:                 # pinged last interval, still nothing back
       ws.failure = newException(TimeoutError, "navi: websocket keepalive timed out")
       ws.abort()
