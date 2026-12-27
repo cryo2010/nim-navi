@@ -70,10 +70,8 @@ proc main() {.async.} =
   await cold.close()
   echo "an Alt-Svc learned by the SSE response moved the caller to ", after.httpVersion
   # 4. The OWNER's `maxResponseBytes` does not reach the stream. A client and its
-  #    `sse()` view share one QUIC connection, and the driver holds the cap as that
-  #    connection's `max_body`, so a streaming submit deliberately asks for NO
-  #    connection-wide enforcement (`cap_body = 0`) and the cap applied to a streamed
-  #    read is the REQUESTING client's, navi-side per chunk (#466). With a cap far
+  #    `sse()` view share one QUIC connection. It has no cap of its own: the one applied
+  #    to a streamed read is the REQUESTING client's, navi-side per chunk (#466). With a cap far
   #    under the SSE body, the stream must still deliver every event while the
   #    owner's own reads over that same connection still stop at the cap.
   var capped = cfg

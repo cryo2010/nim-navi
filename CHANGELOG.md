@@ -41,11 +41,16 @@ onward (pre-1.0, minor versions may include breaking changes).
   as before. Release 0.11.0 has this error too.
 - **HTTP/3: a hostile server can no longer hold a request beyond its limits.**
   `maxResponseBytes` ends a buffered response at once: navi dropped what was too much, but
-  waited for the end of a response that may have none. A header or trailer section over
+  waited for the end of a response that may have none. It is now the setting of the moment,
+  not the one from when the connection was opened. A header or trailer section over
   128 KiB raises `HeaderTooLargeError`, as over h1 and h2; it had no limit. A flood of
   datagrams, which anyone who can fake the server's address can send, no longer keeps
   the client from looking at its timeouts. Nor does a body producer, once the server has
   refused the rest of the body.
+- **asyncdispatch, chronos: an HTTP/3 server that never ends the requests that were given
+  up costs a bounded amount of memory.** They were kept for as long as the connection, and
+  once the server allowed no more of them each later request failed or went over h2 or
+  h1. Such a connection is now replaced.
 - **HTTP/3: the fields of an interim (1xx) response are dropped**, as over h1 and h2. They
   were taken for fields of the final response, cookies included, and piled up without end.
 - **asyncdispatch, chronos: an HTTP/3 server that sends a GOAWAY after every handshake
@@ -85,6 +90,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   `timeouts.total` was up (one that answers its cancellation with `""`, for example), or if
   an async request was cancelled in the moment between the response headers and the handle,
   the body was ended in an orderly way, so that the server took the part it had for all of it.
+  The same goes for `timeouts.attempt`, for a producer that a middleware puts in, and on
+  chronos for cancelling the future of a request over HTTP/3.
 - **asyncdispatch, chronos: a `stream()` given up while nobody reads it sends no more of its
   body.** After a cancelled token or `timeouts.total` the upload went on as soon as the
   server took data again, and was completed: always over h2 if the body was a string, and

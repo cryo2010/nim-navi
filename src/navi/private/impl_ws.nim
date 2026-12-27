@@ -423,7 +423,7 @@ when defined(naviHttp3):
         "navi: a WebSocket over h3 cannot use the configured proxy or Unix socket; " &
         "allow H1 or H2 in config.http")
     # WS frames stream via read_body, so no buffered body cap.
-    let qc = await openQuicConn(u.host, u.port, u.host, client.config.tls, 0'u64,
+    let qc = await openQuicConn(u.host, u.port, u.host, client.config.tls,
                                 client.config.connectMs, client.config.totalMs,
                                 u.authority)
     let hook = onAbort(abort, client.trackOrphan(closeOrphanQuic(qc)))

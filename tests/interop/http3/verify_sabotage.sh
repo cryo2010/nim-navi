@@ -138,7 +138,7 @@ ALERT = "      c->close_tls_alert = verify_alert(vr);\n"
 STARTED = "  if not d.canStart or (inFlight > 0 and d.staggerMs > 0): return \"\"\n"
 IO_ERROR = "  if (c->peer_answered || transient(err)) return 0;\n"
 REFUSAL = "    result = h3Refusal(c, name, tls)  #"
-WS_CONNECTED = "    let h = h3Connect(dial, port, name, authority, tls, 0)\n"
+WS_CONNECTED = "    let h = h3Connect(dial, port, name, authority, tls)\n"
 LOSERS = "    for a in live: await a.abandon()\n"
 
 # (what is broken, file, text, replacement, the checks that must fail: on every backend,
@@ -205,8 +205,8 @@ MUTANTS = [
      "ips[0 ..< min(ips.len, heMaxAddresses)]", "ips", {"sync": [MANY]}),
     ("a refused pin does not mark the alternative broken", QUIC,
      "  e of QuicError or e.isCertRejection\n", "  e of QuicError\n", [ALT_PIN]),
-    ("every connection has a wake pipe", CPP, "    c->max_body = max_body;\n",
-     "    c->max_body = max_body;\n    navi_h3_enable_wake(c.get());\n", [DESCRIPTOR]),
+    ("every connection has a wake pipe", CPP, "    c->authority = authority;\n",
+     "    c->authority = authority;\n    navi_h3_enable_wake(c.get());\n", [DESCRIPTOR]),
     ("child processes inherit the socket", CPP,
      "  fcntl(sock.fd, F_SETFD, FD_CLOEXEC);", "", [DESCRIPTOR]),
     ("a huge timeout overflows the clock", TIMING,
@@ -296,13 +296,18 @@ HOSTILE = [
     ("a producer that fails late ends the body", QUIC,
      "      pe.givenUp()\n", "", {"sync": ["testBusyProducer", "testProducerFails"]}),
     ("a buffered response gets no more window", CPP,
-     "  if (sp->cap_body && !sp->too_large)\n", "  if (false)\n", ["testLargeAnswer"]),
+     "  if (sp->buffered && !sp->too_large)\n", "  if (false)\n", ["testLargeAnswer"]),
     ("the fields of an interim response are kept", CPP,
      "    s.status = 0;\n    s.resp_headers.clear();\n", "    s.status = 0;\n", ["testInterim"]),
     ("a header section has no limit", CPP,
      "  if (s.fields <= kMaxFields) return true;\n", "  return true;\n", ["testFatFields"]),
     ("a response that is too large is read to its end", CPP,
-     "{ return s.done || s.too_large; }", "{ return s.done; }", ["testCappedDrip"]),
+     "{ return s.done || s.too_large; }", "{ return s.done; }", ["testCappedDrip", "testCapChanges"]),
+    ("a connection without a stream left is kept", CPP,
+     "|| used_up(c) ? 0 : 1;", "? 0 : 1;", ["testUsedUp"]),
+    ("a header section that was cut off passes for a whole one", CPP,
+     "    if (s.too_large != 2) s.headers_done = true;   // cut off: they are not all there\n",
+     "    s.headers_done = true;\n", ["testFatFields"]),
     ("a producer is asked again although the server refused the rest", CPP,
      "over(*s) || s->write_shut) return -1;", "over(*s)) return -1;",
      where(["testRefusedBody"], backends=("asyncdispatch", "chronos"))),

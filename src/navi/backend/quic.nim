@@ -115,8 +115,8 @@ proc nghttp3_version(least: cint): ptr Nghttp3Info
   {.importc, cdecl, header: "nghttp3/nghttp3.h".}
 
 # From h3client.cpp. navi_h3_new makes an opaque connection to one numeric address, or
-# nil on failure, and does no I/O; the three openers drive its handshake. `maxBody` caps
-# a single response body the driver will buffer (0 = unlimited). navi_h3_close frees it.
+# nil on failure, and does no I/O; the three openers drive its handshake. navi_h3_close
+# frees it.
 # Requests are issued with navi_h3_submit + the size-safe navi_h3_take_response /
 # streaming read primitives below.
 type H3BodyPull* = proc(env: pointer, outPtr: ptr cstring): int {.cdecl.}
@@ -195,8 +195,7 @@ proc raiseFailure*(pe: H3PullEnv) =
 # Non-blocking step functions (exported for the asyncdispatch driver in
 # quic_async.nim): create without driving the handshake, then pump send/recv/timer
 # from the caller's event loop until handshake / request completion.
-proc navi_h3_new*(ip, port, sni, authority: cstring, tls: ptr NaviH3Tls,
-                  maxBody: culonglong): pointer {.importc, cdecl.}
+proc navi_h3_new*(ip, port, sni, authority: cstring, tls: ptr NaviH3Tls): pointer {.importc, cdecl.}
   ## `ip` must be numeric; `sni` is the host the certificate must prove.
 proc navi_h3_fd*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_send*(c: pointer, buf: pointer, buflen: csize_t): int {.importc, cdecl.}
@@ -228,9 +227,11 @@ proc navi_h3_enable_wake(c: pointer) {.importc, cdecl.}
   ## make `navi_h3_wake` work; to be called before the connection changes threads
 proc navi_h3_submit*(c: pointer, verb, path, reqHeaders: cstring, body: ptr char,
                      bodyLen: csize_t, pull: H3BodyPull, pullEnv: pointer,
-                     reqTrailers: cstring, capBody: cint): int64 {.importc, cdecl.}
-  ## Returns the stream id, or -1. `capBody` = 1 enforces the connection's maxBody cap
-  ## on this stream's buffered body (0 for a streaming read, which caps navi-side).
+                     reqTrailers: cstring, buffered: cint,
+                     maxBody: culonglong): int64 {.importc, cdecl.}
+  ## Returns the stream id, or -1. `buffered` = 1 for a response that is taken as a whole:
+  ## no more than `maxBody` of its body is kept (0 = unlimited). A streaming read caps
+  ## its body navi-side.
 proc navi_h3_stream_done*(c: pointer, sid: int64): cint {.importc, cdecl.}
 proc navi_h3_stream_reset*(c: pointer, sid: int64): cint {.importc, cdecl.}
 proc navi_h3_stream_rejected*(c: pointer, sid: int64): cint {.importc, cdecl.}
@@ -569,19 +570,18 @@ proc giveUp*(d: H3Dial) {.noreturn.} =
   raise d.failure
 
 proc h3Start(d: H3Dial, ip: string, port: int, name, authority: string,
-             tls: TlsConfig, maxBody: uint64): pointer =
+             tls: TlsConfig): pointer =
   let auth =
     if authority.len > 0: authority
     elif ':' in name and not name.startsWith("["): "[" & name & "]:" & $port
     else: name & ":" & $port
   var t = toH3Tls(tls, max(1, remainingMs(d.deadline)))
-  result = navi_h3_new(ip.cstring, ($port).cstring, name.cstring, auth.cstring, addr t,
-                       culonglong(maxBody))
+  result = navi_h3_new(ip.cstring, ($port).cstring, name.cstring, auth.cstring, addr t)
   if result == nil:
     quicFail("navi HTTP/3 connect to " & name & " at " & ip & " port " & $port & " failed")
 
 proc startNext*(d: H3Dial, inFlight, port: int, name, authority: string,
-                tls: TlsConfig, maxBody: uint64): pointer =
+                tls: TlsConfig): pointer =
   ## Create the connection for the next attempt, without any I/O; nil if none is due or
   ## it could not be created, which is recorded. `authority` "" means `name` on `port`,
   ## which is right only when the origin itself is dialled there.
@@ -595,7 +595,7 @@ proc startNext*(d: H3Dial, inFlight, port: int, name, authority: string,
   requireOpen(d.store)
   let ip = d.takeNext(inFlight)
   if ip.len > 0:
-    try: result = d.h3Start(ip, port, name, authority, tls, maxBody)
+    try: result = d.h3Start(ip, port, name, authority, tls)
     except CatchableError as e: d.failed(e)
 
 proc h3Finish*(handle: pointer, name: string, tls: TlsConfig) =
@@ -628,13 +628,13 @@ proc h3Advance(handle: pointer, dial: H3Dial, name: string, tls: TlsConfig): boo
   if dial.expired: raise dial.timeoutError()
   if navi_h3_flush(handle) != 0: quicFail("navi HTTP/3 handshake failed")
 
-proc h3Connect(dial: H3Dial, port: int, name, authority: string, tls: TlsConfig,
-               maxBody: uint64): pointer =
+proc h3Connect(dial: H3Dial, port: int, name, authority: string,
+               tls: TlsConfig): pointer =
   ## Blocking: race the addresses of `dial` and return the verified connection, or raise.
   var live: seq[pointer]              # attempts in flight, owned here
   try:
     while true:
-      let started = dial.startNext(live.len, port, name, authority, tls, maxBody)
+      let started = dial.startNext(live.len, port, name, authority, tls)
       if started != nil: live.add started
       var i = 0
       while i < live.len:
@@ -655,26 +655,22 @@ proc h3Connect(dial: H3Dial, port: int, name, authority: string, tls: TlsConfig,
     for h in live: navi_h3_close(h)
 
 proc h3OpenAcross*(ips: seq[string], port: int, sni: string, tls = TlsConfig(),
-                   maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
-                   authority = ""): QuicConn =
+                   connectMs = 0, totalMs = 0, authority = ""): QuicConn =
   ## `h3Open` to a host already resolved to the numeric addresses `ips`. Exported for
   ## the interop tests; navi reaches it through `h3Open`.
   # Connected before the constructor: Nim leaks the object it has begun if a field raises.
-  let h = h3Connect(initH3Dial(ips, connectMs, totalMs, tls), port, sni, authority, tls,
-                    maxBody)
+  let h = h3Connect(initH3Dial(ips, connectMs, totalMs, tls), port, sni, authority, tls)
   QuicConn(handle: h)
 
 proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
-             maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
-             authority = ""): QuicConn =
+             connectMs = 0, totalMs = 0, authority = ""): QuicConn =
   ## Open a persistent HTTP/3 connection and complete the handshake. `sni`
   ## defaults to `host`. `tls` is navi's full TLS policy and is honoured here as it
   ## is on the TCP backends: the chain and hostname are verified unless `verify` is
   ## off, `caFile`/`caBundle` extend the trust store, any configured client
   ## credential is presented for mTLS, the cipher bounds are applied, and
   ## `pinnedKeys`/`verifyCallback` are checked on the peer leaf before the
-  ## connection is usable. `maxBody` caps a buffered response body (0 = unlimited,
-  ## navi maxResponseBytes). `authority` is the origin's, for requests; pass it when
+  ## connection is usable. `authority` is the origin's, for requests; pass it when
   ## `host`/`port` are an Alt-Svc alternative.
   ##
   ## Every address of `host` is tried (`H3Dial`) within one budget: `connectMs`, else
@@ -682,7 +678,7 @@ proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
   ## failure -- `QuicTlsError`, carrying the driver's reason, when TLS was what
   ## refused it (#446) -- `ValueError` on a pin / callback rejection, and
   ## `ClientClosedError` once the client that `tls` belongs to is closed.
-  h3OpenAcross(h3Addrs(host, port, tls), port, (if sni.len > 0: sni else: host), tls, maxBody,
+  h3OpenAcross(h3Addrs(host, port, tls), port, (if sni.len > 0: sni else: host), tls,
                connectMs, totalMs, authority)
 
 proc alive*(c: QuicConn): bool =
@@ -798,7 +794,7 @@ proc request*(c: QuicConn, verb: string, path = "/",
               headers: openArray[(string, string)] = [], body = "",
               producer: proc(): string {.closure, raises: [CatchableError].} = nil,
               trailers: openArray[(string, string)] = [],
-              deadlineMs = 0, readMs = 0):
+              deadlineMs = 0, readMs = 0, maxBody: uint64 = 0):
               Http3Response =
   ## Issue an HTTP/3 request on an open connection and return status, body, and
   ## response headers and trailers. `verb` is the method (GET/POST/PUT/...), `headers`
@@ -806,7 +802,8 @@ proc request*(c: QuicConn, verb: string, path = "/",
   ## connection-specific fields). The body is either buffered (`body`) or streamed
   ## from `producer` (navi's `bodyStream`, pulled chunk by chunk); `trailers` are sent
   ## after the body as a trailing HEADERS section. Raises `QuicError` on transport
-  ## failure.
+  ## failure, and `ResponseTooLargeError` for a response body over `maxBody` (0 =
+  ## unlimited).
   ##
   ## `deadlineMs` (0 = unbounded, the historical behavior) caps the whole blocking
   ## drive loop. Without it the sync backend had NO timeout at all on the buffered
@@ -841,7 +838,7 @@ proc request*(c: QuicConn, verb: string, path = "/",
   let bp = if not streamed and b.len > 0: cast[ptr char](addr b[0]) else: nil
   let sid = navi_h3_submit(c.handle, verb.cstring, path.cstring, reqHdr.cstring, bp,
                            csize_t(if streamed: 0 else: b.len), pull, cast[pointer](pe),
-                           reqTrl.cstring, 1)   # buffered: enforce maxResponseBytes
+                           reqTrl.cstring, 1, culonglong(maxBody))
   if sid < 0:
     raise newException(QuicError, "navi HTTP/3 submit failed")
   var stalled = deadlineAfter(readMs)
@@ -945,16 +942,12 @@ proc submitStream*(c: QuicConn, verb, path: string,
   if c.handle == nil: return -1
   let reqHdr = encodeH3Fields(headers)
   let reqTrl = encodeH3Fields(trailers)
-  # cap_body = 0: a STREAMING read is never capped connection-wide. The driver's
-  # max_body is the OWNER's maxResponseBytes (`sharedConnCap`) and an h3 connection is
-  # shared by a client and its `sse()` views, so enforcing it here would cut a long
-  # stream off at the owner's cap (#466). Unread body then sits in C memory only up
-  # to the per-stream QUIC flow-control window (8 MiB; the stream's offset is credited
-  # as navi reads), so a slow consumer is bounded by that window rather than by
-  # max_body; the cap that applies is the REQUESTING client's, enforced navi-side per
-  # chunk by stream_download's `CappedDecoder` with the same `ResponseTooLargeError`.
+  # Not buffered: unread body sits in C memory only up to the per-stream QUIC
+  # flow-control window (8 MiB; the stream's offset is credited as navi reads).
+  # `maxResponseBytes` is enforced navi-side per chunk by stream_download's
+  # `CappedDecoder`, which raises the same `ResponseTooLargeError`.
   navi_h3_submit(c.handle, verb.cstring, path.cstring, reqHdr.cstring, nil,
-                 csize_t(0), nil, nil, reqTrl.cstring, 0)
+                 csize_t(0), nil, nil, reqTrl.cstring, 0, 0)
 
 type H3Turn* = proc(): int {.closure, raises: [CatchableError].}
   ## Runs before each wait of a streaming read, on the same thread. Yields the longest
@@ -1233,8 +1226,7 @@ when compileOption("threads"):
     ## configured readMs.
     let name = if sni.len > 0: sni else: host
     let dial = initH3Dial(h3Addrs(host, port, tls), connectMs, totalMs, tls)
-    # maxBody 0: WebSocket frames stream via read_body, so there is no buffered cap.
-    let h = h3Connect(dial, port, name, authority, tls, 0)
+    let h = h3Connect(dial, port, name, authority, tls)
     template failWs(msg: string) =
       # `msg` first: navi_h3_close is free to record a reason of its own.
       let e = newException(QuicError, msg)

@@ -11,6 +11,7 @@ not, and logs what it gets.
     /drip         answers with a body that never ends, 1000 bytes every 20 ms
     /hints/<n>    <n> interim responses of 4 KB each, then the answer
     /fat/<where>  a section of 200 KB as the "head", an "interim" response, or the "tail"
+    /fields/<n>   answers with <n> header fields that count 1037 bytes each, and "ok"
 
 The log has `open <path>` for each request, then `complete <path> <bytes>` or
 `reset <path>`, and `foreign <path>` if a request body has a byte in it that is no "b".
@@ -20,7 +21,8 @@ no more of an answer.
 The origin is on <port>. A relay that loses datagrams is in front of it on <port> + 2 (only
 what /hole wants lost) and <port> + 3 (every eighth, in both directions). The one on <port>
 + 5 loses nothing, but takes a millisecond for each datagram of the client. The origin on
-<port> + 4 sends a GOAWAY after each handshake. <port> + 1 is http/1.1 over TCP, which
+<port> + 4 sends a GOAWAY after each handshake. That on <port> + 6 allows five requests on
+a connection, never more, and ignores that the client gives one up. <port> + 1 is http/1.1 over TCP, which
 answers "tcp".
 Usage: hostile_origin.py <port> <cert> <key>"""
 import asyncio
@@ -34,6 +36,7 @@ from aioquic.asyncio import QuicConnectionProtocol, serve
 from aioquic.h3.connection import H3_ALPN, H3Connection, encode_frame
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import (
     ConnectionTerminated,
     ProtocolNegotiated,
@@ -148,6 +151,10 @@ class Origin(QuicConnectionProtocol):
             self.raw(sid, 0x1, fields(200, section if arg == "head" else []))
             self.raw(sid, 0x0, b"ok")
             self.raw(sid, 0x1, fields(None, section if arg == "tail" else []), True)
+        elif what == "fields":
+            self.raw(sid, 0x1, fields(200, [(b"x-%03d" % i, b"f" * 1000)
+                                            for i in range(int(arg))]))
+            self.raw(sid, 0x0, b"ok", True)
         elif what == "give":
             self.h3.send_headers(sid, [(b":status", b"200")])
             self.h3.send_data(sid, b"x" * int(arg), end_stream=True)
@@ -174,6 +181,32 @@ class Origin(QuicConnectionProtocol):
 class Unwilling(Origin):
     """Wants no requests, and says so as soon as it can."""
     unwilling = True
+
+
+class Stingy(Origin):
+    """Allows five requests, and does not end those that were given up."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        limit = self._quic._local_max_streams_bidi
+        limit.value = 5
+        limit.__class__ = type("Fixed", (type(limit),),
+                               {"value": property(lambda _: 5, lambda _, more: None)})
+        self._quic.stingy = True
+
+
+handle_stop_sending = QuicConnection._handle_stop_sending_frame
+
+
+def heed_stop_sending(quic, context, frame_type, buf):
+    if hasattr(quic, "stingy"):
+        buf.pull_uint_var()
+        buf.pull_uint_var()
+    else:
+        handle_stop_sending(quic, context, frame_type, buf)
+
+
+QuicConnection._handle_stop_sending_frame = heed_stop_sending
 
 
 class SlowRelay(asyncio.DatagramProtocol):
@@ -256,6 +289,7 @@ async def main(port, cert, key):
         await loop.create_datagram_endpoint(
             lambda share=share: Relay(("127.0.0.1", port), share), local_addr=("127.0.0.1", at))
     await serve("127.0.0.1", port + 4, configuration=config, create_protocol=Unwilling)
+    await serve("127.0.0.1", port + 6, configuration=config, create_protocol=Stingy)
     await loop.create_datagram_endpoint(lambda: SlowRelay(("127.0.0.1", port)),
                                         local_addr=("127.0.0.1", port + 5))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -17,6 +17,7 @@ var failingSubmits {.importc: "navi_failing_submits", nodecl.}: cint
 let relayed = port + 2         # hostile_origin.py's relay, which loses what /hole wants lost
 let lossy = port + 3           # and the one that loses every eighth datagram
 let unwilling = port + 4       # sends a GOAWAY after each handshake
+let stingy = port + 6          # allows five requests, and ends none that is given up
 let slow = port + 5            # a relay that lets about 1 MB a second through
 
 proc logged(start: string): int =
@@ -296,6 +297,19 @@ proc testFatFields() =
         else: discard now api.get(origin & "/fat/" & where)
       except naviresp.HeaderTooLargeError: why = "too large"
       doAssert why == "too large", where & " streamed=" & $streamed
+  # Just over the limit, so that the section is complete when it is looked at: what there
+  # is of it must not pass for all of it, though nobody reads the body.
+  for count in [126, 127, 128, 130]:
+    for round in 1 .. 3:
+      var got = -1
+      try:
+        let s = now api.stream.get(origin & "/fields/" & $count)
+        got = 0
+        for name, _ in s.headers:
+          if name.startsWith("x-"): inc got
+        now s.close()
+      except naviresp.HeaderTooLargeError: discard
+      doAssert got == (if count == 126: 126 else: -1), $got & " of " & $count & " fields"
   api.served("/ok")
   when not isSync: doAssert seen("joined") == connections, "the connection was lost"
   now api.close()
@@ -315,6 +329,26 @@ proc testCappedDrip() =
   doAssert waitUntil(seen("gone /drip") == gone + 1), "the server was not told"
   now api.close()
   echo "a response was cut off at maxResponseBytes"
+
+proc testCapChanges() =
+  ## `maxResponseBytes` is that of the request, not the one its connection was opened with.
+  let api = client(total = 3000)
+  proc outcome(path: string): string =
+    try:
+      let r = now api.get(origin & path)
+      doAssert r.httpVersion == "HTTP/3"
+      result = $r.body.len
+    except naviresp.ResponseTooLargeError: result = "too large"
+    except CatchableError as e: result = e.msg
+  doAssert outcome("/give/20000") == "20000"
+  api.config.maxResponseBytes = 5000
+  doAssert outcome("/drip") == "too large", outcome("/drip")
+  doAssert outcome("/give/5000") == "5000"
+  api.config.maxResponseBytes = 0
+  doAssert outcome("/give/20000") == "20000"
+  when not isSync: doAssert seen("joined") == 1    # (it closes one after an error)
+  now api.close()
+  echo "a changed maxResponseBytes applied at once"
 
 proc testRefusedBody() =
   ## A producer keeps nothing alive once the server has refused the rest of the body.
@@ -370,6 +404,23 @@ proc testUnwilling() =
   now api.close()
   doAssert waitUntil(seen("left") == seen("joined"))
   echo "an unwilling server was left alone"
+
+proc testUsedUp() =
+  ## A connection on which the server allows no more requests, and has none to answer, is
+  ## replaced. It would be of no use for as long as it lives.
+  let api = client(via = stingy)
+  for connection in 1 .. 3:
+    api.config.timeouts.total = 0
+    api.served("/ok")
+    when not isSync: doAssert seen("joined") == connection
+    api.config.timeouts.total = 100
+    for _ in 1 .. 4:
+      var why = ""
+      try: discard now api.get(origin & "/never")
+      except naviresp.TimeoutError: why = "timeout"
+      doAssert why == "timeout"
+  now api.close()
+  echo "a used up connection was replaced"
 
 proc testSlowUpload() =
   ## A body that the network takes slowly outlives `timeouts.read`: each acknowledgement
@@ -434,9 +485,11 @@ run testProducerFails
 run testLargeAnswer
 run testFlood
 run testUnwilling
+run testUsedUp
 run testSlowUpload
 run testFailedSubmits
 run testInterim
 run testFatFields
 run testCappedDrip
+run testCapChanges
 run testRefusedBody

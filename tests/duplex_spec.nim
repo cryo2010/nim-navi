@@ -322,6 +322,92 @@ proc duplexSpec(leg: Leg) =
             await api.close()
         await other.close()
 
+    test "nor does one that a middleware brought along":
+      scenario:
+        let other = newApi(leg)
+        for how in ["token", "timeout"]:
+          checkpoint how
+          let api = newApi(leg, totalMs = if how == "timeout": 500 else: 0)
+          let token = newCancelToken()
+          let id = fresh()
+          var pulls = 0
+          let own: BodyProducer = proc(): string {.closure, raises: [CatchableError].} =
+            inc pulls
+            if pulls == 1: return "a part"
+            {.cast(gcsafe).}:
+              if how == "token": token.cancel() else: os.sleep(700)
+          when syncClient:
+            proc bring(ctx: NaviContext) =
+              ctx.req.bodyStream = own
+              ctx.next()
+          else:
+            proc bring(ctx: NaviContext) {.async.} =
+              ctx.req.bodyStream = own
+              await ctx.next()
+          api.config.middleware = @[NaviMiddleware(bring)]
+          let none: BodyProducer = proc(): string = ""
+          let why = failureOf:
+            discard await api.request(POST, "/echo/" & id, body = none, cancel = token)
+          check (if how == "timeout": "TimeoutError" else: "RequestCancelledError") in why
+          check other.cutShort(id)
+          await api.close()
+        await other.close()
+
+    test "nor does one that answers the end of an attempt so":
+      scenario:
+        let other = newApi(leg)
+        for kind in (when syncClient: @["sync"] else: @["sync", "async"]):
+          checkpoint kind
+          let api = newApi(leg)
+          api.config.timeouts.attempt = 400
+          let id = fresh()
+          var pulls = 0
+          var why = ""
+          if kind == "sync":
+            let body: BodyProducer = proc(): string {.closure, raises: [CatchableError].} =
+              inc pulls
+              if pulls == 1: return "a part"
+              os.sleep(600)
+            why = failureOf:
+              discard await api.request(POST, "/echo/" & id, body = body)
+          when not syncClient:
+            if kind == "async":
+              let body = proc(): Future[string] {.async.} =
+                inc pulls
+                if pulls == 1: return "a part"
+                try: await nap(600)
+                except CatchableError: discard
+                return ""
+              why = failureOf:
+                discard await api.request(POST, "/echo/" & id, body = body)
+          check "TimeoutError" in why
+          check other.cutShort(id)
+          await api.close()
+        await other.close()
+
+    when declared(cancelAndWait):
+      test "nor does one that answers the cancellation of its caller so":
+        scenario:
+          let other = newApi(leg)
+          for total in [0, 5000]:
+            checkpoint $total
+            let api = newApi(leg, totalMs = total)
+            let id = fresh()
+            var pulls = 0
+            let body = proc(): Future[string] {.async.} =
+              inc pulls
+              if pulls == 1: return "a part"
+              try: await nap(3000)
+              except CatchableError: discard
+              return ""
+            let request = api.request(POST, "/echo/" & id, body = body)
+            await nap(200)
+            await request.cancelAndWait()
+            check request.cancelled
+            check other.cutShort(id)
+            await api.close()
+          await other.close()
+
     test "a request that is given up by its late trailers does not end the body":
       scenario:
         let other = newApi(leg)

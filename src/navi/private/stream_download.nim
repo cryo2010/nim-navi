@@ -128,7 +128,6 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
           let conn = client.altSvc.openH3Tracked(rq.url.host, rq.url.port,
             h3Open(ep.get.host, ep.get.port, sni = rq.url.host,
                    tls = client.config.tls,
-                   maxBody = uint64(max(0, client.sharedConnCap)),
                    connectMs = h3ConnectMs(client.config.connectMs, totalMs),
                    authority = rq.url.authority))
           conn.limitReads(client.config.readMs,

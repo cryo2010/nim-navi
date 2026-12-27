@@ -61,6 +61,7 @@ type
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call);
                              ## forwarded to the request core once the chain is spent
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
+    givenUp: GiveUp          ## when the request counts as given up
   NaviMiddleware* = proc(ctx: NaviContext) {.closure.}
     ## A middleware step: read/modify `ctx.req`, call `ctx.next()` to proceed --
     ## or skip it to short-circuit -- then read/modify `ctx.res`. Run in order;
@@ -237,22 +238,15 @@ proc sharedView(client: Navi, config: NaviConfig): Navi =
 
 proc sharedConnCap(client: Navi): int =
   ## The DEFAULT response size cap to bind into a newly opened SHARED connection (a
-  ## pooled h2 connection or an h3 connection, both of which outlive the request that
-  ## opened them). On a `sharedView` that is the OWNER's cap, never the view's: a view
+  ## pooled h2 connection, which outlives the request that opened it). On a `sharedView` that is the OWNER's cap, never the view's: a view
   ## lowers the cap to 0 for its own per-handle decoding, and a connection it opened
   ## with 0 would go on to serve the owner's later requests with no cap at all (#466).
   ## A real client answers with its own.
   ##
-  ## For a pooled h2 connection it is only a fallback: every request registers its own
-  ## cap on its own stream (`setStreamMaxBody`, via `h2OpenDuplex`). For h3 the
-  ## driver holds it as the connection's `max_body` and enforces it on a BUFFERED
-  ## response, which it accumulates in C memory and so has to bound there. A STREAMING
-  ## h3 read (so every SSE stream) is submitted with `cap_body = 0` (`submitStream`),
-  ## turning that connection-wide enforcement off for the stream: unread body is
-  ## bounded by the per-stream QUIC flow-control window (8 MiB) rather than by
-  ## `max_body`, and the cap that applies is the REQUESTING client's own
-  ## `config.maxResponseBytes`, enforced navi-side per chunk by `openStreamConn`'s
-  ## `CappedDecoder` with the same `ResponseTooLargeError`.
+  ## It is only a fallback: every request registers its own cap on its own stream
+  ## (`setStreamMaxBody`, via `h2OpenDuplex`). An h3 connection has no cap of its own; a
+  ## buffered request brings one (`navi_h3_submit`), and a streaming read is capped
+  ## navi-side per chunk by `openStreamConn`'s `CappedDecoder`.
   if client.owner != nil: client.owner.config.maxResponseBytes
   else: client.config.maxResponseBytes
 
@@ -397,7 +391,6 @@ when defined(naviHttp3):
         conn = client.altSvc.openH3Tracked(req.url.host, req.url.port,
           h3Open(ep.host, ep.port, sni = req.url.host,
                  tls = client.config.tls,
-                 maxBody = uint64(max(0, client.config.maxResponseBytes)),
                  connectMs = h3ConnectMs(client.config.connectMs, leftMs()),
                  authority = req.url.authority))
         spare = origin in client.h3conns    # (that one is busy)
@@ -408,7 +401,8 @@ when defined(naviHttp3):
       try:
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,
                              req.bodyStream, fwdTrl, deadlineMs = leftMs(),
-                             readMs = client.config.readMs)
+                             readMs = client.config.readMs,
+                             maxBody = uint64(max(0, client.config.maxResponseBytes)))
         client.h3conns[].withValue(origin, e):
           if e.conn == conn: e.lastUse = epochTime()
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
@@ -493,10 +487,12 @@ proc transport(client: Navi, req: Request, sink: BodySink,
       # (#434); the cache is keyed on the https origin either way.
       client.altSvc.recordFrom(req.url, alt)
 
-proc runCore(client: Navi, req: Request, cancel: CancelToken,
+proc runCore(client: Navi, req0: Request, cancel: CancelToken, givenUp: GiveUp,
              userSink: BodySink = nil, gate: SinkGate = nil): Response =
   ## The innermost `next`: the full policy layer for one buffered request. `userSink`
   ## / `gate` (when set) stream the final response body to the caller's gated sink.
+  var req = req0
+  req.bodyStream = req.bodyStream.within(givenUp)     # maybe a middleware's own
   performRequest(client, req, cancel, nil, userSink, gate)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
@@ -515,7 +511,7 @@ proc next*(ctx: NaviContext) =
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
-    ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate)
+    ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.givenUp, ctx.userSink, ctx.gate)
   else:
     let m = mws[ctx.idx]
     inc ctx.idx
@@ -547,13 +543,13 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      cancel: CancelToken,
                      trailers: Headers,
                      userSink: BodySink = nil, gate: SinkGate = nil): Response =
-  var req = buildRequest(client.config, verb, target, headers, body,
+  let req = buildRequest(client.config, verb, target, headers, body,
                          form, params, trailers)
-  req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
+  let givenUp = initGiveUp(client.config.totalMs, cancel)
   if client.config.middleware.len == 0:
-    return runCore(client, req, cancel, userSink, gate)
+    return runCore(client, req, cancel, givenUp, userSink, gate)
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
-                        userSink: userSink, gate: gate)
+                        userSink: userSink, gate: gate, givenUp: givenUp)
   ctx.next()
   ctx.res
 

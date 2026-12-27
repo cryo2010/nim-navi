@@ -223,7 +223,7 @@ proc abandon(a: Attempt) {.async.} =
   a.qc.release()                      # it may have finished too, just later
 
 proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConfig,
-                          maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
+                          connectMs = 0, totalMs = 0,
                           authority = ""): Future[QuicConnAsync] {.async.} =
   ## `openConnAsync` to a host already resolved to the numeric addresses `ips`.
   ## Exported for the interop tests; navi reaches it through `openConnAsync`.
@@ -234,7 +234,7 @@ proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConf
   let hook = onClose(tls.contextStore, race.closer)
   try:
     while winner == nil:
-      let c = dial.startNext(live.len, port, sni, authority, tls, maxBody)
+      let c = dial.startNext(live.len, port, sni, authority, tls)
       if c != nil:
         let qc = QuicConnAsync(fd: invalidFd, waiters: initTable[int64, Future[void]](),
                                recvReady: initTable[int64, Future[void]](),
@@ -271,13 +271,12 @@ proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConf
   return winner
 
 proc openConnAsync*(host: string, port: int, sni: string, tls: TlsConfig,
-                    maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
+                    connectMs = 0, totalMs = 0,
                     authority = ""): Future[QuicConnAsync] {.async.} =
   ## Open a QUIC connection, complete the handshake, bind the h3 session, and
   ## start the background reader. `tls` is navi's full TLS policy, honoured as in
   ## `h3Open` (trust store, client credential, cipher bounds, SPKI pins and verify
-  ## callback). `maxBody` caps a buffered response body (0 = unlimited, navi
-  ## maxResponseBytes). `authority` is the origin's, as in `h3Open`.
+  ## callback). `authority` is the origin's, as in `h3Open`.
   ##
   ## Every address of `host` is tried (quic.nim's `H3Dial`) within one budget:
   ## `connectMs`, else `totalMs`, else `h3HandshakeDefaultMs`. Raises `QuicError` on
@@ -285,7 +284,7 @@ proc openConnAsync*(host: string, port: int, sni: string, tls: TlsConfig,
   ## connection (#446) -- `ValueError` on a pin / callback rejection, and
   ## `ClientClosedError` if the client that `tls` belongs to is closed, even meanwhile.
   return await openConnAcrossAsync(h3Addrs(host, port, tls), port,
-                                   (if sni.len > 0: sni else: host), tls, maxBody,
+                                   (if sni.len > 0: sni else: host), tls,
                                    connectMs, totalMs, authority)
 
 include ./quic_common

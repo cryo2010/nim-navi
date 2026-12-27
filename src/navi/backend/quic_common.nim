@@ -82,7 +82,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
                     headers: seq[(string, string)], body: string,
                     producer: proc(): string {.closure, raises: [CatchableError].} = nil,
                     trailers: seq[(string, string)] = @[],
-                    abort: CancelToken = nil, readMs = 0):
+                    abort: CancelToken = nil, readMs = 0, maxBody: uint64 = 0):
                     Future[Http3Response] {.async.} =
   ## Run one buffered HTTP/3 request on the shared connection, concurrently with
   ## others. Awaits the whole response. The request body is buffered (`body`) or
@@ -116,7 +116,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   if pe != nil: GC_ref(pe)
   let sid = navi_h3_submit(qc.c, verb.cstring, path.cstring, reqHdr.cstring, bp,
                            csize_t(if streamed: 0 else: b.len), pull, cast[pointer](pe),
-                           reqTrl.cstring, 1)   # buffered: enforce maxResponseBytes
+                           reqTrl.cstring, 1, culonglong(maxBody))
   if sid < 0:
     if pe != nil: GC_unref(pe)
     raise newException(QuicError, "navi HTTP/3 submit failed")
@@ -220,18 +220,13 @@ proc submitStream*(qc: QuicConn, verb, path: string,
   let reqTrl = encodeH3Fields(trailers)
   var b = body
   let bp = if pull == nil and b.len > 0: cast[ptr char](addr b[0]) else: nil
-  # cap_body = 0: a STREAMING read is never capped connection-wide. The driver's
-  # max_body is the OWNER's maxResponseBytes (`sharedConnCap`), and an h3 connection
-  # is shared by a client and its `sse()` views, so enforcing it here would cut a
-  # long stream off at the owner's cap (#466). Unread body then sits in C memory
-  # only up to the per-stream QUIC flow-control window (8 MiB; the stream's offset
-  # is credited as navi reads), so a slow consumer is bounded by that window rather
-  # than by max_body; the cap that applies is the REQUESTING client's, enforced
-  # navi-side per chunk by impl_stream/stream_download's `CappedDecoder`, which
-  # raises the same `ResponseTooLargeError`.
+  # Not buffered: unread body sits in C memory only up to the per-stream QUIC
+  # flow-control window (8 MiB; the stream's offset is credited as navi reads).
+  # `maxResponseBytes` is enforced navi-side per chunk by impl_stream's `CappedDecoder`,
+  # which raises the same `ResponseTooLargeError`.
   result = navi_h3_submit(qc.c, verb.cstring, path.cstring, reqHdr.cstring, bp,
                           csize_t(if pull != nil: 0 else: b.len), pull, pullEnv,
-                          reqTrl.cstring, 0)
+                          reqTrl.cstring, 0, 0)
   if result >= 0: qc.unread.incl result
   wake(qc)
 

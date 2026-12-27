@@ -34,6 +34,7 @@ type
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
     abort: CancelToken       ## `Request.abort`, kept here because `req` is the
                              ## middleware's to replace
+    givenUp: GiveUp          ## when the request counts as given up
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.naviMwClosure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -256,16 +257,10 @@ proc sharedConnCap(client: Navi): int =
   ## For an h2 mux this is only a fallback: every request registers its OWN cap on its
   ## own stream (`H2Mux.request`/`sendAndReadHeaders` take it, and the sans-io
   ## connection applies it per stream), so the cap a mux was opened with never decides
-  ## a request's. It still matters for h3, which a view and its owner DO share: the
-  ## driver holds it as the connection's `max_body` and enforces it on a BUFFERED
-  ## response, because such a response is accumulated in C memory and has to be
-  ## bounded there. A STREAMING h3 read (so every SSE stream) is submitted with
-  ## `cap_body = 0` (`submitStream`), which switches that connection-wide enforcement
-  ## OFF for the stream: unread body is bounded by the per-stream QUIC flow-control
-  ## window (8 MiB) rather than by `max_body`, and the cap that applies is the
-  ## REQUESTING client's own
-  ## `config.maxResponseBytes`, enforced navi-side per chunk by `openStreamConn`'s
-  ## `CappedDecoder` (same `ResponseTooLargeError`). So an SSE view, whose cap is 0,
+  ## a request's. An h3 connection, which a view and its owner DO share, has no cap at
+  ## all. A buffered request brings the REQUESTING client's (`requestOnConn`), and a
+  ## streaming read, as of an SSE stream, is capped navi-side per chunk by
+  ## `openStreamConn`'s `CappedDecoder`. So an SSE view, whose cap is 0,
   ## reads an unbounded stream over the owner's connection while the owner's own
   ## `stream()` on it still stops at the owner's cap. Sharing the h3 connection is
   ## safe in the other direction too, because an h3 connection has no
@@ -847,7 +842,6 @@ when defined(naviHttp3):
         # is shared with the sync openers (#453).
         let qc = client.altSvc.openH3Tracked(req.url.host, req.url.port,
           await openQuicConn(ep.host, ep.port, req.url.host, client.config.tls,
-                             uint64(max(0, client.sharedConnCap)),
                              h3ConnectMs(client.config.connectMs,
                                          totalMsFor(client.config, req)), 0,
                              req.url.authority))
@@ -898,7 +892,8 @@ when defined(naviHttp3):
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
                                      req.bodyStream, fwdTrl, req.abort,
-                                     client.config.readMs)
+                                     client.config.readMs,
+                                     uint64(max(0, client.config.maxResponseBytes)))
       result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
       result.trailers = initHeaders(r.trailers)
     except QuicError:
@@ -977,7 +972,16 @@ proc within(producer: AsyncBodyProducer, g: GiveUp): AsyncBodyProducer =
   proc pull(): Future[string] {.async.} =
     {.cast(gcsafe).}:
       {.cast(raises: [CatchableError]).}:
-        result = await producer()
+        let chunk = producer()
+        when declared(CancelledError):
+          # Waited for from outside, because awaiting it directly passes a cancellation on
+          # to the producer, and is none for us if that answers it with "".
+          if not chunk.finished:
+            try: discard await race(chunk)
+            except CancelledError as e:
+              await noCancel chunk.cancelAndWait()
+              raise e
+        result = await chunk
     g.check()
   pull
 
@@ -1015,10 +1019,13 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
   else:
     followRedirects(client, startReq, resp, asyncStream, userSink, gate)
 
-proc doRequest(client: Navi, req: Request,
+proc doRequest(client: Navi, req0: Request, givenUp: GiveUp,
                asyncStream: AsyncBodyProducer = nil,
                userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
-  result = performRequest(client, req, nil, asyncStream, userSink, gate)
+  var req = req0
+  req.bodyStream = req.bodyStream.within(givenUp)     # maybe a middleware's own
+  let source = asyncStream.within(givenUp)
+  result = performRequest(client, req, nil, source, userSink, gate)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -1038,7 +1045,7 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
   throwIfCancelled(ctx.abort)
   if ctx.idx >= mws.len:
     ctx.req.abort = ctx.abort
-    ctx.res = await doRequest(ctx.clientv, ctx.req, ctx.asyncStream,
+    ctx.res = await doRequest(ctx.clientv, ctx.req, ctx.givenUp, ctx.asyncStream,
                               ctx.userSink, ctx.gate)
   else:
     let m = mws[ctx.idx]
@@ -1103,16 +1110,15 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
   if asyncStream != nil:
     req.hasStreamedBody = true   # non-replayable: pulled once, cannot rewind
   let givenUp = initGiveUp(client.config.totalMs, cancel)
-  req.bodyStream = req.bodyStream.within(givenUp)
-  let asyncStream = asyncStream.within(givenUp)
   let abort = newAbort(client.config.totalMs, cancel)
   req.abort = abort
   if gate != nil: gate.abort = abort
   if client.config.middleware.len == 0:
     return await guard(client.config.totalMs,
-                       doRequest(client, req, asyncStream, userSink, gate), cancel, abort)
+                       doRequest(client, req, givenUp, asyncStream, userSink, gate),
+                       cancel, abort)
   let ctx = NaviContext(req: req, clientv: client, asyncStream: asyncStream,
-                        userSink: userSink, gate: gate, abort: abort)
+                        userSink: userSink, gate: gate, abort: abort, givenUp: givenUp)
   return await guard(client.config.totalMs, runChain(ctx), cancel, abort)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

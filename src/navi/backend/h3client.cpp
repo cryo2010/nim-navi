@@ -198,6 +198,7 @@ struct Stream {
   bool closed = false;    // ngtcp2 has closed it: nothing points into it any more
   bool released = false;  // navi is done with it, and it waits to be closed
   std::size_t held = 0;   // what a released stream adds to H3Conn::held
+  std::size_t head = 0;   // size of the request's own header fields
   long status = 0;
   std::string body;
   std::string resp_headers;                  // response fields as "name\nvalue\n"
@@ -213,10 +214,10 @@ struct Stream {
   long long content_length = -1;  // declared Content-Length, or -1 if absent
   unsigned long long body_total = 0;  // total DATA bytes received
   bool length_mismatch = false;   // set at end_stream when body_total != content_length
-  bool cap_body = false;          // a buffered request: max_body applies to its response,
-                                  // which is taken as a whole (a streaming read drains
-                                  // the body incrementally and caps it navi-side)
-  int too_large = 0;              // 1: the body exceeded the connection's max_body cap,
+  bool buffered = false;          // the response is taken as a whole. (A streaming read
+                                  // drains it incrementally, and navi caps it.)
+  unsigned long long max_body = 0;  // the most body to buffer for it (0 = unlimited)
+  int too_large = 0;              // 1: the body exceeded max_body,
                                   // 2: a header section exceeded kMaxFields. Nothing
                                   // more is taken in, nor waited for: navi raises
   std::size_t fields = 0;         // size of the header section that is being received
@@ -298,8 +299,6 @@ struct H3Conn {
                             // set when navi itself fails the connection over TLS
                             // (no_application_protocol, #445; a refused certificate,
                             // #484), or OpenSSL did during the handshake. -1 = none.
-  unsigned long long max_body = 0;  // navi maxResponseBytes: cap on a single response
-                                    // body the driver will buffer (0 = unlimited)
   // The peer's SETTINGS (RFC 9114 7.2.4), recorded by on_recv_settings.
   // `peer_settings` flips once the server's SETTINGS frame has been received, and
   // `peer_connect_protocol` carries its SETTINGS_ENABLE_CONNECT_PROTOCOL. The
@@ -311,7 +310,9 @@ struct H3Conn {
   std::deque<PendingStreamData> prebind;   // see PendingStreamData
   std::size_t prebind_bytes = 0;
   std::unordered_map<int64_t, Stream> streams;   // by id; see Stream for how long
-  std::size_t held = 0;     // request bytes that are kept for released streams only
+  std::size_t held = 0;     // memory that is kept for released streams only
+  bool opened = false;      // a stream was opened on it
+  bool failed = false;      // send_step failed: see there
   bool writing = false;     // in send_step, where a body producer may call back into navi
   bool reset_waiting = false;   // a reset has not been written yet
   bool paused = false;          // some stream is
@@ -346,6 +347,10 @@ struct H3Conn {
 // Released streams may keep this much of their requests before the connection gets no new
 // ones: a server that acknowledges nothing must not make a client hoard bodies.
 constexpr std::size_t kMaxHeld = 64 * 1024 * 1024;
+
+// About what a stream costs here and in the libraries besides its request. A server need
+// not end its half of one that was given up, and then the stream stays.
+constexpr std::size_t kStreamCost = 4 * 1024;
 
 // The most a header or trailer section of a response may hold, as on http/1.1 and h2
 // (maxHeaderListBytes in core/headers.nim).
@@ -425,8 +430,8 @@ void release_stream(H3Conn *c, std::int64_t sid) {
   std::string().swap(s.body);
   std::string().swap(s.resp_headers);
   std::string().swap(s.resp_trailers);
-  std::deque<std::string>().swap(s.tunnel_tx);   // (nobody has been given these)
-  s.held = s.req_body.size();
+  s.tunnel_tx.clear();    // (nobody has been given these)
+  s.held = kStreamCost + s.head + s.req_body.size();
   for (const auto &b : s.out) s.held += b.data.size();
   c->held += s.held;
 }
@@ -440,6 +445,7 @@ struct NewStream {
   bool submitted = false;
   explicit NewStream(H3Conn *conn) : c(conn) {
     if (ngtcp2_conn_open_bidi_stream(c->conn, &sid, nullptr) != 0) sid = -1;
+    else c->opened = true;
   }
   NewStream(const NewStream &) = delete;
   NewStream &operator=(const NewStream &) = delete;
@@ -593,7 +599,7 @@ int on_stream_close(ngtcp2_conn *, std::uint32_t, std::int64_t stream_id,
   end_stream(s, app_error_code);
   s.closed = true;
   std::string().swap(s.req_body);
-  std::deque<BodyChunk>().swap(s.out);
+  s.out.clear();
   s.next_chunk = s.next_at = 0;
   return 0;
 }
@@ -697,7 +703,7 @@ int on_end_headers(nghttp3_conn *, std::int64_t stream_id, int, void *cud, void 
   s.began = true;
   s.fields = 0;
   if (s.status >= 200) {
-    s.headers_done = true;
+    if (s.too_large != 2) s.headers_done = true;   // cut off: they are not all there
   } else {
     s.status = 0;
     s.resp_headers.clear();
@@ -715,13 +721,13 @@ int on_recv_data(nghttp3_conn *, std::int64_t stream_id, const std::uint8_t *dat
   }
   try {
     Stream &s = *sp;
-    s.headers_done = true;  // nghttp3 delivers all headers before any body
+    if (s.too_large != 2) s.headers_done = true;   // nghttp3 delivers them before any body
     s.body_total += datalen;   // total received (body is drained on streaming)
     // Enforce navi's maxResponseBytes at the source: once the cap is exceeded, stop
     // buffering (so a hostile/huge body cannot grow C memory without bound, matching
     // the h1/h2 cap) and flag it -- navi raises ResponseTooLargeError and frees the
     // stream. Flow control is still credited below so the peer is not stalled meanwhile.
-    if (s.cap_body && c->max_body > 0 && s.body_total > c->max_body && !s.too_large)
+    if (s.buffered && s.max_body > 0 && s.body_total > s.max_body && !s.too_large)
       s.too_large = 1;
     if (!s.too_large)
       s.body.append(reinterpret_cast<const char *>(data), datalen);
@@ -739,7 +745,7 @@ int on_recv_data(nghttp3_conn *, std::int64_t stream_id, const std::uint8_t *dat
   ngtcp2_conn_extend_max_offset(c->conn, datalen);
   // A buffered response is read only once it is complete, so its credit cannot wait for
   // that: past the first 8 MiB it never would be. max_body is what bounds it.
-  if (sp->cap_body && !sp->too_large)
+  if (sp->buffered && !sp->too_large)
     ngtcp2_conn_extend_max_stream_offset(c->conn, stream_id, datalen);
   return 0;
 }
@@ -749,7 +755,7 @@ int on_end_stream(nghttp3_conn *, std::int64_t stream_id, void *cud, void *) {
   auto it = c->streams.find(stream_id);
   if (it != c->streams.end()) {
     auto &s = it->second;
-    s.headers_done = true;  // a bodyless response: headers are all there is
+    if (s.too_large != 2) s.headers_done = true;   // a bodyless response: all there is
     s.done = true;
     // RFC 9114 4.1.2: a body whose length disagrees with a declared Content-Length is
     // malformed. Skip responses that carry no body by definition (HEAD; 1xx/204/304).
@@ -811,19 +817,23 @@ int on_shutdown(nghttp3_conn *, int64_t id, void *cud) {
 int submit_stream_trailers(H3Conn *c, std::int64_t stream_id, Stream &s) {
   if (s.req_trailers_submitted || s.req_trailers.empty()) return 0;
   s.req_trailers_submitted = true;
-  std::vector<nghttp3_nv> nva;
-  std::string_view hs{s.req_trailers};
-  std::vector<std::string_view> toks;
-  std::size_t start = 0;
-  for (std::size_t i = 0; i < hs.size(); ++i)
-    if (hs[i] == '\n') {
-      toks.push_back(hs.substr(start, i - start));
-      start = i + 1;
-    }
-  for (std::size_t i = 0; i + 1 < toks.size(); i += 2)
-    nva.push_back(make_nv(toks[i], toks[i + 1]));
-  if (nva.empty()) return 0;
-  return nghttp3_conn_submit_trailers(c->h3, stream_id, nva.data(), nva.size());
+  try {
+    std::vector<nghttp3_nv> nva;
+    std::string_view hs{s.req_trailers};
+    std::vector<std::string_view> toks;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i < hs.size(); ++i)
+      if (hs[i] == '\n') {
+        toks.push_back(hs.substr(start, i - start));
+        start = i + 1;
+      }
+    for (std::size_t i = 0; i + 1 < toks.size(); i += 2)
+      nva.push_back(make_nv(toks[i], toks[i + 1]));
+    if (nva.empty()) return 0;
+    return nghttp3_conn_submit_trailers(c->h3, stream_id, nva.data(), nva.size());
+  } catch (...) {
+    return NGHTTP3_ERR_NOMEM;
+  }
 }
 
 // Hand nghttp3 the whole buffered request body for `stream_id` in one vec, with EOF,
@@ -1086,6 +1096,9 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
   // What a producer calls in turn must not come back in here: nghttp3 and ngtcp2 are in the
   // middle of a packet. Whatever it left to be sent follows in this same loop.
   if (c->writing) return 0;
+  // Once this has failed, ngtcp2 may still have a packet in the making, in the `buf` of
+  // that call. Another call would go on writing there.
+  if (c->failed) return -1;
   struct Writing {
     H3Conn *c;
     explicit Writing(H3Conn *conn) : c(conn) { c->writing = true; }
@@ -1103,6 +1116,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
       if (sveccnt < 0) {
         set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 writev_stream: %s",
                   nghttp3_strerror(static_cast<int>(sveccnt)));
+        c->failed = true;
         return -1;
       }
       flush_aborts(c);   // a producer has just raised: its reset goes out right here
@@ -1153,6 +1167,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
     if (wrote < 0) {
       set_error(NAVI_H3_ERR_NETWORK, "ngtcp2 writev_stream: %s",
                 ngtcp2_strerror(static_cast<int>(wrote)));
+      c->failed = true;
       return -1;
     }
     if (ndatalen > 0)
@@ -1759,10 +1774,19 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
 // 1 once the peer has gracefully closed the connection (see navi_h3_recv).
 int navi_h3_draining(H3Conn *c) { return c->draining ? 1 : 0; }
 
-// 1 if a new request may start, as far as is known: not closed, no GOAWAY, and not too much
-// kept for old ones (kMaxHeld).
+// Whether the server allows no more streams and has none to answer that navi waits for. It
+// may never allow more, for example because it does not end those that were given up.
+static bool used_up(H3Conn *c) {
+  if (!c->opened || ngtcp2_conn_get_streams_bidi_left(c->conn) > 0) return false;
+  for (const auto &[sid, s] : c->streams)
+    if (!s.released) return false;
+  return true;
+}
+
+// 1 if a new request may start, as far as is known: not closed, no GOAWAY, not too much
+// kept for old ones (kMaxHeld), and not used up.
 int navi_h3_accepts(H3Conn *c) {
-  return c->draining || c->goaway || c->held > kMaxHeld ? 0 : 1;
+  return c->draining || c->goaway || c->failed || c->held > kMaxHeld || used_up(c) ? 0 : 1;
 }
 
 // 1 if a stream was reset and navi_h3_flush has not been called since.
@@ -2058,8 +2082,7 @@ int navi_h3_bind(H3Conn *c) {
 // NOT drive the handshake (no I/O, non-blocking). `sni` is the host the peer must prove
 // to be; `authority` is what requests name in :authority (RFC 9110 7.2).
 H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
-                    const char *authority, const NaviH3Tls *tls,
-                    unsigned long long max_body) {
+                    const char *authority, const NaviH3Tls *tls) {
   clear_error();   // so a failure here is never confused with an older one (#446)
   static const NaviH3Tls defaultTls{};   // all-unset: no verification, no credential
   if (!tls) tls = &defaultTls;
@@ -2099,7 +2122,6 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
     // Owned locally so any early return / thrown exception frees it and the C
     // handles it has acquired; ownership is handed to the caller via release().
     auto c = std::make_unique<H3Conn>();
-    c->max_body = max_body;
     c->authority = authority;
     c->fd = udp_connect(ip, port, c.get());
     if (c->fd < 0) return nullptr;   // the reason is already recorded
@@ -2370,14 +2392,16 @@ void append_header_blob(const char *blob, std::vector<nghttp3_nv> &nva) {
 std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
                             const char *req_headers, const char *body,
                             std::size_t body_len, NaviBodyPull pull, void *pull_env,
-                            const char *req_trailers, int cap_body) {
+                            const char *req_trailers, int buffered,
+                            unsigned long long max_body) {
   try {
     NewStream opened{c};
     const std::int64_t sid = opened.sid;
     if (sid < 0) return -1;
     Stream &s = c->streams[sid];
     s.is_head = std::strcmp(method, "HEAD") == 0;   // its Content-Length has no body
-    s.cap_body = (cap_body != 0);   // buffered request: enforce max_body on the body
+    s.buffered = (buffered != 0);
+    s.max_body = max_body;
 
     if (pull) { s.pull = pull; s.pull_env = pull_env; }     // streamed body
     else if (body && body_len) s.req_body.assign(body, body_len);  // owned copy
@@ -2390,6 +2414,7 @@ std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
     nva.push_back(make_nv(":authority", c->authority));
     nva.push_back(make_nv(":path", path_));
     append_header_blob(req_headers, nva);
+    if (req_headers) s.head = std::strlen(req_headers);
 
     nghttp3_data_reader dr{};
     const nghttp3_data_reader *drp = nullptr;
@@ -2448,6 +2473,7 @@ std::int64_t navi_h3_open_connect(H3Conn *c, const char *path_, const char *req_
     nva.push_back(make_nv(":authority", c->authority));
     nva.push_back(make_nv(":path", path_));
     append_header_blob(req_headers, nva);
+    if (req_headers) s.head = std::strlen(req_headers);
 
     nghttp3_data_reader dr{};
     dr.read_data = read_tunnel;
@@ -2525,6 +2551,7 @@ std::int64_t navi_h3_upload_open(H3Conn *c, const char *method, const char *path
     nva.push_back(make_nv(":authority", c->authority));
     nva.push_back(make_nv(":path", path_));
     append_header_blob(req_headers, nva);
+    if (req_headers) s.head = std::strlen(req_headers);
     nghttp3_data_reader dr{};
     dr.read_data = read_tunnel;
     if (nghttp3_conn_submit_request(c->h3, sid, nva.data(), nva.size(), &dr, nullptr) != 0)
@@ -2611,7 +2638,7 @@ int navi_h3_stream_length_mismatch(H3Conn *c, std::int64_t sid) {
   return (s && s->length_mismatch) ? 1 : 0;
 }
 
-// 1 if stream `sid`'s response body exceeded the connection's max_body cap (navi
+// 1 if stream `sid`'s response body exceeded the max_body of its request (navi
 // maxResponseBytes), for which navi raises ResponseTooLargeError. 2 if a header or trailer
 // section of it exceeded kMaxFields: HeaderTooLargeError.
 int navi_h3_stream_too_large(H3Conn *c, std::int64_t sid) {
@@ -2720,7 +2747,7 @@ ngtcp2_ssize navi_h3_read_body(H3Conn *c, std::int64_t sid, char *buf,
       // it fill memory. The connection window was already credited on receipt.
       if (c->conn) ngtcp2_conn_extend_max_stream_offset(c->conn, sid, k);
     }
-    // A body that overran max_body (cap_body streams) is reported as end-of-body so the
+    // A body that overran max_body (buffered streams) is reported as end-of-body so the
     // navi side raises ResponseTooLargeError immediately rather than waiting for the
     // peer's END_STREAM (it checks navi_h3_stream_too_large at EOF).
     *out_eof = ((s.done && s.body.empty()) || s.too_large) ? 1 : 0;

@@ -254,7 +254,7 @@ proc abandon(a: Attempt) {.async: (raises: []).} =
   a.qc.release()                      # it may have finished too, just later
 
 proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsConfig,
-                            maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
+                            connectMs = 0, totalMs = 0,
                             authority = ""): Future[QuicConnChronos] {.async.} =
   ## `openConnChronos` to a host already resolved to the numeric addresses `ips`.
   ## Exported for the interop tests; navi reaches it through `openConnChronos`.
@@ -265,7 +265,7 @@ proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsCo
   let hook = onClose(tls.contextStore, race.closer)
   try:
     while winner == nil:
-      let c = dial.startNext(live.len, port, sni, authority, tls, maxBody)
+      let c = dial.startNext(live.len, port, sni, authority, tls)
       if c != nil:
         let qc = QuicConnChronos(waiters: initTable[int64, Future[void]](),
                                  recvReady: initTable[int64, Future[void]](),
@@ -298,13 +298,12 @@ proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsCo
   return winner
 
 proc openConnChronos*(host: string, port: int, sni: string, tls: TlsConfig,
-                      maxBody: uint64 = 0, connectMs = 0, totalMs = 0,
+                      connectMs = 0, totalMs = 0,
                       authority = ""): Future[QuicConnChronos] =
   ## Open a QUIC connection, complete the handshake, bind the h3 session, and
   ## start the background reader. `tls` is navi's full TLS policy, honoured as in
   ## `h3Open` (trust store, client credential, cipher bounds, SPKI pins and verify
-  ## callback). `maxBody` caps a buffered response body (0 = unlimited, navi
-  ## maxResponseBytes). `authority` is the origin's, as in `h3Open`.
+  ## callback). `authority` is the origin's, as in `h3Open`.
   ##
   ## Every address of `host` is tried (quic.nim's `H3Dial`) within one budget:
   ## `connectMs`, else `totalMs`, else `h3HandshakeDefaultMs`. Raises `QuicError` on
@@ -322,7 +321,7 @@ proc openConnChronos*(host: string, port: int, sni: string, tls: TlsConfig,
     result = newFuture[QuicConnChronos]("navi.h3.open")
     result.fail(e)
     return
-  openConnAcrossChronos(ips, port, (if sni.len > 0: sni else: host), tls, maxBody,
+  openConnAcrossChronos(ips, port, (if sni.len > 0: sni else: host), tls,
                         connectMs, totalMs, authority)
 
 include ./quic_common
