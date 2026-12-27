@@ -963,6 +963,16 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   when defined(naviHttp3):
     client.recordAltSvc(rq, result)
 
+proc within(producer: AsyncBodyProducer, g: GiveUp): AsyncBodyProducer =
+  ## `producer`, which fails once the request was given up (see `GiveUp`).
+  if producer == nil: return nil
+  proc pull(): Future[string] {.async.} =
+    {.cast(gcsafe).}:
+      {.cast(raises: [CatchableError]).}:
+        result = await producer()
+    g.check()
+  pull
+
 proc trip(t: CancelToken) = t.cancel()
   ## For `guardedAttempt`, where `cancel` is the name of a parameter.
 
@@ -981,12 +991,15 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
     # the next one.
     let ending = newAbort(attemptMs, cancel)
     let link = onAbort(startReq.abort, trip(ending))
+    let givenUp = initGiveUp(attemptMs, nil)
     var tryReq = startReq
     tryReq.abort = ending
+    tryReq.bodyStream = tryReq.bodyStream.within(givenUp)
+    let source = asyncStream.within(givenUp)
     if gate != nil: gate.abort = ending
     proc attemptOnce(): Future[Response] {.async.} =
       var r: Response
-      followRedirects(client, tryReq, r, asyncStream, userSink, gate)
+      followRedirects(client, tryReq, r, source, userSink, gate)
       return r
     try: resp = await guard(attemptMs, attemptOnce(), cancel, ending)
     finally: startReq.abort.disarmHook(link)
@@ -1081,6 +1094,9 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                          form, params, trailers)
   if asyncStream != nil:
     req.hasStreamedBody = true   # non-replayable: pulled once, cannot rewind
+  let givenUp = initGiveUp(client.config.totalMs, cancel)
+  req.bodyStream = req.bodyStream.within(givenUp)
+  let asyncStream = asyncStream.within(givenUp)
   let abort = newAbort(client.config.totalMs, cancel)
   req.abort = abort
   if gate != nil: gate.abort = abort

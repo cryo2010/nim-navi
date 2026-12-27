@@ -122,6 +122,31 @@ template h1RequireCleanEof*(transport, parser: typed) =
   if parser.untilCloseBody() and not closedCleanly(transport):
     raise newException(IOError, uncleanEofErr)
 
+type GiveUp* = object
+  ## When a request is given up, for its body producer to be checked against.
+  cancel: CancelToken
+  ends: MonoTime
+  bounded: bool
+
+proc initGiveUp*(totalMs: int, cancel: CancelToken): GiveUp =
+  GiveUp(cancel: cancel, bounded: totalMs > 0,
+         ends: getMonoTime() + initDuration(milliseconds = clamp(totalMs, 0, high(int32).int)))
+
+proc check*(g: GiveUp) =
+  ## Raise if the request was given up. For after each pull from a producer: what one
+  ## returns then, "" above all, may only be its reaction to that. If it was taken for the
+  ## end of the body, the server would take the part it has for the whole.
+  throwIfCancelled(g.cancel)
+  if g.bounded and getMonoTime() >= g.ends:
+    raise newException(TimeoutError, "navi: request timed out")
+
+proc within*(producer: BodyProducer, g: GiveUp): BodyProducer =
+  ## `producer`, which fails once the request was given up.
+  if producer == nil: return nil
+  result = proc(): string {.closure, raises: [CatchableError].} =
+    result = producer()
+    g.check()
+
 template h1DrainBody*(transport, parser, sink, keep, decompress, cap: typed) =
   ## Read and parse the response body over `transport`. When `sink` is set the body
   ## is drained per read, decoded (if `decompress`), size-capped at `cap` decoded

@@ -541,8 +541,9 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      cancel: CancelToken,
                      trailers: Headers,
                      userSink: BodySink = nil, gate: SinkGate = nil): Response =
-  let req = buildRequest(client.config, verb, target, headers, body,
+  var req = buildRequest(client.config, verb, target, headers, body,
                          form, params, trailers)
+  req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
   if client.config.middleware.len == 0:
     return runCore(client, req, cancel, userSink, gate)
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,

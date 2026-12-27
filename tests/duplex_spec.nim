@@ -286,6 +286,42 @@ proc duplexSpec(leg: Leg) =
           await api.close()
         await other.close()
 
+    test "nor does one that answers a give-up of request() so":
+      scenario:
+        let other = newApi(leg)
+        for kind in (when syncClient: @["sync"] else: @["sync", "async"]):
+          for how in ["token", "timeout"]:
+            checkpoint kind & " " & how
+            let api = newApi(leg, totalMs = if how == "timeout": 500 else: 0)
+            let token = newCancelToken()
+            let id = fresh()
+            proc giveUp() =
+              if how == "token": token.cancel() else: os.sleep(700)
+            var pulls = 0
+            var why = ""
+            if kind == "sync":
+              let body: BodyProducer = proc(): string {.closure, raises: [CatchableError].} =
+                inc pulls
+                if pulls == 1: return "a part"
+                {.cast(gcsafe).}: giveUp()
+              why = failureOf:
+                discard await api.request(POST, "/echo/" & id, body = body, cancel = token)
+            when not syncClient:
+              if kind == "async":
+                let body = proc(): Future[string] {.async.} =
+                  inc pulls
+                  if pulls == 1: return "a part"
+                  await nap(20)
+                  {.cast(gcsafe).}: giveUp()
+                  return ""
+                why = failureOf:
+                  discard await api.request(POST, "/echo/" & id, body = body, cancel = token)
+            check (if how == "timeout": "TimeoutError" else: "RequestCancelledError") in why
+            check pulls == 2
+            check other.cutShort(id)
+            await api.close()
+        await other.close()
+
     test "a request that is given up by its late trailers does not end the body":
       scenario:
         let other = newApi(leg)
