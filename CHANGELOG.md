@@ -7,7 +7,114 @@ onward (pre-1.0, minor versions may include breaking changes).
 
 ## [Unreleased]
 
+### Security
+- **An `https://` proxy is now spoken to over TLS.** navi used to read `https://` as
+  "an HTTP proxy" and connect to it in cleartext, on port 80 by default, so the proxy
+  credentials, the target's name and every http request could be read on the way. The
+  sync, asyncdispatch and chronos clients now verify the proxy's certificate against
+  the proxy's host name before they send it anything, then run the target's own TLS
+  inside the tunnel. `caFile`, `caBundle`, TLS versions, ciphers and session resumption
+  apply to the proxy as well; `pinnedKeys`, `verifyCallback`, the client certificate
+  and `insecureSkipVerify` concern the target only, so the proxy is always verified.
+  The default port is 443, and a proxy that only speaks cleartext must now be written
+  as `http://` (#483).
+- **Proxy credentials go to the proxy only.** A `Proxy-Authorization` header set by the
+  caller was also sent to the origin: directly, inside a tunnel, over h2 and h3, and in
+  a WebSocket handshake. It is now written only where an HTTP proxy reads the request
+  itself, and is refused as a trailer field (#483).
+- **HTTP/3 no longer goes around a configured proxy or Unix socket.** Once an origin had
+  advertised h3, later requests went to it directly over UDP. A WebSocket over h3 with
+  a proxy raises instead (#483).
+- **On a Mac without OpenSSL 3, a wrong server is refused during the handshake.** Apple's
+  LibreSSL cannot be told the expected name, so navi checked it afterwards, when a
+  configured client certificate had already been shown to the wrong server. It also
+  accepted certificates signed with MD5 or SHA-1, or with 1024-bit keys. navi now checks
+  all of that itself, inside the handshake, on every LibreSSL and on any library without
+  these functions, for proxies as well as targets.
+- **HTTP/3: an answer that comes before the request is out no longer frees its body.** The
+  QUIC libraries went on reading the body from memory that navi had given back: a crash,
+  or the bytes of another request, to whatever server, sent to this one. The rest of a
+  body from a producer was dropped, but its end was sent, so that the server took the part
+  for the whole. The same went for what had to be sent again after a packet loss, for a
+  cancelled request and a dropped stream. The body now stays until QUIC has closed the
+  stream, and the server gets a reset instead of the end. The caller has the early answer
+  as before. Release 0.11.0 has this error too.
+- **HTTP/3: a hostile server can no longer hold a request beyond its limits.**
+  `maxResponseBytes` ends a buffered response at once: navi dropped what was too much, but
+  waited for the end of a response that may have none. It is now the setting of the moment,
+  not the one from when the connection was opened. A header or trailer section over
+  128 KiB raises `HeaderTooLargeError`, as over h1 and h2; it had no limit. A flood of
+  datagrams, which anyone who can fake the server's address can send, no longer keeps
+  the client from looking at its timeouts. Nor does a body producer, once the server has
+  refused the rest of the body.
+- **asyncdispatch, chronos: an HTTP/3 server that never ends the requests that were given
+  up costs a bounded amount of memory.** They were kept for as long as the connection, and
+  once the server allowed no more of them each later request failed or went over h2 or
+  h1. Such a connection now gets no new ones, and is closed when the others are done.
+- **HTTP/3: the fields of an interim (1xx) response are dropped**, as over h1 and h2. They
+  were taken for fields of the final response, cookies included, and piled up without end.
+- **asyncdispatch, chronos: an HTTP/3 server that sends a GOAWAY after every handshake
+  costs one connection for all the requests that wait for it**, which then go over h2 or
+  h1, and not one for each of them.
+- **chronos: a cancelled upload no longer puts foreign memory on the wire.** chronos goes
+  on sending a write it had queued when that write is cancelled, but frees its bytes, so
+  the peer could be sent whatever the heap held there next, in the clear even on a TLS
+  connection. navi keeps the bytes until they are out.
+- **chronos: closing a client during a TLS connect no longer uses freed memory.** `close`
+  freed the shared `SSL_CTX` that a connect still waiting for the TCP connection or the
+  proxy was about to build its session from. See "Changed" for what such a connect does
+  now.
+- **orc: dropping a `StreamResponse`, `SseStream`, `WebSocket` or sync client without
+  closing it can no longer crash.** When it was part of a reference cycle, the cycle
+  collector had freed what its destructor used. On all three native clients it now closes
+  the connection in every case; a dropped WebSocket used to leave it open for good.
+- **asyncdispatch, chronos: a request that the server answered early is not sent twice.**
+  When an h2 server answered in full while the body was still being uploaded and then cut
+  the connection, or stopped reading, the response was thrown away. The request could be
+  sent again, and so be processed twice, although it was a POST. The response is now
+  returned. Only a request that the server refused, that its GOAWAY leaves out, or of
+  which nothing had been sent counts as unprocessed.
+- **A `Request` no longer holds the proxy's credentials.** They stay with the connection
+  and are added when the request is written, so middleware that logs a request cannot
+  log them.
+- **A malformed HTTP/2 response is refused** on all three native clients, as RFC 9113 8.1.1
+  demands: DATA before the headers, a missing, repeated or senseless `:status`, unknown or
+  misplaced pseudo-header fields, uppercase names, control characters. One without headers
+  was reported as a response with status 0. On http/1.1 a CR, LF or NUL inside a header,
+  a trailer or a chunk size, and a status that is not three digits, are errors as well.
+- **A request is not sent again once its h2 response has begun**, whatever the server says
+  afterwards. A GOAWAY or REFUSED_STREAM that came after the headers made it count as
+  unprocessed, so that a POST could be processed several times.
+- **A streamed upload that is given up can no longer look complete**, with `request()` as with
+  `stream()`. If the producer reported the end of the body after the token had tripped or
+  `timeouts.total` was up (one that answers its cancellation with `""`, for example), or if
+  an async request was cancelled in the moment between the response headers and the handle,
+  the body was ended in an orderly way, so that the server took the part it had for all of it.
+  The same goes for a producer that a middleware puts in or reads itself, and on
+  chronos for cancelling the future of a request over HTTP/3.
+- **asyncdispatch, chronos: a `stream()` given up while nobody reads it sends no more of its
+  body.** After a cancelled token or `timeouts.total` the upload went on as soon as the
+  server took data again, and was completed: always over h2 if the body was a string, and
+  otherwise by what had been handed to the connection.
+- **A server can no longer crash the client with a huge lifetime.** `Max-Age` of a cookie or
+  `ma=` of an `Alt-Svc` near 2^63 raised an `OverflowDefect`. Both are cut to ten years.
+- **sync: nothing is written to a WebSocket's connection after `close`.** A `receive` after
+  your own `close` still worked through what had arrived before, and answered a ping among
+  it. The pong went to the closed descriptor, which may have been another socket of the
+  program by then, or into a freed TLS session or h3 connection.
+- `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
+  `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
+  Windows, where the two are one variable (#483).
+
 ### Fixed
+- **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
+  than that for it, so the request hung until a timeout.
+- **An error from a body producer is reported as such over HTTP/3** when `request()` sends
+  the body: it was a QUIC error, for which the request could be sent again without the
+  part of the body that had been taken. `timeouts.attempt` is looked at after each chunk.
+- **sync: a WebSocket over HTTP/3 whose messages piled up is read on at once.** When more
+  than 256 chunks had arrived between two calls of `receive`, the rest was only fetched when
+  something else happened on the connection, up to 15 s later, or `receive` timed out.
 - **An idle HTTP/1.1 connection is reused only if it is quiet.** Bytes that a server sends
   beyond a response (a second response, a body in answer to a `HEAD`) could be taken for
   the answer to the next request on the connection. Such a connection is now closed. So
@@ -15,6 +122,271 @@ onward (pre-1.0, minor versions may include breaking changes).
   fewer errors with `retry.noReplay`. A request with `Connection: close` also ends the
   connection if the server does not. See the README on what this cannot cover
   (vortex #432).
+- **sync: `parallel()` no longer returns made-up responses.** When an h2 connection ended,
+  sent a GOAWAY or reset a stream, the requests it left unanswered came back with status 0
+  and an empty body, as if they had been answered. A body shorter than its
+  `content-length` passed as complete, and `maxResponseBytes` was the one that the
+  connection was opened with. Such a request is now sent again where that is safe, as for a
+  single request: on a fresh connection if the pooled one was dead, or if the server says
+  that it did not process it, else by the retry policy. If that does not help, `parallel()`
+  raises its error. Errors were not retried at all before, over http/1.1 either.
+  `timeouts.total` now covers a batch with several origins as a whole.
+- **sync: an idle HTTP/2 or HTTP/3 connection that the server has closed, or given up with
+  a GOAWAY, is not used for the next request.** A `POST` on one failed. navi now takes in
+  what the server sent meanwhile before it uses the connection again, and answers its
+  pings and SETTINGS.
+- **A WebSocket send over HTTP/3 waits for the peer, as it does over h1 and h2.** It
+  returned at once, whatever the peer did, so a peer that did not read made memory grow
+  without limit, and neither `timeouts.read` nor `timeouts.total` could end a send. Both do
+  now, and so does the end of the tunnel, with an `IOError`. Pings and pongs are not waited
+  for, so `receive` goes on while a send is blocked. On asyncdispatch and chronos a
+  `receive` over h3 now ends at `timeouts.read` too, which it ignored.
+- **sync: a read that times out frees its 64 KiB buffer.** Nim does not free a string
+  that a proc has assigned to `result` when it then raises, so every timed-out read lost
+  one. Truncated compressed bodies, invalid Huffman strings in an h2 header and refused
+  WebSocket headers leaked in the same way on all three native clients.
+- **asyncdispatch, chronos: `timeouts.read` works over HTTP/3.** It had no effect there, so
+  a request to a server that had gone silent took until `timeouts.total` or for ever. It
+  runs only while the server is the one waited for, not while the request body is still
+  being made or taken. On the sync client it was a limit on the whole of a buffered h3
+  request, a slow upload included, and is now one on the server's silence as well.
+- **asyncdispatch, chronos: an HTTP/3 connection whose server is leaving gets no new
+  requests.** After a GOAWAY every request on it failed, or fell back to h2, until the
+  server hung up. The next one now opens a new connection, and the old one is closed when
+  the requests on it are done. The same goes for a connection on which not even an
+  acknowledgement came before `timeouts.read`.
+- **A request that an HTTP/3 server refused unprocessed is sent again**, over h2 or h1 and
+  whatever its method: one reset with `H3_REQUEST_REJECTED`, or left out by a GOAWAY, which
+  used to wait for an answer that never came. If it cannot be, because of `retry.noReplay`
+  or a body that is already spent, it raises `UnprocessedError`, as over h2.
+- **sync: `timeouts.total` bounds `stream()` with its redirects and its fallback from
+  HTTP/3.** Every redirect or digest hop started with the whole budget, and so did the TCP
+  connection that followed an h3 connection on which the server allowed no request.
+- **asyncdispatch: a connect that was under way when the client was closed no longer
+  leaks a TLS context** (about 850 KB), and no longer goes on to shake hands.
+- **A request that outlives `close` closes its connection** instead of returning it to a
+  pool that nobody empties again.
+- **An error that ended a response, an event stream or a WebSocket is raised by every later
+  read**, on all four clients. The next `readChunk` returned `""`, the next `next` `none`,
+  as if the body had been complete; a `receive` could wait for good.
+- **asyncdispatch, chronos: a WebSocket loses nothing to a `receive` that timed out or was
+  cancelled**, and on http/1.1 `timeouts.read` no longer ends it. It goes on receiving while
+  a large send is stuck, and answers pings without holding up the messages behind them.
+- **A keepalive no longer ends a slow upload.** The answer to its ping is behind the data
+  that the server has yet to take, over h2 (`timeouts.h2KeepAlive`) as on a WebSocket
+  (`keepAlive`). While the server takes any, it counts as alive.
+- **An upload that the server stops taking is reported as a write timeout** also when it
+  happens while the response is read.
+- **`bodySent` on asyncdispatch and chronos is true once the body has been written**, not
+  once it was framed for h2, when it could still be waiting for a server that never took it.
+- **sync: a TLS record that trickles in during an upload no longer renews
+  `timeouts.read`** with every byte.
+- **asyncdispatch, chronos: thousands of h2 uploads that wait for the server's window take
+  next to no time.** What it cost to free their window grew with the square of their number.
+- **A dropped `stream()` whose upload never began, as the server answered an `Expect` with a
+  final status, closes its connection** although the producer refers to the handle.
+- **sync: a `stream()` that fails on a new connection closes it.**
+- **A host with very many addresses is tried on 16 of them** over TCP, as it was over QUIC.
+- **A timeout near `high(int)` no longer raises an `OverflowDefect`.** All are cut to about
+  24 days.
+- **js: `ws.close(code)` always closes the connection.** With a code that the runtime does not
+  let a script send, `closeGoingAway` for example, or a reason of more than 123 bytes, it
+  raised something that is no `CatchableError` and left the connection open for good. Such a
+  code is left out of the close frame now, and such a reason raises a `ValueError`, as on the
+  native clients. `send` raises as soon as the peer has begun to close.
+- **`clearTlsSecrets` works on a closed client that had HTTP/3 enabled.**
+- **An answer that arrives after its request was reported as timed out or cancelled leaves
+  no cookies behind** (asyncdispatch).
+- **`ws.abort()` over h2 ends a pending `receive` or `send` with "connection closed"** and no
+  longer says that the client was.
+- **`navi/js`: a `CancelToken` ends the reading of a stream and an event stream**, not only
+  their opening.
+- **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
+  accepted when both are trusted.** navi refused the connection for the old root's SHA-1
+  signature or short key, though the new root needs neither. The trusted roots are now
+  tried first, as in OpenSSL; if only the old root is trusted the chain is still refused.
+- **Sends are bounded by the timeouts.** On the sync client nothing limited a write to a
+  peer that had stopped reading, not even `timeouts.total`, so an upload or a WebSocket
+  send could block for good. Now `timeouts.total` covers it, and on the sync,
+  asyncdispatch and chronos clients `timeouts.read` ends a send once the peer has taken
+  nothing for that long; one that reads slowly is not cut off. A WebSocket send is
+  bounded by `timeouts.total` too, and ends the WebSocket when it times out.
+- **chronos: `timeouts.total` and a `CancelToken` work on a pooled connection.** The
+  cancellation of a GET or another idempotent request was taken for a stale connection:
+  the request was sent again on a new one, with no limit left, and could hang for good.
+- **sync: a request replayed after its pooled connection failed gets what is left of
+  `timeouts.total`**, not the whole of it again.
+- **sync: a WebSocket no longer stops receiving once `timeouts.total` has passed since it
+  was opened.**
+- **asyncdispatch: concurrent WebSocket sends go out one after the other.** A ping or a
+  second send started while a large one was waiting failed over TLS.
+- **asyncdispatch, chronos: an h2 upload is not cut off by `timeouts.read`** because the
+  server has nothing to say while it is still reading the body.
+- **asyncdispatch: a request that timed out or was cancelled is really over.** Its upload
+  went on in the background: it kept the socket and the body in memory for as long as the
+  server was silent, and could still complete, so a POST reported as timed out might have
+  been carried out later. The connection is now closed, or the h2 stream reset, at that
+  moment. This holds for streaming uploads, `stream()`, `sse()` and `websocket()` too, and
+  a sink or body producer is not called again.
+- **One request no longer takes others down with it while they share a connect.** On
+  chronos, cancelling or timing out one of several requests that waited for the same h2
+  or h3 connection failed all of them. The connect now goes on while anyone waits for it, and
+  is given up with the last one.
+- **asyncdispatch, chronos: giving up an h2 request no longer harms the others on its
+  connection.** One given up while it was waiting to be written could still send part of
+  its body, or a reset, on a stream it had never opened, which ends the connection for
+  everyone, or take part of the send window with it. Nothing is framed now before it is
+  its turn to be written.
+- **asyncdispatch, chronos: a WebSocket over h2 keeps its bytes in order.** With several
+  sends under way, or an automatic pong during a large one, frames could be written in
+  the wrong order once the server's window was full, and the server read garbage.
+- **asyncdispatch, chronos: `ws.send` over h2 raises when the connection ends before the
+  message was written.** One that was still in line reported success.
+- **asyncdispatch, chronos: an h2 server that shrinks its flow-control window during
+  uploads no longer ends the connection.** Data that had been made ready for the old
+  window was sent after the change had been acknowledged.
+- **asyncdispatch, chronos: `close` on a client ends every h2 connection it opened.** One
+  that took no new requests, after a refused stream or a GOAWAY, was left to finish the
+  requests on it.
+- **chronos: cancelling `ws.close()` closes the connection.** Over h2 and h3 it stayed
+  open. The cancellation now also reaches the caller.
+- **asyncdispatch, chronos: an exception raised by a body producer keeps its type over
+  h2**, and an h2 body that was cut off by a GOAWAY is an error on all three native
+  clients, not a complete response.
+- **asyncdispatch, chronos: h2 requests that were waiting when their connection failed are
+  sent again** on a new one, as nothing of them had been sent. They failed with a
+  `RequestCancelledError` that nobody had asked for.
+- **asyncdispatch, chronos: opening another h2 connection to an origin no longer cuts off
+  requests on the one it replaces.** That one closes when they are done.
+- **asyncdispatch: a connection that was closed by a timeout is not pooled again.** When
+  the response arrived at the same moment, the next request got the closed connection.
+- **asyncdispatch: a request given up while it waits for the server's stream limit lets go
+  of its body at once**, not when another request ends.
+- **chronos: a `stream()`, `sse()` or `websocket()` that opens just as its timeout or token
+  fires is returned** instead of being lost with its connection open.
+- **chronos: cancelling the future of a request that has a timeout or a token ends the
+  request.** It went on in the background.
+- **`drain` on a stream whose token was cancelled before closes the stream** when it raises,
+  on every client.
+- **A peer that takes data slowly but steadily is not mistaken for a stalled one** by
+  `timeouts.read` on asyncdispatch and chronos, and on all three native clients the wait
+  for the response starts when the peer has taken the upload, not when it was handed to
+  the system (Linux and macOS).
+- **asyncdispatch on Linux: an upload no longer hangs when the server finishes sending
+  first.** If the server closed its side of the connection while the client was waiting to
+  send more, as after an early answer, the client was never told that it could go on. The
+  upload or WebSocket send then hung for good unless a timeout was set.
+- **asyncdispatch on Windows: a read no longer stops because of a write beside it.** When
+  a TLS upload or WebSocket send had to wait for the peer, a read waiting on the same
+  connection, as on every h2 connection and WebSocket, was never told of data again: the
+  download stood still, and with a silent application it hung for good.
+- **asyncdispatch on Windows: closing a TLS connection no longer breaks another socket.**
+  The end of a wait on the closed one could unregister whichever socket of the program had
+  been given its number, which then failed with "Operation performed on a socket which has
+  not been registered with the dispatcher yet".
+- **asyncdispatch on Windows: a send that waits for a peer that has finished talking no
+  longer keeps the event loop spinning.**
+- **asyncdispatch: `timeouts.read` notices a dead WebSocket peer although the
+  application keeps sending**, pings for example.
+- **chronos: a send on a connection that the peer has reset fails** instead of
+  reporting success.
+- **After your own `close` of a WebSocket, `receive` raises an `IOError`**, on all four
+  clients, also if a message had already arrived, and also if it was waiting at the time.
+  It could return the message, report a close by the peer, or on `navi/js` never return.
+- **A streamed WebSocket message no longer ends at a frame that carries nothing.** A server
+  may send such a frame at any place in a message. `each` and `readChunk` took it for the
+  end, so the message looked complete and the rest of it was lost.
+- **asyncdispatch, chronos: `idleTimeoutMs` of an event stream counts the silence of the
+  server only.** A handler that took longer than that, or anything else that held the event
+  loop up, had the stream taken for dead, though events were waiting in the socket: they
+  were lost, or the stream ended with a `TimeoutError`, also at its regular end.
+- **sync: `timeouts.read` bounds a `receive` on a WebSocket with a longer `keepAlive`**,
+  which made it ineffective.
+- **sync: the `keepAlive` of a WebSocket no longer waits for good.** Anything that made the
+  socket readable passed for data: over h2 a PING or another frame of the connection, over
+  `wss` a part of a TLS record. The read that followed had no limit. A server that still
+  answers for the connection while its WebSocket is dead is now noticed.
+- **`navi/js`: a message over `maxMessageBytes` raises `WsMessageTooLarge`.** The runtime
+  refused the close code 1009, and its error was raised instead. `ws.send` on a closed
+  WebSocket now raises an `IOError`, as elsewhere, instead of dropping the message.
+- **asyncdispatch, chronos: a long timeout costs no memory per message.** Every message of
+  a WebSocket with `keepAlive`, and on chronos every request and read, left a small timer
+  behind until its timeout would have been up. With thousands of messages a second and a
+  timeout of minutes that was hundreds of thousands of them.
+- **asyncdispatch, chronos: `ws.close()` does not wait for a send that the peer does not
+  take.** After a second without progress the connection is closed.
+- **A cancel token covers the body of a `stream()` and the life of an `sse()`**, which it
+  ended only while they were being opened; a cancelled event stream never returned.
+- **`drain` on a stream whose `timeouts.total` has passed times out** instead of reading
+  on without a limit, and a `stream()` that fails to open closes its connection.
+- **chronos: a cancelled h2 request gives its stream back at once.** It counted against
+  the server's limit until the server sent something, and for good if it was cancelled
+  while waiting for the response headers.
+- **asyncdispatch, chronos: a stream that the server resets no longer ends the other
+  requests on its HTTP/3 connection**, and neither does reaching the server's stream limit.
+- **asyncdispatch, chronos: `drain` over HTTP/3 ends at `timeouts.total` or a cancelled
+  token while its sink is busy**, as over h1 and h2.
+- **asyncdispatch, chronos: an idle event stream over HTTP/3 reconnects.** The read that
+  `idleTimeoutMs` gave up on was never woken, so `next` hung.
+- **asyncdispatch, chronos: a body of more than 2 GiB can be sent over TLS.** Its length
+  did not fit the C int that OpenSSL takes: the first crashed with a `RangeDefect`, the
+  second failed the request.
+- **http targets through an authenticating HTTP proxy work.** The credentials in the
+  proxy URL were sent only with a `CONNECT`, so every http request got a 407 (#483).
+- **Reused proxy connections keep the absolute request form.** On asyncdispatch and
+  chronos the second http request on a pooled connection to a proxy, and on sync every
+  request of `parallel()`, asked the proxy for a bare path (#483).
+- **`ws://` through an HTTP proxy uses a `CONNECT` tunnel**, as RFC 6455 4.1 requires,
+  instead of sending the handshake to the proxy itself (#483).
+- **Pooled connections are kept apart by proxy**, including its scheme and credentials,
+  so a client never reuses a connection made for another route (#483).
+- **sync: a TLS record that trickles in can no longer outlast a read or total
+  timeout.** Each byte restarted the socket timeout, so a peer sending one every few
+  hundred milliseconds held the read for as long as it liked (#483).
+- **sync: a proxy host with several addresses is raced like an origin's**, and an
+  address whose handshake or tunnel fails is followed by the next one (#483).
+- **chronos without `-d:ssl` tunnels through a SOCKS5 proxy** instead of sending the
+  request to it as if it were the origin (#483).
+- **IPv6 literals are bracketed** in a `CONNECT` request, in the h2 `:authority` and in
+  a WebSocket `Host` header. A proxy's status line has its control characters replaced
+  before it goes into an error message (#483).
+- **HTTP/3 tries every address of a host.** The QUIC client used the first address it
+  could open a socket to, which on UDP says nothing about whether anything answers, so a
+  dead first address cost the whole connect budget and the fallback to h2. The three
+  native clients now race the addresses as they do for TCP (families alternating, the
+  next one after 250 ms or once nothing is in flight) inside the one connect budget, on
+  fresh QUIC and TLS state each. A refused port also ends the attempt at once on
+  asyncdispatch and chronos instead of at the deadline. A certificate rejection is
+  reported even if another address fails later or the budget runs out (#484).
+- **An HTTP/3 server is told why its certificate was refused.** The connection was closed
+  with `NO_ERROR`; the `CONNECTION_CLOSE` now carries the TLS alert for the X509 error
+  (`certificate_expired`, `unknown_ca`, `bad_certificate`, ...), `certificate_unknown`
+  for a refused SPKI pin or verify callback, and OpenSSL's own alert when it refused the
+  handshake (#484).
+- **HTTP/3 connect limits.** A certificate rejection is reported within 2 s of the last
+  attempt starting instead of after the whole connect budget when another address stays
+  silent. At most 16 addresses of an endpoint are tried, with one descriptor each instead
+  of three, which child processes no longer inherit. A timeout near `high(int)` no longer
+  raises `OverflowDefect` (#484).
+- **A refused SPKI pin or verify callback makes navi back off from the h3 endpoint**, as
+  other h3 connect failures do. The request that met it still raises; the next ones go
+  over h2/h1, which checks the pins too, instead of repeating the QUIC handshake (#484).
+- **HTTP/3 leaves time for the fallback.** With only `timeouts.total` or
+  `timeouts.attempt` set, a network that drops UDP used up the whole budget, or 30 s on
+  the sync client whatever `timeouts.attempt` said; the QUIC handshake now gets half of
+  it. On the sync client the handshake, the request and the fallback share one budget,
+  and `stream()` over h3 honours `timeouts.read` and `timeouts.total`, which it ignored
+  (#484).
+- **HTTP/3 socket errors are treated alike on all clients.** Before the server has
+  answered, an error that is not transient (unreachable, EPERM, EMSGSIZE) ends the
+  attempt at once, on asyncdispatch and chronos too; afterwards none does, so an ICMP
+  error can no longer break a handshake in progress, or an open sync connection (#484).
+- **sync WebSocket over h3: one budget for the whole open.** The wait for SETTINGS and
+  the CONNECT response started a second one, and could overrun it by up to 15 s. A server
+  that resets the CONNECT stream or closes is noticed at once. On all clients, a stream
+  the server resets while navi's side is still open now ends instead of hanging (#484).
+- **HTTP/3 requests name the origin in `:authority`.** They carried the port of the
+  Alt-Svc alternative instead of the origin's, and an IPv6 literal without brackets.
 - **The HTTP cache middleware respects repeated headers.** A `Vary` on a request header
   with several values looked at the first only, and could serve the answer to another
   request; a 304 with a repeated header kept only its last value (vortex #432).
@@ -32,12 +404,19 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **One `CancelToken` cancels every request it was given to.** With several in flight at
   once on an async client only the last to start was aborted. On `navi/js` a token
   tripped while `stream()` collects its body now keeps the request from being sent.
-- **`request()` returns the answer to an upload the server refused half way** (http/1.1).
-  A server that sends, say, a 507 and closes while the body is going out made the request
-  fail with a write error; the answer is now read first, as `stream()` does, and an async
-  producer is not asked for more. A server that closes with some of the body unread
-  resets the connection, and over TLS or on Windows that may still take the answer with
-  it; `stream()` reads while it sends and is the safer choice there.
+- **`sse()` sends its `body`.** The parameter was there, but the sync, asyncdispatch and
+  chronos clients left it out of the request. It now goes with the first connection and
+  with every reconnect.
+- **A complete response is returned even when it came before the server had the whole
+  body**, by `request()` as by `stream()`, over http/1.1 and h2 on the sync, asyncdispatch
+  and chronos clients. `request()` used to read nothing until its body was out (http/1.1,
+  and h2 on the sync client), so a server that sent a 413 or a 401 and then closed, or
+  just stopped reading, made it fail or wait for a timeout. The response is now read while
+  a body of more than 16 KiB goes out. Once it is complete the rest of the body is not
+  sent, a producer is not asked for more, and an http/1.1 connection is not used again.
+  A response that is cut short is still an error, and nothing is sent a second time for
+  it. A server that closes with some of the body unread resets the connection, and what
+  had not arrived by then is lost.
 - **`request()` sends what an async producer has made while it works on the next chunk**
   (http/1.1). Small chunks are still collected into one write if they come at once, but no
   longer held back over a pause.
@@ -127,6 +506,32 @@ onward (pre-1.0, minor versions may include breaking changes).
   them up in the process image (`loadLib()`).
 
 ### Changed
+- **A closed native client opens no new connection.** A later request used to connect as
+  if nothing had happened, on contexts that nobody freed. Now it raises
+  `ClientClosedError` (an `IOError`, never retried), and on asyncdispatch and chronos so
+  does a connect that is still under way, over TCP, TLS or QUIC, at once and without
+  sending any request. An SSE stream ends instead of reconnecting. Connections already
+  handed out, such as an open WebSocket or a request in progress on http/1.1, carry on.
+- **asyncdispatch, chronos: `close` ends h2 and HTTP/3 requests in progress with
+  `ClientClosedError`**, still an `IOError`.
+- **`CancelToken`'s `armHook` and `disarmHook` are no longer exported.** They were an
+  internal matter of the clients and never documented. `newCancelToken`, `cancel` and
+  `cancelled` are unchanged.
+- **`ResolvedProxy.noProxy` is a `seq[NoProxyEntry]`**, parsed once, instead of a
+  `seq[string]`.
+- **`NO_PROXY` understands ports, IPv6 addresses and CIDR blocks**, as curl and Go do:
+  `host:port`, `::1`, `[::1]:8080`, `10.0.0.0/8`, `fd00::/8`. They used to match nothing,
+  so those targets went through the proxy. Entries may also be separated by blanks, and
+  an entry such as `0.0.1` no longer excludes the address `127.0.0.1`. One that makes no
+  sense excludes nothing.
+- **An IP address goes to a SOCKS5 proxy as an address** (types 1 and 4) instead of a
+  domain name, which some proxies refuse.
+- **A proxy setting navi cannot use raises `ValueError` when the client is built.** An
+  unknown scheme used to mean a cleartext HTTP proxy, and a URL without a host, which
+  included `proxy:8080`, silently meant no proxy at all. `host:port` is now an HTTP
+  proxy, as in curl. The error names the setting and never quotes its value (#483).
+- **`navi/js` refuses `config.proxy`** instead of ignoring it: `fetch` cannot be told
+  which proxy to use (#483).
 - **TLS errors say why the certificate was rejected.** On the sync, asyncdispatch and
   chronos clients a failed verification now includes `certificate verification failed:
   <OpenSSL's reason> (<X509 code>)`, for example `certificate has expired (10)`, as the
@@ -141,6 +546,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   `libcrypto.3.dylib` on macOS (never the unversioned name, which aborts) and the
   process image in builds that link libcrypto in; the `checksums` fallback stays
   everywhere else.
+- **CI and every Docker image build from pinned inputs**: actions and Nim packages by
+  commit, base images by digest, Python packages by hash, and the stress and benchmark
+  images' OpenSSL, nghttp3 and ngtcp2 by the HTTP/3 interop image's commits. None of
+  them needs nim-lang.org, and an install that silently did nothing now fails.
+  `tests/packaging/pins.py` finds pins that are missing or disagree, commands that are not
+  on a list of what may fetch, and tags that upstream has moved; it also moves the pins.
+  How they are kept current is in TESTING.md (#486).
 
 ### Removed
 - **The badssl.com checks** (`tests/interop/badssl.nim`, `nimble badssl`, and the
@@ -171,6 +583,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   requires the exact X509 error plus a server that received no application data. A
   nightly job (`nimble tlsSabotage`) removes parts of navi's verification and requires
   the suite to notice (#481).
+- **The last gaps in the certificate-verification tests are closed** (#485). The
+  default trust store is now tested for acceptance on macOS too, on OpenSSL 3 and on
+  Apple's LibreSSL, without touching a system file. The tests in which a later address
+  stalls after a rejection now run on Windows. `TLS conformance` proves, on every
+  backend and connect path, that the certificate is still checked after the handshake,
+  and the nightly sabotage job removes each of the two checks on its own.
 - **Certificate-verification cases for HTTP/3** (`tests/interop/http3/verify.sh`), in
   the `HTTP/3 interop` job (#481).
 - **More of the existing TLS scripts run in CI.** A `TLS transport interop` job runs the

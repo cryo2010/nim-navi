@@ -39,6 +39,22 @@ suite "remainingMs measures what is left of a deadline":
     let second = remainingMs(deadline)
     check second < first
 
+suite "deadlineAfter turns a configured budget into a moment":
+  test "a huge budget is clamped instead of overflowing the clock":
+    for ms in [maxBudgetMs, maxBudgetMs + 1, high(int) div 1_000_000, high(int)]:
+      let left = remainingMs(deadlineAfter(ms))
+      check left > maxBudgetMs - 10_000
+      check left <= maxBudgetMs
+
+  test "zero and negative budgets are over at once":
+    for ms in [0, -1, low(int)]:
+      check remainingMs(deadlineAfter(ms)) <= 0
+
+  test "an ordinary budget is kept":
+    let left = remainingMs(deadlineAfter(5000))
+    check left > 4000
+    check left <= 5000
+
 suite "recvTimeoutMs arms one syscall with the REST of the budget (#442)":
   test "it returns what is left, not the budget the wait started with":
     # This is the defect: SO_RCVTIMEO used to be armed with the pre-wait budget, so

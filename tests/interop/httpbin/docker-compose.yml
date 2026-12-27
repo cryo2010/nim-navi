@@ -7,11 +7,11 @@
 # httpbin.sh).
 services:
   httpbin:
-    image: kennethreitz/httpbin
+    image: kennethreitz/httpbin:latest@sha256:599fe5e5073102dbb0ee3dbb65f049dab44fa9fc251f6835c9990f8fb196a72b
     expose: ["80"]          # reachable only on the compose network, via caddy
 
   caddy:
-    image: caddy:2
+    image: caddy:2.11.4@sha256:844f60b64e4724a5aa8245e019dace0d3f199f7433ce6c57676cb30a920dbad9
     command: ["caddy", "run", "--config", "/Caddyfile", "--adapter", "caddyfile"]
     volumes:
       - ./Caddyfile:/Caddyfile:ro

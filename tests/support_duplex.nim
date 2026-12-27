@@ -12,6 +12,8 @@
 ##                trailers under an `x-echo-` prefix.
 ##   /raw/ID      (h1) the same, but delimited by the end of the connection.
 ##   /sink/ID     200 with the body length, once the whole body is in.
+##   /auth/ID     (h1) like /sink, answering with the Proxy-Authorization field. The server
+##                stands in for a proxy then, which is asked for an absolute URL.
 ##   /early/ID    a complete 200 ("early") at once. The body is read but not needed.
 ##   /trailed/ID  a complete 200 ("body") at once, with the trailer `x-sum: 7`.
 ##   /slam/ID     (h1) a complete 413 at once, then the connection is closed unread.
@@ -22,6 +24,9 @@
 ##                would leave the client waiting for a server that shows no progress.
 ##   /cut/ID      (h1) a complete 413 at once, then the connection is closed for good:
 ##                more of the body is answered with a reset.
+##   /refuse/ID   a 103, then a complete 413 ("no") at once. The body is not read (h2: gets
+##                no window), and the connection stays open, until `/release/ID`.
+##   /half/ID     the head of a 413 and half of its body, then the end of the connection.
 ##   /lazy/ID     (h1) "early" at once, then like /sink at some 7 MB/s.
 ##   /hold/ID     nothing: the body is read, and never answered.
 ##   /hangup/ID   the connection is closed once the first body bytes are in.
@@ -76,13 +81,21 @@ template upload(id: string, body: untyped) =
 
 var pulledAt* = 0.0    ## when a `blobs` body was last asked for a chunk
 
-proc begin(id: string) =
-  upload(id): (inc u.attempts; u.state = "pending"; u.bytes = 0; u.trailers = "")
-proc took(id: string, n: int) =
-  upload(id): u.bytes += n
-proc finish(id, state: string, trailers = "") =
+type Attempt = tuple[id: string, n: int]
+  ## One request for an upload. After a redirect or a retry the thread of the one before may
+  ## still have something to report, which must not count for the new one.
+
+proc begin(id: string): Attempt =
   upload(id):
-    if u.state == "pending": (u.state = state; u.trailers = trailers)
+    (inc u.attempts; u.state = "pending"; u.bytes = 0; u.trailers = "")
+    result = (id, u.attempts)
+proc took(a: Attempt, n: int) =
+  upload(a.id):
+    if u.attempts == a.n: u.bytes += n
+proc finish(a: Attempt, state: string, trailers = "") =
+  if a.n == 0: return
+  upload(a.id):
+    if u.attempts == a.n and u.state == "pending": (u.state = state; u.trailers = trailers)
 proc isReleased(id: string): bool =
   upload(id): result = u.released
 proc control(route, id: string): string =
@@ -161,9 +174,9 @@ proc redirect(c: Socket, parts: seq[string]) =
 
 proc serveH1(c: Socket, first: string) =
   var buf = first
-  var current = ""                              # the upload being served
+  var current: Attempt                          # the upload being served
   defer:
-    if current.len > 0: finish(current, "aborted")   # a no-op once it is complete
+    finish(current, "aborted")                  # a no-op once it is complete
   while true:                                   # one request per turn
     while "\r\n\r\n" notin buf:
       let got = c.more(20_000)
@@ -171,21 +184,23 @@ proc serveH1(c: Socket, first: string) =
       buf.add got.data
     let stop = buf.find("\r\n\r\n")
     let lines = buf[0 ..< stop].split("\r\n")
-    let path = lines[0].split(' ')[1]
+    var path = lines[0].split(' ')[1]
+    if path.startsWith("http://"): path = path[path.find('/', "http://".len) .. ^1]
     let parts = path.split('/')
     let route = parts[1]
     let id = parts[^1]
     var body = H1Body(buf: buf[stop + 4 .. ^1])
+    var login = ""
     for l in lines[1 .. ^1]:
       let low = l.toLowerAscii
       if low.startsWith("content-length:"): body.left = parseInt(l[15 .. ^1].strip)
+      if low.startsWith("proxy-authorization:"): login = l["proxy-authorization:".len .. ^1].strip
       if low.startsWith("transfer-encoding:"): body.chunked = "chunked" in low
     if route in ["outcome", "release"]:
       c.respond("200 OK", control(route, id))
       buf = body.buf
       continue
-    begin(id)
-    current = id
+    current = begin(id)
     let began = epochTime()
     case route
     of "echo", "stall":
@@ -200,6 +215,15 @@ proc serveH1(c: Socket, first: string) =
     of "cut":
       c.respond("413 Content Too Large", "cut", "connection: close\r\n")
       raise newException(IOError, "cut")
+    of "refuse":
+      c.put("HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n")
+      c.respond("413 Content Too Large", "no")
+      var waited = 0
+      while not isReleased(id) and waited < 20_000: (sleep(10); waited += 10)
+      return
+    of "half":
+      c.put("HTTP/1.1 413 Content Too Large\r\ncontent-length: 4\r\n\r\nno")
+      return
     of "last":
       c.respond("200 OK", "last")
       buf = body.buf
@@ -228,7 +252,7 @@ proc serveH1(c: Socket, first: string) =
         if route == "to" and not redirected:
           redirected = true
           c.redirect(parts)
-        took(id, data.len)
+        took(current, data.len)
         if route == "hangup": return
         if route in ["echo", "stall"]: c.put(toHex(data.len) & "\r\n" & data & "\r\n")
         elif route == "raw": c.put(data)
@@ -240,7 +264,7 @@ proc serveH1(c: Socket, first: string) =
       if route == "lazy": sleep(2)
       if route == "slow":          # by the clock: a sleep takes far longer on a busy machine
         while epochTime() - began < min(2.0, body.buf.len / 5_000_000): sleep(2)
-    finish(id, "complete", fields(body.trailers))
+    finish(current, "complete", fields(body.trailers))
     case route
     of "echo", "stall":
       var tail = "0\r\n"
@@ -252,6 +276,7 @@ proc serveH1(c: Socket, first: string) =
       return
     of "sink", "slow":
       upload(id): c.respond("200 OK", $u.bytes)
+    of "auth": c.respond("200 OK", login)
     else: discard
     buf = body.buf
 
@@ -260,6 +285,7 @@ proc serveH1(c: Socket, first: string) =
 type H2Side = object
   ## One request stream, server side.
   route, id: string
+  attempt: Attempt
   reply: string            ## body bytes waiting for the client's window, from `at`
   at: int
   window: int              ## the client's stream window
@@ -295,13 +321,13 @@ proc serveH2(c: Socket, first: string) =
       let n = min(min(s.reply.len - s.at, 16_384), min(s.window, connWindow))
       if n <= 0: return
       c.put(encodeData(sid, s.reply[s.at ..< s.at + n], false))
-      if s.route == "flood": took(s.id, n)
+      if s.route == "flood": took(s.attempt, n)
       s.at += n
       s.window -= n
       connWindow -= n
     s.reply.setLen(0)
     s.at = 0
-    if s.finishing and not s.closed:
+    if s.finishing and not s.closed and (s.route != "stall" or isReleased(s.id)):
       s.closed = true
       var tail: seq[(string, string)]
       if s.route in ["echo", "stall"]:
@@ -311,7 +337,7 @@ proc serveH2(c: Socket, first: string) =
       else: c.put(encodeData(sid, "", true))
   proc requestEnded(s: var H2Side) =
     s.ended = true
-    finish(s.id, "complete", fields(s.trailers))
+    finish(s.attempt, "complete", fields(s.trailers))
     if s.route == "sink":
       upload(s.id): s.reply.add $u.bytes
     s.finishing = s.route != "hold"
@@ -344,7 +370,7 @@ proc serveH2(c: Socket, first: string) =
           elif sid in streams: streams[sid].window += n
         of ftRstStream:
           if sid in streams:
-            finish(streams[sid].id, "aborted")
+            finish(streams[sid].attempt, "aborted")
             streams.del(sid)
         of ftHeaders:
           let hs = hdec.decode(f.payload)
@@ -360,11 +386,21 @@ proc serveH2(c: Socket, first: string) =
               s.finishing = true
               answer(sid, "200")
             else:
-              begin(s.id)
+              s.attempt = begin(s.id)
               streams[sid] = s                  # on record, should an answer fail
               case s.route
               of "early": (answer(sid, "200"); s.reply = "early"; s.finishing = true)
               of "trailed": (answer(sid, "200"); s.reply = "body"; s.finishing = true)
+              of "refuse":
+                c.put(encodeHeaders(sid, block4(@[(":status", "103"), ("link", "</x>")]),
+                                    endStream = false, endHeaders = true))
+                answer(sid, "413")
+                s.reply = "no"
+                s.finishing = true
+              of "half":
+                answer(sid, "413", @[("content-length", "4")])
+                c.put(encodeData(sid, "no", false))
+                return
               of "to": s.parts = parts
               of "hop": redirect(sid, s, parts)
               of "stall": (answer(sid, "200"); s.reply = "hi")
@@ -393,7 +429,7 @@ proc serveH2(c: Socket, first: string) =
         of ftData:
           if sid in streams:
             let n = f.payload.len
-            took(streams[sid].id, n)
+            took(streams[sid].attempt, n)
             if streams[sid].route == "hangup" and n > 0: return
             if streams[sid].parts.len > 0 and n > 0:
               redirect(sid, streams[sid], streams[sid].parts)
@@ -402,7 +438,8 @@ proc serveH2(c: Socket, first: string) =
               c.put(encodeWindowUpdate(0, n.uint32))
               if streams[sid].route == "stall" and not isReleased(streams[sid].id):
                 streams[sid].owed += n
-              else: c.put(encodeWindowUpdate(sid, n.uint32))
+              elif streams[sid].route != "refuse":
+                c.put(encodeWindowUpdate(sid, n.uint32))
             if streams[sid].route in ["echo", "stall"]: streams[sid].reply.add f.payload
             if (f.flags and flagEndStream) != 0: requestEnded(streams[sid])
         else: discard
@@ -412,7 +449,7 @@ proc serveH2(c: Socket, first: string) =
           s.owed = 0
         if s.route != "stall" or isReleased(s.id) or s.reply == "hi": push(sid, s)
   finally:
-    for s in streams.values: finish(s.id, "aborted")
+    for s in streams.values: finish(s.attempt, "aborted")
 
 # --- listeners -------------------------------------------------------------------
 

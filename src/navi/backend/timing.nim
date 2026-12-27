@@ -17,6 +17,18 @@ proc establishMs*(connectMs, fallbackMs: int, defaultMs = 0): int =
   elif fallbackMs > 0: fallbackMs
   else: defaultMs
 
+const maxBudgetMs* = high(int32).int
+  ## The longest budget worth telling apart from "no limit": about 24 days.
+
+const naviTimerSliceMs* = 1000
+  ## The longest timer that a bounded wait of an async client sets. Neither event loop can
+  ## drop a timer before it is due, so a longer limit is waited for in slices of this.
+
+proc deadlineAfter*(ms: int): MonoTime =
+  ## The moment `ms` from now, clamped to 0 .. `maxBudgetMs`: a configured timeout near
+  ## `high(int)` would otherwise overflow the clock arithmetic, which is a Defect.
+  getMonoTime() + initDuration(milliseconds = clamp(ms, 0, maxBudgetMs))
+
 proc remainingMs*(deadline: MonoTime): int =
   ## Milliseconds left until `deadline` (may be <= 0 once it has lapsed).
   (deadline - getMonoTime()).inMilliseconds.int
@@ -40,3 +52,8 @@ proc connectTimeoutMsg*(ms: int): string =
 proc readTimeoutMsg*(ms: int): string =
   ## The canonical per-read (stall) timeout message, shared by every backend.
   "navi: read timed out after " & $ms & " ms"
+
+proc writeTimeoutMsg*(ms: int): string =
+  ## The canonical message for a peer that stopped taking data (`readMs` bounds that
+  ## as well).
+  "navi: write timed out after " & $ms & " ms"

@@ -6,7 +6,7 @@
 # (set by servers.sh).
 services:
   nginx:
-    image: nginx:1.27
+    image: nginx:1.27.5@sha256:6784fb0834aa7dbbe12e3d7471e69c290df3e6ba810dc38b34ae33d3c1c05f7d
     command: ["nginx", "-c", "/nginx.conf", "-g", "daemon off;"]
     volumes:
       - ./nginx.conf:/nginx.conf:ro
@@ -15,7 +15,7 @@ services:
     ports: ["127.0.0.1:8443:8443"]
 
   caddy:
-    image: caddy:2
+    image: caddy:2.11.4@sha256:844f60b64e4724a5aa8245e019dace0d3f199f7433ce6c57676cb30a920dbad9
     command: ["caddy", "run", "--config", "/Caddyfile", "--adapter", "caddyfile"]
     volumes:
       - ./Caddyfile:/Caddyfile:ro
@@ -24,7 +24,7 @@ services:
     ports: ["127.0.0.1:8445:8445"]
 
   h2o:
-    image: lkwg82/h2o-http2-server
+    image: lkwg82/h2o-http2-server:latest@sha256:a43e6e1b9049db639544cb212764196b6d10fdab2978f4fb4136b0aceb585741
     command: ["h2o", "-c", "/h2o.conf"]
     volumes:
       - ./h2o.conf:/h2o.conf:ro

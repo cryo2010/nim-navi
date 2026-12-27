@@ -7,7 +7,7 @@
 ## from `core/socks`; this only drives the exchange.
 
 import std/[strutils, base64]
-import ../core/socks
+import ../core/[socks, headers]
 
 const
   proxyConnectChunk = 1024
@@ -30,13 +30,24 @@ proc proxyStatusOk(line: string): bool =
              (ord(line[11]) - ord('0'))
   code >= 200 and code <= 299
 
+proc printableLine*(line: string): string =
+  ## A status line from the proxy as it may go into an error message: control bytes
+  ## replaced (no terminal escapes in a log) and cut to a sane length.
+  result = if line.len > 200: line[0 ..< 200] & "..." else: line
+  for c in result.mitems:
+    if c < ' ' or c == '\x7f': c = '?'
+
 template proxyConnectDriver*(conn, host, port, user, pass: typed) =
   ## Establish a CONNECT tunnel to `host:port` through an already-connected HTTP
   ## proxy, sending Proxy-Authorization when credentials are supplied. `conn` is
   ## the backend's connection handle; `sockWrite`/`sockReadSome`/`await` are mixed
   ## in from the instantiation site.
   mixin await, sockWrite, sockReadSome
-  let target = host & ":" & $port
+  # An IPv6 literal is bracketed in an authority (RFC 3986 3.2.2).
+  let target = (if ':' in host: "[" & host & "]" else: host) & ":" & $port
+  if hasCtlChars(target):
+    raise newException(ValueError,
+      "navi: invalid target host (contains CR, LF, or NUL)")
   var req = "CONNECT " & target & " HTTP/1.1\r\nHost: " & target & "\r\n"
   if user.len > 0 or pass.len > 0:
     req.add("Proxy-Authorization: Basic " & encode(user & ":" & pass) & "\r\n")
@@ -61,7 +72,8 @@ template proxyConnectDriver*(conn, host, port, user, pass: typed) =
         $proxyConnectHeadMax & " bytes without a blank line")
   let statusLine = resp[0 ..< resp.find("\r\n")]
   if not proxyStatusOk(statusLine):
-    raise newException(ValueError, "navi: proxy CONNECT failed: " & statusLine)
+    raise newException(ValueError,
+      "navi: proxy CONNECT failed: " & printableLine(statusLine))
   # TLS clients speak first, so a conforming proxy sends nothing between the blank
   # line and the tunnelled bytes. Nothing here can push leftovers back into the
   # backend's TLS read path, so fail loudly rather than silently dropping them.

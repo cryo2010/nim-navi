@@ -7,8 +7,9 @@
 ## differs (LibreSSL, OpenSSL 1.0.x) cannot be installed alongside the CI target,
 ## and the handshake-level behaviour is covered by the interop scripts instead.
 import unittest
-import std/openssl
-import navi/backend/openssl_ctx
+import std/[net, openssl]
+import navi/backend/[api, openssl_ctx, tls_store]
+import navi/core/response
 
 suite "ex_data class selection (#439)":
   test "LibreSSL should use the legacy SSL class (1), where BIO took 0":
@@ -322,3 +323,52 @@ suite "post-handshake rejection drops the session (#440)":
     check cache.sessionCount == 1
     SSL_free(ssl)
     cache.close()
+
+suite "the TLS hop to an https:// proxy keeps to itself (#483)":
+  proc config(): TlsConfig =
+    result = defaultTls()
+    result.contextStore = newTlsCtxStore(result)
+    result.sessionCache = newTlsStore(result)
+
+  test "its context should never be one of the target's, whichever is built first":
+    # Sharing one would show the proxy the client certificate, or apply the target's
+    # `insecureSkipVerify` to it.
+    for proxyFirst in [true, false]:
+      let cfg = config()
+      var hop: SslContext
+      if proxyFirst: hop = obtainProxyContext(cfg).ctx
+      for alpn in naviAlpnShapes:
+        let target = obtainContext(cfg.contextStore, cfg, alpn).ctx
+        check obtainProxyContext(cfg).ctx != target
+      if proxyFirst: check obtainProxyContext(cfg).ctx == hop
+      closeTlsCtxStore(cfg.contextStore)
+
+  test "its sessions should not be the ones of the same host requested as a target":
+    let cfg = config()
+    let cache = cast[TlsSessionCache](cfg.sessionCache)
+    check cfg.proxyResumeSlot("proxy.example", 443).offerSession(session())
+    check not cache.hasSession("proxy.example:443")
+    check cfg.resumeSlot("proxy.example:443").offerSession(session())
+    check cache.sessionCount == 2
+    cache.close()
+
+  test "its end should be told apart from navi's own close_notify":
+    # What ends the target's session inside it, however the library reports that.
+    proc SSL_set_shutdown(ssl: SslPtr, mode: cint) {.cdecl, dynlib: DLLSSLName, importc.}
+    let cfg = config()
+    let hop = SSL_new(obtainProxyContext(cfg).ctx.context)
+    check not hopEnded(nil)                  # no proxy layer
+    for (mode, ended) in [(0.cint, false), (1.cint, false), (2.cint, true), (3.cint, true)]:
+      SSL_set_shutdown(hop, mode)            # 1: we sent one, 2: the proxy did
+      check hopEnded(hop) == ended
+    SSL_free(hop)
+    closeTlsCtxStore(cfg.contextStore)
+
+  test "a closed client should hand out no context":
+    let cfg = config()
+    discard obtainProxyContext(cfg)
+    closeTlsCtxStore(cfg.contextStore)
+    expect ClientClosedError: discard obtainProxyContext(cfg)
+    for alpn in naviAlpnShapes:
+      expect ClientClosedError: discard obtainContext(cfg.contextStore, cfg, alpn)
+    check cast[TlsContextStore](cfg.contextStore).contextCount == 0

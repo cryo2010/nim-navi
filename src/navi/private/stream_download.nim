@@ -19,15 +19,16 @@ type
     decompress: bool
     cap: int
     cancel: CancelToken
-    phase: StreamPhase         ## spOpen -> spDrained (body fully read) or spClosed
-                               ## (disposed without draining); see StreamPhase
+    phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
+                               ## spClosed (disposed without draining); see StreamPhase
+    failed: ref CatchableError ## the error that ended the exchange; see `fail`
     guard: StreamGuard         ## closes the connection if the handle is dropped
                                ## before drain/close (see navi/private/streamguard)
     capped: CappedDecoder      ## decode + size-cap state carried across readChunk
                                ## calls (the decoder is chosen on the first chunk)
-    up: UploadBody             ## the request body, sent while the response is read; nil
-                               ## when it went out with the request (see stream_upload)
-    duplex: Duplex             ## the h1/h2 connection in that case, else nil
+    up: UploadBody             ## the request body, sent while the response is read (see
+                               ## stream_upload); nil on h3 when there is none
+    duplex: Duplex             ## the h1/h2 connection, nil on h3
     sentAll: bool              ## the whole request body went out (see `bodySent`)
     case kind: StreamKind
     of skH1:
@@ -92,24 +93,19 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
   ## A produced body is sent once: a failed attempt moves on to another connection only
   ## if its producer was never asked for a chunk.
   var rq = req0
-  let produced = req0.bodyStream != nil or trailersAtEnd != nil
   var up: UploadBody
-  proc freshUpload(needed: bool): UploadBody =
-    up = if needed: newUpload(req0, trailersAtEnd, cancel) else: nil
+  proc freshUpload(): UploadBody =
+    up = newUpload(req0, trailersAtEnd, cancel)
     up
   proc replayable(): bool = up == nil or isReplayable(req0) or not up.pulled
-  # A small buffered body goes out in one write with the head on http/1.1. Anything else
-  # is sent while the response is read: a server that answers as it reads would otherwise
-  # stop reading once nobody takes its answer (and on h2/h3 flow control may hold up any
-  # body).
-  let h1Duplex = produced or req0.body.len > h1CoalesceSize
-  let muxDuplex = produced or req0.body.len > 0 or req0.trailers.len > 0
   let proxy = resolveProxy(client.config, rq.url)
-  rq.absoluteForm = usesAbsoluteForm(proxy, rq.url.isTls)
+  rq.applyProxy(proxy)
   let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
-  let key = originKey(rq.url)
+  let key = connKey(rq.url, proxy)
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
+  # What the hops before this one, and then a failed h3 attempt, have left of the budget.
+  var totalMs = if bounded: max(1, remainingMs(deadline)) else: 0
 
   when defined(naviHttp3):
     # Stream over HTTP/3 when the origin has advertised h3 (Alt-Svc). Blocking twin
@@ -123,7 +119,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
     # the request is replayable and idempotent; otherwise a submitted-then-reset POST
     # would be silently re-sent.
     if client.config.wantsH3 and rq.url.isTls and client.altSvc != nil and
-       client.config.tls.h3TlsUsable:
+       client.config.tls.h3TlsUsable and not proxy.isSet:   # see `allowsH3`
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
       if ep.isSome:
         try:
@@ -132,35 +128,41 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
           let conn = client.altSvc.openH3Tracked(rq.url.host, rq.url.port,
             h3Open(ep.get.host, ep.get.port, sni = rq.url.host,
                    tls = client.config.tls,
-                   maxBody = uint64(max(0, client.sharedConnCap)),
-                   connectMs = client.config.connectMs,
-                   totalMs = client.config.totalMs))
+                   connectMs = h3ConnectMs(client.config.connectMs, totalMs),
+                   authority = rq.url.authority))
+          conn.limitReads(client.config.readMs,
+                          if totalMs > 0: max(1, remainingMs(deadline)) else: 0)
           var fwd: seq[(string, string)]
           for k, v in rq.headers:
             let lk = k.toLowerAscii
             if lk notin h3SkipHeaders: fwd.add((lk, v))
-          discard freshUpload(muxDuplex)
+          let hasBody = req0.bodyStream != nil or trailersAtEnd != nil or
+                        req0.body.len > 0 or req0.trailers.len > 0
+          up = if hasBody: freshUpload() else: nil
           let sid =
             if up == nil: conn.submitStream($rq.verb, rq.url.requestTarget, fwd)
             else: conn.submitUpload($rq.verb, rq.url.requestTarget, fwd)
           if sid < 0:
             conn.close()
-          else:
-            try:
-              let turn = conn.h3Turn(sid, up, cancel, deadline, bounded)
-              let (status, hdrs) = conn.awaitHeaders(sid, turn)
-              return StreamResponse(kind: skH3, qc: conn, h3sid: sid, turn: turn, up: up,
-                resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
-                client: client, key: key, decompress: decompress, cap: cap,
-                 capped: initCappedDecoder(decompress, cap))
-            except CatchableError:
-              conn.freeStream(sid); conn.close(); raise
-        except QuicError as e:
+            raise newException(QuicError, "navi HTTP/3: the server allows no stream")
+          try:
+            let turn = conn.h3Turn(sid, up, cancel, deadline, bounded)
+            let (status, hdrs) = conn.awaitHeaders(sid, turn)
+            return StreamResponse(kind: skH3, qc: conn, h3sid: sid, turn: turn, up: up,
+              resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
+              client: client, key: key, decompress: decompress, cap: cap,
+              capped: initCappedDecoder(decompress, cap))
+          except CatchableError:
+            conn.freeStream(sid); conn.close(); raise
+        except QuicError, UnprocessedError:
+          let e = getCurrentException()
           # The inner handler above already freed the stream and closed the
           # connection; all that is left is whether this request may be replayed.
           if not replayable(): raise
-          if not mayFallBackFromH3(rq, e of QuicSubmittedError): raise
+          if not (if e of UnprocessedError: replayableAfterError(rq, e)
+                  else: mayFallBackFromH3(rq, e of QuicSubmittedError)): raise
           # otherwise fall back to the h2/h1 transport below
+          if totalMs > 0: totalMs = max(1, remainingMs(deadline))
 
   proc openOn(pc: PooledConn[Conn]): StreamResponse =
     ## Run the open phase on `pc`, which is closed on any failure.
@@ -168,23 +170,15 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       if pc.h2 != nil:
         # The cap is THIS client's, not the one the pooled connection was opened with:
         # the pool is shared with an `sse()` stream's view, whose cap is off (#466).
-        var duplex: Duplex
-        let sid =
-          if freshUpload(muxDuplex) == nil:
-            h2SendAndReadHeaders(pc.transport, pc.h2, rq, cap)
-          else:
-            duplex = h2OpenDuplex(pc.transport, pc.h2, rq, up, cap)
-            duplex.sid
+        let duplex = h2OpenDuplex(pc.transport, pc.h2, rq, freshUpload(), cap)
+        let sid = duplex.sid
         StreamResponse(kind: skH2, h2pc: pc, sid: sid, up: up, duplex: duplex,
                        resp: toResponse(pc.h2.respSnapshot(sid)), client: client,
                        key: key, decompress: decompress, cap: cap,
                        capped: initCappedDecoder(decompress, cap))
       else:
-        var duplex: Duplex
         var parser: H1Parser
-        if freshUpload(h1Duplex) == nil:
-          parser = h1SendAndReadHeaders(pc.transport, rq, true)
-        else: duplex = h1OpenDuplex(pc.transport, rq, up, parser)
+        let duplex = h1OpenDuplex(pc.transport, rq, freshUpload(), true, parser)
         StreamResponse(kind: skH1, pc: pc, parser: parser, up: up, duplex: duplex,
                        resp: parser.toResponse(), client: client, key: key,
                        decompress: decompress, cap: cap,
@@ -205,7 +199,8 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
     # the caller opened would inherit the caller's read timeout where the stream wants
     # its own idle bound, and the caller's next streamed request on a connection the
     # SSE stream pooled would inherit the stream's (45 s by default, total off).
-    rearm(pc.transport, client.config.readMs, client.config.totalMs)
+    rearm(pc.transport, client.config.readMs, totalMs)
+    let deadline = initRetryDeadline(totalMs)
     try: return openOn(pc)
     except CatchableError as e:            # pooled connection was stale
       # Open a fresh connection only when replay is safe (the same predicate as the
@@ -217,10 +212,11 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       # openStream has no outer retry loop, so this in-place fall-through is the only
       # replay (previously it replayed unconditionally, unlike the buffered path).
       if not (replayable() and replayableAfterError(req0, e)): raise
+      totalMs = deadline.freshConnMs(e)
 
   let transport = connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls,
                           proxy, alpn, client.config.connectMs, client.config.readMs,
-                          client.config.totalMs)
+                          totalMs)
   var npc = PooledConn[Conn](transport: transport)
   if transport.protocol == "h2":
     npc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
@@ -247,7 +243,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                           trailers = trailers)
   if trailersAtEnd != nil: rreq.hasStreamedBody = true   # asked for only once
   let bounded = client.config.totalMs > 0
-  let deadline = getMonoTime() + initDuration(milliseconds = client.config.totalMs)
+  let deadline = deadlineAfter(client.config.totalMs)
   let digestOrigin = originKey(rreq.url)   # digest creds only for this origin
   var hops = 0
   let limit = client.config.redirectLimit
@@ -359,59 +355,62 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   streamResolved(client, verb, target, headers, params, cancel, toBody(body), trailers,
                  trailersAtEnd)
 
+proc unreadable(sr: StreamResponse): ref CatchableError =
+  ## Why there is nothing more to read.
+  if sr.failed != nil: sr.failed.again
+  else: newException(IOError, "navi: stream already drained or closed")
+
+proc fail(sr: StreamResponse, e: ref CatchableError) =
+  ## End the exchange with an error, which every later read raises as well: the body is
+  ## incomplete, and "" would say the opposite.
+  if sr.phase == spOpen:
+    sr.noteSent()
+    sr.phase = spDrained
+  if sr.phase != spClosed: sr.failed = e
+  closeNow(sr.guard)
+
 proc readChunk*(sr: StreamResponse): string =
   ## Pull the next decoded body chunk, or "" once the body is fully read. At end the
   ## connection is returned to the pool (or closed) and the guard disarmed, exactly
-  ## as `drain` does; a size-cap breach or an h2 reset closes the connection and
-  ## reraises. Call it until it returns "". This is the break-friendly pull form
+  ## as `drain` does. Call it until it returns "". This is the break-friendly pull form
   ## (a `while (let c = sr.readChunk(); c.len > 0)` loop) that the SSE reader builds
   ## on; `drain`/`each` remain the push form.
-  if sr.phase != spOpen: return ""
-  case sr.kind
-  of skH2:
-    try:
+  ##
+  ## An error ends the exchange and closes the connection: a cap breach, a reset, a
+  ## timeout, a cancellation. So "" is only ever the real end of the body: a read after an
+  ## error raises that error again. A handle that the caller has closed gives "".
+  if sr.phase != spOpen:
+    if sr.failed != nil: raise sr.failed.again
+    return ""
+  try:
+    throwIfCancelled(sr.cancel)
+    case sr.kind
+    of skH2:
       result =
-        if sr.duplex != nil: h2ReadChunk(sr.duplex, sr.h2pc.h2, sr.sid, sr.capped,
-                                         sr.resp.trailers)
-        else: h2ReadChunk(sr.h2pc.transport, sr.h2pc.h2, sr.sid, sr.capped,
-                         sr.resp.trailers)
+        h2ReadChunk(sr.duplex, sr.h2pc.h2, sr.sid, sr.capped, sr.resp.trailers)
       if result.len == 0:                       # end of stream
-        let idle = sr.duplex == nil or sr.duplex.finish()
+        let idle = sr.duplex.finish()
         sr.noteSent()
         sr.phase = spDrained
-        if idle and sr.h2pc.h2.canReuse and pushIdle(sr.client.pool, sr.key, sr.h2pc): disarm(sr.guard)
-        else: closeNow(sr.guard)
-    except CatchableError:
-      if sr.phase == spOpen:
-        sr.noteSent()
-        sr.phase = spDrained                      # consumed; the guard must not re-close
-      closeNow(sr.guard)
-      raise
-  of skH1:
-    try:
-      result =
-        if sr.duplex != nil: h1ReadChunk(sr.duplex, sr.parser, sr.capped)
-        else: h1ReadChunk(sr.pc.transport, sr.parser, sr.capped)
-      if result.len == 0:                       # end of body
-        sr.resp.trailers = sr.parser.trailers
-        if sr.duplex != nil: discard sr.duplex.finish()
-        sr.noteSent()
-        sr.phase = spDrained
-        if sr.sentAll and sr.parser.keepAliveAfter() and pushIdle(sr.client.pool, sr.key, sr.pc):
+        if idle and sr.h2pc.h2.canReuse and pushIdle(sr.client.pool, sr.key, sr.h2pc):
           disarm(sr.guard)
         else: closeNow(sr.guard)
-    except CatchableError:
-      if sr.phase == spOpen:
+    of skH1:
+      result =
+        h1ReadChunk(sr.duplex, sr.parser, sr.capped)
+      if result.len == 0:                       # end of body
+        sr.resp.trailers = sr.parser.trailers
+        discard sr.duplex.finish()
         sr.noteSent()
-        sr.phase = spDrained                      # consumed; the guard must not re-close
-      closeNow(sr.guard)
-      raise
-  of skH3:
-    when defined(naviHttp3):
-      # h3 body arrives raw; apply the same streamed decode + size-cap as h1, then
-      # close the per-stream connection at EOF (a reset surfaces as an error). The
-      # guard does freeStream + close, so closeNow both frees and tears down.
-      try:
+        sr.phase = spDrained
+        if sr.sentAll and sr.parser.keepAliveAfter() and
+           pushIdle(sr.client.pool, sr.key, sr.pc): disarm(sr.guard)
+        else: closeNow(sr.guard)
+    of skH3:
+      when defined(naviHttp3):
+        # h3 body arrives raw; apply the same streamed decode + size-cap as h1, then
+        # close the per-stream connection at EOF (a reset surfaces as an error). The
+        # guard does freeStream + close, so closeNow both frees and tears down.
         while true:
           let raw = sr.qc.readStreamBody(sr.h3sid, sr.turn)
           if raw.len == 0:                       # EOF
@@ -435,13 +434,10 @@ proc readChunk*(sr: StreamResponse): string =
             if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
           if decoded.len == 0: continue          # decoder buffered input; pull more
           return decoded
-      except CatchableError:
-        if sr.phase == spOpen:
-          sr.noteSent()
-          sr.phase = spDrained
-        closeNow(sr.guard)
-        raise
-    else: discard
+      else: discard
+  except CatchableError as e:
+    sr.fail(e)
+    raise
 
 proc drain*(sr: StreamResponse, sink: BodySink) =
   ## Deliver the response body to `sink` as it arrives (decoded and size-capped),
@@ -452,23 +448,16 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
   ## `readChunk` owns the per-transport decode, size-cap, EOF teardown (pool-return
   ## or close), and error handling for h1/h2/h3 alike, so drain is one loop over it
   ## for every transport (as the h3 arm always was) rather than a per-protocol ladder.
-  if sr.phase != spOpen:
-    raise newException(IOError, "navi: stream already drained or closed")
-  throwIfCancelled(sr.cancel)
-  try:
-    while true:
-      let c = sr.readChunk()
-      if c.len == 0: break
-      sink(c)
-  except CatchableError:
-    # readChunk already tears down (phase -> spDrained + closeNow) on its own
-    # errors; a sink error escapes it with the connection still open (phase still
-    # spOpen), so close it here. Guarding on spOpen avoids a double closeNow.
-    if sr.phase == spOpen:
-      sr.noteSent()
-      sr.phase = spDrained
-      closeNow(sr.guard)
-    raise
+  if sr.phase != spOpen: raise sr.unreadable
+  while true:
+    let c = sr.readChunk()
+    if c.len == 0:
+      if sr.phase == spClosed: raise sr.unreadable      # by the sink
+      break
+    try: sink(c)
+    except CatchableError as e:
+      sr.fail(e)
+      raise
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each decoded chunk with `chunk`

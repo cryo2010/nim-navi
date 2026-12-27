@@ -14,25 +14,23 @@
 # therefore lives in Dockerfile.h3, which already has those trees; navi.nimble
 # selects that image for NAVI_SERVER=vortex and run.sh exits 127 naming it if
 # someone runs this one with NAVI_SERVER=vortex by hand.
-FROM nimlang/nim:2.2.10
+FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       openssl ca-certificates curl python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
-# Node 22+ provides the global WebSocket / fetch the navi/js backend wraps.
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
-    apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*
+# The navi/js backend wraps the global WebSocket / fetch of Node >= 22. The base image
+# carries Node 24; fail here if a later one does not.
+RUN node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)'
 
 WORKDIR /navi
 COPY . .
 # checksums: proto/ws SHA-1 + Digest auth. chronos: the chronos backend.
-RUN nimble install -y checksums "chronos@>= 4.0.0"
+RUN sh tests/packaging/nimble_deps.sh checksums chronos
 # FastAPI + hypercorn (h1/h2 TLS) + optional br/zstd codecs, plus the chaos
 # sidecar deps (hyper-h2 for the frame-level h2 chaos; a no-op for the h1 slice
 # but installed now so the image is ready for the later phases).
-RUN pip3 install --no-cache-dir --break-system-packages \
-      -r tests/stress/server/requirements.txt \
-      -r tests/stress/chaos/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages -r tests/stress/requirements.txt
 
 ENTRYPOINT ["bash", "tests/stress/run.sh"]

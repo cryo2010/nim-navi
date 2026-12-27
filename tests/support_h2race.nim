@@ -24,6 +24,7 @@
 ## The peer owns its whole listener (create/bind/listen/accept/close), binds to
 ## 127.0.0.1 explicitly and unbuffered -- same rationale as support_h2peer.
 import std/net
+import ./support_port
 from navi/proto/h2/frame import encodeSettings, encodeHeaders, encodeRstStream,
   errCancel, errRefusedStream
 
@@ -34,7 +35,7 @@ type
     pmInterimThenClose      ## send a 1xx interim response, then close before the final
     pmResetThenClose        ## send RST_STREAM(CANCEL), then close: a terminal reset
     pmRefusedThenClose      ## send RST_STREAM(REFUSED_STREAM), then close: unprocessed
-  RacePeerArg* = tuple[port: int, mode: PeerMode]
+  RacePeerArg* = tuple[mode: PeerMode]
 
 const clientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"   # 24 bytes, precedes the frames
 const status200Block = "\x88"                             # HPACK indexed field, index 8
@@ -43,10 +44,7 @@ const status103Block = "\x08\x03103"                      # HPACK literal :statu
                                                           #  0x03 = 3-byte value "103")
 
 proc runRacePeer*(arg: RacePeerArg) {.thread.} =
-  let listener = newSocket(buffered = false)
-  listener.setSockOpt(OptReuseAddr, true)
-  listener.bindAddr(Port(arg.port), "127.0.0.1")
-  listener.listen()
+  let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)
   client.send(encodeSettings([]))                # empty SETTINGS: a real h2 peer
@@ -96,5 +94,6 @@ proc runRacePeer*(arg: RacePeerArg) {.thread.} =
   client.close()
   listener.close()
 
-proc startRacePeer*(t: var Thread[RacePeerArg], port: int, mode: PeerMode) =
-  createThread(t, runRacePeer, (port, mode))
+proc startRacePeer*(t: var Thread[RacePeerArg], port: var int, mode: PeerMode) =
+  createThread(t, runRacePeer, (mode: mode))
+  port = awaitPort()

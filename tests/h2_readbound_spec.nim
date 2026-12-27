@@ -36,7 +36,7 @@ suite "http/2 connection-level read bound (" & h2BackendName & ", #466)":
     # path, a hard-rebooted server: the socket stays open, so only a read bound can
     # notice. The keepalive is OFF here, so the read bound is the sole detector.
     var th: Thread[PeerArg]
-    let port = h2BoundBasePort + 0
+    var port = 0
     startPeer(th, port, answerPings = false)
     proc run(): Future[(string, int, bool, string)] {.async.} =
       let mux = await connectBoundMux(port, readMs = 800)

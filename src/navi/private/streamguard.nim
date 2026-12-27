@@ -1,44 +1,47 @@
-## A tiny guard that closes a streaming handle's connection if the handle is
-## dropped without being drained or closed.
+## Closes what a handle holds if the handle is dropped without being drained or closed.
 ##
-## The stream handles (`StreamResponse`) carry many managed fields (the header
-## snapshot with its headers/strings, the parser, the origin key). A custom
-## `=destroy` on the handle itself would suppress the compiler's field destruction
-## and leak them. So instead the handle holds one of these guards as a plain field:
-## the compiler destroys the handle's own fields normally, and only this minimal
-## guard has a destructor. The guard runs a backend-supplied `dispose` closure (a
-## synchronous, best-effort close/reset) if it is still `armed` when destroyed;
-## `drain`/`close` `disarm` it once they have taken over the teardown themselves.
+## The handles carry many managed fields. A custom `=destroy` on the handle itself would
+## suppress the compiler's field destruction and leak them, so the handle holds one of
+## these guards as a plain field instead, and only this minimal guard has a destructor.
+## It runs the `dispose` it was given unless `disarm` or `closeNow` came first.
+##
+## A destructor must not follow a `ref` that the garbage collector knows of. When a handle
+## is part of a cycle (the closure of an `{.async.}` proc that uses it is enough), ORC
+## frees the cycle in any order and sets the references in it to nil first, so `dispose`
+## would run on an environment that is gone. The guard therefore owns `dispose` through a
+## raw pointer with a reference count of its own: that keeps the closure, and everything
+## it captured, out of the garbage until the guard has let go of it. `dispose` must not
+## capture the handle, or nothing would ever drop that.
 
 type
-  StreamGuardObj {.acyclic.} = object
-    ## `acyclic` because of how the ORC cycle collector frees garbage: it clears every
-    ## traced ref first and only then runs destructors, so `dispose` would be called with
-    ## its environment gone. A handle dropped by an async proc usually dies that way.
-    ## It holds because `dispose` never captures anything that leads back to the handle.
-    armed: bool
-    dispose: proc() {.gcsafe, raises: [].}
+  Disposer = ref object
+    run: proc() {.gcsafe, raises: [].}
+  StreamGuardObj = object
+    owned: pointer           ## a `Disposer`; nil once disarmed
   StreamGuard* = ref StreamGuardObj
 
-proc `=destroy`(g: var StreamGuardObj) =
-  if g.armed and g.dispose != nil: g.dispose()
-  # A custom `=destroy` suppresses the compiler's field destruction, so free the
-  # closure environment (which captured the connection) explicitly.
-  `=destroy`(g.dispose)
+proc release(g: var StreamGuardObj, run: bool) {.raises: [].} =
+  if g.owned == nil: return
+  let d = cast[Disposer](g.owned)
+  g.owned = nil              # first: `run` may end up here again
+  if run: d.run()
+  GC_unref(d)
+
+proc `=destroy`(g: var StreamGuardObj) = g.release(run = true)
 
 proc newStreamGuard*(dispose: proc() {.gcsafe, raises: [].}): StreamGuard =
   ## Arm a guard with the teardown to run if the handle is dropped undrained.
-  StreamGuard(armed: true, dispose: dispose)
+  let d = Disposer(run: dispose)
+  GC_ref(d)
+  StreamGuard(owned: cast[pointer](d))
 
 proc disarm*(g: StreamGuard) =
   ## The connection was handed back to the pool or the stream finished cleanly:
   ## the guard must not close it. Used by backends whose `drain`/`close` do their
   ## own (awaitable) teardown.
-  if g != nil: g.armed = false
+  if g != nil: g[].release(run = false)
 
 proc closeNow*(g: StreamGuard) =
   ## Run the teardown now (if still armed) and disarm, so the destructor will not
   ## run it again. Used by the sync backend, whose disposal is synchronous.
-  if g != nil and g.armed:
-    if g.dispose != nil: g.dispose()
-    g.armed = false
+  if g != nil: g[].release(run = true)

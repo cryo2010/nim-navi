@@ -11,7 +11,7 @@ import ./support
 
 suite "sync response sink (request)":
   test "a void sink receives the full body and leaves res.body empty":
-    const port = 9701
+    var port = 0
     var th: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     let api = newNavi()
@@ -26,7 +26,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "delivery rule: a redirect hop body is not delivered, only the final":
-    const port = 9702
+    var port = 0
     var th: Thread[ServerCtx]
     startRedirect(th, port)          # 302 -> /final (body "") then 200 "arrived"
     let api = newNavi()
@@ -39,7 +39,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "delivery rule: a retried 503 body is not delivered, only the 200":
-    const port = 9703
+    var port = 0
     var th: Thread[ServerCtx]
     startRetry(th, port, failures = 1)   # 503 (body "") then 200 "recovered"
     let api = newNavi()
@@ -52,7 +52,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "delivery rule: a digest 401 challenge body is not delivered, the protected body is":
-    const port = 9704
+    var port = 0
     var th: Thread[ServerCtx]
     startDigestThenBody(th, port, "secret-data")
     var cfg = initNaviConfig()
@@ -67,7 +67,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "early stop: a false return truncates and the client stays usable":
-    const port = 9705
+    var port = 0
     var th: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     let api = newNavi()
@@ -83,7 +83,7 @@ suite "sync response sink (request)":
     check res.trailers.len == 0            # trailers absent on an early stop
     joinThread(th)
     # a subsequent request on the same client succeeds (connection state sane)
-    const port2 = 9706
+    var port2 = 0
     var th2: Thread[ServerCtx]
     startServer(th2, port2)
     let res2 = api.get("http://127.0.0.1:" & $port2 & "/")
@@ -92,7 +92,7 @@ suite "sync response sink (request)":
     joinThread(th2)
 
   test "throwHttpErrors: a non-2xx never calls the sink and HttpError carries the body":
-    const port = 9707
+    var port = 0
     var th: Thread[ServerCtx]
     startStatusBody(th, port, 404, "not found here")
     let api = newNavi()
@@ -110,7 +110,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "maxResponseBytes breach raises through the sinked path":
-    const port = 9708
+    var port = 0
     var th: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     var cfg = initNaviConfig()
@@ -126,7 +126,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "a sink raising a real exception propagates and the client stays usable":
-    const port = 9709
+    var port = 0
     var th: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     let api = newNavi()
@@ -139,14 +139,14 @@ suite "sync response sink (request)":
       raised = true
     check raised
     joinThread(th)
-    const port2 = 9710
+    var port2 = 0
     var th2: Thread[ServerCtx]
     startServer(th2, port2)
     check api.get("http://127.0.0.1:" & $port2 & "/").status == 200
     joinThread(th2)
 
   test "a transport truncation mid-delivery raises rather than re-delivering":
-    const port = 9711
+    var port = 0
     var th: Thread[ServerCtx]
     startTruncated(th, port, bodyBytes = 10)   # Content-Length 100, only 10 sent
     let api = newNavi()
@@ -160,7 +160,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "a gzip body arrives DECODED through the sink":
-    const port = 9712
+    var port = 0
     var th: Thread[ServerCtx]
     startGzipBody(th, port)
     let api = newNavi()
@@ -173,7 +173,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "an early stop on a gzip body does not raise the truncated-compressed error":
-    const port = 9713
+    var port = 0
     var th: Thread[ServerCtx]
     startGzipBody(th, port)
     let api = newNavi()
@@ -183,7 +183,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "HEAD never calls the sink":
-    const port = 9714
+    var port = 0
     var th: Thread[ServerCtx]
     startHeadNoBody(th, port)
     let api = newNavi()
@@ -197,7 +197,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "204 never calls the sink":
-    const port = 9715
+    var port = 0
     var th: Thread[ServerCtx]
     start204(th, port)
     var cfg = initNaviConfig()
@@ -213,7 +213,7 @@ suite "sync response sink (request)":
     joinThread(th)
 
   test "middleware observes the final response with an empty body":
-    const port = 9716
+    var port = 0
     var th: Thread[ServerCtx]
     startChunkedTrailer(th, port)
     var seenBodyLen = -1

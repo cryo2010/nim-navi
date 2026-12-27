@@ -4,17 +4,17 @@
 ## and an `{.async.}` proc (asyncdispatch/chronos). The transport ops (`connect`,
 ## `sendAll`, `recvSome`, `close`) and `await` are resolved at the instantiation
 ## site: real await in async backends, an identity template in the sync one. The
-## exchange is also split into header-read (`h1SendAndReadHeaders`/
-## `h2SendAndReadHeaders`) and body-drain (`h1DrainBody`/`h2DrainBody`) phases, so
-## the pull-based `stream()` handle can return after the headers and drain later.
+## request itself is sent by the backend while the response is read (`h1OpenDuplex` and
+## `h2OpenDuplex` on sync, `h1OpenDuplex` and the h2 mux on the async ones), since a server
+## may answer before it has the whole body. The templates here read that response.
 ##
 ## Connections are pooled per origin (keep-alive). A connection taken from the
 ## pool may have been closed by the server in the meantime, so a failed reused
 ## attempt is retried once on a fresh connection.
 
 import std/[monotimes, times]
-import ./headers, ./url, ./request, ./response, ./pool, ./decompress, ./redirect,
-       ./retry, ./cookies, ./proxy, ./session, ./h2glue, ./digest, ./cancel,
+import ./headers, ./url, ./request, ./response, ./decompress, ./redirect,
+       ./retry, ./cookies, ./h2glue, ./digest, ./cancel,
        ./sinkgate
 import ../proto/h1
 import ../proto/h2/conn
@@ -32,230 +32,42 @@ proc raiseHttpError(req: Request, resp: Response) =
     msg: $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason,
     response: resp)
 
-template coalesceChunk(conn, pending, chunk: typed) =
-  ## Hand one producer chunk to the streamed-upload write buffer (#299). Shared by
-  ## the async-producer and sync `bodyStream` branches of `sendRequest`, which
-  ## differ only in how they pull a chunk.
-  ##
-  ## A producer yielding many tiny chunks would otherwise cost one socket write --
-  ## and, under TLS, one record with its own header and MAC -- per chunk, so small
-  ## chunks accumulate in `pending` and leave as ONE wire chunk: chunk boundaries
-  ## need not match producer boundaries (RFC 9112 7.1), only the framing must stay
-  ## valid. The buffer is flushed BEFORE an append that would take it past
-  ## `h1CoalesceSize`, so a framed buffer never exceeds one TLS record.
-  ##
-  ## Expanded inside `sendRequest`, itself expanded in an `{.async.}` proc on the
-  ## async backends and in a plain proc on the sync one (where `await` is the
-  ## identity template), so the `await`s below are correct in both.
-  mixin await, sendBody
-  if chunk.len >= h1CoalesceSize:
-    # Already fills a write on its own: frame it directly instead of copying it
-    # through the buffer. Anything still buffered is packed into the SAME write, so
-    # making way for it costs no extra syscall or TLS record.
-    var framed = newStringOfCap(pending.len + chunk.len + 40)
-    framed.addChunk(pending)             # a no-op when nothing is buffered
-    framed.addChunk(chunk)
-    pending.setLen(0)
-    await sendBody(conn, framed)
-  else:
-    if pending.len + chunk.len > h1CoalesceSize:
-      await sendBody(conn, encodeChunk(pending))
-      pending.setLen(0)
-    pending.add(chunk)
+proc h1ExpectMs*(req: Request, produced: bool): int =
+  ## How long to hold the body back for a `100 Continue` (#392), or 0. Three conditions,
+  ## all necessary: the knob is on; the request carries content (RFC 9110 10.1.1 defines
+  ## the expectation in terms of the body, and a server told to expect one it never gets
+  ## would stall); and the head will really say `Expect: 100-continue`
+  ## (`sendsExpectContinue`) rather than some other expectation the caller set, which no
+  ## server answers with a 100. h1 only: h2/h3 have flow control and never see the field.
+  if req.expectContinueMs > 0 and (produced or req.carriesBody()) and
+     req.sendsExpectContinue(): req.expectContinueMs
+  else: 0
 
-template h1Chunked(req, asyncStream: typed): bool =
-  ## Whether this request's body is framed as chunked transfer-encoding: a streamed
-  ## upload (a sync `bodyStream` or an async producer) or a buffered body carrying
-  ## trailers, which only exist in the chunked framing. The head and the body phases
-  ## below must agree on this, so it is decided in one place.
-  block:
-    var streamed = req.bodyStream != nil
-    when compiles(await asyncStream()):
-      if not asyncStream.isNil: streamed = true
-    streamed or req.trailers.len > 0
-
-template h1PacksBody(req, asyncStream, packSmallBody: typed): bool =
-  ## Whether the head write carries the buffered body with it (#244). Two competing
-  ## costs: `serializeHead(req) & req.body` copies the entire upload just to prepend a
-  ## ~200-byte head (again on every retry and redirect hop), while sending head and
-  ## body as two writes costs an extra syscall and, under TLS, an extra record with its
-  ## own header and MAC -- and an extra TCP segment, since every backend sets
-  ## TCP_NODELAY (sync/asyncdispatch set the socket option, chronos connects with
-  ## SocketFlags.TcpNoDelay), so nothing coalesces the two writes for us. Neither
-  ## stalls (NODELAY means no Nagle wait for the peer's ACK), but the small-request
-  ## case is the common one, so the size picks the cheaper side: a body up to one
-  ## write buffer is packed with the head into a single write (a bounded, cheap copy,
-  ## the same trade the streamed-upload path makes in `coalesceChunk`), a larger one
-  ## goes out as two writes and is never copied.
+proc h1NeedsUpload*(req: Request, produced: bool): bool =
+  ## Whether the body goes out on its own, while the response is read, and not in one
+  ## write with the head. That one write saves a small body a syscall and a TLS record
+  ## (#244); there is no telling a server's early answer from an ordinary one then. A
+  ## larger body, or one that is produced, chunked or held back, cannot be packed.
   ##
-  ## Only the buffered arm can pack: a chunked body (a producer, or trailers) is
-  ## framed by the body phase, not written raw. `packSmallBody` is the caller's veto:
-  ## `sendRequest` allows it, the `Expect: 100-continue` gate does not, since holding
-  ## the body back until the interim response is the entire point there. The head and
-  ## the body phase both consult this one predicate, so they cannot disagree about who
-  ## wrote the body.
-  packSmallBody and req.body.len > 0 and req.body.len <= h1CoalesceSize and
-    not h1Chunked(req, asyncStream)
+  ## The size is that of one write: beyond it the server may stop reading, with an answer
+  ## that has to be read before it takes more, or closes.
+  produced or req.trailers.len > 0 or req.body.len > h1CoalesceSize or
+    h1ExpectMs(req, produced) > 0
 
-template h1SendHead(conn, req: typed; asyncStream: typed = nil;
-                    expectContinue: typed = false;
-                    packSmallBody: typed = false) =
-  ## Write the request head (request line, headers, terminating blank line), plus a
-  ## small buffered body when `packSmallBody` lets it ride along (see `h1PacksBody`).
-  ## Separated from the body phase so the `Expect: 100-continue` gate (#392) can wait
-  ## between the two; `sendRequest` below is just the two phases back to back.
-  ##
-  ## `expectContinue` asks the serializer for `Expect: 100-continue`, which it writes
-  ## straight into the head string. Nothing is added to `req`, so h2/h3 never see the
-  ## field (they build their field lists from `req` itself, and the expectation is
-  ## meaningless where there is flow control) and a retry, redirect or digest replay of
-  ## the same `Request` does not inherit it. A caller who set the field by hand keeps
-  ## their own value. Passing a flag rather than adding the field to a copy of the
-  ## request matters for a large buffered upload: the copy would clone the body too
-  ## (#244). Arguments are positional on purpose: `expectContinue` is a template
-  ## parameter, so a named `expectContinue =` would be hygienically renamed and stop
-  ## matching serializeHead's parameter.
-  mixin await, sendAll
-  let chunkedHead = h1Chunked(req, asyncStream)
-  let head = serializeHead(req, chunkedHead, expectContinue)
-  if h1PacksBody(req, asyncStream, packSmallBody):
-    var whole = newStringOfCap(head.len + req.body.len)
-    whole.add head
-    whole.add req.body
-    await sendAll(conn, whole)
-  else:
-    await sendAll(conn, head)
-
-template h1SendBody(conn, req: typed; asyncStream: typed = nil;
-                    packSmallBody: typed = false; producing: untyped) =
-  ## Write the request body, framed as `h1SendHead` advertised, and nothing else. A
-  ## bodyless request writes nothing, and so does a buffered one whose body the head
-  ## write already packed (same `packSmallBody`, same `h1PacksBody` verdict).
-  ##
-  ## `asyncStream` (async backends only) is an awaited pull-based producer: the send
-  ## awaits it once per chunk, so producing a chunk can itself await (e.g. piping a
-  ## streaming download into the upload). It outranks the sync `bodyStream`. On the
-  ## sync backend the awaited branch is dropped at compile time (`await` of a
-  ## Future-returning proc does not compile there), so the sync send stays identical.
-  ##
-  ## `producing` (a `var bool`) is true while the caller's producer runs, so that its
-  ## error is not taken for one of the connection.
-  mixin await, sendAll, sendBody
-  when compiles(await asyncStream()):
-    let asyncBody = not asyncStream.isNil
-  else:
-    const asyncBody = false
-  if asyncBody:
-    when compiles(await asyncStream()):
-      # Small producer chunks are coalesced into one write (see coalesceChunk, #299).
-      var pending = newStringOfCap(h1CoalesceSize)
-      while true:
-        # The producer is a bare closure (portable spelling, no chronos raises
-        # annotation); navi's contract is it raises at most CatchableError. Discharge
-        # chronos's strict gcsafe/raises obligation here, as the sink path does.
-        var chunk: string
-        {.cast(gcsafe).}:
-          {.cast(raises: [CatchableError]).}:
-            producing = true
-            let pull = asyncStream()
-            if not pull.finished and pending.len > 0:
-              # It takes a while over the next chunk: let the server have this one.
-              producing = false
-              await sendBody(conn, encodeChunk(pending))
-              pending.setLen(0)
-              producing = true
-            chunk = await pull
-            producing = false
-        if chunk.len == 0: break
-        coalesceChunk(conn, pending, chunk)
-      # Producer EOF: the terminator (plus any trailers) rides along with whatever is
-      # still buffered, so a small streamed upload costs one body write in total.
-      var tail = newStringOfCap(pending.len + 64)
-      tail.addChunk(pending)
-      tail.add(finalChunk(req))
-      await sendBody(conn, tail)
-  elif req.bodyStream != nil:
-    var pending = newStringOfCap(h1CoalesceSize)   # see coalesceChunk above
-    while true:
-      # single-threaded client; the producer need not be gcsafe (see h1.emitBody)
-      var chunk: string
-      {.cast(gcsafe).}:
-        producing = true
-        chunk = req.bodyStream()
-        producing = false
-      if chunk.len == 0: break
-      coalesceChunk(conn, pending, chunk)
-    var tail = newStringOfCap(pending.len + 64)
-    tail.addChunk(pending)
-    tail.add(finalChunk(req))
-    await sendBody(conn, tail)
-  elif req.trailers.len > 0:
-    var framed = newStringOfCap(req.body.len + 64)
-    framed.addChunk(req.body)
-    framed.add(finalChunk(req))
-    await sendBody(conn, framed)
-  elif req.body.len > 0:
-    # Buffered body. The head write already took it when `h1PacksBody` said so (the
-    # small-body pack, #244); otherwise it is a large body, written on its own and
-    # never copied.
-    if not h1PacksBody(req, asyncStream, packSmallBody):
-      await sendBody(conn, req.body)
-
-template sendRequest(conn, req: typed; asyncStream: typed; producing: untyped) =
-  ## Write the whole request: the head, then the body, framed as chunked transfer-
-  ## encoding when a producer is set or trailers are attached. The two phases are
-  ## separate templates so the `Expect: 100-continue` gate can interpose a bounded
-  ## read between them; with no gate they run back to back exactly as before, and
-  ## `packSmallBody` keeps a small buffered body in the same write as the head (#244).
-  h1SendHead(conn, req, asyncStream, expectContinue = false, packSmallBody = true)
-  h1SendBody(conn, req, asyncStream, true, producing)
-
-template h1Salvage(sendErr, transport, parser, producing: typed) =
-  ## The request could not be sent in full. A server may answer early and close, say a
-  ## 507 in the middle of an upload, and what it said beats the failed write: read on for
-  ## a final response. Without one the caller goes on to classify `sendErr`.
-  mixin await, recvSome
-  var salvage = not producing and not (sendErr of TimeoutError) and
-                not (sendErr of RequestCancelledError)
-  when declared(CancelledError):
-    if sendErr of CancelledError: salvage = false
-  if salvage:
-    try:
-      while not parser.headersReady and not parser.finished:
-        let chunk = await recvSome(transport)
-        if chunk.len == 0: break
-        parser.feed(chunk)
-    except CatchableError as e:
-      when declared(CancelledError):
-        if e of CancelledError: raise
-      if e of TimeoutError or e of RequestCancelledError: raise
-    if parser.headersReady: parser.markBodySkipped()   # retires the connection
-
-template h1ClassifySend(sendErr, hasProducer: typed) =
-  ## WRITE-TIME classification of an h1 send that failed BEFORE any response, shared
-  ## by the plain send and by both phases of the expect-gated send.
-  ##
-  ## A reused pooled connection the server RST while idle fails at WRITE time with a
-  ## plain transport error (sync "socket write failed" / "SSL_write failed" IOError,
-  ## asyncdispatch OSError, chronos AsyncStreamError) -- none of them a
-  ## KeepAliveRaceError/UnprocessedError the replay layer accepts, so it would decline
-  ## the request even for an idempotent method. Reclassify it as the ambiguous
-  ## keep-alive race (request written or partially written, no response began),
-  ## restoring the idempotent / Idempotency-Key replay a pre-response write failure
-  ## warrants (matching Go net/http; RFC 9110 9.2.2).
-  ##
-  ## Only a BUFFERED-body request is reclassified: a streamed body
-  ## (`bodyStream`/`asyncStream`) is non-replayable (`isReplayable` is false), so the
-  ## retry layer would decline a replay regardless, and its send can raise from the
-  ## user's producer -- which must keep its own exception type, not become a race. A
-  ## cancellation (chronos guard / CancelToken) must also propagate untouched. `when
-  ## declared(CancelledError)` resolves at the instantiation site, so it is inert on
-  ## the sync/asyncdispatch backends (no cancellation).
-  when declared(CancelledError):
-    if sendErr of CancelledError: raise
-  if hasProducer: raise             # producer error / non-replayable streamed body
+proc raiseUnanswered*(parser: H1Parser, sendErr: ref CatchableError = nil) {.noreturn.} =
+  ## The http/1.1 connection ended before any FINAL response headers. If a 1xx interim
+  ## had arrived the peer demonstrably began replying, so this is a truncation, never
+  ## auto-replayed (as on h2). Otherwise it is the keep-alive race: a pooled connection
+  ## that the server had already closed, or a fresh one dropped before responding.
+  ## `KeepAliveRaceError` lets the caller replay the request on a fresh connection if it
+  ## is idempotent, or has an Idempotency-Key (Go net/http; RFC 9110 9.2.2). A failed
+  ## send (`sendErr`) means the same: part of the request may have been processed.
+  if parser.responseBegan:
+    raise newException(IOError,
+      "navi: http/1.1 connection closed after an interim response")
   raise newException(KeepAliveRaceError,
-    "navi: http/1.1 send failed before any response: " & sendErr.msg)
+    if sendErr != nil: "navi: http/1.1 send failed before any response: " & sendErr.msg
+    else: "navi: http/1.1 connection closed before response")
 
 template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
   ## Wait (bounded) for the peer to say something about an `Expect: 100-continue`.
@@ -281,93 +93,6 @@ template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
       parser.feed(got.data)
     closed
 
-template h1SendAndReadHeaders*(transport, req, streaming: typed;
-                               asyncStream: typed = nil): H1Parser =
-  ## Send an HTTP/1.1 request and read up to the end of the response headers,
-  ## returning the parser (status/headers available via `toResponse`; body bytes
-  ## that arrived alongside the headers stay buffered in the parser for the drain).
-  ## The header/body split lets a pull-based caller return a handle here and drain
-  ## the body later. `asyncStream` (async backends only) is an awaited body producer
-  ## passed through to `sendRequest`; nil on the sync path.
-  mixin await, sendAll, recvSome, recvWithin
-  block:
-    var hasProducer = req.bodyStream != nil
-    when compiles(await asyncStream()):
-      if not asyncStream.isNil: hasProducer = true
-    # The opt-in `Expect: 100-continue` gate (#392). Three conditions, all necessary:
-    # the knob is on; the request actually carries content (RFC 9110 10.1.1 defines the
-    # expectation in terms of the body, and a server told to expect one it never gets
-    # would stall); and the head will really carry `Expect: 100-continue`
-    # (`sendsExpectContinue`) rather than some other expectation the caller set, which
-    # no server answers with a 100 and which would therefore stall the upload for the
-    # whole budget before the body went out. h1 only: h2/h3 have flow control and never
-    # see the header (see `h1SendHead`).
-    let expectGateMs =
-      if req.expectContinueMs > 0 and (hasProducer or req.carriesBody()) and
-         req.sendsExpectContinue():
-        req.expectContinueMs
-      else: 0
-    let noBody = req.verb == HEAD          # a HEAD response never carries a body
-    # positional args: `streaming` is a template param, so a named `streaming =`
-    # would be hygienically renamed and not match initH1Parser's parameter.
-    var parser = initH1Parser(streaming, noBody, req.headers.asksToClose)
-    var producing = false
-    try:
-      if expectGateMs > 0: h1SendHead(transport, req, asyncStream, true)
-      else: sendRequest(transport, req, asyncStream, producing)
-    except CatchableError as sendErr:
-      h1Salvage(sendErr, transport, parser, producing)
-      if not parser.headersReady: h1ClassifySend(sendErr, hasProducer)
-    if expectGateMs > 0 and not parser.headersReady:
-      let peerClosed = h1AwaitExpect(transport, parser, expectGateMs)
-      if parser.headersReady:
-        # A FINAL status arrived instead of the 100 (413 Payload Too Large, 401, 417
-        # Expectation Failed, ...): the whole point of the gate is not to upload a body
-        # the server has already refused, so it is never sent. The peer may nonetheless
-        # still be waiting for it, in which case it would read the NEXT request on this
-        # connection as the missing body -- so the connection is retired rather than
-        # pooled (`markBodySkipped` -> `keepAliveAfter` is false).
-        #
-        # A 417 is surfaced as an ordinary response, not silently retried without the
-        # header: navi's streamed bodies are non-replayable by contract, and quietly
-        # re-sending a non-idempotent request behind the caller's back would break that.
-        # Set `expectContinueMs = 0` for an origin that rejects the expectation.
-        parser.markBodySkipped()
-      elif not peerClosed:
-        # Either the 100 arrived, or the gate expired with the server silent. RFC 9110
-        # 10.1.1: a client that gets no interim response within a reasonable time SHOULD
-        # send the body anyway, so both cases send it. A 100 that arrives late (after the
-        # timeout, with the body already going out) is just another interim to the parser
-        # -- `finishHeaders` discards it and keeps reading for the final status.
-        try:
-          h1SendBody(transport, req, asyncStream, false, producing)
-        except CatchableError as sendErr:
-          # The peer already began replying (the 100), so a failure now is not the
-          # ambiguous "written but no response" race: keep the transport error as is.
-          h1Salvage(sendErr, transport, parser, producing)
-          if not parser.headersReady:
-            if parser.responseBegan: raise
-            h1ClassifySend(sendErr, hasProducer)
-    while not parser.headersReady and not parser.finished:
-      let chunk = await recvSome(transport)
-      if chunk.len == 0: parser.eof(); break
-      parser.feed(chunk)
-    if not parser.headersReady and not parser.finished:
-      # The peer closed before any FINAL response headers. If a 1xx interim already
-      # arrived (`responseBegan`) the peer demonstrably began replying, so this is a
-      # truncation, not a race -- a plain IOError, never auto-replayed (the h1 analog of
-      # the h2 `responseBegan` classification). Otherwise no response began: the keep-alive
-      # race (a pooled connection the server had already closed, or a freshly-opened one
-      # dropped before responding). Raise KeepAliveRaceError so the reused-connection path
-      # replays it and the retry layer retries it once on a fresh connection (idempotent,
-      # or any method with an Idempotency-Key).
-      if parser.responseBegan:
-        raise newException(IOError,
-          "navi: http/1.1 connection closed after an interim response")
-      raise newException(KeepAliveRaceError,
-        "navi: http/1.1 connection closed before response")
-    parser
-
 template deliverChunk*(cd, sink, rawBody, encoding: typed) =
   ## Feed one raw body slice through the capped decoder `cd` and `await` any
   ## decoded output into `sink`. Shared by the h1/h2 drain loops. `encoding` is
@@ -379,7 +104,7 @@ template deliverChunk*(cd, sink, rawBody, encoding: typed) =
   mixin await
   let decoded = cd.feed(rawBody, if cd.encodingResolved: "" else: encoding)
   if decoded.len > 0:
-    # single-threaded client; the sink need not be gcsafe (see sendRequest).
+    # single-threaded client; the sink need not be gcsafe (see h1.emitBody).
     {.cast(gcsafe).}:
       {.cast(raises: [CatchableError]).}:
         await sink(decoded)
@@ -396,6 +121,31 @@ template h1RequireCleanEof*(transport, parser: typed) =
   mixin closedCleanly
   if parser.untilCloseBody() and not closedCleanly(transport):
     raise newException(IOError, uncleanEofErr)
+
+type GiveUp* = object
+  ## When a request is given up, for its body producer to be checked against.
+  cancel: CancelToken
+  ends: MonoTime
+  bounded: bool
+
+proc initGiveUp*(totalMs: int, cancel: CancelToken): GiveUp =
+  GiveUp(cancel: cancel, bounded: totalMs > 0,
+         ends: getMonoTime() + initDuration(milliseconds = clamp(totalMs, 0, high(int32).int)))
+
+proc check*(g: GiveUp) =
+  ## Raise if the request was given up. For after each pull from a producer: what one
+  ## returns then, "" above all, may only be its reaction to that. If it was taken for the
+  ## end of the body, the server would take the part it has for the whole.
+  throwIfCancelled(g.cancel)
+  if g.bounded and getMonoTime() >= g.ends:
+    raise newException(TimeoutError, "navi: request timed out")
+
+proc within*(producer: BodyProducer, g: GiveUp): BodyProducer =
+  ## `producer`, which fails once the request was given up.
+  if producer == nil: return nil
+  result = proc(): string {.closure, raises: [CatchableError].} =
+    result = producer()
+    g.check()
 
 template h1DrainBody*(transport, parser, sink, keep, decompress, cap: typed) =
   ## Read and parse the response body over `transport`. When `sink` is set the body
@@ -484,19 +234,29 @@ type H2Terminal* = object
   noResponse*: bool         ## no final response status (`r.status == 0`): gone away before
                             ## a response. With `done` this is the abrupt-GOAWAY terminal;
                             ## without it, and with no response begun, it is the race
-  done*: bool               ## END_STREAM seen (false => truncated mid-stream)
+  done*: bool               ## the stream is over: ended, reset, or given up by the peer
+                            ## with a GOAWAY
+  ended*: bool              ## END_STREAM seen (false => truncated mid-stream)
   lengthBad*: bool          ## content-length / DATA length mismatch
   decoderComplete*: bool    ## body decoder ended cleanly
 
+proc h2Terminal*(h2: H2Conn, sid: uint32, decoderComplete = true): H2Terminal =
+  ## Read off `h2` how `sid` ended. Before `takeResponse`, which drops the stream.
+  H2Terminal(connErr: h2.connError, tooLarge: h2.streamTooLarge(sid),
+    unprocessed: h2.streamUnprocessed(sid), wasReset: h2.streamReset(sid),
+    responseBegan: h2.responseBegan(sid), noResponse: not h2.headersReady(sid),
+    done: h2.streamDone(sid), ended: h2.streamEnded(sid),
+    lengthBad: h2.streamLengthMismatch(sid), decoderComplete: decoderComplete)
+
 template raiseH2Terminal*(t: H2Terminal) =
   ## The canonical "h2 stream reached a terminal point" -> exception cascade,
-  ## shared by every h2 read path (`h2ReadChunk`, `h2Stream`, `h2DrainBody`) and the
-  ## pre-header classifier in `h2SendAndReadHeaders`. Order is load-bearing: a
+  ## shared by every h2 read path (`h2ReadChunk`, `h2Finish`) and the
+  ## pre-header classifier in `h2AwaitHeaders`. Order is load-bearing: a
   ## connection error and the oversize/unprocessed/reset outcomes take precedence over
-  ## the race/truncation checks. `done` is whether END_STREAM was seen (false => the
-  ## peer died mid-stream); `decoderComplete` is whether the body decoder ended cleanly
-  ## (a compressed body cut short is also a truncation). Falls through silently on a
-  ## clean end.
+  ## the race/truncation checks. `ended` is whether END_STREAM was seen (false => the
+  ## peer died mid-stream, or gave the stream up with a GOAWAY); `decoderComplete` is
+  ## whether the body decoder ended cleanly (a compressed body cut short is also a
+  ## truncation). Falls through silently on a clean end.
   ##
   ## The keep-alive-race branch is the one consolidation point for every h2 read path:
   ## a drop with NO response begun (not even a 1xx interim), NO raw reset, NO connection
@@ -508,7 +268,9 @@ template raiseH2Terminal*(t: H2Terminal) =
   ## response DID begin, both stay a plain IOError). Every guard is load-bearing: `not
   ## responseBegan` keeps a begun-then-truncated response a truncation; `not done` keeps
   ## an abrupt GOAWAY(err) a plain reset.
-  if t.connErr.len > 0: raise newException(IOError, "navi: http/2 " & t.connErr)
+  # (A response that had ended by then is not touched by what became of the connection.)
+  if t.connErr.len > 0 and (t.wasReset or not t.ended):
+    raise newException(IOError, "navi: http/2 " & t.connErr)
   if t.tooLarge:
     raise newException(ResponseTooLargeError,
       "navi: response exceeded maxResponseBytes")
@@ -520,7 +282,7 @@ template raiseH2Terminal*(t: H2Terminal) =
     raise newException(KeepAliveRaceError, "navi: http/2 connection closed")
   if t.noResponse:
     raise newException(IOError, "navi: http/2 request did not complete")
-  if not t.done:
+  if not t.ended:
     raise newException(IOError, h2TruncatedErr)
   if t.lengthBad:
     raise newException(IOError, bodyLengthErr)
@@ -546,19 +308,9 @@ template h2ReadChunk*(transport, h2, sid, capped, trailersOut: typed): string =
         res = decoded
         break
       if h2.streamDone(sid):                  # no more body: terminal, drop the stream
-        let wasReset = h2.streamReset(sid)
-        let tooLarge = h2.streamTooLarge(sid)
-        let unprocessed = h2.streamUnprocessed(sid)
-        let connErr = h2.connError
-        let responseBegan = h2.responseBegan(sid)     # capture before takeResponse
-        let lengthBad = h2.streamLengthMismatch(sid)  # capture before takeResponse
+        let terminal = h2Terminal(h2, sid, capped.streamComplete)
         let ended = h2.takeResponse(sid)
-        # Reached only from the body-read path (headers were in), so END_STREAM was seen
-        # (done=true) and a response began: the race branch never fires here.
-        raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: tooLarge,
-          unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-          noResponse: false, done: true,
-          lengthBad: lengthBad, decoderComplete: capped.streamComplete))
+        raiseH2Terminal(terminal)
         trailersOut = initHeaders(ended.trailers)
         break                                 # clean end: res ""
       let chunk = await recvSome(transport)
@@ -568,59 +320,6 @@ template h2ReadChunk*(transport, h2, sid, capped, trailersOut: typed): string =
       if toSend.len > 0: await sendAll(transport, toSend)
     res
 
-template h1Exchange*(transport, req, sink, keep, decompress, cap: typed;
-                     asyncStream: typed = nil): Response =
-  ## One HTTP/1.1 request/response over `transport` (send + read headers + drain
-  ## the body), composed from the header/body split above. Sets `keep` to whether
-  ## the connection may be reused; does not pool or close. `asyncStream` (async
-  ## backends only) is an awaited body producer forwarded to the send; nil on sync.
-  block:
-    mixin BodySink
-    let streaming = not sink.isNil
-    var parser = h1SendAndReadHeaders(transport, req, streaming, asyncStream)
-    h1DrainBody(transport, parser, sink, keep, decompress, cap)
-    parser.toResponse()
-
-template h2SendRequest*(transport, h2, req: typed; cap: typed = -1): uint32 =
-  ## Open a new h2 stream and send `req` on it, returning the stream id (response
-  ## still to be read). A buffered body goes in one shot; a streamed body
-  ## (`bodyStream`) is sent as DATA pulled from the producer, reading between frames
-  ## so the peer's WINDOW_UPDATE releases more of the body -- the producer is pulled
-  ## only once the queued bytes are on the wire, so buffered upload memory stays
-  ## ~one chunk. This is the h2 analog of h1's `sendRequest`; both h2Stream and
-  ## h2SendAndReadHeaders drive their read loop from the id it returns.
-  ##
-  ## `cap` is the REQUESTING client's `maxResponseBytes`, applied to this stream alone
-  ## (-1 inherits the connection's): a pooled h2 connection outlives the request that
-  ## opened it and is shared with callers configured differently -- an `sse()` stream
-  ## runs on the caller's own connections with the cap off (#466) -- so the cap
-  ## belongs to the stream, not to the connection.
-  mixin await, sendAll, recvSome
-  block:
-    let sid = h2.openStream()
-    if cap >= 0: h2.setStreamMaxBody(sid, cap)   # this requester's cap, not the conn's
-    if req.bodyStream != nil:
-      await sendAll(transport, h2.encodeRequestHead(sid, h2HeaderList(req)))
-      var sending = true
-      while sending and h2.connError.len == 0 and not h2.streamDone(sid):
-        if h2.sendDrained(sid):
-          var chunk: string
-          {.cast(gcsafe).}: chunk = req.bodyStream()
-          if chunk.len == 0:
-            await sendAll(transport, h2.finishSend(sid, h2TrailerList(req)))
-            sending = false
-          else:
-            await sendAll(transport, h2.queueSend(sid, chunk))
-        else:
-          let inbound = await recvSome(transport)
-          if inbound.len == 0: break
-          let toSend = h2.feed(inbound)
-          if toSend.len > 0: await sendAll(transport, toSend)
-    else:
-      await sendAll(transport,
-        h2.encodeRequest(sid, h2HeaderList(req), req.body, h2TrailerList(req)))
-    sid
-
 template effectiveSink(sink, gate, ver, status, headers: typed): untyped =
   ## The sink to actually drain the body into at this drain site: the caller's
   ## `sink` when the gate is certain this response will be surfaced normally, else a
@@ -629,107 +328,10 @@ template effectiveSink(sink, gate, ver, status, headers: typed): untyped =
   if gate != nil and gate.wantsDelivery(ver, status, headers): sink
   else: typeof(sink)(nil)
 
-template h2Stream(transport, h2, req, sink, decompress, cap: typed): Response =
-  ## One HTTP/2 request/response on a new stream of the shared connection `h2`.
-  block:
-    mixin BodySink
-    let sid = h2SendRequest(transport, h2, req, cap)
-    # Deliver the body to the sink incrementally as DATA arrives (bounded memory),
-    # or buffer it for a non-streaming request. The decoder is built once the
-    # response headers are in (so content-encoding is known); the loop runs once
-    # more after the END_STREAM feed, so the final chunk is delivered too. The sink
-    # is `await`ed, so a slow sink stalls this read loop and, in turn, the peer
-    # (backpressure). On the buffered path `takeBody` is never called, so the whole
-    # body accumulates in the connection as before.
-    var cd = initCappedDecoder(decompress, cap)
-    while not h2.streamDone(sid):
-      let chunk = await recvSome(transport)
-      if chunk.len == 0: break
-      let toSend = h2.feed(chunk)
-      if toSend.len > 0: await sendAll(transport, toSend)
-      if not sink.isNil:
-        deliverChunk(cd, sink, h2.takeBody(sid), h2.respHeader(sid, "content-encoding"))
-    let wasReset = h2.streamReset(sid)
-    let tooLarge = h2.streamTooLarge(sid)
-    let unprocessed = h2.streamUnprocessed(sid)
-    let connErr = h2.connError
-    let done = h2.streamDone(sid)  # END_STREAM seen (else the loop broke on transport EOF)
-    let responseBegan = h2.responseBegan(sid)      # final OR 1xx headers; before takeResponse
-    let lengthBad = h2.streamLengthMismatch(sid)   # capture before takeResponse drops it
-    var r = toResponse(h2.takeResponse(sid))
-    # The pre-header keep-alive-race classification now lives in raiseH2Terminal's shared
-    # cascade: pass the RAW reset flag (NOT coerced with `r.status == 0`, which would
-    # pre-empt the race branch since "no response began" implies `r.status == 0`) plus
-    # `responseBegan` and `noResponse = r.status == 0` (gone away before a response),
-    # which the cascade coerces to a plain reset AFTER the race branch. On the buffered
-    # path the decoder-complete check only applies when streaming to a sink.
-    raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: tooLarge,
-      unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-      noResponse: r.status == 0, done: done,
-      lengthBad: lengthBad, decoderComplete: sink.isNil or cd.streamComplete))
-    if not sink.isNil: r.body = ""  # delivered incrementally above
-    r
-
-template h2GatedStream(transport, h2, req, userSink, gate,
-                       decompress, cap: typed): Response =
-  ## The gated h2 variant of `h2Stream` for the buffered `request()` sink path
-  ## (sync + pooled-h2). Sends the request, reads the response headers, then decides
-  ## via the gate whether this response will be surfaced: if so, drains the body to
-  ## `userSink` incrementally; if not, buffers it for the policy layer. A gated stop
-  ## (the sink returned false -> SinkStopSignal) RSTs the stream (the connection is
-  ## kept), returns the snapshot with `bodyTruncated = true`, and skips the terminal
-  ## error cascade. The snapshot is captured BEFORE any reset, since a reset drops
-  ## the stream from the connection.
-  mixin await, sendAll, recvSome, BodySink
-  block:
-    let sid = h2SendAndReadHeaders(transport, h2, req, cap)
-    let snap = toResponse(h2.respSnapshot(sid))
-    let eff = effectiveSink(userSink, gate, snap.httpVersion, snap.status, snap.headers)
-    var cd = initCappedDecoder(decompress, cap)
-    var stopped = false
-    template deliver() =
-      if not eff.isNil:
-        try:
-          deliverChunk(cd, eff, h2.takeBody(sid), h2.respHeader(sid, "content-encoding"))
-        except SinkStopSignal:
-          stopped = true
-    deliver()                            # body queued during the header read
-    while not stopped and not h2.streamDone(sid):
-      let chunk = await recvSome(transport)
-      if chunk.len == 0: break
-      let toSend = h2.feed(chunk)
-      if toSend.len > 0: await sendAll(transport, toSend)
-      deliver()
-    if stopped:
-      let rst = h2.resetStream(sid)      # stop the peer; the connection stays reusable
-      if rst.len > 0: await sendAll(transport, rst)
-      var r = snap
-      r.body = ""
-      r.bodyTruncated = true
-      r
-    else:
-      let wasReset = h2.streamReset(sid)
-      let tooLarge = h2.streamTooLarge(sid)
-      let unprocessed = h2.streamUnprocessed(sid)
-      let connErr = h2.connError
-      let done = h2.streamDone(sid)
-      let responseBegan = h2.responseBegan(sid)   # headers were in (this path read them)
-      let lengthBad = h2.streamLengthMismatch(sid)
-      var r = toResponse(h2.takeResponse(sid))
-      # Headers were already read here (h2SendAndReadHeaders), so a response began: the
-      # race branch never fires. Pass the RAW reset + `noResponse = r.status == 0` so the
-      # cascade classifies an abrupt GOAWAY / truncation exactly as before.
-      raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: tooLarge,
-        unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-        noResponse: r.status == 0, done: done,
-        lengthBad: lengthBad, decoderComplete: eff.isNil or cd.streamComplete))
-      if not eff.isNil: r.body = ""      # delivered incrementally above
-      r
-
 template h2AwaitHeaders*(transport, h2, sid: typed) =
   ## Read frames until the final response headers of `sid` are in. Raises if the stream
-  ## fails before any headers (so the caller's retry/redirect loop can react), mirroring
-  ## `h2Stream`'s terminal errors.
+  ## fails before any headers (so the caller's retry/redirect loop can react), with the
+  ## same errors as `h2Finish`.
   mixin await, sendAll, recvSome
   block:
     while not h2.headersReady(sid) and not h2.streamDone(sid):
@@ -738,68 +340,49 @@ template h2AwaitHeaders*(transport, h2, sid: typed) =
       let toSend = h2.feed(chunk)
       if toSend.len > 0: await sendAll(transport, toSend)
     if not h2.headersReady(sid):            # stream died before a response
-      let connErr = h2.connError
-      let unprocessed = h2.streamUnprocessed(sid)
-      let wasReset = h2.streamReset(sid)     # capture before takeResponse drops the stream
-      let responseBegan = h2.responseBegan(sid)  # 1xx or final headers (before takeResponse)
-      let done = h2.streamDone(sid)          # abrupt GOAWAY / conn error is terminal
+      let terminal = h2Terminal(h2, sid)
       discard h2.takeResponse(sid)
-      # Delegate to the shared cascade: connErr -> IOError, unprocessed -> UnprocessedError,
-      # a raw RST before headers (not REFUSED, which is `unprocessed`) -> plain IOError (the
-      # peer may have processed it), a drop with no response begun (not even a 1xx interim)
-      # -> KeepAliveRaceError (retryable idempotent / with an Idempotency-Key), a 1xx-then-
-      # drop where a response DID begin -> plain IOError. `noResponse` = true (no final
-      # status): with `done` (abrupt GOAWAY) it stays a plain IOError, after the race branch.
-      raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: false,
-        unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-        noResponse: true, done: done,
-        lengthBad: false, decoderComplete: true))
+      raiseH2Terminal(terminal)
       # Unreachable on a death (the cascade always raises), but keeps the `while` block
       # well-typed on the (impossible) fall-through.
       raise newException(KeepAliveRaceError, "navi: http/2 connection closed")
 
-template h2SendAndReadHeaders*(transport, h2, req: typed; cap: typed = -1): uint32 =
-  ## Open an h2 stream, send the request (including a streamed upload body), and
-  ## read frames until the final response headers arrive; returns the stream id.
-  ## The header/body split lets a pull-based caller return a handle here and drain
-  ## the body later. `cap` is this requester's `maxResponseBytes` for the stream (see `h2SendRequest`).
-  mixin await, sendAll, recvSome
-  block:
-    let sid = h2SendRequest(transport, h2, req, cap)
-    h2AwaitHeaders(transport, h2, sid)
-    sid
-
-template h2DrainBody*(transport, h2, sid, sink, decompress, cap: typed) =
-  ## Drain an h2 response body to `sink` incrementally (bounded memory), decoding
-  ## if `decompress` and enforcing `cap`. A slow sink stalls the read loop and, in
-  ## turn, the peer (backpressure). Raises on reset / oversized / unprocessed, like
-  ## `h2Stream`. Drops the stream when done. `sink` must be non-nil (pull path).
+template h2Finish*(transport, h2, sid, sink, gate, decompress, cap: typed): Response =
+  ## Finish an h2 exchange whose final headers are in. The body goes to `sink` as DATA
+  ## arrives (bounded memory; a slow sink stalls the read loop and, in turn, the peer),
+  ## or is buffered when there is none or when `gate` says that this response is not the
+  ## one to surface. Raises on reset / oversized / unprocessed, and drops the stream.
+  ##
+  ## A gated stop (the sink returned false -> SinkStopSignal) RSTs the stream, and the
+  ## connection is kept.
   mixin await, sendAll, recvSome, BodySink
   block:
+    var r = toResponse(h2.respSnapshot(sid))
+    let eff = if gate == nil: sink
+              else: effectiveSink(sink, gate, r.httpVersion, r.status, r.headers)
     var cd = initCappedDecoder(decompress, cap)
     template deliver() =
-      deliverChunk(cd, sink, h2.takeBody(sid), h2.respHeader(sid, "content-encoding"))
-    deliver()                         # body read alongside the headers
-    while not h2.streamDone(sid):
+      if not eff.isNil:
+        try:
+          deliverChunk(cd, eff, h2.takeBody(sid), h2.respHeader(sid, "content-encoding"))
+        except SinkStopSignal:
+          r.bodyTruncated = true
+    deliver()                            # body queued during the header read
+    while not r.bodyTruncated and not h2.streamDone(sid):
       let chunk = await recvSome(transport)
       if chunk.len == 0: break
       let toSend = h2.feed(chunk)
       if toSend.len > 0: await sendAll(transport, toSend)
       deliver()
-    let wasReset = h2.streamReset(sid)
-    let tooLarge = h2.streamTooLarge(sid)
-    let unprocessed = h2.streamUnprocessed(sid)
-    let connErr = h2.connError
-    let done = h2.streamDone(sid)      # END_STREAM seen (else the loop broke on EOF)
-    let responseBegan = h2.responseBegan(sid)      # headers were in (this drains the body)
-    let lengthBad = h2.streamLengthMismatch(sid)   # capture before takeResponse
-    discard h2.takeResponse(sid)       # body delivered; drop the stream
-    # The body drain runs only after headers, so a response began: the race branch does
-    # not fire. A mid-body EOF (not done) surfaces as the usual truncation.
-    raiseH2Terminal(H2Terminal(connErr: connErr, tooLarge: tooLarge,
-      unprocessed: unprocessed, wasReset: wasReset, responseBegan: responseBegan,
-      noResponse: false, done: done,
-      lengthBad: lengthBad, decoderComplete: cd.streamComplete))
+    if r.bodyTruncated:
+      let rst = h2.resetStream(sid)      # stop the peer; the connection stays reusable
+      if rst.len > 0: await sendAll(transport, rst)
+    else:
+      let terminal = h2Terminal(h2, sid, eff.isNil or cd.streamComplete)
+      r = toResponse(h2.takeResponse(sid))
+      raiseH2Terminal(terminal)
+    if not eff.isNil: r.body = ""        # delivered to the sink
+    r
 
 template h1GatedFinish*(transport, parser, sink, gate, keep,
                         decompress, cap: typed): Response =
@@ -835,120 +418,6 @@ template h1GatedFinish*(transport, parser, sink, gate, keep,
     r.bodyTruncated = truncated
     r
 
-template serveOnce(client, pc, rq, sink, key: typed;
-                   asyncStream: typed = nil; userSink: typed = nil;
-                   gate: typed = nil): Response =
-  ## Run one request/response over the pooled connection `pc` -- reused or freshly
-  ## opened -- then return `pc` to the idle pool if it may be kept, else close it.
-  ## `pc.h2` set means an established h2 connection; otherwise HTTP/1.1, unless the
-  ## transport just negotiated "h2" on a fresh connection (`pc.h2` still nil), in
-  ## which case the h2 connection is initialized and its client preamble sent first.
-  ## A pre-response failure is classified by the exception TYPE (`h1SendAndReadHeaders`
-  ## raises `KeepAliveRaceError` before any response; the h2 templates their own
-  ## `UnprocessedError`/`KeepAliveRaceError`), so the caller's replay decision reads the
-  ## error, not a flag. The caller must guard the call so a raised exchange closes the
-  ## transport before re-raising; the pool/close below runs only on success, so a pooled
-  ## connection is never double-closed.
-  mixin sendAll, await, BodySink, sharedConnCap
-  block:
-    let gated = not userSink.isNil and not gate.isNil
-    var r: Response
-    var keep = false
-    if pc.h2 != nil or pc.transport.protocol == "h2":
-      if pc.h2 == nil:
-        # `sharedConnCap`, not `config.maxResponseBytes`: a pooled h2 connection
-        # outlives the request that opened it and is shared with an `sse()` view,
-        # whose cap is 0 (#466). It is only the connection default -- every request
-        # registers its own cap on its own stream below.
-        pc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
-                           client.config.h2ConnWindow)
-        await sendAll(pc.transport, pc.h2.preamble())
-      if gated:
-        r = h2GatedStream(pc.transport, pc.h2, rq, userSink, gate,
-                          client.config.wantsDecompress, client.config.maxResponseBytes)
-      else:
-        r = h2Stream(pc.transport, pc.h2, rq, sink,
-                     client.config.wantsDecompress, client.config.maxResponseBytes)
-      keep = pc.h2.canReuse
-    else:
-      var parser = h1SendAndReadHeaders(pc.transport, rq,
-                     not sink.isNil or gated, asyncStream)
-      if gated:
-        r = h1GatedFinish(pc.transport, parser, userSink, gate, keep,
-                          client.config.wantsDecompress, client.config.maxResponseBytes)
-      else:
-        h1DrainBody(pc.transport, parser, sink, keep,
-                    client.config.wantsDecompress, client.config.maxResponseBytes)
-        r = parser.toResponse()
-    if not (keep and pushIdle(client.pool, key, pc)):
-      await close(pc.transport)
-    r
-
-template poolTransport*(client, req, sink: typed; asyncStream: typed = nil;
-                        userSink: typed = nil; gate: typed = nil): Response =
-  ## Pool-based transport: reuse a pooled connection (http/1.1 or a persistent
-  ## h2 connection) or open a fresh one, negotiating the protocol via ALPN.
-  ## One request at a time per connection. Used by the sync entry. `asyncStream`
-  ## is accepted for signature parity with `transportInner` (an awaited upload
-  ## producer) but is always nil here: the sync backend has no event loop to await
-  ## a producer, so an async producer never reaches this path (it fails to compile
-  ## at the sync `request` entry). `userSink`/`gate` (when set) stream the FINAL
-  ## response body to the caller's gated sink; nil for the buffered/stream() paths.
-  mixin connect, sendAll, recvSome, close, rearm, await, BodySink
-  block:
-    var rq = req
-    let proxy = resolveProxy(client.config, rq.url)
-    rq.absoluteForm = usesAbsoluteForm(proxy, rq.url.isTls)
-    let alpn = if client.config.wantsH2 and rq.url.isTls:
-                 @["h2", "http/1.1"] else: @[]
-    let key = originKey(rq.url)
-    var resp: Response
-    var served = false
-
-    var (found, pc) = popIdle(client.pool, key)
-    for dead in reapExpired(client.pool):   # popIdle only sets aside what is too old or
-      try: await close(dead.transport)      # no longer quiet; closing is up to us (#313)
-      except CatchableError: discard
-    if found:
-      # navi's live-config contract: `client.config.timeouts.*` are read per request,
-      # so a connection taken from the idle pool must adopt the CURRENT read timeout
-      # and per-attempt total deadline, not the ones it was opened with (issue #360).
-      rearm(pc.transport, client.config.readMs, totalMsFor(client.config, rq))
-      try:
-        resp = serveOnce(client, pc, rq, sink, key, asyncStream, userSink, gate)
-        served = true
-      except CatchableError as e:
-        await close(pc.transport)  # pooled connection was stale
-        # A half-delivered gated body must never be replayed onto a fresh connection
-        # (it would double-feed the sink): once the sink has been fed, propagate.
-        if gate != nil and gate.fed: raise
-        # Fall through to a fresh connection only when replaying is safe (matching Go
-        # net/http; RFC 9110 9.2.2). The error type carries the pre/post-response and
-        # proven/ambiguous distinction: `replayableAfterError` replays an idempotent
-        # method, a proven-unprocessed error (`UnprocessedError`), or an Idempotency-Key-
-        # vouched keep-alive race (`KeepAliveRaceError`). A non-idempotent method without
-        # a key, or a post-response truncation, is not replayed. A non-replayable streamed
-        # body (`bodyStream`) is never retried (its producer cannot rewind).
-        if not (isReplayable(req) and replayableAfterError(req, e)):
-          raise
-
-    if not served:
-      let transport = await connect(rq.url.host, rq.url.port, rq.url.isTls,
-                                    client.config.tls, proxy, alpn,
-                                    client.config.connectMs, client.config.readMs,
-                                    totalMsFor(client.config, rq))
-      var npc = PooledConn[typeof(transport)](transport: transport)
-      # Guard the exchange so a failure (h1/h2 send, the h2 preamble/stream, or a
-      # truncated body) closes the just-opened transport before re-raising, instead
-      # of leaking the fd/TLS handle. serveOnce's pool/close decision runs only on
-      # success, so a pooled connection is never double-closed.
-      try:
-        resp = serveOnce(client, npc, rq, sink, key, asyncStream, userSink, gate)
-      except CatchableError:
-        await close(transport)
-        raise
-    resp
-
 template run(client, req, sink: typed; asyncStream: typed = nil;
              userSink: typed = nil; gate: typed = nil): Response =
   ## Cookie handling around the backend's transport step. `transport` is
@@ -970,6 +439,7 @@ template run(client, req, sink: typed; asyncStream: typed = nil;
       var resp = await transport(client, rq, sink, asyncStream)
     else:
       var resp = await transport(client, rq, sink)
+    throwIfCancelled(rq.abort)         # reported as timed out or cancelled already
     storeCookies(client.jar, rq.url, resp)
     resp
 
@@ -1118,6 +588,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     let bodyReplayable = isReplayable(req)
     while true:
       throwIfCancelled(cancel)
+      throwIfCancelled(req.abort)
       # This attempt's budget: the remaining whole-request time, further capped by
       # `config.timeouts.attempt` when set (issue #375). On the sync/batch paths
       # `deadlineMs` bounds connect + reads directly; on the async backends it is
@@ -1133,6 +604,8 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         guardedAttempt(client, req, resp, attemptMs, cancel, asyncStream, userSink, gate)
         gotResp = true
       except CatchableError as e:
+        raiseCancellation(e)
+        throwIfCancelled(req.abort)      # nobody is waiting for another attempt
         # A half-delivered gated body must never be re-issued (it would double-feed
         # the sink), so once the sink has been fed, propagate rather than retry.
         if gate != nil and gate.fed: raise
@@ -1142,6 +615,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         # surface it straight away. Mirrors the buffered path, where enforceMaxResponse
         # raises after the loop and is never retried.
         if gate != nil and (e of ResponseTooLargeError): raise
+        if e of ClientClosedError: raise      # no later attempt can connect either
         # An idempotent verb retries via the policy (`isRetryableVerb`); a non-idempotent
         # one only when `replayableAnyMethod` holds -- a proven-unprocessed error, or an
         # Idempotency-Key-vouched keep-alive race (see retry.nim). This mirrors Go

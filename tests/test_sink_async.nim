@@ -9,6 +9,5 @@ import ./support
 
 const
   sinkBackendName = "asyncdispatch"
-  sinkBasePort = 9730
 
 include ./sink_spec

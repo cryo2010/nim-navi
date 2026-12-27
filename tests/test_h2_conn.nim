@@ -1,7 +1,7 @@
 ## Sans-io HTTP/2 client connection tests, driven by simulated server frames.
 
 import unittest
-import std/strutils
+import std/[strutils, times]
 import navi/proto/h2/[conn, frame, hpack]
 
 proc serverResponse(streamId: uint32, status: string, headers: seq[HeaderPair],
@@ -264,41 +264,6 @@ suite "h2 send-side flow control":
     # grant the rest; the whole body must be sent, and no more
     let out3 = c.feed(encodeWindowUpdate(sid, 200_000) & encodeWindowUpdate(0, 200_000))
     check dataBytes(out1) + dataBytes(out2) + dataBytes(out3) == 200_000
-
-  test "DATA framed but never written gives its send-window credit back":
-    # The async mux frames an upload chunk (debiting both send windows) before its
-    # send can be cancelled on the send chain or the fairness yield; those bytes
-    # never reach the peer, so the credit must come back or the connection window
-    # shrinks for good.
-    let c = newServerConn()
-    let sid = c.openStream()
-    let head = @[(":method", "POST"), (":scheme", "https"),
-                 (":path", "/"), (":authority", "x")]
-    let hdr = c.encodeRequestHead(sid, head)
-    check c.connSendCredit == 65535
-    let unsent = c.queueSend(sid, repeat("x", 20_000))
-    check dataBytes(unsent) == 20_000
-    check c.connSendCredit == 65535 - 20_000
-    c.refundUnsent(hdr)                       # no DATA in a HEADERS block: no change
-    check c.connSendCredit == 65535 - 20_000
-    c.refundUnsent(unsent)
-    check c.connSendCredit == 65535
-    # the live stream got its credit back too: a full window still goes out
-    check dataBytes(c.queueSend(sid, repeat("y", 65535))) == 65535
-
-  test "the refund reaches the connection window when the stream is already dropped":
-    let c = newServerConn()
-    let a = c.openStream()
-    let head = @[(":method", "POST"), (":scheme", "https"),
-                 (":path", "/"), (":authority", "x")]
-    discard c.encodeRequestHead(a, head)
-    let unsent = c.queueSend(a, repeat("x", 30_000))
-    discard c.resetStream(a)                  # the cancelled request is reaped
-    c.refundUnsent(unsent)
-    check c.connSendCredit == 65535
-    let b = c.openStream()
-    let out1 = c.encodeRequest(b, head, repeat("z", 65535))
-    check dataBytes(out1) == 65535            # a later upload gets the whole window
 
 suite "h2 early response closes the send side (RFC 9113 8.1)":
   # A server may answer completely before consuming the whole request body (413, auth
@@ -945,6 +910,81 @@ suite "h2 streamed upload framing":
     check endStreamCount(out1 & out2) == 1
     check c.sendDrained(sid2)                        # untouched by the flush
 
+suite "h2 staged request bodies":
+  # The async mux frames request DATA right before it writes it, and nowhere else: what is
+  # framed earlier could be overtaken, or be left out after it has been counted.
+  let head = @[(":method", "POST"), (":scheme", "https"),
+               (":path", "/"), (":authority", "x")]
+
+  proc opened(c: H2Conn, body: string): uint32 =
+    result = c.openStream()
+    discard c.encodeRequestHead(result, head)
+    c.stage(result, body)
+
+  proc released(c: H2Conn, limit = high(int)): seq[(uint32, string)] =
+    var wire = ""
+    c.release(wire, limit)
+    for f in allFrames(wire): result.add (f.streamId, f.payload)
+
+  test "receiving a WINDOW_UPDATE frames nothing":
+    let c = newServerConn()
+    let sid = c.opened(repeat("a", 65_535) & "tail")
+    check c.released().len == 4                      # the window, in frames of 16 KiB
+    check not c.sendable
+    let answer = c.receive(encodeWindowUpdate(sid, 100) & encodeWindowUpdate(0, 100) &
+                           encodePing("12345678"))
+    check answer == encodePing("12345678", ack = true)
+    check c.touchedStreams == @[sid]
+    check c.sendable
+    check c.released() == @[(sid, "tail")]
+
+  test "a SETTINGS that widens the windows frames nothing either":
+    let c = newServerConn()
+    discard c.receive(encodeSettings([(settingsInitialWindowSize, 1'u32)]))
+    let sid = c.opened("ab")
+    check c.released() == @[(sid, "a")]
+    check c.receive(encodeSettings([(settingsInitialWindowSize, 2'u32)])) ==
+      encodeSettingsAck()
+    check c.released() == @[(sid, "b")]
+
+  test "what is staged tells when it is out":
+    let c = newServerConn()
+    let sid = c.opened("")
+    check c.stage(sid, "abc") == 3
+    check c.stage(sid, "de") == 5
+    check c.bodySent(sid) == 0
+    check c.released() == @[(sid, "abcde")]
+    check c.bodySent(sid) == 5
+    c.stageEnd(sid)
+    check c.sendable                                 # the end of the stream, without DATA
+    check c.released() == @[(sid, "")]
+    check c.bodySent(sid) == high(int)
+    check not c.sendable
+
+  test "streams share what is released, and take turns when it is little":
+    let c = newServerConn()
+    discard c.receive(encodeWindowUpdate(0, 1_000_000) &
+                      encodeSettings([(settingsInitialWindowSize, 1_000_000'u32)]))
+    let a = c.opened(repeat("a", 100_000))
+    let b = c.opened(repeat("b", 100_000))
+    var got: seq[uint32]
+    for _ in 0 ..< 4:                                # one frame each time
+      for (sid, _) in c.released(16_384): got.add sid
+    check got == @[a, b, a, b]
+    var bytes = [0, 0]
+    for (sid, data) in c.released(65_536): bytes[ord(sid == b)] += data.len
+    check bytes == [32_768, 32_768]
+
+  test "a stream that is over does not hold up the others":
+    let c = newServerConn()
+    let a = c.opened("a")
+    let b = c.opened("b")
+    let d = c.opened("d")
+    discard c.receive(encodeRstStream(a, errCancel))
+    discard c.resetStream(b)
+    check c.released() == @[(d, "d")]
+    check not c.sendable
+
 suite "h2 incremental response body":
   # The engine drains the body per feed via takeBody (bounded memory) instead of
   # buffering the whole response, decoding content-encoding as chunks arrive.
@@ -1074,10 +1114,129 @@ suite "h2 graceful GOAWAY does not truncate in-flight streams (#240)":
     let c = newServerConn()
     discard c.openStream()                        # id 1
     let b = c.openStream()                        # id 3 > lastId 1
-    c.respond(b)
     discard c.feed(encodeFrame(ftGoAway, 0, 0, goAwayNoErrLast1))
     check c.streamDone(b)
     check c.streamUnprocessed(b)
+
+  test "a stream whose answer had begun is not called unprocessed, whatever the server says":
+    # It would be sent again, a POST too.
+    for status in ["103", "200"]:
+      for ending in [encodeFrame(ftGoAway, 0, 0, goAwayNoErrLast1), encodeRstStream(3, errRefusedStream)]:
+        let c = newServerConn()
+        discard c.openStream()                    # id 1
+        let b = c.openStream()                    # id 3 > lastId 1
+        discard c.feed(encodeHeaders(b, HpackEncoder().encode(@[(":status", status)]),
+                                     endStream = false, endHeaders = true))
+        discard c.feed(ending)
+        check c.streamDone(b)
+        check not c.streamUnprocessed(b)
+        check c.responseBegan(b)
+
+  test "DATA before the final HEADERS should be a malformed response":
+    # It would be put in front of the body, or make a response of status 0.
+    for (interim, ended) in [(false, false), (false, true), (true, false), (true, true)]:
+      checkpoint $(interim, ended)
+      let c = newServerConn()
+      let id = c.openStream()
+      if interim:
+        discard c.feed(encodeHeaders(id, HpackEncoder().encode(@[(":status", "103")]),
+                                     endStream = false, endHeaders = true))
+      let sent = c.feed(encodeData(id, "early", endStream = ended))
+      check sent.contains(encodeRstStream(id, errProtocolError))
+      check c.streamReset(id) and not c.streamUnprocessed(id)
+      check c.connError.len == 0
+      c.respond(id)                               # too late
+      check c.takeResponse(id).status == 0
+      check c.connError.len == 0
+
+  test "HEADERS after END_STREAM should not change the response":
+    let c = newServerConn()
+    let id = c.openStream()
+    discard c.feed(serverResponse(id, "200", @[], "all"))
+    let sent = c.feed(encodeHeaders(id, HpackEncoder().encode(@[("x-late", "1")]),
+                                    endStream = true, endHeaders = true))
+    check sent.contains(encodeRstStream(id, errStreamClosed))
+    check not c.streamReset(id)
+    let resp = c.takeResponse(id)
+    check resp.body == "all"
+    check resp.trailers.len == 0
+
+  test "malformed response fields should fail the stream, and only that":
+    for (what, fields) in [
+        ("lengths differ", @[(":status", "200"), ("content-length", "1"), ("content-length", "2")]),
+        ("list of lengths", @[(":status", "200"), ("content-length", "1, 2")]),
+        ("signed length", @[(":status", "200"), ("content-length", "+1")]),
+        ("no number", @[(":status", "200"), ("content-length", "one")]),
+        ("empty length", @[(":status", "200"), ("content-length", "")]),
+        ("huge length", @[(":status", "200"), ("content-length", "99999999999999999999")]),
+        ("two status", @[(":status", "200"), (":status", "204")]),
+        ("signed status", @[(":status", "+20")]),
+        ("CR", @[(":status", "200"), ("x", "a\rb")]),
+        ("LF", @[(":status", "200"), ("x", "a\nset-cookie: b=c")]),
+        ("NUL", @[(":status", "200"), ("x", "a\0b")]),
+        ("LF in a name", @[(":status", "200"), ("x\ny", "a")]),
+        ("request field", @[(":status", "200"), (":path", "/")]),
+        ("unknown pseudo-header", @[(":status", "200"), (":x", "y")])]:
+      checkpoint what
+      let c = newServerConn()
+      let id = c.openStream()
+      let sent = c.feed(encodeHeaders(id, HpackEncoder().encode(fields),
+                                      endStream = false, endHeaders = true))
+      check sent.contains(encodeRstStream(id, errProtocolError))
+      check c.streamReset(id)
+      check c.connError.len == 0
+
+  test "the same Content-Length several times over should count once":
+    for value in ["3, 3", "3"]:
+      let c = newServerConn()
+      let id = c.openStream()
+      discard c.feed(encodeHeaders(id, HpackEncoder().encode(@[(":status", "200"),
+        ("content-length", value), ("content-length", "3")]), endStream = false,
+        endHeaders = true) & encodeData(id, "all", endStream = true))
+      check c.streamDone(id) and not c.streamReset(id) and not c.streamLengthMismatch(id)
+      let d = newServerConn()
+      let other = d.openStream()
+      discard d.feed(encodeHeaders(other, HpackEncoder().encode(@[(":status", "200"),
+        ("content-length", value)]), endStream = false,
+        endHeaders = true) & encodeData(other, "four", endStream = true))
+      check d.streamLengthMismatch(other)
+
+  test "thousands of uploads that wait for the window should cost next to nothing":
+    # Each of these looked at all of them: minutes.
+    const n = 20_000
+    let c = newServerConn()
+    var line: seq[uint32]
+    for _ in 0 ..< n:
+      line.add c.openStream()
+      c.stage(line[^1], "0123456789")
+    let t0 = cpuTime()
+    var wire = ""
+    c.release(wire)                             # the connection's first 65535 bytes
+    let first = wire.len
+    for round in 1 .. 2000:
+      check c.sendable == false
+      c.release(wire)
+      c.stageEnd(line[^round])                  # still blocked, so no end either
+    check wire.len == first
+    var ended = 0
+    for i in 0 ..< n:                           # one more upload's worth at a time
+      wire.setLen(0)
+      discard c.receive(encodeWindowUpdate(0, 10))
+      c.release(wire)
+      if wire.len > 0: inc ended
+    check ended == n - 6553
+    check not c.sendable
+    check cpuTime() - t0 < 5
+
+  test "a stream that was answered keeps its response whatever a GOAWAY says":
+    let c = newServerConn()
+    discard c.openStream()                        # id 1
+    let b = c.openStream()                        # id 3 > lastId 1
+    c.respond(b)
+    discard c.feed(encodeData(b, "all", endStream = true))
+    discard c.feed(encodeFrame(ftGoAway, 0, 0, goAwayNoErrLast1))
+    check not c.streamUnprocessed(b)              # or the request would be sent again
+    check c.takeResponse(b).body == "all"
 
   test "a covered stream is terminal under GOAWAY with a non-NO_ERROR code":
     let c = newServerConn()

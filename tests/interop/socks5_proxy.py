@@ -3,9 +3,11 @@
 
 Supports the no-auth and username/password methods (selected by the SOCKS_USER /
 SOCKS_PASS env vars), CONNECT to a domain or IPv4/IPv6 target, and byte relay.
+An IP literal sent as a domain name is refused, as some real proxies do.
 Not production code -- just enough to exercise navi's SOCKS5 client. Prints
 "ready" once it is listening. Usage: socks5_proxy.py <port>
 """
+import ipaddress
 import os
 import select
 import socket
@@ -51,6 +53,12 @@ def handle(client):
         _, _, _, atyp = recvn(client, 4)       # VER, CMD, RSV, ATYP
         if atyp == 3:
             host = recvn(client, recvn(client, 1)[0]).decode()
+            try:                               # an address is not a name: be strict here
+                ipaddress.ip_address(host.strip("[]"))
+                client.sendall(b"\x05\x08\x00\x01" + bytes(6))
+                return
+            except ValueError:
+                pass
         elif atyp == 1:
             host = socket.inet_ntoa(recvn(client, 4))
         else:

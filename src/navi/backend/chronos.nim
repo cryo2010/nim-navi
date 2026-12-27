@@ -8,21 +8,25 @@
 ## (it links OpenSSL, exactly as the other native backends do).
 
 import std/[strutils, base64]
+from std/nativesockets import SocketHandle
 import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
-import ./tls_store, ./tunnel, ./timing, ./fairness, ./chronos_idle
+import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./chronos_timers, ./unsent,
+  ./chronos_idle
 import ../core/response  # for navi's TimeoutError
+import ../core/cancel
 import ../core/socks
 
 const shutdownGraceMs = 1000
   ## upper bound on the FIN handshake `gracefulShutdown` waits for before `close`
   ## falls through to `closesocket` anyway
-from ./happyeyeballs import heAttemptDelayMs, keepFailure
+from ./happyeyeballs import heAttemptDelayMs, heMaxAddresses, keepFailure
 when defined(ssl):
   import ./openssl_ctx, ./chronos_tls
 
 export api, chronos, tls_store
+export lifetime.closeLifetime
 
 type
   BodySink* = proc(data: string): Future[void] {.closure.}
@@ -68,10 +72,14 @@ type
     writer: AsyncStreamWriter  ## plaintext only; nil for TLS
     when defined(ssl):
       tls: ChronosTls          ## OpenSSL pump; nil if plaintext
-      ctx: SslContext          ## the (usually shared) context this connection used
-      ownsCtx: bool            ## true only for an unshared ctx `close` must destroy
     protocol*: string    ## negotiated ALPN protocol ("h2" / "http/1.1" / "")
+    proxyAuth*: string   ## for the requests that this proxy reads itself: see
+                         ## `absoluteFormAuth`
     readMs: int          ## per-read stall timeout in ms; 0 blocks indefinitely
+    writeLock: AsyncLock ## plaintext only: whoever has to wait for it can still be
+                         ## cancelled without its bytes going out (TLS has its own)
+    waits: ref WriteQueue ## the writes under way: `recvSome` leaves a peer that is
+                         ## still taking an upload to them
     parked: ref ParkedRead
                          ## the read a `recvWithin` started and abandoned when its
                          ## bound expired. chronos CAN cancel a read, but a cancelled
@@ -94,44 +102,58 @@ when defined(ssl):
     except Exception as e:
       raise newException(IOError, "navi: TLS context setup failed: " & e.msg)
 
+  proc obtainProxyCtx(cfg: TlsConfig): tuple[ctx: SslContext, owned: bool] =
+    try:
+      result = obtainProxyContext(cfg)
+    except CatchableError as e:
+      raise e
+    except Exception as e:
+      raise newException(IOError, "navi: TLS context setup failed: " & e.msg)
+
   proc destroyCtx(ctx: SslContext) =
     try: ctx.destroyContext()
     except CatchableError: discard
     except Exception: discard
 
 # Byte-I/O primitives the shared tunnel drivers (backend/tunnel) mix in.
-proc sockWrite(transport: StreamTransport, s: string) {.async.} =
-  discard await transport.write(s)
+# `c` is the half-built connection: a transport, plus the session with an https:// proxy.
+proc sockWrite(c: Conn, s: string) {.async.} =
+  when defined(ssl):
+    if not c.tls.isNil:
+      await c.tls.write(s)
+      return
+  discard await c.transport.write(s)
 
-proc sockReadExactly(transport: StreamTransport, n: int): Future[string] {.async.} =
+proc sockReadExactly(c: Conn, n: int): Future[string] {.async.} =
   ## Read exactly `n` bytes or raise; SOCKS5 replies are fixed-size frames.
   var buf = newString(n)
   var off = 0
   while off < n:
-    let r = await transport.readOnce(addr buf[off], n - off)
+    let r = await c.transport.readOnce(addr buf[off], n - off)
     if r <= 0: raise newException(IOError, "navi: SOCKS5 proxy closed the connection")
     off += r
   buf
 
-proc sockReadSome(transport: StreamTransport, max: int): Future[string] {.async.} =
+proc sockReadSome(c: Conn, max: int): Future[string] {.async.} =
   ## One read of up to `max` bytes; `readOnce` yields 0 only at EOF, so "" means
-  ## EOF. The CONNECT driver loops on this until the reply head is terminated.
+  ## EOF. The CONNECT driver loops on this until the reply head is terminated. From an
+  ## https:// proxy it is one TLS record, which can be longer than `max`.
+  when defined(ssl):
+    if not c.tls.isNil: return await c.tls.readSome()
   var buf = newString(max)
-  let n = await transport.readOnce(addr buf[0], max)
+  let n = await c.transport.readOnce(addr buf[0], max)
   buf.setLen(n)
   buf
 
-proc proxyConnect(transport: StreamTransport, host: string, port: int,
-                  user, pass: string) {.async.} =
-  proxyConnectDriver(transport, host, port, user, pass)
+proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
+  proxyConnectDriver(c, host, port, user, pass)
 
-proc socksConnect(transport: StreamTransport, host: string, port: int,
-                  user, pass: string) {.async.} =
-  socksConnectDriver(transport, host, port, user, pass)
+proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
+  socksConnectDriver(c, host, port, user, pass)
 
 proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
   ## RFC 8305 §4 family interleaving over resolved transport addresses, leading
-  ## with the family the resolver put first.
+  ## with the family the resolver put first, up to `heMaxAddresses`.
   var v6, v4: seq[TransportAddress]
   for a in addrs:
     if a.family == AddressFamily.IPv6: v6.add a else: v4.add a
@@ -142,6 +164,7 @@ proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
     if i < x.len: result.add x[i]
     if i < y.len: result.add y[i]
     inc i
+  if result.len > heMaxAddresses: result.setLen(heMaxAddresses)
 
 proc discardLoser(f: Future[StreamTransport]) {.async.} =
   ## Cancel a losing Happy Eyeballs attempt; if it had already connected, close the
@@ -213,17 +236,26 @@ proc happyConnect*(addrs: seq[TransportAddress]):
   if lastErr != nil: raise lastErr
   raise newException(IOError, "navi: could not connect")
 
+proc close*(c: Conn): Future[void] {.async.}    # `connect` disposes with it
+
 proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               proxy: ProxyTarget, alpn: seq[string] = @[],
-              connectMs = 0, readMs = 0, totalMs = 0): Future[Conn] {.async.} =
+              connectMs = 0, readMs = 0, totalMs = 0,
+              abort: CancelToken = nil): Future[Conn] {.async.} =
   ## `connectMs` bounds establishment (TCP connect + TLS handshake); `readMs` is
   ## stored for per-read timeouts. `totalMs` is enforced by the chronos entry's
   ## guard (structured cancellation), so it is unused here. `alpn` (e.g.
   ## @["h2","http/1.1"]) is offered on the TLS handshake; the negotiated protocol
-  ## lands in `Conn.protocol`. TLS requires `-d:ssl`.
+  ## lands in `Conn.protocol`. TLS requires `-d:ssl`. Raises `ClientClosedError` if the
+  ## client that `cfg` belongs to is closed, before or during the connect. `abort` is
+  ## for asyncdispatch: cancel the future instead.
   discard totalMs
+  requireOpen(cfg.contextStore)
   var conn: Conn
   conn.readMs = readMs
+  conn.proxyAuth = proxy.absoluteFormAuth(tls)
+  conn.writeLock = newAsyncLock()
+  conn.waits = new(WriteQueue)
   conn.parked = new(ParkedRead)   # empty; filled only by an expired `recvWithin`
 
   proc establish() {.async.} =
@@ -234,19 +266,17 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       conn.transport = transport
       if tls:
         when defined(ssl):
-          let (ctx, owned) = obtainCtx(cfg, alpn)
-          var ok = false
           try:
             let slot = resumeSlot(cfg, host & ":" & $port)
-            let tlsc = newChronosTls(transport, ctx, host, cfg.wantsVerify, slot)
+            let (ctx, owned) = obtainCtx(cfg, alpn)
+            let tlsc =
+              try: newChronosTls(transport, ctx, host, cfg.wantsVerify, slot)
+              finally: (if owned: destroyCtx(ctx))    # the SSL holds its own reference
             conn.tls = tlsc
             await tlsc.handshake()
             verifyPeer(tlsc.sslPtr, host, cfg.wantsVerify, slot)
             postHandshakeVerify(tlsc.sslPtr, host, cfg, slot)
             conn.protocol = negotiatedProtocol(tlsc.sslPtr)
-            conn.ctx = ctx
-            conn.ownsCtx = owned
-            ok = true
           except CatchableError:
             # The same teardown the TCP branch runs, and it must run on a cancel too.
             # Without it a failed handshake or a failed chain/hostname/pin check
@@ -260,8 +290,6 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             else:
               (try: await noCancel transport.closeWait() except CatchableError: discard)
             raise
-          finally:
-            if owned and not ok and not ctx.isNil: destroyCtx(ctx)
         else:
           raise newException(ValueError,
             "navi: the chronos backend requires -d:ssl for https")
@@ -276,7 +304,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       raise newException(IOError, "navi: could not resolve " & dialHost)
 
     when not defined(ssl):
-      if tls:
+      if tls or proxy.tls:
         raise newException(ValueError,
           "navi: the chronos backend requires -d:ssl for https")
       var lastErr: ref CatchableError
@@ -284,21 +312,31 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
         let (transport, idx) = await happyConnect(pool)
         conn.transport = transport
         try:
+          if proxy.kind == pkSocks5:
+            await socksConnect(conn, host, port, proxy.user, proxy.pass)
+          elif proxy.usesConnect(tls):
+            await proxyConnect(conn, host, port, proxy.user, proxy.pass)
           conn.reader = newAsyncStreamReader(transport)
           conn.writer = newAsyncStreamWriter(transport)
           return
+        except CancelledError:                 # see the TLS branch below
+          (try: await noCancel transport.closeWait() except CatchableError: discard)
+          raise
         except CatchableError as e:
           (try: await transport.closeWait() except CatchableError: discard)
           conn.reader = nil; conn.writer = nil
-          pool.delete(idx); lastErr = e
+          pool.delete(idx); lastErr.keepFailure(e)
       raise lastErr
     else:
-      # Build the shared TLS context once (reused across address attempts); free it
-      # only if we own it (a bare TlsConfig) and never handed it to a live conn.
-      var ctx: SslContext
-      var owned = false
-      if tls: (ctx, owned) = obtainCtx(cfg, alpn)
-      var keepCtx = false
+      # Build the target's context before anything is dialled, so that bad TLS material
+      # fails at once. One built for a bare TlsConfig is ours: it serves every address
+      # and goes at the end, as an SSL holds a reference of its own. A shared one is
+      # NOT kept: the client can be closed, and the context freed, during any `await`
+      # below, so it is asked for again where the SSL is made.
+      var ownCtx: SslContext
+      if tls:
+        let (ctx, owned) = obtainCtx(cfg, alpn)
+        if owned: ownCtx = ctx
       try:
         var lastErr: ref CatchableError
         # Happy-Eyeballs TCP race, then proxy/TLS on the winner; on a handshake
@@ -316,15 +354,37 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             raise (if lastErr.isNil: e else: lastErr)
           conn.transport = transport
           try:
-            # SOCKS5 tunnels every target; an HTTP proxy tunnels only https (CONNECT).
+            if proxy.tls:
+              # Verified before the first byte of the CONNECT, the credentials or the
+              # request is written (#483).
+              let (hopCtx, hopOwned) = obtainProxyCtx(cfg)
+              let hopSlot = proxyResumeSlot(cfg, proxy.host, proxy.port)
+              try:
+                try:
+                  conn.tls = newChronosTls(transport, hopCtx, proxy.host, true, hopSlot)
+                finally:
+                  # The SSL holds its own reference, so an unshared context can go.
+                  if hopOwned: destroyCtx(hopCtx)
+                await conn.tls.handshake()
+                verifyPeer(conn.tls.sslPtr, proxy.host, true, hopSlot)
+              except CancelledError as e:
+                raise e
+              except CatchableError as e:
+                blameProxy(e)
+                raise e
+            # SOCKS5 tunnels every target; an HTTP proxy only what needs a CONNECT.
             if proxy.kind == pkSocks5:
-              await socksConnect(transport, host, port, proxy.user, proxy.pass)
-            elif proxy.isSet and tls:
-              await proxyConnect(transport, host, port, proxy.user, proxy.pass)
+              await socksConnect(conn, host, port, proxy.user, proxy.pass)
+            elif proxy.usesConnect(tls):
+              await proxyConnect(conn, host, port, proxy.user, proxy.pass)
             if tls:
               let slot = resumeSlot(cfg, host & ":" & $port)
-              let tlsc = newChronosTls(transport, ctx, host, cfg.wantsVerify, slot)
-              conn.tls = tlsc
+              let ctx = if ownCtx.isNil: obtainCtx(cfg, alpn).ctx else: ownCtx
+              if conn.tls.isNil:
+                conn.tls = newChronosTls(transport, ctx, host, cfg.wantsVerify, slot)
+              else:
+                conn.tls.stackTls(ctx, host, cfg.wantsVerify, slot)
+              let tlsc = conn.tls
               # Drive the handshake now so a verification failure raises here, not
               # mid-read; verifyPeer re-checks the chain + hostname/IP identity.
               await tlsc.handshake()
@@ -332,10 +392,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               verifyPeer(tlsc.sslPtr, host, cfg.wantsVerify, slot)
               postHandshakeVerify(tlsc.sslPtr, host, cfg, slot)  # SPKI pin + callback
               conn.protocol = negotiatedProtocol(tlsc.sslPtr)
-              conn.ctx = ctx
-              conn.ownsCtx = owned
-              keepCtx = owned          # the conn owns it now; don't free below
-            else:
+            elif not proxy.tls:        # else the proxy's session carries the request
               conn.reader = newAsyncStreamReader(transport)
               conn.writer = newAsyncStreamWriter(transport)
             return                                   # established
@@ -362,8 +419,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             pool.delete(idx); lastErr.keepFailure(e)
         raise lastErr
       finally:
-        if tls and owned and not keepCtx and not ctx.isNil:
-          destroyCtx(ctx)
+        if not ownCtx.isNil: destroyCtx(ownCtx)
 
   # Keep the establish future and await it after the timeout check (the same shape
   # as the asyncdispatch backend). chronos's `withTimeout` completes `false` ONLY on
@@ -374,12 +430,29 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   # pin -- reach the caller instead of `connect` returning a half-built Conn that
   # fails later with a generic "send on a closed connection".
   let est = establish()
-  if connectMs > 0 and not await withTimeout(est, connectMs.milliseconds):
-    # `withTimeout` cancelled `est` and waited for it to settle before completing
-    # false, so establish's own teardown has already run; cancelAndWait is the
-    # belt-and-braces no-op that also covers a cancel still in flight.
-    await noCancel est.cancelAndWait()
-    raise newException(response.TimeoutError, connectTimeoutMsg(connectMs))
+  # Closing the client cancels `est`, whose teardown then runs as for any other cancel.
+  let hook = onClose(cfg.contextStore, proc() = est.cancelSoon())
+  proc dispose() {.async.} =
+    ## End `est`, and close what it may have finished in the meantime.
+    await est.cancelAndWait()
+    if est.completed: await conn.close()
+  try:
+    # Not `est` itself, so that a CancelledError here can only mean that the caller was
+    # cancelled, and is reported as that even if the client closes at the same moment.
+    let done = if connectMs > 0: await est.withinMs(connectMs)
+               else: (await est.join(); true)
+    if not done:
+      await noCancel dispose()
+      if not cfg.contextStore.isClosed:
+        raise newException(response.TimeoutError, connectTimeoutMsg(connectMs))
+  except CancelledError as e:
+    await noCancel dispose()
+    raise e
+  finally:
+    forget(cfg.contextStore, hook)
+  if cfg.contextStore.isClosed:       # perhaps only while `est` was finishing
+    await noCancel dispose()
+    raise closedError()
   await est
   return conn
 
@@ -410,7 +483,8 @@ template awaitFairVoid(fut: typed) =
   if parks: sliceRestart()
 
 proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
-  ## Write all of `data`. chronos's `fastWrite` writes straight into a writable
+  ## Write all of `data`, giving up when the peer takes nothing of it for `readMs`
+  ## (see `boundedWrite`). chronos's `fastWrite` writes straight into a writable
   ## socket, so an upload whose send buffer keeps draining never returns to the loop
   ## on its own; with `fair` (the default) the call yields once the write is done if
   ## the thread's slice is spent (#462). The write is issued first, synchronously, so
@@ -423,6 +497,8 @@ proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
   block write:
     when defined(ssl):
       if not c.tls.isNil:
+        c.tls.stallMs = c.readMs
+        c.tls.waits = c.waits
         awaitFairVoid(c.tls.write(data))
         break write
     # A conn with neither a live TLS session nor a plaintext writer is closed/half-
@@ -433,11 +509,13 @@ proc sendAll*(c: Conn, data: string, fair = true): Future[void] {.async.} =
     # than crashing the whole loop (surfaced by the h2 headerbomb chaos mode).
     if c.writer.isNil:
       raise newException(IOError, "navi: send on a closed connection")
-    awaitFairVoid(c.writer.write(data))
+    awaitFairVoid(c.writeLock.acquire())     # free in the common case: no suspension
+    try:
+      let bytes = new(string)
+      bytes[] = data
+      awaitFairVoid(c.transport.boundedWrite(bytes, c.readMs, c.waits))
+    finally: c.writeLock.release()
   if fair: yieldSlice()
-
-proc sendBody*(c: Conn, data: string): Future[void] = sendAll(c, data)
-  ## `sendAll` that is sure to fail if the peer is gone (see the asyncdispatch twin).
 
 proc plaintextRead(c: Conn): Future[string] {.async.} =
   var buf = newStringUninit(naviReadBufSize)   # overwritten by readOnce then setLen(n): no zero-fill
@@ -479,10 +557,16 @@ proc startRead(c: Conn): Future[string] =
       return c.tls.readSome()
   plaintextRead(c)
 
+proc isOpen*(c: Conn): bool =
+  ## False once the connection was closed or shut down, by whoever did it.
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.isOpen
+  not c.transport.isNil and not c.transport.closed
+
 proc quiet*(c: Conn): bool {.raises: [].} =
   ## Whether an idle connection is open with nothing waiting to be read, so that the
   ## next response on it can only be the answer to the next request (see `Pool`).
-  if not c.parked.isNil and not c.parked.fut.isNil: return false
+  if not c.isOpen or (not c.parked.isNil and not c.parked.fut.isNil): return false
   when defined(ssl):
     if not c.tls.isNil: return c.tls.quiet()
   c.transport.waiting() == inNothing
@@ -490,7 +574,8 @@ proc quiet*(c: Conn): bool {.raises: [].} =
 proc recvSome*(c: Conn): Future[string] {.async.} =
   ## One chunk; "" means the peer closed. Bounded by `readMs` (the per-read stall
   ## timeout) when set; on expiry the read is cancelled and TimeoutError is raised
-  ## (terminal: the caller tears the connection down). A read parked by an earlier
+  ## (terminal: the caller tears the connection down). It does not run while the peer is
+  ## still taking an upload (see `ReadLimit`). A read parked by an earlier
   ## `recvWithin` is resumed here, so its bytes reach this caller instead of being lost.
   ##
   ## A read that completes without parking (the peer keeps the socket readable, and
@@ -501,11 +586,34 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
   yieldSlice()
   let readFut = c.startRead()
   let parks = not readFut.finished()
-  if c.readMs > 0:
-    if not await withTimeout(readFut, c.readMs.milliseconds):
-      raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
+  if c.readMs > 0 and not readFut.finished():
+    let fd = SocketHandle(c.transport.fd)
+    var limit = unsent.startRead(c.waits, fd, c.readMs)
+    try:
+      while not await readFut.withinMs(limit.waitMs):
+        if limit.expired(c.waits, fd):
+          raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
+    except CatchableError as e:            # expired, or this task was cancelled
+      await noCancel readFut.cancelAndWait()
+      raise e
   result = await readFut
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
+
+proc recvKept*(c: Conn): Future[string] {.async.} =
+  ## `recvSome` without its limit, for a caller that keeps the read over several waits and
+  ## puts the limit on those (`readLimit`, `readExpired`).
+  yieldSlice()
+  let readFut = c.startRead()
+  let parks = not readFut.finished
+  result = await readFut
+  if parks: sliceRestart()
+
+proc readLimit*(c: Conn): ReadLimit = unsent.startRead(c.waits, SocketHandle(c.transport.fd), c.readMs)
+
+proc readExpired*(c: Conn, limit: var ReadLimit): bool =
+  limit.expired(c.waits, SocketHandle(c.transport.fd))
+
+proc readMs*(c: Conn): int = c.readMs
 
 proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] {.async.} =
   ## A bounded read that leaves the connection usable when it expires: waits at most
@@ -555,10 +663,10 @@ proc close*(c: Conn): Future[void] {.async.} =
   when defined(ssl):
     if not c.tls.isNil:
       await c.tls.close()   # frees the SSL (and its BIOs) and the transport
-      if c.ownsCtx and not c.ctx.isNil: destroyCtx(c.ctx)
       return
   if not c.writer.isNil: await c.writer.closeWait()
-  await gracefulShutdown(c.transport)
+  if c.waits.isNil or c.waits.queued == 0:   # see `ChronosTls.close`
+    await gracefulShutdown(c.transport)
   if not c.reader.isNil: await c.reader.closeWait()
   if not c.transport.isNil: await c.transport.closeWait()
 
@@ -570,11 +678,22 @@ proc closeSync*(c: Conn) =
   when defined(ssl):
     if not c.tls.isNil:
       c.tls.closeSync()
-      if c.ownsCtx and not c.ctx.isNil: destroyCtx(c.ctx)
       return
   if not c.writer.isNil: c.writer.close()
   if not c.reader.isNil: c.reader.close()
   if not c.transport.isNil: c.transport.close()
+
+proc takenBytes*(c: Conn): int =
+  ## What the peer has taken of everything sent so far.
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.takenBytes
+  look(c.waits, SocketHandle(c.transport.fd)).taken
+
+proc peerBusy*(c: Conn, last: var int): bool =
+  ## See `busyPeer`. `last` starts as `takenBytes`.
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.peerBusy(last)
+  busyPeer(last, c.waits, SocketHandle(c.transport.fd), c.waits.queued > 0)
 
 proc shutdownConn*(c: Conn) =
   ## Initiate transport close without awaiting, to unblock a reader parked on a

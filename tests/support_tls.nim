@@ -38,8 +38,11 @@ type
     thread: Thread[PeerCtx]
 
 when defined(windows):
-  from std/winlean import accept
-  var SO_RCVTIMEO {.importc, header: "winsock2.h".}: cint   # winlean lacks it
+  from std/winlean import accept, select, TFdSet, Timeval, FD_SET, FD_ZERO, FD_ISSET,
+                          WSAEWOULDBLOCK
+  # winlean lacks these two.
+  var SO_RCVTIMEO {.importc, header: "winsock2.h".}: cint
+  var SO_CONDITIONAL_ACCEPT {.importc, header: "winsock2.h".}: cint
 else:
   import std/posix
   # A peer that writes to a client which has just refused it takes a SIGPIPE, and
@@ -304,19 +307,51 @@ proc startPeerPair*(v4, v6: PeerKind, certV4 = "", certV6 = ""): (TlsPeer, TlsPe
   let (l4, l6, port) = reservePort(Domain.AF_INET)
   (start(l4, Domain.AF_INET, port, v4, certV4), start(l6, Domain.AF_INET6, port, v6, certV6))
 
+when defined(windows):
+  proc stallConnects(listener: Socket, domain: Domain, port: int): seq[Socket] =
+    ## Make connects to `port`, which `listener` is bound to, hang. Winsock resets what
+    ## a full backlog cannot take, but a listener with SO_CONDITIONAL_ACCEPT leaves
+    ## every SYN unanswered until a WSAAccept callback decides, and none ever will.
+    listener.getFd.setSockOptInt(SOL_SOCKET.int, SO_CONDITIONAL_ACCEPT.int, 1)
+    listener.listen()          # after the option, which a listening socket refuses
+    # See that it does. A refused connect takes Windows about 2 s (it retries the SYN),
+    # so only one still undecided well after that is stalled. Failure shows in the
+    # except set alone, where std/net's timed `connect` does not look.
+    let probe = newSocket(domain, SOCK_STREAM, IPPROTO_TCP)
+    defer: probe.close()
+    probe.getFd.setBlocking(false)
+    try: probe.connect(loopback(domain), Port(port))
+    except OSError as e:
+      if e.errorCode != winlean.WSAEWOULDBLOCK: raise
+    var connected, failed: TFdSet
+    FD_ZERO(connected)
+    FD_ZERO(failed)
+    FD_SET(probe.getFd, connected)
+    FD_SET(probe.getFd, failed)
+    var limit = Timeval(tv_sec: 5)
+    let decided = winlean.select(0, nil, addr connected, addr failed, addr limit)
+    if decided < 0: raiseOSError(osLastError())
+    doAssert decided == 0, "a connect to a listener that accepts nothing was " &
+      (if FD_ISSET(probe.getFd, failed) != 0: "refused" else: "accepted") &
+      ", so it would not stall"
+else:
+  proc stallConnects(listener: Socket, domain: Domain, port: int): seq[Socket] =
+    ## Make connects to `port`, which `listener` is bound to, hang for as long as the
+    ## returned sockets stay open: nobody accepts and the backlog is full, so Linux and
+    ## macOS drop the next SYN.
+    listener.listen(1)
+    for _ in 1 .. 16:
+      let filler = newSocket(domain, SOCK_STREAM, IPPROTO_TCP)
+      result.add filler
+      try: filler.connect(loopback(domain), Port(port), timeout = 200)
+      except TimeoutError: return
+    raiseAssert "the backlog never filled up, so a connect would not stall"
+
 proc startPeerBesideStall*(domain: Domain, cert: string): TlsPeer =
-  ## A TLS peer on `domain`'s loopback, with connects to the other family hanging:
-  ## nobody accepts there and the backlog is full, so Linux and macOS drop the next
-  ## SYN. Windows answers it with a reset instead, so this does not work there.
+  ## A TLS peer on `domain`'s loopback, with connects to the other family hanging.
   let (own, other, port) = reservePort(domain)
-  var held = @[other]
-  other.listen(1)
-  for _ in 1 .. 16:
-    let filler = newSocket(otherFamily(domain), SOCK_STREAM, IPPROTO_TCP)
-    held.add filler
-    try: filler.connect(loopback(otherFamily(domain)), Port(port), timeout = 200)
-    except TimeoutError: return start(own, domain, port, pkTls, cert, held)
-  raiseAssert "the backlog never filled up, so a connect would not stall"
+  let held = other.stallConnects(otherFamily(domain), port)
+  start(own, domain, port, pkTls, cert, @[other] & held)
 
 proc accepts*(peer: TlsPeer): int = peer.accepted.load
 

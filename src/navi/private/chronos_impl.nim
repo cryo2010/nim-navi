@@ -3,7 +3,7 @@
 # without pulling in the chronos package (which has no JavaScript backend).
 
 import std/[options, tables]
-import navi/private/[entryguard, streamguard, guard_common]
+import navi/private/[entryguard, streamguard, guard_common, remembered]
 import navi/proto/sse
 import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs
@@ -12,13 +12,18 @@ import navi/core/[redirect, cookies, digest, cancel, retry, response]
 import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 import navi/proto/h1
 import navi/proto/ws
-import navi/backend/[chronos, h2mux_chronos]
+import navi/backend/[chronos, chronos_timers, h2mux_chronos]
+from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
+  maxBudgetMs, naviTimerSliceMs
+from navi/backend/lifetime import isClosed
+from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
-from std/monotimes import getMonoTime, MonoTime, `+`, `-`, `<`  # stream whole-exchange
+from std/monotimes import getMonoTime, MonoTime, ticks, `+`, `-`, `<`  # stream whole-exchange
 from std/times import Duration, initDuration, inMilliseconds  # deadline (sync parity)
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic_chronos
+  from navi/backend/timing import readTimeoutMsg, writeTimeoutMsg
 
 claimEntry("navi/chronos")
 export public, chronos
@@ -29,9 +34,9 @@ export public, chronos
 
 when defined(naviHttp3):
   type QuicConn = QuicConnChronos
-  template openQuicConn(host, port, sni, tls, maxBody, connectMs,
-                        totalMs: untyped): untyped =
-    openConnChronos(host, port, sni, tls, maxBody, connectMs, totalMs)
+  template openQuicConn(host, port, sni, tls, connectMs,
+                        totalMs, authority: untyped): untyped =
+    openConnChronos(host, port, sni, tls, connectMs, totalMs, authority)
 
 template msOf(ms: int): untyped = ms.milliseconds
 
@@ -54,11 +59,16 @@ proc awaitWithin[T](fut: Future[T], deadline: Future[void]): Future[bool] {.asyn
   discard await race(fut, deadline)
   return fut.finished
 
-proc guard[T](totalMs: int; fut: Future[T];
-              cancel: CancelToken): Future[T] {.async.} =
+template newAbort(ms: int; cancel: CancelToken): CancelToken =
+  ## chronos cancels the code itself, so there is nothing to take down from outside.
+  CancelToken(nil)
+
+proc guard[T](totalMs: int; fut: Future[T]; cancel: CancelToken;
+              abort: CancelToken = nil): Future[T] {.async.} =
   ## Bound the whole operation by `timeout` and `cancel`. On either, the in-flight
   ## request is cancelled via chronos structured cancellation (its cleanup closes
-  ## the socket) and TimeoutError / RequestCancelledError is raised.
+  ## the socket) and TimeoutError / RequestCancelledError is raised. So is it if the
+  ## caller is cancelled.
   ## Shared scaffolding (hook arming + expiry error) lives in guard_common; the
   ## race/cancelAndWait CORE below is chronos-specific and must not be unified.
   let ms = totalMs
@@ -67,49 +77,66 @@ proc guard[T](totalMs: int; fut: Future[T];
   var cancelFut = newFuture[void]("navi.cancel")
   let hook = armCancelHook(cancel, cancelFut)
   var timer: Future[void] = nil
-  if ms > 0: timer = sleepAsync(ms.milliseconds)
+  let ends = Moment.now() + ms.milliseconds
   try:
     # CORE (chronos): race the future against cancel and a timer; on expiry the
     # future is structurally cancelled (cancelAndWait runs its cleanup).
-    var cands = @[FutureBase(fut), FutureBase(cancelFut)]
-    if timer != nil: cands.add(FutureBase(timer))
-    discard await race(cands)
+    # The timer runs in slices, since a cancelled one stays in the loop's heap until it
+    # is due: one per request, or per message of a WebSocket.
+    try:
+      while not (fut.finished or cancelFut.finished):
+        if ms <= 0:
+          discard await race(fut, cancelFut)
+          break
+        let left = ends - Moment.now()
+        if left <= ZeroDuration: break
+        timer = sleepAsync(min(left, naviTimerSliceMs.milliseconds))
+        discard await race(fut, cancelFut, timer)
+    except CancelledError as e:        # by the caller; `race` does not pass it on
+      await noCancel fut.cancelAndWait()
+      if not fut.completed: raise e
     if fut.finished:
+      if fut.failed: throwIfCancelled(cancel)   # a cancel wins over a failure then
       return await fut
     await fut.cancelAndWait()
+    # A task whose last wait had just ended finishes with its result all the same. That
+    # may be an open connection (a stream, a WebSocket), which only the caller can close.
+    if fut.completed: return await fut
     raiseGuardExpiry(ms, cancel)
   finally:
     cancel.disarmHook(hook)
     if not cancelFut.finished: cancelFut.complete()
     if timer != nil and not timer.finished: timer.cancelSoon()
 
-include navi/private/impl_common
+proc sharedWait[T](task: Future[T]; abort: CancelToken = nil) {.async.} =
+  ## Wait for a task that others wait for too, without reading its outcome. `join`, since
+  ## a plain `await` would cancel the task if the one who waits is cancelled.
+  await task.join()
 
-# kaRecv: per-backend (forward-declared in the shared body). chronos can't cancel a
-# read without losing its buffered bytes, so the in-flight read is raced against a
-# timer (cancelled on the read's completion) rather than withTimeout'd.
-proc kaRecv(ws: WebSocket): Future[string] {.async.} =
-  ## One read chunk. With keepalive off, a plain read. With it on, a single
-  ## outstanding read is kept in `pendingRecv` (raced against a timer, so a timed-out
-  ## read is never cancelled and cannot lose bytes): on an idle interval send a ping,
-  ## and on a second idle interval with a ping still unanswered, declare the peer dead.
-  if ws.keepAlive <= 0: return await ws.recvRaw()
-  while true:
-    if ws.pendingRecv == nil: ws.pendingRecv = ws.recvRaw()
-    let timer = sleepAsync(ws.keepAlive.milliseconds)
-    discard await race(ws.pendingRecv, timer)
-    if ws.pendingRecv.finished:
-      await timer.cancelAndWait()
-      let chunk = ws.pendingRecv.read()     # completed (re-raises a read error)
-      ws.pendingRecv = nil
-      ws.pingOutstanding = false            # any inbound byte proves liveness
-      return chunk
-    if ws.pingOutstanding:                   # pinged last interval, still nothing back
-      ws.open = false
-      # Drop the parked read with the transport it was reading from: kept, it would
-      # be awaited again by the next receive() and never complete.
-      ws.pendingRecv = nil
-      try: await ws.closeRaw() except CatchableError: discard
-      raise newException(TimeoutError, "navi: websocket keepalive timed out")
-    await ws.sendControl(opPing, "")
-    ws.pingOutstanding = true
+template giveUp(task: Future[void]; stop: CancelToken) =
+  ## End a connect that nobody waits for any more, and wait until it has cleaned up.
+  await noCancel task.cancelAndWait()
+
+proc settlesWithin(fut: Future[void]; ms: int): Future[bool] {.async.} =
+  ## Whether `fut` finishes within `ms`. It is left running if not.
+  return await fut.withinMs(ms)
+
+proc runSoon(work: proc() {.gcsafe, raises: [].}) {.gcsafe, raises: [].} =
+  ## Have the event loop run `work`.
+  callSoon(proc(udata: pointer) {.gcsafe, raises: [].} = work())
+
+template dropTask(fut: Future[void]) =
+  if not fut.finished: fut.cancelSoon()
+
+proc arrivesWithin(reading: Future[string]; ms: int): Future[bool] {.async.} =
+  ## Whether the read a WebSocket keeps has ended, with data or an error, within `ms` or
+  ## `naviTimerSliceMs`, if that is less (see the asyncdispatch twin). `join`, since
+  ## cancelling the read could lose the bytes it has already taken.
+  return await withTimeout(reading.join(), min(ms, naviTimerSliceMs).milliseconds)
+
+proc arrives(reading: Future[string]; ms: int; wait: var Future[bool]): Future[bool] =
+  ## (`wait` is for the asyncdispatch twin. Here a cancelled `receive` would end the wait
+  ## of another one that shared it.)
+  arrivesWithin(reading, ms)
+
+include navi/private/impl_common

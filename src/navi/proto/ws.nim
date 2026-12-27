@@ -138,7 +138,7 @@ proc wsExtraFields*(headers: Headers): seq[(string, string)] =
   for (k, v) in headers.pairs:
     let lk = k.toLowerAscii
     if lk in ["host", "connection", "keep-alive", "proxy-connection",
-              "transfer-encoding", "upgrade", "http2-settings",
+              "proxy-authorization", "transfer-encoding", "upgrade", "http2-settings",
               "sec-websocket-key", "sec-websocket-accept",
               "sec-websocket-version"]: continue
     result.add((lk, v))
@@ -492,19 +492,16 @@ proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
       a.fragmented = false
       finishMessage()
 
-proc hostHeader(u: Url): string =
-  result = u.host
-  let p = u.port
-  if not ((u.isTls and p == 443) or (not u.isTls and p == 80)):
-    result.add(":" & $p)
-
 const wsHandshakeFields = ["host", "connection", "upgrade", "sec-websocket-key",
-                           "sec-websocket-version", "sec-websocket-accept"]
+                           "sec-websocket-version", "sec-websocket-accept",
+                           "proxy-authorization"]
   ## Fields `upgradeRequest` writes itself (plus the response-only accept). A
   ## caller-supplied copy is dropped rather than appended: a second Host or
   ## Connection line is a request-smuggling primitive, and a second
   ## Sec-WebSocket-Key would leave the server answering an accept the client
-  ## cannot verify. This mirrors what `wsExtraFields` drops for h2/h3.
+  ## cannot verify. `proxy-authorization` is there because a WebSocket always goes
+  ## end to end (direct or through a tunnel), so the origin would be the one to
+  ## receive it. This mirrors what `wsExtraFields` drops for h2/h3.
 
 proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
   ## The client's HTTP/1.1 Upgrade request for `u` with Sec-WebSocket-Key `key`.
@@ -515,21 +512,23 @@ proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
   ## extra headers -- or a whole second request -- into the connection. Reject
   ## them here instead, and drop any caller field that collides with the
   ## handshake fields this builder emits.
-  if hasCtlChars(u.requestTarget) or hasCtlChars(hostHeader(u)):
+  if hasCtlChars(u.requestTarget) or hasCtlChars(u.authority):
     raise newException(ValueError,
       "navi: invalid WebSocket URL (target or host contains CR, LF, or NUL)")
-  result = "GET " & u.requestTarget & " HTTP/1.1\r\n" &
-           "Host: " & hostHeader(u) & "\r\n" &
-           "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
-           "Sec-WebSocket-Key: " & key & "\r\n" &
-           "Sec-WebSocket-Version: " & wsVersion & "\r\n"
+  # Not `result`, which Nim never frees when the proc then raises.
+  var head = "GET " & u.requestTarget & " HTTP/1.1\r\n" &
+             "Host: " & u.authority & "\r\n" &
+             "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
+             "Sec-WebSocket-Key: " & key & "\r\n" &
+             "Sec-WebSocket-Version: " & wsVersion & "\r\n"
   for (k, v) in extra.pairs:
     if hasCtlChars(k) or hasCtlChars(v):
       raise newException(ValueError,
         "navi: invalid WebSocket header (name or value contains CR, LF, or NUL)")
     if k.toLowerAscii in wsHandshakeFields: continue
-    result.add(k & ": " & v & "\r\n")
-  result.add("\r\n")
+    head.add(k & ": " & v & "\r\n")
+  head.add("\r\n")
+  head
 
 proc hasToken(value, token: string): bool =
   ## True when the comma-separated list `value` carries `token` (case-insensitive,

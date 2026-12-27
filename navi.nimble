@@ -292,6 +292,11 @@ task tlsReadDuringWrite, "The chronos TLS pump reads while its own write is in f
   # `readSome` instead of parking behind the write lock (issue #444).
   exec "bash tests/interop/tls_read_during_write.sh"
 
+task h2Mux, "Requests on shared h2 connections, both async clients (needs openssl + python3 + chronos)":
+  # An answer that comes before the request body is out, `close` with requests left on
+  # a connection that takes no new ones, and a WebSocket `close` that is cancelled.
+  exec "bash tests/interop/h2_mux.sh"
+
 task tlsTruncate, "Unclean TLS close vs a body delimited by the close, all native clients (needs openssl + python3)":
   # A TLS server that answers with an un-framed body and then cuts the connection
   # with a RST (and with a bare FIN) instead of a close_notify: navi must refuse
@@ -328,6 +333,12 @@ task httpConnect, "HTTP CONNECT proxy tunnelling, all native clients (needs open
   # that answers 407. navi must tunnel through the first two and report the proxy
   # status line for the third, on the sync, asyncdispatch and chronos clients.
   exec "bash tests/interop/http_connect.sh"
+
+task httpsProxy, "TLS to an https:// proxy, all native clients (needs openssl + python3)":
+  # Proxies with a good and with every kind of bad certificate in front of TLS and
+  # plain origins: navi must verify the proxy before it sends a byte, then the target
+  # inside the tunnel, on the sync, asyncdispatch and chronos clients.
+  exec "bash tests/interop/https_proxy.sh"
 
 task unixSocket, "Unix domain socket transport, all native clients (POSIX; needs python3 + openssl)":
   # An AF_UNIX HTTP server that echoes the Host header: navi must dial the socket
@@ -450,6 +461,11 @@ task jsSseRetry, "navi/js SSE reconnect-delay runtime test (Node)":
   # on js: a `retry: 0` server, and one that answers 200 and closes with no events,
   # must not spin the reconnect loop (#291).
   exec "bash tests/interop/js_sse_retry.sh"
+
+task jsEnd, "navi/js end-of-stream runtime test (Node)":
+  # After an error every read of a streamed body or an event stream raises it, and a
+  # tripped token ends both.
+  exec "bash tests/interop/js_end.sh"
 
 task jsReplay, "navi/js keep-alive race replay + fetch error cause runtime test (Node)":
   # A request whose socket drops before any response is replayed when safe (GET, or a

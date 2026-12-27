@@ -2,24 +2,27 @@
 ## includer imports its client and defines `idleBackend`, `syncClient`, `scenario` and
 ## `nap` (see test_idle.nim), then `include`s this. Not named `t*`, so the runner does
 ## not compile it alone.
-import std/[atomics, strutils]
+import std/[atomics, os, strutils]
 
-proc idleSpec(name, base: string) =
+proc idleSpec(name, base: string, proxy = "") =
   proc newApi(): Navi =
     ## A client that neither retries nor replays, so that a connection it should not have
     ## used shows.
     var cfg = initNaviConfig()
     cfg.tls.insecureSkipVerify = true
     cfg.http = {H1}
+    if proxy.len > 0:
+      cfg.proxy = proxy
+      cfg.tls.caFile = currentSourcePath.parentDir / "fixtures" / "tls" / "localhost.cert.pem"
     cfg.prefixUrl = base
     cfg.retry.limit = 0
     cfg.retry.noReplay = true
     cfg.timeouts.total = 10_000
     newNavi(cfg)
 
-  template streamed(api: Navi, path: string): string =
+  template streamed(api: Navi, path: string, with = initHeaders()): string =
     block:
-      let sr = await api.stream(GET, path)
+      let sr = await api.stream(GET, path, headers = with)
       var all = ""
       while true:
         let c = await sr.readChunk()
@@ -33,6 +36,11 @@ proc idleSpec(name, base: string) =
     while answering.load > 0 and naps < 2000:
       await nap(5)
       inc naps
+    if proxy.len > 0:              # it holds things back for a while, longer on a busy machine
+      proxyIdle.store(0)
+      while proxied.load > 0 and proxyIdle.load < 5 and naps < 2000:
+        await nap(5)
+        inc naps
     await nap(50)
 
   suite "idle connections (" & idleBackend & ", " & name & ")":
@@ -50,14 +58,17 @@ proc idleSpec(name, base: string) =
       scenario:
         let api = newApi()
         let close = initHeaders({"connection": "close"})
-        check (await api.get("/ok", headers = close)).body == "1 /ok" or true
-        let first = (await api.get("/ok", headers = close)).body
-        let second = (await api.get("/ok", headers = close)).body
-        check first != second                     # the origin itself does not comply
-        block:
-          let sr = await api.stream(GET, "/ok", headers = close)
-          while (await sr.readChunk()).len > 0: discard
-        check (await api.get("/ok")).body notin [first, second]
+        var seen: seq[string]                     # (the origin itself does not comply)
+        template fresh(answer: string) =
+          let body = answer
+          check body.endsWith(" /ok")
+          check body notin seen
+          seen.add body
+        fresh (await api.get("/ok", headers = close)).body
+        fresh (await api.get("/ok", headers = close)).body
+        fresh api.streamed("/ok", with = close)
+        fresh (await api.get("/ok")).body
+        check api.streamed("/ok") == seen[^1]     # and it does again without the field
         await api.close()
 
     test "a session ticket is not taken for data":
@@ -70,7 +81,7 @@ proc idleSpec(name, base: string) =
         check api.streamed("/ok") == first & " /ok"
         await api.close()
 
-    for path in ["/twice", "/late", "/byte"]:
+    for path in ["/twice", "/pair", "/late", "/byte"]:
       test "what comes after a response is not taken for the next one: " & path:
         scenario:
           let api = newApi()
@@ -119,5 +130,22 @@ proc idleSpec(name, base: string) =
         check got[2].body == got[3].body             # and reuses what is quiet
         api.close()
 
+      test "parallel() never returns a response that did not arrive":
+        let api = newApi()
+        expect KeepAliveRaceError:
+          discard api.parallel([base & "/ok", base & "/first", base & "/ok"])
+        expect IOError: discard api.parallel([base & "/ok", base & "/half"])
+        api.config.retry.noReplay = false            # a dead connection may be replaced
+        for i in 0 ..< 2:                            # (the second time it is a pooled one)
+          let got = api.parallel([base & "/ok", base & "/first", base & "/ok"])
+          var paths: seq[string]
+          for r in got: (check r.status == 200; paths.add r.body.split(' ')[^1])
+          check paths == @["/ok", "/first", "/ok"]
+        expect IOError: discard api.parallel([base & "/half"])
+        api.close()
+
 idleSpec("cleartext", startOrigin(tls = false))
-when defined(ssl): idleSpec("TLS", startOrigin(tls = true))
+when defined(ssl):
+  idleSpec("TLS", startOrigin(tls = true))
+  idleSpec("TLS inside an https:// proxy's", startOrigin(tls = true),
+           startOrigin(tls = true, proxy = true))

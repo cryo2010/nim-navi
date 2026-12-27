@@ -28,7 +28,6 @@ for arg in "$@"; do
 done
 
 nim_version="2.2.10"
-checksums_version="v0.2.2"
 root="${NAVI_ROOT:-/navi}"
 work="$(mktemp -d)"
 . /etc/os-release
@@ -69,7 +68,7 @@ tar -xJf "$work/nim.tar.xz" -C "$work"
 PATH="$work/nim-$nim_version/bin:$PATH"
 nim --version | head -1
 
-git -c advice.detachedHead=false clone -q --depth 1 -b "$checksums_version" https://github.com/nim-lang/checksums "$work/checksums"
+sh "$root/tests/packaging/nimble_deps.sh" --fetch checksums "$work/checksums"
 
 consumer="$work/consumer"
 mkdir -p "$consumer"
@@ -133,8 +132,8 @@ if [ "$remove_libssl" -eq 1 ]; then
   code=$?
   set -e
   printf '%s\n' "$out" | sed -e 's/^/   | /'
-  if [ "$code" -eq 0 ] || ! printf '%s\n' "$out" | grep -q 'could not load: libssl'; then
-    echo "FAIL: expected std/openssl's 'could not load: libssl' error and a non-zero exit (got $code)" >&2
+  if [ "$code" -eq 0 ] || ! printf '%s\n' "$out" | grep -qE 'could not load: lib(ssl|crypto)\.so'; then
+    echo "FAIL: expected a 'could not load: libssl' or 'libcrypto' error and a non-zero exit (got $code)" >&2
     exit 1
   fi
   echo "   ok: clear load error, exit $code"

@@ -16,6 +16,7 @@ type
     verb: HttpVerb
     target: string
     headers: Headers
+    body: string
     params: seq[(string, string)]
     cancel: CancelToken
     reconnect: bool
@@ -26,6 +27,7 @@ type
     sawEvent: bool            ## the current connection delivered at least one event
     idleTimeoutMs: int        ## bound on a single read / (re)open wait; 0 = unbounded
     handle: StreamResponse    ## current underlying stream, nil between reconnects
+    failed: ref CatchableError  ## what ended the stream, if it was an error
     parser: SseParser
     started: bool
     closed: bool
@@ -37,7 +39,7 @@ proc openConn(s: SseStream) =
   var h = s.headers
   let lid = s.parser.lastEventId()
   if lid.len > 0: h["last-event-id"] = lid
-  let handle = s.client.stream(s.verb, s.target, h, s.params, s.cancel)
+  let handle = s.client.stream(s.verb, s.target, h, s.params, s.cancel, s.body)
   if handle.status != 200:
     handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
@@ -92,10 +94,6 @@ proc sse*(client: Navi, target: string, verb = GET,
   ##   one request at a time and every checkout re-arms its read timeout from the
   ##   checking-out config, so the stream's bound and the caller's never apply to the
   ##   same connection at once.
-  ## * the sync STREAMED HTTP/3 leg has no read bound of any kind: its body read drives
-  ##   the QUIC pump until a chunk lands, so neither `idleTimeoutMs` nor
-  ##   `timeouts.read` bounds it and a silent h3 server blocks the calling thread. Use
-  ##   an async backend, or h1/h2, for a stream that must come back from that.
   ## * a sync `SseStream` and the client it was opened on share MUTABLE state (the
   ##   connection pool, the cookie jar, and on an `-d:naviHttp3` build the h3
   ##   connection table), so the two are ONE thread-affine unit: do not hand the stream
@@ -108,8 +106,7 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## `timeouts.read` (and, when smaller, `timeouts.connect`) is set to, so any byte --
   ## including a keep-alive `:` comment -- resets it and a live-but-quiet stream is not
   ## disturbed; set 0 to disable (only for a server known to go silent for long
-  ## stretches without sending keep-alives). It does not reach the sync streamed h3
-  ## leg, which has no read bound (see above).
+  ## stretches without sending keep-alives).
   ##
   ## `minRetryMs` floors every reconnect delay, including one the server asked for
   ## with `retry:`, so a `retry: 0` (or a server that answers 200 and closes with no
@@ -137,12 +134,13 @@ proc sse*(client: Navi, target: string, verb = GET,
   # which would replace the TLS session cache and context store (#466).
   result = SseStream(
     client: client.sharedView(cfg),
-    verb: verb, target: target, headers: h, params: params, cancel: cancel,
+    verb: verb, target: target, headers: h, body: body, params: params,
+    cancel: cancel,
     reconnect: reconnect,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
-    idleTimeoutMs: idleTimeoutMs, parser: initSseParser(lastEventId))
+    idleTimeoutMs: min(idleTimeoutMs, maxBudgetMs), parser: initSseParser(lastEventId))
   result.openConn()            # eager: validate the initial response, fail fast
   result.started = true
 
@@ -225,10 +223,26 @@ proc dropConn(s: SseStream) =
   else: s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
   s.sawEvent = false
 
+proc giveUp(s: SseStream, e: ref CatchableError) =
+  ## The stream is over with an error, which every later `next` raises as well: "none"
+  ## would tell of a stream that ended.
+  s.failed = e
+  s.closed = true
+  if s.handle != nil:
+    try: s.handle.close()
+    except CatchableError: discard
+    s.handle = nil
+
 proc next*(s: SseStream): Option[SseEvent] =
   ## The next event, or none once the stream ends (the server closed it and
   ## reconnection is off, or the handle was closed). Reconnects transparently on a
   ## drop when enabled, resending Last-Event-ID.
+  ##
+  ## An error ends the stream, and every later `next` raises it again: a drop or an idle
+  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, and
+  ## `RequestCancelledError` once the stream's `cancel` token is tripped (which is noticed
+  ## before each read).
+  if s.failed != nil: raise s.failed.again
   if s.closed: return none(SseEvent)
   while true:
     let ev = s.parser.next()
@@ -242,16 +256,22 @@ proc next*(s: SseStream): Option[SseEvent] =
       sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
       try:
         s.openConn()
-      except CatchableError:
+      except RequestCancelledError as e:
+        s.giveUp(e)
+        raise
+      except CatchableError as e:
+        if e of ClientClosedError: s.closed = true   # it can never connect again
         if s.closed: return none(SseEvent)
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
         continue
     var chunk = ""
     try:
       chunk = s.handle.readChunk()
-    except CatchableError:                   # dropped mid-stream
+    except CatchableError as e:              # dropped mid-stream
+      if not s.reconnect or e of RequestCancelledError:
+        s.giveUp(e)
+        raise
       s.dropConn()
-      if not s.reconnect: raise
       continue
     if chunk.len == 0:                        # server closed the stream cleanly
       s.dropConn()
@@ -259,14 +279,10 @@ proc next*(s: SseStream): Option[SseEvent] =
       continue
     try:
       s.parser.feed(chunk)
-    except CatchableError:
-      # A maxSseEventBytes breach raises straight out of `next`. Dispose the handle
-      # first: the parse state is unusable and the caller is left holding a stream
-      # it cannot resume, so leaving the connection open just leaks a socket.
-      if s.handle != nil:
-        try: s.handle.close()
-        except CatchableError: discard
-        s.handle = nil
+    except CatchableError as e:
+      # A maxSseEventBytes breach leaves a parse state that is of no use, so it ends the
+      # stream, and the handle must not leak a socket.
+      s.giveUp(e)
       raise
 
 template each*(s: SseStream; ev, body: untyped): untyped =

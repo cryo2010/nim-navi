@@ -21,6 +21,12 @@ suite "cookie expiry":
     storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("a=1; Max-Age=3600"))
     check jar.replayed("http://x.test/") == "a=1"
 
+  test "a huge Max-Age is a long one and nothing worse":
+    for age in [$high(int64), $(high(int64) div 1000)]:
+      let jar = newCookieJar()
+      storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("a=1; Max-Age=" & age))
+      check jar.replayed("http://x.test/") == "a=1"
+
   test "a cookie should not be stored when Max-Age is 0":
     let jar = newCookieJar()
     storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("a=1; Max-Age=0"))
@@ -247,7 +253,7 @@ suite "cookie jar inspection (#374)":
     let derived = api.extend(initNaviConfig())
     for client in [api, derived]:
       var th: Thread[ServerCtx]
-      const port = 8879
+      var port: int
       startCookies(th, port)
       discard client.get("http://127.0.0.1:" & $port & "/")          # receives Set-Cookie
       check client.get("http://127.0.0.1:" & $port & "/page").body == ""

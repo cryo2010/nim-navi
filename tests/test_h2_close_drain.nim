@@ -10,7 +10,6 @@ import ./support_h2close
 
 const
   backendName = "asyncdispatch"
-  basePort = 9620
 
 template napMs(ms: int): untyped = sleepAsync(ms)
 

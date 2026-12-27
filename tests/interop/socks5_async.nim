@@ -28,6 +28,10 @@ proc main() {.async.} =
     let api = client(noAuth)
     let r = await api.get(target)
     doAssert r.status == 200, backend & " no-auth: status " & $r.status
+    for other in [getEnv("NAVI_SOCKS_TARGET6"), getEnv("NAVI_SOCKS_NAME")]:
+      if other.len > 0:      # the proxy refuses an address that is sent as a name
+        let r = await api.get(other)
+        doAssert r.status == 200, backend & " no-auth " & other & ": status " & $r.status
     await api.close()
   block:
     let api = client(auth)

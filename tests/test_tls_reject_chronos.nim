@@ -13,12 +13,14 @@ import ./support_tls
 const backendName = "chronos"
 type HandshakeFailure = IOError
 
-proc dial(host: string, port: int, cfg: TlsConfig, connectMs: int) =
-  proc run(host: string, port: int, cfg: TlsConfig, connectMs: int) {.async.} =
-    let conn = await be.connect(host, port, true, cfg, ProxyTarget(),
+proc dial(host: string, port: int, cfg: TlsConfig, connectMs: int,
+          proxy = ProxyTarget()) =
+  proc run(host: string, port: int, cfg: TlsConfig, connectMs: int,
+           proxy: ProxyTarget) {.async.} =
+    let conn = await be.connect(host, port, not proxy.isSet, cfg, proxy,
                                 connectMs = connectMs)
     await be.close(conn)
-  waitFor run(host, port, cfg, connectMs)
+  waitFor run(host, port, cfg, connectMs, proxy)
 
 include ./reject_tls_spec
 
@@ -59,19 +61,16 @@ suite "address fallback, chronos only":
       v6.stop()
 
   test "a cancel while connecting to a later address should stay a cancel":
-    when defined(windows):
-      skip()                           # no stalled connect there: see startPeerBesideStall
+    if not dualHomed(): skip()
     else:
-      if not dualHomed(): skip()
-      else:
-        let peer = startPeerBesideStall(firstFamily(), "expired")
-        let fut = be.connect("localhost", peer.port, true, trusting(), ProxyTarget())
-        for _ in 1 .. 1000:
-          if peer.served > 0: break
-          waitFor sleepAsync(chronos.milliseconds(20))
-        check peer.served > 0          # refused, so the second TCP race comes next
-        waitFor sleepAsync(chronos.milliseconds(100))
-        check not fut.finished
-        waitFor fut.cancelAndWait()
-        check fut.cancelled
-        peer.stop()
+      let peer = startPeerBesideStall(firstFamily(), "expired")
+      let fut = be.connect("localhost", peer.port, true, trusting(), ProxyTarget())
+      for _ in 1 .. 1000:
+        if peer.served > 0: break
+        waitFor sleepAsync(chronos.milliseconds(20))
+      check peer.served > 0            # refused, so the second TCP race comes next
+      waitFor sleepAsync(chronos.milliseconds(100))
+      check not fut.finished
+      waitFor fut.cancelAndWait()
+      check fut.cancelled
+      peer.stop()

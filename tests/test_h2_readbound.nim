@@ -14,7 +14,6 @@ import ./support_h2peer
 
 const
   h2BackendName = "asyncdispatch"
-  h2BoundBasePort = 9480
 
 template napMs(ms: int): untyped = sleepAsync(ms)
 

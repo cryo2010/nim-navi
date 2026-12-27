@@ -2,11 +2,11 @@
 ##
 ## No sockets here: these build the request frames and parse the fixed-size
 ## replies, so the three native backends share one tested implementation and only
-## supply the byte I/O. navi always sends the target as a domain name (the
-## "socks5h" behavior), letting the proxy resolve DNS -- which is the point of a
-## SOCKS proxy on a network the client cannot resolve or reach directly.
+## supply the byte I/O. navi always sends a name as a name (the "socks5h" behavior),
+## letting the proxy resolve DNS -- which is the point of a SOCKS proxy on a network the
+## client cannot resolve or reach directly. An IP address is sent as one.
 
-import bytewriter
+import bytewriter, iplit
 
 type SocksError* = object of CatchableError
 
@@ -60,14 +60,20 @@ proc checkAuthReply*(reply: string) =
     fail("SOCKS5 proxy authentication failed")
 
 proc connectRequest*(host: string, port: int): string =
-  ## A CONNECT command to `host:port` using the domain-name address type, so the
-  ## proxy performs DNS resolution.
+  ## A CONNECT command to `host:port`: an IP literal with its own address type, since a
+  ## proxy may take the domain-name type for DNS names only (an IPv6 address in it is
+  ## refused by many); anything else as a name, so the proxy performs DNS resolution.
   if host.len == 0 or host.len > 255:
     fail("SOCKS5 target host must be 1..255 bytes")
   var w = initByteWriter()
   w.addByte(ver); w.addByte(cmdConnect); w.addByte(0)  # RSV
-  w.addByte(atypDomain)
-  w.addLenPrefixed(host)
+  var ip: IpLiteral
+  if parseIpLiteral(host, ip):
+    w.addByte(if ip.v6: atypIpv6 else: atypIpv4)
+    for i in (if ip.v6: 0 else: 12) .. 15: w.addByte(ip.bytes[i])
+  else:
+    w.addByte(atypDomain)
+    w.addLenPrefixed(host)
   w.addU16BE(uint16(port))
   w.buf
 

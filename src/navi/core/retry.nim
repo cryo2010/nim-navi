@@ -64,7 +64,7 @@ proc replayableAfterError*(req: Request, e: ref Exception): bool =
   ## Never with `retry.noReplay`.
   not req.noReplay and (isIdempotent(req.verb) or replayableAnyMethod(req, e))
 
-proc mayFallBackFromH3*(req: Request, submitted: bool): bool =
+proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): bool =
   ## Whether an HTTP/3 attempt that failed with a `QuicError` may be re-sent over
   ## h2/h1. `submitted` is false when the failure is provably pre-submit (the QUIC
   ## connection was never established or was found closed, or the stream could not be
@@ -81,6 +81,10 @@ proc mayFallBackFromH3*(req: Request, submitted: bool): bool =
   ## case, exactly as it does in the retry loop, `maybeDigest` and `followRedirects`;
   ## a pre-submit failure never invoked the producer, so it still falls back freely.
   ## `retry.noReplay` rules out the submitted case only: before it nothing was sent.
+  ##
+  ## `unprocessed` is a submitted request that the server refused with the promise not to
+  ## have processed it (an `UnprocessedError`): the method does not matter then.
+  if unprocessed: return not req.noReplay and isReplayable(req)
   if not submitted: return true
   not req.noReplay and isReplayable(req) and isIdempotent(req.verb)
 
@@ -137,7 +141,8 @@ proc initRetryDeadline*(totalMs: int): RetryDeadline =
   ## Arm a deadline `totalMs` from now, or an inactive (unbounded) one when
   ## `totalMs <= 0`. Called once at request start, before the first attempt.
   if totalMs > 0:
-    RetryDeadline(active: true, at: getMonoTime() + initDuration(milliseconds = totalMs))
+    RetryDeadline(active: true, at: getMonoTime() + initDuration(
+      milliseconds = min(totalMs, high(int32).int)))      # no overflow
   else:
     RetryDeadline(active: false)
 
@@ -156,6 +161,16 @@ proc attemptBudgetMs*(d: RetryDeadline): int =
   ## is itself unbounded then), so an inactive deadline never fabricates a huge
   ## `deadlineMs` that would overflow the monotonic-clock arithmetic at connect.
   if not d.active: 0 else: d.remainingMs
+
+proc freshConnMs*(d: RetryDeadline, e: ref CatchableError): int =
+  ## The budget for replaying on a fresh connection what just failed with `e` on a
+  ## pooled one: the rest of the attempt's own, not a second one. 0 when unbounded.
+  ## Raises a timeout when nothing is left.
+  if not d.active: return 0
+  result = d.remainingMs
+  if result <= 0:
+    if e of TimeoutError: raise e
+    raise newException(TimeoutError, "navi: request timed out")
 
 proc effectiveAttemptMs*(remainingTotalMs, attemptMs: int): int =
   ## The wall-clock budget for one attempt: the smaller of the per-attempt cap

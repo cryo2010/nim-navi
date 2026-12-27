@@ -12,9 +12,11 @@ Two controls come first, on every run: the unmutated tree must pass, and an
 {.error.} added to each mutated file must break every client that uses it, which
 proves that the files edited here are the files being compiled.
 
-Not here, because no request can show it on a current OpenSSL: removing only the
-post-handshake `verifyPeer` checks, which the in-handshake ones mask. The unit tests
-drive `verifyPeer` on its own.
+navi checks a name twice, bound into the handshake and in `verifyPeer` after it, and
+each hides the loss of the other from a plain request. So each is also removed alone,
+per backend and per connect path. Without the first, the second must be what refuses
+(LATE); without the second, the `resumed` cases, where the first does nothing, must
+end up accepted.
 """
 import os
 import re
@@ -22,6 +24,8 @@ import subprocess
 import sys
 
 BACKENDS = ("sync", "asyncdispatch", "chronos")
+LIBRESSL = "libressl"   # the sync client on Apple's LibreSSL: macOS only. It has checks
+                        # of its own, so only the mutations that name it look at it.
 CTX = "src/navi/backend/openssl_ctx.nim"
 API = "src/navi/backend/api.nim"
 ASYNC = "src/navi/backend/asyncdispatch.nim"
@@ -31,18 +35,37 @@ CHRONOS_TLS = "src/navi/backend/chronos_tls.nim"
 # Case names are the labels tls_conformance.nim prints. Every way of opening a
 # connection refuses one certificate for its name and one for its dates.
 PATHS = ("proxy", "socks5", "wss", "redirect", "two-clients", "unbounded", "unix")
-IDENTITY = {"wrong-name", "wrong-ip", "wrong-ip6"} | {p + "-wrong-name" for p in PATHS}
+IDENTITY = {"wrong-name", "wrong-ip", "wrong-ip6", "mtls-wrong-name"} | {p + "-wrong-name" for p in PATHS}
+RESUMED_PATHS = ("direct", "unbounded", "proxy", "socks5", "wss", "unix")
+RESUMED_IDENTITY = {"resumed-direct-wrong-ip"} | {
+    "resumed-%s-wrong-name" % p for p in RESUMED_PATHS}
+RESUMED_TIME = {"resumed-%s-expired" % p for p in RESUMED_PATHS}
+RESUMED = RESUMED_IDENTITY | RESUMED_TIME
 TIME = {"expired", "not-yet-valid", "expired-intermediate",
         "store-expired"} | {p + "-expired" for p in PATHS}
 STORE_REJECT = {"store-reject", "store-env-file", "store-env-dir"}
 UNTRUSTED = {"self-signed", "untrusted-root", "untrusted-root-omitted",
              "missing-intermediate", "store-untrusted-root", "store-replaced"} | STORE_REJECT
+WEAK_DIGEST = {"weak-digest", "sha1-digest", "sha1-intermediate", "cross-sha1"}
+CROSS_SIGNED = {"cross-sha1-both", "cross-weak-key-both"}
+WEAK_KEY = {"weak-key", "weak-ca-key", "cross-weak-key"}   # checked on LibreSSL only
 EVERY_DEFECT = IDENTITY | TIME | UNTRUSTED | {
-    "non-ca-issuer", "client-eku", "bad-signature", "weak-digest"}
+    "non-ca-issuer", "client-eku", "bad-signature"} | WEAK_DIGEST
 # Cases a good certificate passes only because a CA was loaded.
-NEEDS_CA = {"valid", "valid-ip6", "wrong-name-control", "wrong-ip-control",
+NEEDS_CA = {"valid", "mtls", "valid-ip6", "wrong-name-control", "wrong-ip-control",
             "untrusted-root-control", "self-signed-control", "proxy-valid",
-            "socks5-valid", "wss-valid", "unbounded-valid", "unix-valid", "store-accept"}
+            "socks5-valid", "wss-valid", "unbounded-valid", "unix-valid", "unix-pin-mismatch",
+            "store-accept", "cross-sha1-new", "cross-weak-key-new"} | CROSS_SIGNED
+# How the client must have failed the expected cases, where the case alone does not
+# tell: it took the bad certificate, or it refused it only in `verifyPeer`.
+TAKEN = "ACCEPTED"
+LATE = "got 'navi: certificate does not match "
+
+
+def on_unix(cases):
+    return {c for c in cases if c.startswith(("unix-", "resumed-unix-"))}
+
+
 # What a machine cannot run it says so about, and then it is not expected to fail.
 SKIPPABLE = {
     "SKIP: default-store acceptance": {
@@ -51,13 +74,16 @@ SKIPPABLE = {
 }
 
 # --- edits --------------------------------------------------------------------
-# Declarations for the edits that reach into the finished SSL_CTX.
+# Declarations for the edits that reach into the finished SSL_CTX. A name that Apple's
+# LibreSSL lacks would end that client, and the suite with it, before its last cases.
 NEW_CONTEXT = "\n  proc newTlsContext*("
 HOOKS = '''
-  proc sabParam(ctx: SslCtx): pointer {.cdecl, dynlib: DLLSSLName, importc: "SSL_CTX_get0_param".}
-  proc sabFlags(p: pointer, f: culong): cint {.cdecl, dynlib: DLLUtilName, importc: "X509_VERIFY_PARAM_set_flags".}
+  proc sabGetStore(ctx: SslCtx): pointer {.cdecl, dynlib: DLLSSLName, importc: "SSL_CTX_get_cert_store".}
+  proc sabFlags(p: pointer, f: culong): cint {.cdecl, dynlib: DLLUtilName, importc: "X509_STORE_set_flags".}
   proc sabSetErr(c: pointer, e: cint) {.cdecl, dynlib: DLLUtilName, importc: "X509_STORE_CTX_set_error".}
   proc sabGetErr(c: pointer): cint {.cdecl, dynlib: DLLUtilName, importc: "X509_STORE_CTX_get_error".}
+  proc sabStore(ctx: SslCtx, s: pointer) {.cdecl, dynlib: DLLSSLName, importc: "SSL_CTX_set_cert_store".}
+  proc sabNewStore(): pointer {.cdecl, dynlib: DLLUtilName, importc: "X509_STORE_new".}
   proc sabVerify(ctx: SslCtx, m: cint, cb: pointer) {.cdecl, dynlib: DLLSSLName, importc: "SSL_CTX_set_verify".}
   proc sabTrustAll(ok: cint, c: pointer): cint {.cdecl.} =
     if ok == 0 and sabGetErr(c) in [18.cint, 19, 20, 21]:
@@ -83,8 +109,8 @@ def load_from_env(arguments):
 
 
 VERIFY_NONE = on_context("sabVerify(result.context, 0, nil)")
-NO_BINDING = [(CTX, "    if not verify: return true\n    resolveIdentityApi()",
-               "    return true\n    resolveIdentityApi()")]
+NO_BINDING = [(CTX, "    if not verify: return true\n    if needsChainCheck()",
+               "    return true\n    if needsChainCheck()")]
 NO_NAME_CHECK = [(CTX, "      if isIpAddress(host): checkCertIp(ssl, host)   "
                        "# match the iPAddress SAN\n      else: checkCertName(ssl, host)",
                   "      discard")]
@@ -94,91 +120,151 @@ NO_RESULT_CHECK = [(CTX, "      let code = verifyResult(ssl)\n"
                     "      if false:\n        fail(")]
 VERIFY_MODE = "verifyMode = if cfg.wantsVerify: CVerifyPeer else: CVerifyNone,"
 
-# One backend without its identity checks. asyncdispatch and chronos have two
-# connect paths each, a Unix socket's and TCP's.
-SYNC_IDENTITY = [
-    (CTX, "    result = newClientSsl(ctx, fd, host, verify, slot)",
-     "    result = newClientSsl(ctx, fd, host, false, slot)"),
-    (CTX, "    verifyPeer(result, host, verify, slot)", "    discard")]
+# The two checks of one backend, one edit per place that makes them. asyncdispatch and
+# chronos have two connect paths each, a Unix socket's and TCP's, but chronos creates
+# the SSL of both in one place.
+BIND_SYNC = [(CTX, "    result = newClientSsl(ctx, fd, host, verify, slot)",
+              "    result = newClientSsl(ctx, fd, host, false, slot)")]
+RECHECK_SYNC = [(CTX, "    verifyPeer(result, host, verify, slot)", "    discard")]
 
 
-def async_identity(fd, comment):
+def bind_async(fd):
     ssl = "newClientSsl(conn.ctx, " + fd + ".SocketHandle, host,\n" + " " * 36
+    return [(ASYNC, ssl + "cfg.wantsVerify", ssl + "false")]
+
+
+def recheck_async(fd, comment):
     handshake = "driveHandshake(conn.ssl, " + fd + ", host, cfg.wantsVerify)\n" + comment
-    return [
-        (ASYNC, ssl + "cfg.wantsVerify", ssl + "false"),
-        (ASYNC, handshake + " " * 12 + "verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)",
-         handshake + " " * 12 + "discard")]
+    return [(ASYNC, handshake + " " * 12 +
+             "verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)",
+             handshake + " " * 12 + "discard")]
 
 
-def chronos_identity(indent):
+def recheck_chronos(indent):
     line = "\n" + " " * indent
-    return (CHRONOS, line + "verifyPeer(tlsc.sslPtr, host, cfg.wantsVerify, slot)",
-            line + "discard")
+    return [(CHRONOS, line + "verifyPeer(tlsc.sslPtr, host, cfg.wantsVerify, slot)",
+             line + "discard")]
 
 
-# name: (edits, failing cases, backends, whether the bad certificates end up
-#        ACCEPTED rather than refused too late or for another reason)
+BIND_ASYNC_UNIX, BIND_ASYNC_TCP = bind_async("conn.fd"), bind_async("fd")
+RECHECK_ASYNC_UNIX = recheck_async("conn.fd", "")
+RECHECK_ASYNC_TCP = recheck_async("fd", " " * 12 + "# The slot makes a rejection evict "
+                                  "this peer's cached session (#440).\n")
+BIND_CHRONOS = [(CHRONOS_TLS, "newClientSslMem(ctx, host, verify, slot)",
+                 "newClientSslMem(ctx, host, false, slot)")]
+RECHECK_CHRONOS_UNIX, RECHECK_CHRONOS_TCP = recheck_chronos(12), recheck_chronos(14)
+
+# name: (edits, failing cases, backends, how the client failed them: TAKEN, LATE, or
+#        None when that differs from case to case)
 MUTATIONS = {
     "verification-always-off": (
         [(API, "proc wantsVerify*(tls: TlsConfig): bool = not tls.insecureSkipVerify",
           "proc wantsVerify*(tls: TlsConfig): bool = false")],
-        EVERY_DEFECT, BACKENDS, True),
+        EVERY_DEFECT | RESUMED, BACKENDS, TAKEN),
     "no-identity-check": (
-        NO_BINDING + NO_NAME_CHECK, IDENTITY, BACKENDS, True),
+        NO_BINDING + NO_NAME_CHECK, IDENTITY | RESUMED_IDENTITY, BACKENDS, TAKEN),
     "no-time-check": (
-        on_context("discard sabFlags(sabParam(result.context), 0x200000)"),
-        TIME, BACKENDS, True),
+        on_context("discard sabFlags(sabGetStore(result.context), 0x200000)"),
+        TIME | RESUMED_TIME, BACKENDS, TAKEN),
     "untrusted-roots-accepted": (
         on_context("if cfg.wantsVerify: "
                    "sabVerify(result.context, 1, cast[pointer](sabTrustAll))"),
-        UNTRUSTED, BACKENDS, True),
+        UNTRUSTED, BACKENDS, TAKEN),
     "no-chain-check-at-either-layer": (
-        VERIFY_NONE + NO_RESULT_CHECK, EVERY_DEFECT, BACKENDS, False),
-    "no-identity-check-sync": (SYNC_IDENTITY, IDENTITY, ("sync",), True),
+        VERIFY_NONE + NO_RESULT_CHECK, EVERY_DEFECT | RESUMED_TIME, BACKENDS, None),
+    "no-identity-check-sync": (
+        BIND_SYNC + RECHECK_SYNC, IDENTITY | RESUMED, ("sync",), TAKEN),
     "no-identity-check-asyncdispatch": (
-        async_identity("conn.fd", "") +
-        async_identity("fd", " " * 12 + "# The slot makes a rejection evict this "
-                             "peer's cached session (#440).\n"),
-        IDENTITY, ("asyncdispatch",), True),
+        BIND_ASYNC_TCP + BIND_ASYNC_UNIX + RECHECK_ASYNC_TCP + RECHECK_ASYNC_UNIX,
+        IDENTITY | RESUMED, ("asyncdispatch",), TAKEN),
     "no-identity-check-chronos": (
-        [(CHRONOS_TLS, "newClientSslMem(ctx, host, verify, slot)",
-          "newClientSslMem(ctx, host, false, slot)"),
-         chronos_identity(12), chronos_identity(14)],
-        IDENTITY, ("chronos",), True),
+        BIND_CHRONOS + RECHECK_CHRONOS_TCP + RECHECK_CHRONOS_UNIX,
+        IDENTITY | RESUMED, ("chronos",), TAKEN),
+    # Only the binding gone: `verifyPeer` must still refuse, on every path.
+    "identity-not-bound-in-handshake": (NO_BINDING, IDENTITY, BACKENDS, LATE),
+    "identity-not-bound-sync": (BIND_SYNC, IDENTITY, ("sync",), LATE),
+    "identity-not-bound-asyncdispatch-tcp": (
+        BIND_ASYNC_TCP, IDENTITY - on_unix(IDENTITY), ("asyncdispatch",), LATE),
+    "identity-not-bound-asyncdispatch-unix": (
+        BIND_ASYNC_UNIX, on_unix(IDENTITY), ("asyncdispatch",), LATE),
+    "identity-not-bound-chronos": (BIND_CHRONOS, IDENTITY, ("chronos",), LATE),
+    # Only `verifyPeer` gone, or half of what it checks.
+    "no-verify-peer-sync": (RECHECK_SYNC, RESUMED, ("sync",), TAKEN),
+    "no-verify-peer-asyncdispatch-tcp": (
+        RECHECK_ASYNC_TCP, RESUMED - on_unix(RESUMED), ("asyncdispatch",), TAKEN),
+    "no-verify-peer-asyncdispatch-unix": (
+        RECHECK_ASYNC_UNIX, on_unix(RESUMED), ("asyncdispatch",), TAKEN),
+    "no-verify-peer-chronos-tcp": (
+        RECHECK_CHRONOS_TCP, RESUMED - on_unix(RESUMED), ("chronos",), TAKEN),
+    "no-verify-peer-chronos-unix": (
+        RECHECK_CHRONOS_UNIX, on_unix(RESUMED), ("chronos",), TAKEN),
+    "verify-peer-ignores-the-name": (NO_NAME_CHECK, RESUMED_IDENTITY, BACKENDS, TAKEN),
+    "verify-peer-ignores-the-chain": (NO_RESULT_CHECK, RESUMED_TIME, BACKENDS, TAKEN),
+    # The SPKI pins have a call of their own beside `verifyPeer`'s.
+    "no-pin-check-asyncdispatch-unix": (
+        [(ASYNC, "            postHandshakeVerify(conn.ssl, host, cfg, conn.slot)\n",
+          "            discard\n")],
+        {"unix-pin-mismatch"}, ("asyncdispatch",), TAKEN),
+    "no-pin-check-chronos-unix": (
+        [(CHRONOS, "\n            postHandshakeVerify(tlsc.sslPtr, host, cfg, slot)\n",
+          "\n            discard\n")],
+        {"unix-pin-mismatch"}, ("chronos",), TAKEN),
     "no-identity-check-in-the-blocking-handshake": (
         # The sync client without timeouts; `wait` is what drives a bounded handshake.
         [(CTX, old, old.replace("verify,", "verify and not wait.isNil,"))
-         for _, old, _ in SYNC_IDENTITY],
-        {"unbounded-wrong-name"}, ("sync",), True),
+         for _, old, _ in BIND_SYNC + RECHECK_SYNC],
+        {"unbounded-wrong-name", "resumed-unbounded-wrong-name",
+         "resumed-unbounded-expired"}, ("sync",), TAKEN),
     "no-identity-check-for-ipv6": (
-        [(CTX, "    if isIpAddress(host):\n      if paramSet1IpAsc",
+        [(CTX, "    if isIpAddress(host):\n      let param",
           "    if ':' in host: return true\n"
-          "    if isIpAddress(host):\n      if paramSet1IpAsc"),
+          "    if isIpAddress(host):\n      let param"),
          (CTX, NO_NAME_CHECK[0][1], "      if ':' in host: discard\n      el" +
           NO_NAME_CHECK[0][1].lstrip())],
-        {"wrong-ip6"}, BACKENDS, True),
-    # The next three still refuse every bad certificate, but after the handshake, or
+        {"wrong-ip6"}, BACKENDS, TAKEN),
+    # The next two still refuse every bad certificate, but after the handshake, or
     # for want of any CA. Only the exact error and the server's record show it.
     "context-verify-none": (
         [(CTX, VERIFY_MODE, "verifyMode = CVerifyNone,")],
-        EVERY_DEFECT | NEEDS_CA, BACKENDS, False),
-    "verify-none-after-ca-load": (VERIFY_NONE, EVERY_DEFECT, BACKENDS, False),
-    "identity-not-bound-in-handshake": (NO_BINDING, IDENTITY, BACKENDS, False),
+        EVERY_DEFECT | NEEDS_CA, BACKENDS, None),
+    "verify-none-after-ca-load": (VERIFY_NONE, EVERY_DEFECT, BACKENDS, None),
+    "default-store-not-loaded": (
+        on_context("if cfg.wantsVerify and cfg.caFile.len + cfg.caBundle.len == 0: "
+                   "sabStore(result.context, sabNewStore())"),
+        {"store-accept", "store-expired"}, BACKENDS, None),
     "environment-replaces-the-store": (
         [(CTX, VERIFY_MODE, "verifyMode = if cfg.wantsVerify: "
                             "CVerifyPeerUseEnvVars else: CVerifyNone,")],
-        {"store-env-file", "store-env-dir"}, BACKENDS, True),
+        {"store-env-file", "store-env-dir"}, BACKENDS, TAKEN),
     "ssl-cert-file-honoured": (
         load_from_env('getEnv("SSL_CERT_FILE").cstring, nil'),
-        {"store-env-file"}, BACKENDS, True),
+        {"store-env-file"}, BACKENDS, TAKEN),
     "ssl-cert-dir-honoured": (
         load_from_env('nil, getEnv("SSL_CERT_DIR").cstring'),
-        {"store-env-dir"}, BACKENDS, True),
+        {"store-env-dir"}, BACKENDS, TAKEN),
     "no-sni": (
         [(CTX, "discard SSL_set_tlsext_host_name(result, host.cstring)", "discard"),
          (CTX, "discard SSL_set_tlsext_host_name(ssl, host.cstring)", "discard")],
-        {"sni"}, BACKENDS, False),
+        {"sni"}, BACKENDS, None),
+    # What navi checks itself where the library does not (`installChainCheck`).
+    "libressl-no-check-of-its-own": (
+        [(CTX, "    if cfg.wantsVerify: installChainCheck(result.context)\n", "")],
+        IDENTITY | WEAK_DIGEST | WEAK_KEY, (LIBRESSL,), None),
+    "libressl-weak-signatures-accepted": (
+        [(CTX, "      if i < n - 1 and not strongSignature(certDer(cert)):",
+          "      if false:")], WEAK_DIGEST, (LIBRESSL,), TAKEN),
+    "libressl-weak-keys-accepted": (
+        [(CTX, "      if not strong:\n", "      if false:\n")],
+        WEAK_KEY, (LIBRESSL,), TAKEN),
+    "libressl-only-the-leaf-is-checked": (
+        [(CTX, "    for i in 0 ..< n:\n      let cert = chainCheck",
+          "    for i in 0 ..< 1:\n      let cert = chainCheck")],
+        {"sha1-intermediate", "weak-ca-key", "cross-sha1", "cross-weak-key"}, (LIBRESSL,),
+        TAKEN),
+    "libressl-the-chain-the-server-sent-first": (
+        [(CTX, "const X509_V_FLAG_TRUSTED_FIRST = 0x8000.culong",
+          "const X509_V_FLAG_TRUSTED_FIRST = 0.culong")],
+        CROSS_SIGNED, (LIBRESSL,), None),
 }
 
 
@@ -218,28 +304,31 @@ def run_suite(tree, cache):
     return done.returncode, done.stdout.decode("utf-8", "replace")
 
 
-def judge(status, out, expected, backends, accepted):
+def judge(status, out, expected, backends, how):
     """What is wrong with this run, as a list; empty when the sabotage was caught."""
     if status != 1:
         return ["the suite exited with %d, not 1" % status]
-    failures = {b: {} for b in BACKENDS}
+    if LIBRESSL in backends and "on Apple's LibreSSL" not in out:
+        return ["the suite did not run on LibreSSL"]
+    looked_at = [b for b in BACKENDS + (LIBRESSL,) if b != LIBRESSL or b in backends]
+    failures = {b: {} for b in BACKENDS + (LIBRESSL,)}
     for backend, case, detail in re.findall(r"(?m)^FAIL \[(\w+)\] ([\w-]+): (.*)$", out):
         failures[backend].setdefault(case, []).append(detail)
     for notice, cases in SKIPPABLE.items():
         if notice in out:
             expected = expected - cases
     problems = []
-    for backend in BACKENDS:
+    for backend in looked_at:
         got = failures[backend]
         want = expected if backend in backends else set()
         for case in sorted(want - set(got)):
             problems.append("%s: %s did not fail" % (backend, case))
         for case in sorted(set(got) - want):
             problems.append("%s: %s failed too: %s" % (backend, case, got[case][0]))
-        for case in sorted(want & set(got)) if accepted else ():
-            if not any(d.startswith("ACCEPTED") for d in got[case]):
-                problems.append("%s: %s failed, but its certificate was not accepted: %s"
-                                % (backend, case, got[case][0]))
+        for case in sorted(want & set(got)) if how else ():
+            if not any(how in d for d in got[case]):
+                problems.append("%s: %s failed, but not with %r: %s"
+                                % (backend, case, how, got[case][0]))
     return problems
 
 
@@ -273,6 +362,11 @@ def main():
 
     for name in chosen:   # a pattern that no longer fits is better found now than halfway
         restore(apply(tree, MUTATIONS[name][0]))
+    if sys.platform != "darwin":
+        skipped = [name for name in chosen if LIBRESSL in MUTATIONS[name][2]]
+        chosen = [name for name in chosen if name not in skipped]
+        if skipped:
+            print("SKIP: needs Apple's LibreSSL: " + " ".join(skipped), flush=True)
 
     status, out = run_suite(tree, cache)
     if status != 0:
@@ -286,13 +380,13 @@ def main():
 
     survived = 0
     for name in chosen:
-        edits, expected, backends, accepted = MUTATIONS[name]
+        edits, expected, backends, how = MUTATIONS[name]
         originals = apply(tree, edits)
         try:
             status, out = run_suite(tree, cache)
         finally:
             restore(originals)
-        problems = judge(status, out, expected, backends, accepted)
+        problems = judge(status, out, expected, backends, how)
         if problems:
             survived += 1
             print("NOT CAUGHT  %s\n  %s\n--- suite output (tail)\n%s"

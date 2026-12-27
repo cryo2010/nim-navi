@@ -15,7 +15,8 @@
 ## A connection must also be quiet: open, with nothing waiting to be read. Bytes that
 ## arrive while no request is out are not an answer to the next one, though it would take
 ## them for it. `quiet`, the backend's test, is asked both when a connection is offered
-## and when it is taken out. Bytes that arrive after the second look are beyond it.
+## and when it is taken out. Bytes that arrive after the second look are beyond it. An
+## http/2 connection only has to be usable, see `usableIdle`.
 ##
 ## Not thread-safe: intended for a single-threaded sync program or one async
 ## event loop, matching how a `Navi` client is used.
@@ -31,6 +32,7 @@ type
     maxIdlePerHost: int
     maxIdle: int                 ## global idle cap; 0 = unlimited
     idleTimeoutMs: int           ## max idle lifetime; 0 = no timeout
+    closed: bool                 ## drained for good: takes nothing back
     quiet: QuietTest[C]          ## nil = every connection passes
 
 proc newPool*[C](maxIdlePerHost = 8, maxIdle = 0, idleTimeoutMs = 0,
@@ -68,8 +70,9 @@ proc popIdle*[C](pool: Pool[C], key: string): (bool, C) =
 
 proc pushIdle*[C](pool: Pool[C], key: string, conn: C): bool =
   ## Offer a connection back to the pool. Returns false when the per-host or global
-  ## idle cap is reached or `conn` is not quiet, signalling the caller to close it
-  ## instead.
+  ## idle cap is reached, `conn` is not quiet, or the pool was drained (a request that
+  ## outlived the client's close), signalling the caller to close `conn` instead.
+  if pool.closed: return false
   if not pool.idle.hasKey(key):
     pool.idle[key] = @[]
   if pool.idle[key].len >= pool.maxIdlePerHost:
@@ -100,9 +103,13 @@ proc reapExpired*[C](pool: Pool[C]): seq[C] =
 iterator drain*[C](pool: Pool[C]): C =
   ## Yield every idle connection and empty the pool, for client shutdown. The
   ## caller closes each one; the backend (not this pure pool) owns closing. Any
-  ## not-yet-reaped expired connections are yielded too, so none leak on close.
-  for conns in pool.idle.values:
-    for e in conns: yield e.conn
+  ## not-yet-reaped expired connections are yielded too, so none leak on close. The
+  ## pool takes no connection after this: nobody would close it.
+  pool.closed = true
+  # Emptied before the first yield: an async caller awaits each close, and a request
+  # running meanwhile must not find the connections still here.
+  var conns = move pool.expired
+  for entries in pool.idle.values:
+    for e in entries: conns.add e.conn
   pool.idle.clear()
-  for c in pool.expired: yield c
-  pool.expired = @[]
+  for c in conns: yield c

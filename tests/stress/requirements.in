@@ -1,6 +1,9 @@
+# The FastAPI/hypercorn origin (server/) and the chaos sidecar (chaos/).
 fastapi>=0.110
 hypercorn>=0.16
 websockets>=12          # Starlette WebSocket support under hypercorn
 # Optional response-compression codecs (RESP_COMPRESSION=br|zstd); harmless if unused.
 brotli>=1.1
 zstandard>=0.22
+# hyper-h2: the chaos sidecar decodes inbound HTTP/2 and encodes HPACK with it.
+h2

@@ -58,6 +58,7 @@ nimble tlsBudget          # sync establishment + read budgets as single wall clo
 nimble connectAbandon     # an abandoned connect must not re-race the address pool (needs python3)
 nimble socks              # SOCKS5 proxy + user/pass auth, all native clients (needs python3)
 nimble httpConnect        # HTTP CONNECT proxy: split / oversized / 407 replies (needs openssl + python3)
+nimble httpsProxy         # TLS to an https:// proxy, and the target's TLS inside it (needs openssl + python3)
 nimble unixSocket         # Unix socket transport + failed-TLS teardown (needs python3 + openssl)
 nimble servers            # h2 vs nginx / Caddy / h2o (needs Docker + openssl)
 nimble streamConcurrent   # 50x simultaneous streamed up+down over the h2 mux (needs Docker)
@@ -68,6 +69,7 @@ nimble wsjs               # navi/js WebSocket under Node
 nimble jsCookieJar        # navi/js cookie jar under Node
 nimble jsWsCodec          # proto/ws frame codec under Node (32-bit `int` target)
 nimble jsSseRetry         # navi/js SSE reconnect delay floor + backoff under Node
+nimble jsEnd              # navi/js errors at the end of a stream under Node
 nimble jsReplay           # navi/js keep-alive race replay + fetch error cause under Node
 nimble live               # real public servers/CDNs (network; nightly)
 
@@ -191,12 +193,11 @@ layer, which it does with `os.write(sslsock.fileno(), ...)`; on Windows
 that write cannot land there and the case would pass on the plain stall instead of
 on the late record it exists to measure. The thresholds are tight as well: a 1700 ms
 stall inside a 2000 ms budget, asserted under a 2900 ms ceiling, leaves under a
-second of slack for a loaded Windows runner. The one Windows-specific branch the
-test's fix touches, the WSAETIMEDOUT arm of `lastIoTimedOut`, is still reached on
-Windows by the unit suite: the #452 trickling-proxy case in `test_socks.nim` runs in
-the `test` job and spends an armed `SO_RCVTIMEO` on a blocking socket. What stays
-uncovered on Windows is only its `SSL_ERROR_SYSCALL` call site in `sslReadSome`,
-which needs a real handshake.
+second of slack for a loaded Windows runner. The one Windows-specific branch in this
+area, the WSAETIMEDOUT arm of `lastIoTimedOut`, is reached on Windows by the unit
+suite: the #452 trickling-proxy case in `test_socks.nim` runs in the `test` job and
+spends an armed `SO_RCVTIMEO` on a blocking socket. A bounded TLS read arms no socket
+timeout; it polls a non-blocking socket, as the handshake does.
 
 ---
 
@@ -220,7 +221,7 @@ end-to-end suites drive).
 
 | Test | Verifies |
 |------|----------|
-| `test_h1.nim` | HTTP/1.1 request serialization and the incremental response parser |
+| `test_h1.nim` | HTTP/1.1 request serialization and the incremental response parser; control characters in a header, trailer or chunk line and a status that is not three digits are refused |
 | `test_h2_frame.nim` | HTTP/2 frame encode/decode and SETTINGS handling |
 | `test_h2_conn.nim` | Sans-io h2 client connection driven by simulated server frames: send/receive flow control, DoS limits, retry classification, max concurrent streams, CONTINUATION on send, frame padding, interim responses + trailers, connection errors, flow control on reset streams |
 | `test_h2_hpack.nim` | HPACK decode/encode against RFC 7541 Appendix C; malformed input rejected without crashing; DoS bounds enforced |
@@ -243,11 +244,15 @@ end-to-end suites drive).
 |------|----------|
 | `test_cookies.nim` | Cookie jar expiry (Max-Age and Expires) and domain/path matching (RFC 6265) |
 | `test_digest.nim` | Digest auth: the pure computation (RFC 2617 vector) and the 401-challenge/retry flow end to end |
-| `test_duplex.nim`, `test_duplex_async.nim`, `test_duplex_chronos.nim` | `stream()` with a request body, one spec (`duplex_spec.nim`) on every native client over http/1.1, http/1.1 over TLS and h2, against an origin that answers while the body arrives, before it, or not at all, and records what became of each upload (`support_duplex.nim`): full duplex, backpressure, trailers both ways, early responses, failing producers, `close`/cancel/deadline/drop, no replay, no descriptor left behind. `http3/run.sh` runs the same programs over h3 |
+| `test_duplex.nim`, `test_duplex_async.nim`, `test_duplex_chronos.nim` | `stream()` with a request body, one spec (`duplex_spec.nim`) on every native client over http/1.1, http/1.1 over TLS and h2, against an origin that answers while the body arrives, before it, or not at all, and records what became of each upload (`support_duplex.nim`): full duplex, backpressure, trailers both ways, early responses, failing producers, `close`/cancel/deadline/drop, no replay, no descriptor left behind. `http3/run.sh` runs the same programs over h3. `request()` with an early answer is covered as well, and so are uploads that are given up while nobody reads the response |
 | `test_stream_decompress.nim` | Streaming-response decompression: the incremental decoder fed across chunk boundaries, the `stream()` path decoding a body, and stacked `Content-Encoding` |
-| `test_tls_session.nim` | TLS session cache: which `CRYPTO_EX_INDEX` class the `ex_data` slot is allocated from across OpenSSL/LibreSSL versions (#439), and the insert policy driven with real `SSL_SESSION` objects -- a closed cache declining a late ticket and never reopening (#441), and a peer rejected after the handshake having its session evicted and later ones refused (#440) |
+| `test_tls_session.nim` | TLS session cache: which `CRYPTO_EX_INDEX` class the `ex_data` slot is allocated from across OpenSSL/LibreSSL versions (#439), and the insert policy driven with real `SSL_SESSION` objects -- a closed cache declining a late ticket and never reopening (#441), and a peer rejected after the handshake having its session evicted and later ones refused (#440). Also that the hop to an `https://` proxy shares neither context nor session with a target |
+| `test_async_waits.nim` | How the asyncdispatch backend waits for a socket, against a peer that acts step by step: the end of a wait on a closed connection leaves the socket that got its number alone, a parked write takes nothing from the read beside it, closing ends both, a parked write survives the end of what the peer sends, and waiting neither spins nor leaks memory or handles. With std's plain `addRead` and `addWrite` the first two fail on Windows, and the parked write is lost on Linux |
+| `test_close_connect{,_async,_chronos}.nim` | Closing a client: it opens no connection afterwards and retries nothing, an SSE stream ends, and a request that outlives it does not leave its connection in the pool. On the async clients also a connect that is under way, waiting in the TLS handshake, for a proxy, or between two addresses: it fails at once with `ClientClosedError`, sends nothing more and leaves no TLS context behind |
+| `test_raise_leaks.nim` | That a read timeout, a truncated body, an invalid Huffman string and a refused WebSocket header free what they had built, by the size of the Nim heap |
 | `test_tls_exdata.nim` | Allocating the session cache's `ex_data` index (#439) against the library the suite links: the index is valid, two allocations differ, and where `SSL_get_ex_new_index` is a real export (LibreSSL, OpenSSL 1.0.x) navi's index comes from the same SSL-class counter as a direct call's |
 | `test_tls_options.nim` | Which libraries may be handed an `SSL_OP_*` bit (#444): the `SSL_OP_NO_RENEGOTIATION` number is OpenSSL 1.1.0's, and OpenSSL 1.0.x and LibreSSL spend that bit on unrelated options, so the version gate must exclude them (LibreSSL's pinned 0x20000000 included) |
+| `test_tls_weak_chain.nim` | Which certificate signatures and keys navi refuses itself on a library without security levels (LibreSSL): MD5 and SHA-1, RSA-PSS by its digest, unknown algorithms, short keys, and truncated or damaged DER |
 | `test_tls_identity.nim` | The "verify on, no host" refusal happens before an SSL exists (#435): both client-SSL constructors raise it ahead of `SSL_new`, rather than from `bindExpectedIdentity` afterwards, which abandoned the SSL and its memory BIOs; plus the `insecureSkipVerify` and named-host paths that must still build one |
 | `test_tls_secrets.nim` | In-memory TLS key material (#438): `cleanse` overwriting the bytes rather than only shortening the string (with `setLen` alone as the counter-example), and `clearTlsSecrets` clearing exactly `password`/`keyPem`/`certPem` on a config and on a live client -- after building every ALPN shape's context, leaving the caller's own copy alone, and keeping the material when the build fails; also the documented limit that a literal/`const`-backed secret cannot be wiped under arc/orc |
 
@@ -255,6 +260,18 @@ end-to-end suites drive).
 
 | Test | Verifies |
 |------|----------|
+| `test_h2_idle.nim` | The sync client's pooled h2 connections against a scripted TLS origin (`support_h2idle.nim`), also inside an `https://` proxy: one that the server closed, gave up or broke while it was idle takes no request, a healthy one is reused with its pings and SETTINGS answered; and `parallel()` returns no response that did not arrive (GOAWAY, resets, truncation, end of the connection, timeouts) |
+| `test_send_stall.nim` | The sync client against a peer that stops reading: an upload and a WebSocket send end within `timeouts.read` / `.total`, and `total` does not limit how long a WebSocket lives. Plain sockets and threads only, so it runs on every platform. A TLS record that comes byte by byte does not renew the read timeout |
+| `test_chronos_cancel_write.nim` | Cancelling on chronos: `timeouts.total` and a `CancelToken` end an idempotent request on a pooled connection instead of having it replayed, and a cancelled write still goes out whole, from memory that has not been freed |
+| `test_give_up_async.nim`, `test_give_up_chronos.nim` | Requests that are given up, by a timeout or a token (`give_up_spec.nim`): an upload, a streaming upload, a stream, an SSE or a WebSocket open hangs up and sends nothing more, a body read and an event stream end, `ws.close` does not wait for a stuck send, and requests that share a connect do not fail with the one that was cancelled. Also a silent WebSocket peer that is still being sent to, a reset connection, a connect that leaves a reference cycle behind (`--mm:arc` never frees one), and (Linux) a peer that is slow to take an upload. An answer that comes together with the timeout (`support_late`) leaves neither a closed connection in the pool nor an open one behind, and a handle that is dropped, also in a reference cycle, hangs up, and no cookie. An upload that was stopped never reports the end of its body |
+| `test_give_up.nim` | The same for the sync client's dropped streams, WebSockets and clients, and `drain` on a cancelled token. An open that fails on a new connection leaves no descriptor behind |
+| `test_h2_outcome.nim`, `test_h2_outcome_chronos.nim` | What an h2 request or tunnel send comes to (`h2_outcome_spec.nim`): an answer that comes before the body is out is returned, also when the connection is lost afterwards; an error of the body producer keeps its type; tunnel bytes stay in order under a small window; a send that never went out raises; a request counts as sent once it is written; the keepalive spares a peer that takes an upload and notices one that hangs |
+| `test_h2_give_up.nim`, `test_h2_give_up_chronos.nim` | An h2 stream whose request is given up is reset at once and gives back its slot; one that has not been written yet never is (`h2_give_up_spec.nim`). Behind a write that the peer does not take (`support_h2blocked`), a request that is given up sends nothing at all, and one that is not is reported as never sent when the connection dies |
+| `test_h2_answer.nim`, `test_h2_answer_async.nim`, `test_h2_answer_chronos.nim` | Bad h2 answers end to end (`h2_answer_spec.nim`): malformed ones are errors, a POST whose answer has begun is sent once whatever follows, and a complete answer survives a connection error behind it |
+| `test_sse_end.nim`, `test_sse_end_async.nim`, `test_sse_end_chronos.nim` | The error that ended an event stream is raised by every later `next`, and a cancelled `next` loses no event |
+| `test_ws_end_async.nim`, `test_ws_end_chronos.nim` | The end of a WebSocket (`ws_end_spec.nim`): its error is raised by every later read, a timed-out or cancelled read loses nothing, reading goes on beside a stuck send, and the keepalive spares a peer that takes a long send |
+| `test_big_timeouts.nim`, `test_big_timeouts_async.nim`, `test_big_timeouts_chronos.nim` | Every timeout at `high(int)` works (`big_timeouts_spec.nim`) |
+| `test_unsent.nim` | The progress check behind `timeouts.read` (`backend/unsent`): a level backlog is not a stall if data was accepted, small sends do not extend a read, a backlog the peer works through does; and the length of one TLS write fits a C int |
 | `test_ws_async.nim` | Async WebSocket client (navi/asyncdispatch) against an in-process echo server built from the same sans-io core |
 | `test_ws_chronos.nim` | chronos WebSocket client (navi/chronos) against the same in-process echo server |
 
@@ -272,6 +289,7 @@ way its consumers will build it. These jobs are compile-only unless noted.
 | `tests/js_fallback_{async,chronos}.nim` | **yes** (`compile navi/js`) | A library written on navi/asyncdispatch or navi/chronos also builds under `nim js`, where the entry falls back to navi/js (portable middleware/config/params) |
 | `tests/interop/jsws.sh` | **yes** (`compile navi/js`) | navi/js WebSocket client runs under Node 22+ (global WebSocket) against a native echo server |
 | `tests/js_ws_codec.nim` | **yes** (`compile navi/js`) | The sans-io WebSocket codec compiles under `nim js` and its RFC 6455 vectors pass under Node. navi/js does not use `proto/ws` at runtime, but js is navi's only 32-bit-`int` target, so this is where the 64-bit frame-length guards (#285) meet an `int` that can actually truncate |
+| `tests/interop/js_end.sh` | **yes** (`compile navi/js`) | navi/js: after an error every read of a streamed body or an event stream raises it again, and a cancel token ends both |
 | `tests/interop/js_cookiejar.sh` | **yes** (`compile navi/js`) | navi/js opt-in cookie jar replays a cookie across requests under Node (undici has no cookie store), and the default does not |
 | `tests/packaging/installed_build.sh` | **yes** (`packaging`; its `--h3` leg as a step of `HTTP/3 interop`) | A consumer built against the **installed** package rather than `--path:src`. Installs the working tree into a throwaway nimble dir, asserts every non-.nim build input under `srcDir` arrived (what a `{.compile.}` pragma or a `staticRead`/`slurp` names in any of the spellings Nim accepts, including the `("x.cpp", "-flags")` tuple, the `{.compile("x.c").}` call form, the paren-less `staticRead "x"` and any of them wrapped across lines; what those C/C++ sources `#include` transitively; and every file with a build-input extension), then compiles and runs a hello world on `navi`, `navi/asyncdispatch` and `navi/chronos` against that install, asserting from the compiler's own module list that it read the install and never the checkout. The `--h3` leg repeats it with `-d:naviHttp3`, which is the step that hands the installed `h3client.cpp` to the C++ compiler, so it runs in the h3 toolchain image. This is the only check that can see an `installExt` gap: #465 shipped `h3client.cpp` without `h3client.h` and every other job stayed green |
 
@@ -303,20 +321,23 @@ own **`streaming`** matrix job (four separate checks) — see the row below and 
 | `tls_sabotage.sh` | nightly (`TLS conformance sabotage`) | That the suite above can fail: it runs against copies of `src/` with parts of the verification removed, and must fail in the cases each one breaks |
 | `ca_verify.sh` → `ca_verify.nim`, `host_verify.nim`, `host_wildcard.nim`, `tls_resume.nim` | **yes** (`interop`) | Private-CA verification: a server cert signed by a throwaway CA; navi (sync) trusts it via `TlsConfig.caFile` and rejects the same server without the CA (system trust lacks that root). Then the identity rules: a matching subject CN must not rescue a SAN mismatch (all three native clients) and partial wildcards are refused (sync). Then TLS session resumption on the second connection (all three) |
 | `http_connect.sh` → `http_connect{,_async}.nim` | **yes** (`TLS transport interop`) | HTTP CONNECT to a verified TLS origin, all three native clients: a 200 split across two TCP segments, one larger than a single read, and a 407, which must surface as the proxy's status line |
+| `https_proxy.sh` → `https_proxy.nim`, `https_proxy_leak.nim` | **yes** (`TLS transport interop`) | An `https://` proxy (#483), all three native clients. The proxy and the target have certificates that are valid for their own name only. Verified: h1 and h2 inside the tunnel with 5 MiB each way, WebSocket, SSE, http targets, resumption on both layers; each way to refuse the proxy, after which its log must show no request byte; that pins, the callback, the client certificate and `insecureSkipVerify` stay with the target; where the credentials go; 407, junk, stalls at every stage, trickled bytes and truncation. On macOS it runs a second time on Apple's LibreSSL. `https_proxy.sh leaks` runs a loop of good and failing connections under Valgrind (Linux) |
 | `socks5.sh` → `socks5{,_async}.nim` | **yes** (`TLS transport interop`) | SOCKS5 with no auth, user/pass and wrong credentials, all three native clients. The origin is plain http: this covers the SOCKS handshake; `tls_conformance.sh` covers TLS behind it |
 | `unixsocket.sh` → `unixsocket{,_async,_tls,_tls_leak}.nim` | **yes** (`TLS transport interop`) | Unix domain sockets: plain http on all three native clients; TLS on chronos, where a certificate for another name must be refused with the TLS reason (#420); and on asyncdispatch, 40 failed handshakes that must leak no descriptor (#427, needs `/proc`, so Linux) |
+| `send_stall.sh` → `send_stall.nim` | **yes** (`TLS transport interop`) | Uploads and WebSocket sends to a peer that stops reading, or reads slowly but steadily, over plain TCP, TLS and an `https://` proxy, h1 and h2, all three native clients: each ends within `timeouts.read` / `.total` or completes, frames started together stay in order, and an h2 connection outlives a cancelled upload |
 | `tls_stall.sh` → `tls_stall.nim` | **yes** (`TLS transport interop`) | Cancellation through the chronos TLS pump (#430): a server that handshakes and never answers; the read and total timeouts must reach the caller, with no request replayed on a second connection |
 | `tls_pin.sh` → `tls_pin.nim`, `tls_reject_resume.nim` | **yes** (`interop`) | SPKI pinning, an in-memory `caBundle` and the `verifyCallback` against a private-CA server, plus session hygiene after a rejection (#440): on all three native backends, pinned to TLS 1.2 and to TLS 1.3, two sequential requests through one client where the FIRST is refused post-handshake (wrong pin, or a callback that refuses once) must leave the second doing a FULL handshake -- `openssl s_server -www` names the session state in the page it serves, and a control scenario that rejects nothing must report `Reused` so a `New` really is the eviction |
 | `highfd.sh` → `highfd.nim` | **yes** (`interop`) | Readiness waits above `FD_SETSIZE` (sync, POSIX): the client burns ~1100 descriptors with `dup(2)` so its socket lands above 1024, then requests with a read timeout armed (the only case that reaches the readiness wait). Built fortified, so the pre-#429 `select()` wait aborts in glibc's `FD_SET` instead of corrupting memory quietly. Needs room above 1024 descriptors (`docker run --ulimit nofile=4096:4096` if the image's hard limit is lower) |
 | `tls_truncate.sh` → `tls_truncate.nim` | **yes** (`interop`) | Unclean TLS close (#426), all three native clients: a python TLS server answers with a body delimited only by the close and then cuts the connection with a RST or a bare FIN instead of a `close_notify`; navi must raise rather than return the short body, on the buffered drain and on the streamed reader. The same run checks the regression side: the same body ended with `unwrap()` is delivered, a short `Content-Length` body still reports the parser truncation, a keep-alive pair is unaffected, and an `openssl s_server -www` page (until-close, closed cleanly) still arrives |
+| `h2_mux.sh` → `h2_mux.nim` | **yes** (`interop`) | Requests on shared h2 connections, asyncdispatch and chronos, against `h2_mux_server.py` (python3, no packages): a POST answered in full before its body is out, on a connection that is then reset, returns that answer and is processed once; `close` ends the connections that a refused stream or a GOAWAY left behind; a WebSocket `close` that is cancelled still closes its connection (chronos) |
 | `tls_read_during_write.sh` → `tls_read_during_write.nim` | **yes** (`interop`) | The chronos TLS pump keeps reading while one of its own writes is in flight (#444): a python TLS server greets the client and then stops reading, and its listening socket carries a tiny `SO_RCVBUF` so a 4 MiB `write` is guaranteed to park inside `transport.write` holding the pump's write lock. Drives `ChronosTls` directly (the defect is in the pump, not in an HTTP layer) and asserts the greeting reaches `readSome` while that write is still blocked |
 | `tls_budget.sh` → `tls_budget.nim` | **yes** (`interop`) | Establishment and read budgets as single wall clocks (#442, sync): three python TLS servers driven by `stall_tls_server.py`. A handshake-deaf one accepts the TCP connection and never answers the ClientHello, so a bounded handshake can only end at navi's own budget and must do so as `TimeoutError` with the connect wording (under `timeouts.connect` and under a bare `timeouts.total`). A second one goes silent after the request and then writes a bare TLS record header late in the read budget, so the readiness wait is woken by bytes carrying no application data and `SSL_read` has to recv again: the run asserts the read ends at the budget instead of buying a second full window (the pre-fix stall was ~2x `timeouts.read`, and overshot `timeouts.total` by as much). A healthy third server is the control for both handshake paths, bounded (poll-driven, non-blocking) and unbounded (plain blocking `SSL_connect`) |
 | `streaming.sh` → `streaming_client.nim` (+ `streaming_server.nim` for h1) | **yes** (`file streaming …`, 4 checks) | File streaming (sync) as a matrix of protocol × direction: for http/1.1 (a local Nim server) and http/2 (nghttpd), upload via a streamed body (`body = producer`) and download via `stream()`/`each`. Each check asserts the transfer used that protocol (`res.httpVersion`) and the bytes hash-match a 3 MiB original |
 | `servers.sh` → `servers_{sync,async}.nim` | **yes** (`multiserver`) | h2 client against three unrelated stacks (nginx, Caddy/Go, h2o) over TLS via docker compose, plus the chronos h1+TLS leg; ALPN negotiation and a 256 KiB body (receive flow control) |
 | `streaming_concurrent/` (`nimble streamConcurrent`) | local | Concurrent streaming (navi/asyncdispatch): fires N (default 50, `NAVI_CONCURRENT_N`) simultaneous streamed downloads, then uploads, then a mixed batch, over one h2 connection against the FastAPI server; verifies every transfer by SHA-1 and asserts they all multiplexed onto a single connection (`openedConnections == 1`). Docker compose, one command |
 | `sse/` (`nimble sse`) | **yes** (`SSE reconnect interop`) | SSE reconnection (navi/asyncdispatch): a FastAPI SSE server drops the connection after 3 events per request, so the client must reconnect and resume from Last-Event-ID to receive all 10 events in order over the h2 mux. Also exercises the SSE client shutdown (close joins the mux). Docker compose, one command |
-| `ws_h3/run.sh` → `client{,_chronos,_sync}.nim` + `client_noconnect{,_chronos,_sync}.nim` | local (h3 image) | WebSocket over HTTP/3 Extended CONNECT (RFC 9220) against an aioquic h3 origin, on all three native clients. Two halves: the normal path opens the CONNECT tunnel and echoes frames, and a second origin whose SETTINGS advertises `ENABLE_CONNECT_PROTOCOL=0` (it would still answer a CONNECT with 200) proves navi waits for the peer's SETTINGS and refuses to submit the CONNECT at all, failing fast with the same `ProtocolError` the h2 path raises (#393). Needs a `-d:naviHttp3` toolchain + aioquic, so run it inside the h3 image (`tests/stress/Dockerfile.h3`); see the header of `run.sh` for the one-liner |
-| `http3/run.sh` → `*_test.nim` | **yes** (`HTTP/3 interop`) | The whole HTTP/3 leg (`-d:naviHttp3`) against a Caddy h3 origin: verified GETs, SPKI pins and `verifyCallback`, IP-literal origins (iPAddress SAN, no SNI), transparent Alt-Svc dispatch, request trailers, multiplexing, streaming, the shared `SSL_CTX` cache, and an fd/heap leak check that also runs under ASan+UBSan. Certificate verification has its own suite here (`verify.sh`, below). The ALPN gate probes (`alpn_test.nim`, `alpn_async_test.nim`, `alpn_chronos_test.nim`, #445) additionally need a peer Caddy cannot be -- an aioquic listener that completes the handshake and selects no ALPN protocol (`noalpn_server.py`) -- and assert, once per opener (each drives its own handshake loop and teardown), that navi refuses it pre-submit as a plain `QuicError` and closes with crypto_error(no_application_protocol). The duplex upload legs run the unit suite's `test_duplex*` programs against another aioquic peer (`duplex_server.py`), the sync and asyncdispatch ones also under ASan+UBSan. `last_words.nim` uses the same peer to check, on each client, that what a server sent before it closed the connection is still heard. Build and run it as one image: `docker build -f tests/interop/http3/Dockerfile -t navi-h3 . && docker run --rm navi-h3` |
+| `ws_h3/run.sh` → `client{,_chronos,_sync}.nim` + `client_noconnect{,_chronos,_sync}.nim` | local (h3 image) | WebSocket over HTTP/3 Extended CONNECT (RFC 9220) against an aioquic h3 origin, on all three native clients. Three parts: the normal path opens the CONNECT tunnel and echoes frames, and a second origin whose SETTINGS advertises `ENABLE_CONNECT_PROTOCOL=0` (it would still answer a CONNECT with 200) proves navi waits for the peer's SETTINGS and refuses to submit the CONNECT at all, failing fast with the same `ProtocolError` the h2 path raises (#393). In the third (`backpressure.nim`) the origin grants no flow-control window: a send waits, within `timeouts.read` and `.total`, until there is room or the tunnel ends, memory does not grow, and `receive` goes on meanwhile. Needs a `-d:naviHttp3` toolchain + aioquic, so run it inside the h3 image (`tests/stress/Dockerfile.h3`); see the header of `run.sh` for the one-liner |
+| `http3/run.sh` → `*_test.nim` | **yes** (`HTTP/3 interop`) | The whole HTTP/3 leg (`-d:naviHttp3`) against a Caddy h3 origin: verified GETs, SPKI pins and `verifyCallback`, IP-literal origins (iPAddress SAN, no SNI), transparent Alt-Svc dispatch, request trailers, multiplexing, streaming, requests that are given up (`giveup_test.nim`, against an upstream that stays silent), handles that nobody closes and requests that end beside others on their connection, uploads that are given up, servers that go silent, leave or refuse, and idle connections that the server closed or gave up (`handles_test.nim`, against `handles_origin.py`, also under ASan), the shared `SSL_CTX` cache, and an fd/heap leak check that also runs under ASan+UBSan. Certificate verification has its own suite here (`verify.sh`, below). The ALPN gate probes (`alpn_test.nim`, `alpn_async_test.nim`, `alpn_chronos_test.nim`, #445) additionally need a peer Caddy cannot be -- an aioquic listener that completes the handshake and selects no ALPN protocol (`noalpn_server.py`) -- and assert, once per opener (each drives its own handshake loop and teardown), that navi refuses it pre-submit as a plain `QuicError` and closes with crypto_error(no_application_protocol). The duplex upload legs run the unit suite's `test_duplex*` programs against another aioquic peer (`duplex_server.py`), the sync and asyncdispatch ones also under ASan+UBSan. `last_words.nim` uses the same peer to check, on each client, that what a server sent before it closed the connection is still heard. Build and run it as one image: `docker build -f tests/interop/http3/Dockerfile -t navi-h3 . && docker run --rm navi-h3` |
 | `httpbin.sh` → `httpbin_test.nim`, `httpbin_js.nim` | **yes** (`httpbin`) | Full httpbin breadth (every method, bodies, auth, redirects, decompression, cookies) behind Caddy (TLS+h2) across all four clients; also streaming download via `stream()`/`each` on all four and streamed body upload (`body = producer`) on the native clients (buffered on js); offline (never published to the host) |
 | `chronos_cafile.sh` → `chronos_cafile.nim` | **yes** (`TLS transport interop`; `interop-tls` on Windows) | Custom-CA verification on chronos (`TlsConfig.caFile`): a server cert signed by a private CA is accepted with that CA and refused without it, and a connect timeout must not swallow the TLS reason (#420) |
 | `live.nim` (`nightly.yml`) | nightly (Linux and Windows) | Real public servers/CDNs (Google, Cloudflare, …) to catch h2/TLS bugs only independent stacks provoke, and the only check of public chains against the default trust store on Windows. Network noise is a SKIP; a rejected certificate is a failure, and so is a run in which no site was OK. Never a per-PR gate |
@@ -331,6 +352,8 @@ intended reason before it starts.
 - **Chain and validity:** valid through an intermediate (accepted), expired, not yet
   valid, self-signed, untrusted root, missing intermediate, expired intermediate,
   an issuer that is not a CA, a client-only EKU, an altered signature, a weak leaf.
+  A new root cross-signed by an old, weak one: accepted with the new root trusted, alone
+  or beside the old one, and refused with only the old one.
 - **Identity:** wrong DNS name, wrong IPv4 address, wrong IPv6 address, and the right
   one of each accepted; SNI sent for names and not for IP literals.
 - **Other ways to open a connection:** through a CONNECT proxy, through a SOCKS5 proxy,
@@ -338,6 +361,12 @@ intended reason before it starts.
   with no timeouts set (the sync client then runs a different, blocking handshake), and
   with a verify-off and a verify-on client in one process. Each of these is tested with
   two bad certificates, a wrong DNS name and an expired one, not with the whole list.
+- **After the handshake:** a session cached with verification off is resumed with it on,
+  directly, without timeouts, through both proxies, over `wss` and over a Unix socket, with
+  a wrong DNS name and an expired certificate (plus a wrong IP address, directly). A resumed handshake carries no certificate,
+  so OpenSSL checks nothing in it and only navi's own `verifyPeer` is left to refuse. The
+  server confirms that the session was resumed and that no application data followed. A
+  good certificate's session is accepted. SPKI pins are also checked over a Unix socket.
 - **Trust store:** `caFile` replaces the default roots, `SSL_CERT_FILE` and
   `SSL_CERT_DIR` are each ignored on these clients (`openssl verify` first confirms
   that what they offer would be accepted if honoured), and a private CA added to the
@@ -353,10 +382,14 @@ expected TLS alert, and not one byte of application data (the request carries an
 Set `NAVI_OPENSSL` to choose the `openssl` binary (3.0 or later; LibreSSL will not do).
 The default-store case never edits a real store. On Linux it bind-mounts a bundle over
 the system one inside a private mount namespace, which needs root or `sudo`; on
-Windows it uses a `cacert.pem` beside a copy of the test binary; macOS has no isolated
-way to do it, so the case is an explicit SKIP there and stays untested.
-`NAVI_TLS_REQUIRE_DEFAULT_STORE=1`, which the Linux and Windows jobs set, turns a skip
-into a failure. A machine without IPv6 loopback prints a SKIP for the IPv6 cases, and
+Windows it uses a `cacert.pem` beside a copy of the test binary. On macOS a small
+library, `tls_store_redirect.c`, is loaded into the client process alone
+(`DYLD_INSERT_LIBRARIES`) and opens the bundle where the client opens
+`/etc/ssl/cert.pem`; it needs no privileges, and pointing it at an unchanged copy of the
+store must change nothing. macOS also runs the whole suite with the sync client on
+Apple's LibreSSL, navi's fallback there, plus weak keys and a TLS 1.1 server, which
+OpenSSL 3 refuses by its security level and navi has to refuse itself there. Linux and macOS compare the store's hash afterwards.
+`NAVI_TLS_REQUIRE_DEFAULT_STORE=1`, which every CI job sets, turns a skip into a failure. A machine without IPv6 loopback prints a SKIP for the IPv6 cases, and
 fails under CI.
 
 On Windows a client's TLS alert can be lost when the connection resets, so there the
@@ -366,24 +399,42 @@ record gets that second chance: the client's own error must be right every time.
 **Sabotage.** `tls_sabotage.sh` checks the checker: it breaks one part of a temporary
 copy of `src/` at a time and requires the suite to fail in the cases that part protects.
 navi checks the certificate's name and chain twice, inside the handshake and again after
-it in `verifyPeer`. Hard-wiring only the later host check to "match" therefore changes
-nothing a server can observe, and no end-to-end suite catches it; both name checks have
-to go before a wrong host is accepted. Dropping only the in-handshake name check is
-caught, because the server then no longer sees the handshake refused. The later layer
-is covered by unit tests that call `verifyPeer` on a session whose handshake checked
-nothing. One gap remains: a client that stopped calling `verifyPeer` while its
-in-handshake check still worked would pass everything.
+it in `verifyPeer`, and each layer hides the loss of the other from a full handshake. So
+the script also removes each one alone, per backend and, on the async backends, per
+connect path (TCP and Unix socket). Without the in-handshake name check, every
+wrong name must still be refused, by `verifyPeer`, with its own message. Without
+`verifyPeer`, the `resumed` cases must accept the bad certificate, which is what gives
+its absence away. These edits exist only in the script's copy of the tree: navi has no
+option, define or environment variable that removes a layer. Unit tests also
+call `verifyPeer` on a session whose handshake checked nothing.
 
 **HTTP/3** verifies in separate C++ code, after the QUIC handshake, so the results above
 say nothing about it. `tests/interop/http3/verify.sh`, part of the `HTTP/3 interop` job,
 runs the expired, not-yet-valid, wrong-name, wrong-address (IPv4 and IPv6),
 missing-intermediate, non-CA issuer,
 untrusted-root and self-signed cases on all three clients. Each needs the X509 code in the `QuicTlsError`
-and an origin that saw no request. It also checks the default store, where this leg
-does honour `SSL_CERT_FILE`, and that a refused h3 origin falls back to a verified h2
-one. `verify_sabotage.sh` is its sabotage check, also nightly. The image's toolchain is
-pinned by commit, version and digest so an upstream release cannot break the check;
-bump the pins by hand.
+and an origin that saw no request, nor the end of the handshake, but did receive the TLS
+alert for that defect; so do a wrong pin, a refusing verify callback, an empty
+certificate list and a signature by another key. The suite then gives one host several
+addresses, some silent, some refusing, some with an expired certificate, and checks which
+one is used, how long that takes, which error is reported when none works, and that
+nothing is left open after a win, a timeout or a cancellation. An origin that asks for a
+client certificate must get it once accepted and never when refused. `socket_faults.c`
+makes the UDP socket fail with EPERM, EMSGSIZE and ECONNREFUSED before and after the
+server has answered, and origins that go silent, reset or hang up check the time limits.
+`run.sh` runs all of it a second time under ASan+UBSan with leak detection, which only
+the asyncdispatch fallback and close steps go without (a comment there says why). A
+closed client must open no QUIC connection, cache no TLS context and give up the connects
+under way. It also checks the
+default store, where this leg does honour `SSL_CERT_FILE`, and that a refused h3 origin
+falls back to a verified h2 one. `hostile.sh`, which `run.sh` runs for orc, arc and ASan,
+is about a server that is authentic but hostile, or a network that is: answers before the
+request is out, lost packets, floods, endless headers and bodies, refused bodies. Each test
+is a process of its own on each client, so that a crash is the failure of one test.
+`verify_sabotage.sh` is the sabotage check of both, also
+nightly; `ci.yml` runs it with `--check`, which only makes sure that each of its edits still
+finds the text it replaces. The image's toolchain is pinned by commit, version and digest so an upstream
+release cannot break the check (see [Pinned inputs](#pinned-inputs)).
 
 ### File streaming
 
@@ -467,8 +518,7 @@ Where each is exercised:
   sends WINDOW_UPDATE) still completes (the chunk is a future the test completes
   once the HEADERS write is done, and a callback behind the mux's continuation
   cancels it on the yield, so no step depends on a write completing in place); control: a request cancelled after its
-  HEADERS went out is still RST. `test_h2_conn` covers `refundUnsent` at the sans-io
-  level.
+  HEADERS went out is still RST.
 
 `navi/js` **buffers** a streamed request body (`body = producer`) (drains the producer, then sends one body):
 `fetch` cannot reliably stream a request body. See the client matrix in the
@@ -523,6 +573,88 @@ docker run --rm navi-leakcheck valgrind asyncdispatch streamdownc
 docker run --rm navi-leakcheck sanitize sync http1s
 docker run --rm navi-leakcheck js wss
 ```
+
+---
+
+## Pinned inputs
+
+CI and the Docker images build from fixed inputs, so a run changes only when a commit
+does, and an upstream account that is taken over cannot put new code into them. Nothing
+is downloaded from nim-lang.org.
+
+| Input | Pinned by | Where | Moved by |
+|---|---|---|---|
+| GitHub Actions | commit | `.github/workflows/`, `.github/actions/` | Dependabot |
+| Base images | digest | every `Dockerfile` and `docker-compose.yml` | Dependabot |
+| Rust crates (benchmark client) | version and checksum | `Cargo.lock`, built with `--locked` | Dependabot |
+| Python packages | version and hash | `requirements.txt`, locked from `requirements.in` | Dependabot |
+| Nim | build and SHA-256; digest for the `nimlang/nim` image | `setup-nim`, `distro_smoke.sh`, the Dockerfiles | `pins.py bump nim`, `nim-image` |
+| Nim packages | commit | `tests/packaging/nimble_deps.sh`, and nowhere else | `pins.py bump <package>` |
+| OpenSSL, nghttp3, ngtcp2 | commit | the three HTTP/3 Dockerfiles | `pins.py bump <library>` |
+| actionlint; MSYS2's OpenSSL | digest; version | `ci.yml`; `setup-navi-windows` | `pins.py bump actionlint`, `msys2-openssl` |
+| Node | version (`setup-node` gets it from GitHub's `node-versions`, without a hash of ours) | `ci.yml`, `windows.yml` | `pins.py bump node`, in the 22 line |
+
+**Who bumps, and when.** Once a month, Dependabot opens at most one pull request per group
+(actions, images, compose images, Python, Rust), for releases at least a week old, and the
+`pins` workflow lists everything else that has a newer release in one issue. To act on it:
+
+```sh
+python3 tests/packaging/pins.py outdated      # the same list, with a link to each diff
+python3 tests/packaging/pins.py bump openssl  # rewrites every place that repeats the pin
+```
+
+Read the diff, then open a pull request: CI is the test of the bump. Nothing merges by
+itself, and no workflow has a token that could. Do not wait for the month when a pinned
+input gets a security fix.
+
+- `nimble_deps.sh` is how every job and image installs a Nim package. It fetches the
+  pinned commit, installs it with nimble offline, and fails unless exactly that commit is
+  there afterwards, with that commit's files: it compares them, also for a package that was
+  installed earlier. (A program nimble compiled, checkmate, is not compared.) `nimble
+  install` alone exits 0 when it installed nothing and takes
+  whatever a tag, or a dependency's newest release, points at.
+- CI builds with Nim 2.2.10, the oldest version `navi.nimble` accepts, so moving that pin
+  leaves the declared minimum untested unless the minimum moves too.
+- vortex is left out of the list: its commit is part of what stress numbers are compared
+  under, so it moves only on purpose (`bump vortex <commit>`).
+- To change a Python requirement, edit `requirements.in` and run, in its directory and
+  with the Python its image has, `pip-compile --allow-unsafe --generate-hashes
+  --strip-extras requirements.in`.
+- Not pinned: distro packages from apt, Homebrew and MSYS2 (OpenSSL aside), and the stock
+  images of the `distros` job, whose point is what users have today.
+
+`pins.py check` runs on every pull request (`pinned inputs and workflow lint`) and needs
+PyYAML. `pins_test.py` proves that each of these can fail:
+
+- **Workflows and actions**, read as YAML, so spelling does not matter. Every `uses:` is a
+  commit with its `# vX.Y.Z`, or an action in `.github/actions`; every image in
+  `container:`, `services:` and `docker run` has a digest, is built here, or is one of the
+  `distros` stock images; every `*-version:` input is exact. Permissions, and the events
+  that may start a workflow, are what `pins.py` lists. Checkouts keep no credentials.
+- **Commands** in `run:` steps and in `RUN`. Each one, also inside `$(...)`, a pipe or an
+  `if`, has to be on the list in `tests/packaging/policy.py`, so a download nobody has
+  looked at fails however it is written. An image may not use `ADD`, a `RUN` flag, a
+  heredoc or a `# syntax=` line.
+- **Commands in `*.sh` files**: only those that name a program that can fetch (`curl`,
+  `git`, `pip`, `docker`, ...) have to be on the list, and a shell may not run text it is
+  piped or `eval`s. A command name put together from variables, or a download inside a
+  Python or Nim program, is not seen. Neither is what `navi.nimble`'s tasks run.
+- **Images**: every `FROM` and compose `image:` has a digest, and every Dockerfile is built
+  for pull requests by `ci.yml` or `images.yml`, whose path filter covers what it copies.
+- **Archives**: `setup-nim` and `distro_smoke.sh` are run with a fake download, which they
+  have to refuse before unpacking it.
+- **Repeated pins** agree, `requirements.txt` files are locked by hash, and Dependabot knows
+  every directory it should look at.
+
+Whether a pinned commit is the release it is labelled with takes the network:
+`pins.py verify` looks up every action, Nim package, HTTP/3 library and Nim archive. The
+`pins` workflow does that every week, and fails and opens a "Pinned tag moved" issue if one
+is not; a pull request does it for the pins it changes. Docker tags are not compared: they
+move with every rebuild, and the digest is the pin.
+
+The `images` workflow builds the images no other job does, with nim-lang.org unreachable:
+for a pull request that changes how they are built, and every Monday, because they also
+copy `src/`, and two of them compile OpenSSL.
 
 ---
 

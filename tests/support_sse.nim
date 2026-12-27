@@ -23,6 +23,7 @@ type SseFlapSrv* = object
   total*: int            ## stop accepting (and exit the thread) after this many
   preamble*: string      ## sent on every connection (e.g. "retry: 0\n\n")
   event*: string         ## sent once the empty phase is over
+  echo*: bool            ## answer with one event that holds the request body instead
 
 proc serveSseFlap(ctx: SseFlapSrv) {.thread.} =
   var server = newSocket()
@@ -40,10 +41,18 @@ proc serveSseFlap(ctx: SseFlapSrv) {.thread.} =
       if c.len == 0: break
       req.add c
       if req.len >= 4 and req[^4 .. ^1] == "\r\n\r\n": break
+    let at = req.toLowerAscii.find("content-length: ")
+    var posted = ""
+    if at >= 0:
+      while posted.len < parseInt(req[at + 16 .. ^1].splitLines[0]):
+        let c = client.recv(1)
+        if c.len == 0: break
+        posted.add c
     inc served
     if ctx.conns != nil: ctx.conns[] = served
     var body = ctx.preamble
-    if served > ctx.emptyConns: body.add ctx.event
+    if ctx.echo: body.add "data: " & req.splitWhitespace[0] & " " & posted & "\n\n"
+    elif served > ctx.emptyConns: body.add ctx.event
     try:
       # `flags = {}`: std/net's default SafeDisconn swallows a peer reset without
       # advancing the write offset, which spins the send loop on Windows.

@@ -12,7 +12,6 @@ import ./support_h2peer
 
 const
   h2BackendName = "chronos"
-  h2BoundBasePort = 9490
 
 template napMs(ms: int): untyped = sleepAsync(chronos.milliseconds(ms))
 

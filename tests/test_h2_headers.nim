@@ -29,6 +29,17 @@ suite "h2 request header mapping":
     check not list.has("host")
     check list.value("x-trace") == "abc"
 
+  test ":authority should bracket an IPv6 literal and omit only the default port":
+    var req = post()
+    for (url, want) in {"https://[2001:db8::1]/": "[2001:db8::1]",
+                        "https://[2001:db8::1]:8443/": "[2001:db8::1]:8443",
+                        "https://example.com:443/": "example.com",
+                        "http://example.com:443/": "example.com:443"}:
+      req.url = parseUrl(url)
+      check h2HeaderList(req).value(":authority") == want
+      check h2ConnectHeaderList(req.url, "websocket", initHeaders())
+        .value(":authority") == want
+
   test "a caller-supplied Content-Length should be dropped on a streamed upload (#294)":
     # The DATA frames are produced chunk by chunk, so the caller's length cannot be
     # trusted; forwarding it makes the message malformed when it disagrees with the

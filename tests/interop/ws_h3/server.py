@@ -8,7 +8,22 @@
 # conforming client must refuse to send the CONNECT at all. It still answers one
 # with 200 if it arrives, so a client that ignores the setting is caught by the test
 # rather than masked by a server-side rejection.
-import asyncio, os, struct
+#
+# The paths under /send/ are for backpressure.nim. They answer each message with its
+# length ("got <n>") instead of echoing it, and stop granting flow-control window when the
+# tunnel opens, so the client can send WS_WINDOW bytes and no more. What else happens:
+#
+#   /send/deaf    nothing
+#   /send/late    after a second all the window the client wants
+#   /send/slow    some more room every 150 ms
+#   /send/reset, /send/stop, /send/half, /send/bye
+#                 after 300 ms a RESET_STREAM, a STOP_SENDING, a FIN, or the end of the
+#                 connection
+#   /send/talk    the server goes on talking: a message and a ping every 20 ms
+#   /send/count   600 messages, "0" to "599", 2 ms apart, and then nothing
+#   /send/frozen  after 200 ms the server does nothing at all for 2 s
+#   /send/pings   200,000 pings of 100 bytes as fast as they go out, and never any room
+import asyncio, os, struct, time
 from aioquic.asyncio import serve
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.quic.configuration import QuicConfiguration
@@ -98,6 +113,72 @@ class WsH3Protocol(QuicConnectionProtocol):
             for e in self._http.handle_event(event):
                 self._h3_event(e)
 
+    def _starve(self, sid, what):
+        quic, loop = self._quic, asyncio.get_running_loop()
+        limits = ("_write_stream_limits", "_write_connection_limits")
+        grant = {name: getattr(quic, name) for name in limits}   # fails if aioquic renames
+
+        def starve():
+            for name in limits:
+                setattr(quic, name, lambda *a, **k: None)
+
+        def feed():
+            for name in limits:
+                setattr(quic, name, grant[name])
+            self.transmit()
+
+        def trickle():
+            feed()
+            starve()
+
+        starve()
+
+        def every(seconds, act):
+            def turn():
+                if quic._state.name != "CONNECTED" or sid not in quic._streams:
+                    return
+                act()
+                loop.call_later(seconds, turn)
+            loop.call_later(seconds, turn)
+
+        def talk():
+            self._http.send_data(sid, encode_frame(1, b"news") + encode_frame(9, b"?"), False)
+            self.transmit()
+
+        def end(act):
+            def run():
+                act()
+                self.transmit()
+            loop.call_later(0.3, run)
+
+        if what == "late":
+            loop.call_later(1, feed)
+        elif what == "slow":
+            every(0.15, trickle)
+        elif what == "reset":
+            end(lambda: quic.reset_stream(sid, 0x102))
+        elif what == "stop":
+            end(lambda: quic.stop_stream(sid, 0x102))
+        elif what == "half":
+            end(lambda: self._http.send_data(sid, b"", True))
+        elif what == "bye":
+            end(self.close)
+        elif what == "talk":
+            every(0.02, talk)
+        elif what == "frozen":
+            loop.call_later(0.2, time.sleep, 2)
+        elif what == "count":
+            count = iter(range(600))
+
+            def tell():
+                n = next(count, None)
+                if n is not None:
+                    self._http.send_data(sid, encode_frame(1, b"%d" % n), False)
+                    self.transmit()
+            every(0.002, tell)
+        elif what == "pings":
+            self._http.send_data(sid, encode_frame(9, b"?" * 100) * 200_000, False)
+
     def _h3_event(self, e):
         if isinstance(e, HeadersReceived):
             hd = dict(e.headers)
@@ -112,6 +193,9 @@ class WsH3Protocol(QuicConnectionProtocol):
                     answer.append((b"sec-websocket-protocol", offered[-1].strip()))
                 self._http.send_headers(e.stream_id, answer)
                 self._bufs[e.stream_id] = b""
+                self._path = hd[b":path"].decode()
+                if self._path.startswith("/send/"):
+                    self._starve(e.stream_id, self._path[len("/send/"):])
             else:
                 self._http.send_headers(e.stream_id, [(b":status", b"404")], end_stream=True)
             self.transmit()
@@ -121,6 +205,10 @@ class WsH3Protocol(QuicConnectionProtocol):
             for opcode, payload in frames:
                 if opcode == 8:
                     print("WS_H3_CLOSE", int.from_bytes(payload[:2], "big"), flush=True)
+                if self._path.startswith("/send/"):
+                    if opcode not in (1, 2):
+                        continue
+                    opcode, payload = 1, b"got %d" % len(payload)
                 self._http.send_data(e.stream_id, encode_frame(opcode, payload), end_stream=False)
             self.transmit()
 
@@ -133,6 +221,8 @@ async def main():
     # SETTINGS_ENABLE_CONNECT_PROTOCOL=1) requires a datagram frame size.
     cfg.max_datagram_frame_size = 65536
     cfg.idle_timeout = float(os.environ.get("WS_IDLE_TIMEOUT", "60"))
+    if "WS_WINDOW" in os.environ:
+        cfg.max_stream_data = int(os.environ["WS_WINDOW"])
     cfg.load_cert_chain(os.environ["WS_CERT"], os.environ["WS_KEY"])
     await serve(host, port, configuration=cfg, create_protocol=WsH3Protocol)
     print("WS_H3_SERVER_READY connect_protocol=%d" % int(ENABLE_CONNECT), flush=True)

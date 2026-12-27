@@ -104,7 +104,7 @@ if [ "$server" = vortex ]; then
     vortex_build="@${vb_ref:0:12}/${vb_rt:-?}"
   fi
 else
-  command -v hypercorn >/dev/null || { echo "hypercorn required (pip install -r server/requirements.txt)"; exit 127; }
+  command -v hypercorn >/dev/null || { echo "hypercorn required (pip install -r tests/stress/requirements.txt)"; exit 127; }
 fi
 
 work="$(mktemp -d)"

@@ -19,17 +19,22 @@
 ##   * with verification on the error names the exact X509 code;
 ##   * the server saw one connection, the matching TLS alert, and no application
 ##     data, so navi refused during the handshake and leaked nothing.
-import std/[net, os, strutils, tables]
+##
+## The `resumed` cases are the exception: they need the check that FOLLOWS the
+## handshake. A resumed handshake carries no certificate, so OpenSSL verifies nothing
+## in it, and a session cached with verification off gets a bad server that far. Only
+## `verifyPeer` is then left to refuse it, on every way of opening a connection.
+import std/[net, openssl, os, strutils, tables]
 when defined(useAsync):
   import navi/asyncdispatch
-  const backend = "asyncdispatch"
+  const backend {.strdefine: "naviTlsLabel".} = "asyncdispatch"
 elif defined(useChronos):
   import navi/chronos
-  const backend = "chronos"
+  const backend {.strdefine: "naviTlsLabel".} = "chronos"
 else:
   import std/macros
   import navi
-  const backend = "sync"
+  const backend {.strdefine: "naviTlsLabel".} = "sync"
   template await(x: untyped): untyped = x
   macro async(p: untyped): untyped =
     ## Lets the sync build share the async signatures: Future[T] becomes T.
@@ -78,7 +83,20 @@ const badCases = [
   Bad(name: "client-eku", host: bareIp, code: 26, alert: "unsupported_certificate"),
   Bad(name: "bad-signature", host: bareIp, code: 7, alert: "decrypt_error"),
   Bad(name: "weak-digest", host: bareIp, code: 68, alert: "bad_certificate"),
+  Bad(name: "sha1-digest", host: bareIp, code: 68, alert: "bad_certificate"),
+  Bad(name: "sha1-intermediate", host: bareIp, code: 68, alert: "bad_certificate"),
 ]
+
+proc known(b: Bad): Bad =
+  ## `b` as LibreSSL reports it. It refuses the same certificates, with an alert and
+  ## sometimes a code of its own.
+  result = b
+  when backend == "libressl":
+    case b.code
+    of 18: result.code = 20      # a certificate that is no CA is not looked for
+    of 79: result.code = 24      # "invalid CA certificate"
+    of 62, 64, 66, 67, 68: result.alert = "certificate_unknown"
+    else: discard
 
 const pathCases = ["wrong-name", "expired"]
   ## What every further way of opening a connection must refuse: one certificate that
@@ -86,7 +104,7 @@ const pathCases = ["wrong-name", "expired"]
 
 proc bad(name: string): Bad =
   for b in badCases:
-    if b.name == name: return b
+    if b.name == name: return known(b)
   raise newException(ValueError, "no such case: " & name)
 
 # --- the recording server -----------------------------------------------------
@@ -186,8 +204,7 @@ proc attempt(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
   result = await client.attempt(url)
   await client.close()
 
-proc attemptWs(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
-  let client = newNavi(cfg)
+proc attemptWs(client: Navi, url: string): Future[Outcome] {.async.} =
   try:
     let ws = await client.websocket(url,
       headers = initHeaders({"Authorization": "Bearer " & secret}))
@@ -195,6 +212,10 @@ proc attemptWs(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
     await ws.close()
   except CatchableError as e:
     result.err = errorText(e)
+
+proc attemptWs(cfg: NaviConfig, url: string): Future[Outcome] {.async.} =
+  let client = newNavi(cfg)
+  result = await client.attemptWs(url)
   await client.close()
 
 # --- checks -------------------------------------------------------------------
@@ -230,6 +251,105 @@ proc checkRejected(s: Suite, label, record: string, b: Bad, cfg: NaviConfig,
   s.verdict(label, problem)
   s.verdict(label, recordProblem(records, b))
 
+type Route = object
+  ## One way of opening a TLS connection.
+  name: string
+  proxy: string         ## the server's proxy to go through, "" for none
+  ws, unix: bool
+  bounded: bool         ## with timeouts; see `config`
+
+proc attemptVia(s: Suite, route: Route, client: Navi, b: Bad): Future[Outcome] {.async.} =
+  if route.ws:
+    result = await client.attemptWs(s.url(b.name, b.host, scheme = "wss"))
+  elif route.unix:
+    result = await client.attempt("https://" & b.host & "/")
+  else:
+    result = await client.attempt(s.url(b.name, b.host))
+
+proc laterProblem(o: Outcome, b: Bad): string =
+  ## The client side of a rejection by `verifyPeer` alone.
+  if o.err.len == 0: return "ACCEPTED with status " & $o.status
+  let wanted = case b.code
+    of 62: "navi: certificate does not match host " & b.host
+    of 64: "navi: certificate does not match IP " & b.host
+    else: "navi: certificate verification failed for " & b.host &
+          ": certificate verification failed: "
+  let suffix = if b.code in [62, 64]: "" else: " (" & $b.code & ")"
+  if not o.err.startsWith(wanted) or not o.err.endsWith(suffix) or
+      (suffix.len == 0 and o.err != wanted):
+    return "expected '" & wanted & suffix & "', got '" & o.err & "'"
+
+proc checkResumed(s: Suite, route: Route, b: Bad): Future[void] {.async.} =
+  ## Get a session for `b` with verification off, then resume it with verification on.
+  ## `b.code` 0 is a good certificate, which must be accepted. Three checks.
+  let label = "resumed-" & route.name & "-" & b.name
+  let record = if route.unix: "unix-" & b.name else: b.name
+  let wantStatus = if route.ws: 101 else: 200
+  var primed, client, server: string
+  for round in 1 .. maxTries:
+    var clients: array[2, Navi]
+    for verify in [false, true]:
+      var cfg = s.config(verify = verify, ca = "", bounded = route.bounded)
+      # Not through caFile, which is not loaded with verification off: the session
+      # would then record "unknown issuer" instead of the one real defect.
+      cfg.tls.caBundle = readFile(s.pki / "ca.crt")
+      if route.proxy.len > 0:
+        cfg.proxy = (if route.proxy == "proxy": "http" else: "socks5") & "://" & bareIp &
+                    ":" & s.server[route.proxy]
+      if route.unix: cfg.unixSocket = s.server["unix." & b.name]
+      clients[ord(verify)] = newNavi(cfg)
+    # Every client gets a session cache of its own, so lend the second the first's.
+    let own = clients[1].config.tls.sessionCache
+    clients[1].config.tls.sessionCache = clients[0].config.tls.sessionCache
+
+    primed = servedProblem(await s.attemptVia(route, clients[0], b), s.take(record),
+                           wantStatus)
+    let outcome = await s.attemptVia(route, clients[1], b)
+    let records = s.take(record)
+    clients[1].config.tls.sessionCache = own
+    for c in clients: await c.close()
+    if route.proxy.len > 0:
+      let tunnels = s.take(route.proxy)
+      if tunnels.len != 2 and primed.len == 0:
+        primed = "expected two tunnels, got " & $tunnels
+
+    client = if b.code == 0: servedProblem(outcome, records, wantStatus)
+             else: laterProblem(outcome, b)
+    server =
+      if records.len != 1: "expected one server record, got " & $records
+      elif records[0].getOrDefault("hs") != "ok" or
+          records[0].getOrDefault("reused") != "true":
+        "the session was not resumed: " & $records[0]
+      elif b.code != 0 and records[0].getOrDefault("app") != "0":
+        "APPLICATION DATA SENT: " & $records[0]
+      else: ""
+    # As in `checkRejected`: only Windows, and only for what a reset took away from
+    # the server's record. The rejection evicted the session, so start over.
+    if client.len > 0 or records.len != 1 or records[0].getOrDefault("hs") != "reset":
+      break
+    if round < maxTries: echo "note: record lost to a reset, retrying ", label
+  s.verdict(label & "-control", primed)
+  s.verdict(label, client)
+  s.verdict(label, server)
+
+proc runResumed(s: Suite): Future[void] {.async.} =
+  var routes = @[Route(name: "direct", bounded: true), Route(name: "unbounded"),
+                 Route(name: "proxy", proxy: "proxy", bounded: true),
+                 Route(name: "socks5", proxy: "socks5", bounded: true),
+                 Route(name: "wss", ws: true, bounded: true)]
+  if "unix.valid" in s.server: routes.add Route(name: "unix", unix: true, bounded: true)
+  for route in routes:
+    await s.checkResumed(route, Bad(name: "valid", host: dnsName))
+    for name in pathCases: await s.checkResumed(route, bad(name))
+  await s.checkResumed(routes[0], bad("wrong-ip"))
+
+proc checkCrossRejected(s: Suite, name, oldRoot: string, code: int): Future[void] {.async.} =
+  ## To whoever trusts only the old root, the weak signature or key counts.
+  let b = known(Bad(name: name, host: bareIp, code: code, alert: "bad_certificate"))
+  let target = s.url(name, bareIp)
+  await s.checkServed(name & "-control", name, s.config(verify = false, ca = oldRoot), target)
+  await s.checkRejected(name, name, b, s.config(ca = oldRoot), target)
+
 proc runCases(s: Suite): Future[void] {.async.} =
   # A chain through an intermediate, by address and by name. SNI goes out for a
   # name and never for an address (RFC 6066 3).
@@ -245,6 +365,7 @@ proc runCases(s: Suite): Future[void] {.async.} =
                                              host & ", got '" & seen & "'")
 
   for b in badCases:
+    let b = known(b)
     if b.host == bareIp6 and not hasIp6: continue
     let target = s.url(b.name, b.host)
     await s.checkServed(b.name & "-control", b.name, s.config(verify = false), target)
@@ -257,8 +378,41 @@ proc runCases(s: Suite): Future[void] {.async.} =
                       s.url("wrong-ip", dnsName))
   await s.checkServed("untrusted-root-control", "untrusted-root-omitted",
                       s.config(ca = "rogue.crt"), s.url("untrusted-root-omitted", bareIp))
-  await s.checkServed("self-signed-control", "self-signed",
-                      s.config(ca = "self-signed.crt"), s.url("self-signed", bareIp))
+  when backend == "libressl":        # which wants a trust anchor to be a CA
+    let trusted = await attempt(s.config(ca = "self-signed.crt"),
+                                s.url("self-signed", bareIp))
+    discard s.take("self-signed")
+    s.verdict("self-signed-control", errorProblem(trusted, bad("self-signed")))
+  else:
+    await s.checkServed("self-signed-control", "self-signed",
+                        s.config(ca = "self-signed.crt"), s.url("self-signed", bareIp))
+
+  # A new root that the server sends cross-signed by an old, weak one. Whoever trusts the
+  # new root needs nothing from the old one, trusted as well or not.
+  for name in ["cross-sha1", "cross-weak-key"]:
+    for (trusts, ca) in [("both", name & "-both.crt"), ("new", "new-root.crt")]:
+      await s.checkServed(name & "-" & trusts, name, s.config(ca = ca), s.url(name, bareIp))
+  await s.checkCrossRejected("cross-sha1", "old-root.crt", 68)
+
+  # A client certificate goes to the server it is meant for. A server with the wrong
+  # name is refused before it sees one: the record would then say "ok" and cert=true.
+  for (name, verify) in [("mtls", true), ("mtls-wrong-name", false),
+                         ("mtls-wrong-name", true)]:
+    var cfg = s.config(verify = verify)
+    cfg.tls.certFile = s.pki / "client-eku.pem"
+    cfg.tls.keyFile = s.pki / "server.key"
+    let target = s.url(name, dnsName)
+    if name == "mtls-wrong-name" and verify:
+      var b = bad("wrong-name")
+      b.name = name
+      await s.checkRejected(name, name, b, cfg, target)
+    else:
+      let outcome = await attempt(cfg, target)
+      let records = s.take(name)
+      var problem = servedProblem(outcome, records)
+      if problem.len == 0 and records[0].getOrDefault("cert") != "true":
+        problem = "no client certificate arrived: " & $records
+      s.verdict(name & (if verify: "" else: "-control"), problem)
 
   # Through an HTTP CONNECT and a SOCKS5 proxy. The wrong-name certificate does cover
   # 127.0.0.1, the proxy's own address, so checking the proxy's identity instead of
@@ -359,6 +513,40 @@ proc runCases(s: Suite): Future[void] {.async.} =
       cfg = s.config()
       cfg.unixSocket = s.server["unix." & name]
       await s.checkRejected(record, record, b, cfg, target)
+    # The pins are checked there by a call of its own too, after the handshake.
+    cfg = s.config()
+    cfg.unixSocket = s.server["unix.valid"]
+    cfg.tls.pinnedKeys = @["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+    let outcome = await attempt(cfg, "https://" & dnsName & "/")
+    let records = s.take("unix-valid")
+    s.verdict("unix-pin-mismatch",
+      if outcome.err.len == 0: "ACCEPTED with status " & $outcome.status
+      elif "does not match any pin" notin outcome.err: "raised: " & outcome.err
+      elif records.len != 1 or records[0].getOrDefault("app") != "0":
+        "APPLICATION DATA SENT: " & $records
+      else: "")
+
+  await s.runResumed()
+
+proc runWeak(s: Suite): Future[void] {.async.} =
+  ## What navi itself has to refuse on a library without security levels (LibreSSL).
+  ## Where the library decides, it depends on the level the platform configured.
+  for b in [Bad(name: "weak-key", host: bareIp, code: 66, alert: "bad_certificate"),
+            Bad(name: "weak-ca-key", host: bareIp, code: 67, alert: "bad_certificate")]:
+    let target = s.url(b.name, b.host)
+    await s.checkServed(b.name & "-control", b.name, s.config(verify = false), target)
+    await s.checkRejected(b.name, b.name, known(b), s.config(), target)
+  await s.checkCrossRejected("cross-weak-key", "weak-old-root.crt", 67)
+  # The old LibreSSL still offers TLS 1.0 and 1.1. std/net's cipher list, which holds
+  # nothing those can use, is what keeps them from being agreed on.
+  let outcome = await attempt(s.config(), s.url("tls11", bareIp))
+  let records = s.take("tls11")
+  s.verdict("tls11",
+    if outcome.err.len == 0: "ACCEPTED with status " & $outcome.status
+    elif records.len != 1 or records[0].getOrDefault("app") != "0" or
+        "no shared cipher" notin records[0].getOrDefault("detail").toLowerAscii:
+      "expected no common version, got " & $records
+    else: "")
 
 proc runStoreReject(s: Suite, label: string): Future[void] {.async.} =
   ## The control for `store-accept`, and for SSL_CERT_FILE/DIR being ignored.
@@ -379,12 +567,17 @@ proc runStoreAccept(s: Suite): Future[void] {.async.} =
 
 proc main(): Future[void] {.async.} =
   let mode = paramStr(1)
+  if mode == "library":     # which one the loader found, LibreSSL being 20000000
+    {.cast(raises: [CatchableError]).}:
+      echo toLowerAscii(toHex(getOpenSSLVersion(), 8))
+    return
   let s = Suite(pki: paramStr(3))
   for line in lines(paramStr(2)):
     let eq = line.find('=')
     s.server[line[0 ..< eq]] = line[eq + 1 .. ^1]
   case mode
   of "cases": await s.runCases()
+  of "weak": await s.runWeak()
   of "store-reject", "store-env-file", "store-env-dir": await s.runStoreReject(mode)
   of "store-accept": await s.runStoreAccept()
   else: quit("unknown mode " & mode, 3)

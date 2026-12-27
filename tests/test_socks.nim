@@ -42,6 +42,15 @@ suite "SOCKS5 connect request and reply":
   test "connectRequest should use the domain address type and network-order port":
     check connectRequest("ex.com", 80) == "\x05\x01\x00\x03\x06ex.com\x00\x50"
 
+  test "connectRequest should send an IP literal as an address, not as a name":
+    check connectRequest("127.0.0.1", 80) == "\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x50"
+    let v6 = "\x05\x01\x00\x04\x20\x01\x0d\xb8" & "\x00".repeat(11) & "\x01\x01\xbb"
+    check connectRequest("2001:db8::1", 443) == v6
+    check connectRequest("[2001:db8::1]", 443) == v6
+    check connectRequest("::ffff:127.0.0.1", 80)[3 .. 7] == "\x04\x00\x00\x00\x00"
+    for name in ["127.0.0.1.example", "1.2.3", "0x7f.0.0.1", "fe80::1%en0", "1.2.3.400"]:
+      check connectRequest(name, 80)[3 .. 4] == "\x03" & char(name.len)
+
   test "connectRequest should reject an empty or over-long host":
     expect SocksError: discard connectRequest("", 80)
     expect SocksError: discard connectRequest("h".repeat(256), 80)

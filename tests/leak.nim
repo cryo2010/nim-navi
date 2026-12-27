@@ -17,10 +17,10 @@ import unittest
 import std/[net, os, strutils]
 import navi
 
-const port = 9099
-let url = "http://127.0.0.1:" & $port & "/"
-
-var serverReady: bool
+var
+  serverReady: bool
+  port: int            ## set by the server thread before serverReady
+  url: string
 
 proc recvRequest(c: Socket): bool =
   ## Read one full HTTP/1.1 request (headers, then a Content-Length body if any).
@@ -47,8 +47,9 @@ proc serve() {.thread.} =
   # the 4096-byte buffer fills (accept inherits the server's buffering).
   var server = newSocket(buffered = false)
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  port = server.getLocalAddr()[1].int
   serverReady = true
   const resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
   while true:
@@ -74,6 +75,7 @@ suite "memory growth":
     var th: Thread[void]
     createThread(th, serve)
     while not serverReady: sleep(5)
+    url = "http://127.0.0.1:" & $port & "/"
 
     let iters = parseInt(getEnv("NAVI_LEAK_ITERS", "100000"))
     let api = newNavi()

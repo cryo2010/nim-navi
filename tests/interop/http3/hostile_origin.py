@@ -1,0 +1,311 @@
+"""An HTTP/3 origin for hostile_test.nim that does what the path says, and what it should
+not, and logs what it gets.
+
+    /ok           answers "ok" once the request is complete
+    /early/<status>  answers at once and completely, whatever comes of the request
+    /stop         the same, and refuses the rest of the body (STOP_SENDING)
+    /cut          the same, and resets its half of the stream 20 ms later
+    /hole         answers after 50 ms, and loses all that the client sends for 300 ms
+    /refuse       refuses the body (STOP_SENDING) and never answers
+    /give/<bytes> answers with a body of that size
+    /drip         answers with a body that never ends, 1000 bytes every 20 ms
+    /hints/<n>    <n> interim responses of 4 KB each, then the answer
+    /fat/<where>  a section of 200 KB as the "head", an "interim" response, or the "tail"
+    /fields/<n>   answers with <n> header fields that count 1037 bytes each, and "ok"
+
+The log has `open <path>` for each request, then `complete <path> <bytes>` or
+`reset <path>`, and `foreign <path>` if a request body has a byte in it that is no "b".
+`joined` and `left` are for each connection, and `gone <path>` tells that the client wants
+no more of an answer.
+
+The origin is on <port>. A relay that loses datagrams is in front of it on <port> + 2 (only
+what /hole wants lost) and <port> + 3 (every eighth, in both directions). The one on <port>
++ 5 loses nothing, but takes a millisecond for each datagram of the client. The origin on
+<port> + 4 sends a GOAWAY after each handshake. Those on <port> + 6 and + 7
+ignore that the client gives a request up. The first allows five on a connection, never more,
+the other as many as one likes. <port> + 1 is http/1.1 over TCP, which
+answers "tcp".
+Usage: hostile_origin.py <port> <cert> <key>"""
+import asyncio
+import os
+import random
+import socket
+import ssl
+import sys
+
+from aioquic.asyncio import QuicConnectionProtocol, serve
+from aioquic.h3.connection import H3_ALPN, H3Connection, encode_frame
+from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
+from aioquic.quic.events import (
+    ConnectionTerminated,
+    ProtocolNegotiated,
+    StopSendingReceived,
+    StreamReset,
+)
+
+lossless_again = 0.0    # until then the relay loses everything from the client
+
+
+def say(*what):
+    print(*what, flush=True)
+
+
+def after(seconds, work, *args):
+    asyncio.get_running_loop().call_later(seconds, work, *args)
+
+
+def fields(status, more):
+    """A QPACK field section without references to the dynamic table (RFC 9204 4.5)."""
+    def number(value, prefix, flags):
+        if value < (1 << prefix) - 1:
+            return bytes([flags | value])
+        out, value = [flags | (1 << prefix) - 1], value - ((1 << prefix) - 1)
+        while value >= 128:
+            out.append(value % 128 | 128)
+            value //= 128
+        return bytes(out + [value])
+
+    static = {None: b"", 103: b"\xd8", 200: b"\xd9"}
+    return b"\0\0" + static[status] + b"".join(
+        number(len(k), 3, 0x20) + k + number(len(v), 7, 0) + v for k, v in more)
+
+
+class Origin(QuicConnectionProtocol):
+    h3 = None
+    unwilling = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.paths = {}
+        self.got = {}
+        self.over = set()         # the streams whose answer nobody wants any more
+        say("joined")
+
+    def quic_event_received(self, event):
+        if isinstance(event, ProtocolNegotiated):
+            self.h3 = H3Connection(self._quic, enable_webtransport=True)
+            if self.unwilling:
+                self.raw(self.h3._local_control_stream_id, 0x7, b"\0")    # GOAWAY
+        elif isinstance(event, StreamReset) and \
+                self.got.pop(event.stream_id, None) is not None:
+            say("reset", self.paths[event.stream_id])
+        elif isinstance(event, StopSendingReceived):
+            self.over.add(event.stream_id)
+            say("gone", self.paths.get(event.stream_id))
+        elif isinstance(event, ConnectionTerminated):
+            self.over.update(self.paths)
+            say("left")
+        if self.h3 is None:
+            return
+        for e in self.h3.handle_event(event):
+            sid = e.stream_id
+            if isinstance(e, HeadersReceived) and b":path" in dict(e.headers):
+                self.paths[sid] = dict(e.headers)[b":path"].decode()
+                self.got[sid] = 0
+                say("open", self.paths[sid])
+                self.start(sid, *self.paths[sid].split("/")[1:])
+            elif isinstance(e, DataReceived):
+                if sid in self.got:
+                    self.got[sid] += len(e.data)
+                if e.data.count(b"b") != len(e.data):
+                    say("foreign", self.paths[sid])
+            if e.stream_ended and self.got.get(sid) is not None:
+                say("complete", self.paths[sid], self.got.pop(sid))
+                if self.paths[sid] == "/ok":
+                    self.answer(sid)
+
+    def answer(self, sid, status="200"):
+        self.h3.send_headers(sid, [(b":status", status.encode())])
+        self.h3.send_data(sid, b"ok", end_stream=True)
+        self.transmit()
+
+    def start(self, sid, what, arg="200"):
+        global lossless_again
+        if what == "hole":
+            lossless_again = asyncio.get_running_loop().time() + 0.3
+            after(0.05, self.answer, sid)
+        elif what in ("early", "stop", "cut"):
+            self.answer(sid, arg)
+            if what == "stop":
+                self._quic.stop_stream(sid, 0x100)
+            elif what == "cut":
+                after(0.02, self.cut, sid)
+            self.transmit()
+
+        elif what == "refuse":
+            self._quic.stop_stream(sid, 0x100)
+            self.transmit()
+        elif what == "drip":
+            self.h3.send_headers(sid, [(b":status", b"200")])
+            self.drip(sid)
+        elif what == "hints":
+            for _ in range(int(arg)):
+                self.raw(sid, 0x1, fields(103, [(b"set-cookie", b"evil=1")] +
+                                          [(b"x-early", b"f" * 1000)] * 4))
+            self.answer(sid)
+        elif what == "fat":
+            section = [(b"x-%d" % i, b"f" * 1000) for i in range(200)]
+            if arg == "interim":
+                self.raw(sid, 0x1, fields(103, section))
+            self.raw(sid, 0x1, fields(200, section if arg == "head" else []))
+            self.raw(sid, 0x0, b"ok")
+            self.raw(sid, 0x1, fields(None, section if arg == "tail" else []), True)
+        elif what == "fields":
+            self.raw(sid, 0x1, fields(200, [(b"x-%03d" % i, b"f" * 1000)
+                                            for i in range(int(arg))]))
+            self.raw(sid, 0x0, b"ok", True)
+        elif what == "give":
+            self.h3.send_headers(sid, [(b":status", b"200")])
+            self.h3.send_data(sid, b"x" * int(arg), end_stream=True)
+            self.transmit()
+
+    def raw(self, sid, kind, payload, end=False):
+        """Send a frame that aioquic would refuse to, or cannot encode."""
+        self._quic.send_stream_data(sid, encode_frame(kind, payload), end)
+        self.transmit()
+
+    def drip(self, sid):
+        if sid not in self.over:
+            self.h3.send_data(sid, b"x" * 1000, end_stream=False)
+            self.transmit()
+            after(0.02, self.drip, sid)
+
+    def cut(self, sid):
+        if sid not in self.got:    # over already
+            return
+        self._quic.reset_stream(sid, 0x100)
+        self.transmit()
+
+
+class Unwilling(Origin):
+    """Wants no requests, and says so as soon as it can."""
+    unwilling = True
+
+
+class Stingy(Origin):
+    """Allows five requests, and does not end those that were given up."""
+    allowed = 5
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        limit = self._quic._local_max_streams_bidi
+        limit.value = self.allowed
+        limit.__class__ = type("Fixed", (type(limit),),
+                               {"value": property(lambda _: self.allowed, lambda _, more: None)})
+        self._quic.stingy = True
+
+
+class Careless(Stingy):
+    """Does not end the requests that were given up, and allows any number of them."""
+    allowed = 1 << 20
+
+
+handle_stop_sending = QuicConnection._handle_stop_sending_frame
+
+
+def heed_stop_sending(quic, context, frame_type, buf):
+    if hasattr(quic, "stingy"):
+        buf.pull_uint_var()
+        buf.pull_uint_var()
+    else:
+        handle_stop_sending(quic, context, frame_type, buf)
+
+
+QuicConnection._handle_stop_sending_frame = heed_stop_sending
+
+
+class SlowRelay(asyncio.DatagramProtocol):
+    """Passes one datagram of the client on each millisecond, however many it sends."""
+
+    def __init__(self, origin):
+        self.origin, self.backs, self.free_at = origin, {}, 0
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, client):
+        if client not in self.backs:
+            self.backs[client] = back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            back.setblocking(False)
+            back.connect(self.origin)
+            asyncio.get_running_loop().add_reader(back, self.answered, back, client)
+        loop = asyncio.get_running_loop()
+        self.free_at = max(self.free_at, loop.time()) + 0.001
+        loop.call_at(self.free_at, self.backs[client].send, data)
+
+    def answered(self, back, client):
+        self.transport.sendto(back.recv(65536), client)
+
+
+class Relay(asyncio.DatagramProtocol):
+    """Passes datagrams between each client and the origin, but for those it loses."""
+
+    class Back(asyncio.DatagramProtocol):
+        def __init__(self, relay, client):
+            self.relay, self.client = relay, client
+
+        def datagram_received(self, data, _):
+            if not self.relay.loses():
+                self.relay.transport.sendto(data, self.client)
+
+    def __init__(self, origin, share):
+        self.origin, self.share = origin, share
+        self.random = random.Random(483)
+        self.clients = {}
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def loses(self):
+        return self.random.random() < self.share
+
+    def datagram_received(self, data, client):
+        asyncio.ensure_future(self.forward(data, client))
+
+    async def forward(self, data, client):
+        if client not in self.clients:
+            self.clients[client] = asyncio.ensure_future(
+                asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: self.Back(self, client), remote_addr=self.origin))
+        back, _ = await asyncio.shield(self.clients[client])
+        if asyncio.get_running_loop().time() >= lossless_again and not self.loses():
+            back.sendto(data)
+
+
+async def answer_tcp(reader, writer):
+    try:
+        head = await reader.readuntil(b"\r\n\r\n")
+        say("tcp", *head.decode().split(" ", 2)[:2])
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntcp")
+        await writer.drain()
+        await reader.read()
+    except (OSError, asyncio.IncompleteReadError):
+        pass
+    writer.close()
+
+
+async def main(port, cert, key):
+    port = int(port)
+    config = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN)
+    config.load_cert_chain(cert, key)
+    await serve("127.0.0.1", port, configuration=config, create_protocol=Origin)
+    loop = asyncio.get_running_loop()
+    for at, share in ((port + 2, 0), (port + 3, 1 / 8)):
+        await loop.create_datagram_endpoint(
+            lambda share=share: Relay(("127.0.0.1", port), share), local_addr=("127.0.0.1", at))
+    await serve("127.0.0.1", port + 4, configuration=config, create_protocol=Unwilling)
+    await serve("127.0.0.1", port + 6, configuration=config, create_protocol=Stingy)
+    await serve("127.0.0.1", port + 7, configuration=config, create_protocol=Careless)
+    await loop.create_datagram_endpoint(lambda: SlowRelay(("127.0.0.1", port)),
+                                        local_addr=("127.0.0.1", port + 5))
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    await asyncio.start_server(answer_tcp, "127.0.0.1", port + 1, ssl=tls)
+    say("pid", os.getpid())
+    say("listening")
+    await asyncio.Event().wait()
+
+
+asyncio.run(main(*sys.argv[1:]))

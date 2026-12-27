@@ -24,8 +24,7 @@ else:
     server.accept(result)
 
 type ServerCtx* = object
-  port: int
-  portOut: ptr int      ## when set, bind an ephemeral port and report it here
+  portOut: ptr int      ## every server binds an ephemeral port and reports it here
   ready: ptr bool
   ipv6: bool
   payload: string
@@ -51,8 +50,9 @@ proc serveRaw(ctx: ServerCtx) {.thread.} =
   ## Read one request, then send `payload` verbatim and close.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   var req = ""
@@ -65,10 +65,10 @@ proc serveRaw(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startRaw*(th: var Thread[ServerCtx], port: int, payload: string) =
+proc startRaw*(th: var Thread[ServerCtx], port: var int, payload: string) =
   ## Serve a single connection that replies with `payload`.
   var ready = false
-  createThread(th, serveRaw, ServerCtx(port: port, ready: addr ready, payload: payload))
+  createThread(th, serveRaw, ServerCtx(portOut: addr port, ready: addr ready, payload: payload))
   while not ready: sleep(1)
 
 proc serveEchoLine(ctx: ServerCtx) {.thread.} =
@@ -76,8 +76,9 @@ proc serveEchoLine(ctx: ServerCtx) {.thread.} =
   ## as the body, so a test can assert the exact target that was sent.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   var req = ""
@@ -92,10 +93,10 @@ proc serveEchoLine(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startEchoLine*(th: var Thread[ServerCtx], port: int) =
+proc startEchoLine*(th: var Thread[ServerCtx], port: var int) =
   ## Serve a single connection that echoes the request line as the body.
   var ready = false
-  createThread(th, serveEchoLine, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serveEchoLine, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 proc serveHang(ctx: ServerCtx) {.thread.} =
@@ -210,8 +211,9 @@ proc serveBodyEcho(ctx: ServerCtx) {.thread.} =
   ## Content-Type in an x-echo-content-type response header.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   var head = ""
@@ -236,9 +238,9 @@ proc serveBodyEcho(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startBodyEcho*(th: var Thread[ServerCtx], port: int) =
+proc startBodyEcho*(th: var Thread[ServerCtx], port: var int) =
   var ready = false
-  createThread(th, serveBodyEcho, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serveBodyEcho, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 proc readChunkedBody(client: Socket): string =
@@ -323,8 +325,9 @@ proc serveProxy(ctx: ServerCtx) {.thread.} =
   ## can confirm the client dialed the proxy and used absolute form.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   var head = ""
@@ -339,9 +342,9 @@ proc serveProxy(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startProxy*(th: var Thread[ServerCtx], port: int) =
+proc startProxy*(th: var Thread[ServerCtx], port: var int) =
   var ready = false
-  createThread(th, serveProxy, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serveProxy, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 proc serveCookies(ctx: ServerCtx) {.thread.} =
@@ -349,8 +352,9 @@ proc serveCookies(ctx: ServerCtx) {.thread.} =
   ## header it received in the response body. One kept-alive connection.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   for i in 0 .. 1:
@@ -372,9 +376,9 @@ proc serveCookies(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startCookies*(th: var Thread[ServerCtx], port: int) =
+proc startCookies*(th: var Thread[ServerCtx], port: var int) =
   var ready = false
-  createThread(th, serveCookies, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serveCookies, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 proc serveRetry(ctx: ServerCtx) {.thread.} =
@@ -382,8 +386,9 @@ proc serveRetry(ctx: ServerCtx) {.thread.} =
   ## kept-alive connection.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   var i = 0
@@ -407,18 +412,19 @@ proc serveRetry(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startRetry*(th: var Thread[ServerCtx], port, failures: int) =
+proc startRetry*(th: var Thread[ServerCtx], port: var int, failures: int) =
   var ready = false
   createThread(th, serveRetry,
-    ServerCtx(port: port, ready: addr ready, failures: failures))
+    ServerCtx(portOut: addr port, ready: addr ready, failures: failures))
   while not ready: sleep(1)
 
 proc serveRedirect(ctx: ServerCtx) {.thread.} =
   ## First request gets a 302 to /final (relative), the second gets 200.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   for i in 0 .. 1:
@@ -439,16 +445,17 @@ proc serveRedirect(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startRedirect*(th: var Thread[ServerCtx], port: int) =
+proc startRedirect*(th: var Thread[ServerCtx], port: var int) =
   var ready = false
-  createThread(th, serveRedirect, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serveRedirect, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 proc serveOnce(ctx: ServerCtx) {.thread.} =
   var server = newSocket(if ctx.ipv6: AF_INET6 else: AF_INET)
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), if ctx.ipv6: "::1" else: "127.0.0.1")
+  server.bindAddr(Port(0), if ctx.ipv6: "::1" else: "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   var req = ""
@@ -464,10 +471,10 @@ proc serveOnce(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startServer*(th: var Thread[ServerCtx], port: int, ipv6 = false) =
+proc startServer*(th: var Thread[ServerCtx], port: var int, ipv6 = false) =
   ## Launch the one-shot server and block until it is listening.
   var ready = false
-  createThread(th, serveOnce, ServerCtx(port: port, ready: addr ready, ipv6: ipv6))
+  createThread(th, serveOnce, ServerCtx(portOut: addr port, ready: addr ready, ipv6: ipv6))
   while not ready: sleep(1)
 
 type KeepAliveCtx* = object
@@ -564,8 +571,9 @@ proc serveUploadEcho(ctx: ServerCtx) {.thread.} =
   ## framed above `h1CoalesceSize`).
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   discard client.recvUntil("\r\n\r\n") # request head
@@ -592,13 +600,13 @@ proc serveUploadEcho(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startUploadEcho*(th: var Thread[ServerCtx], port: int, chunks: ptr int = nil,
+proc startUploadEcho*(th: var Thread[ServerCtx], port: var int, chunks: ptr int = nil,
                       maxChunk: ptr int = nil) =
   ## `chunks`, when given, receives the number of wire chunk frames the body arrived in;
   ## `maxChunk`, when given, receives the size of the largest of those frames.
   var ready = false
   createThread(th, serveUploadEcho,
-               ServerCtx(port: port, ready: addr ready, count: chunks,
+               ServerCtx(portOut: addr port, ready: addr ready, count: chunks,
                          maxChunk: maxChunk))
   while not ready: sleep(1)
 
@@ -613,8 +621,9 @@ proc serveUploadRedirect(ctx: ServerCtx) {.thread.} =
   ## PRESERVES the body the hop is never followed, so the 3xx closes the connection.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   let head1 = client.recvUntil("\r\n\r\n")
@@ -661,11 +670,11 @@ proc serveUploadRedirect(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startUploadRedirect*(th: var Thread[ServerCtx], port, status: int) =
+proc startUploadRedirect*(th: var Thread[ServerCtx], port: var int, status: int) =
   ## Redirect a streamed upload with `status` (see serveUploadRedirect).
   var ready = false
   createThread(th, serveUploadRedirect,
-               ServerCtx(port: port, ready: addr ready, failures: status))
+               ServerCtx(portOut: addr port, ready: addr ready, failures: status))
   while not ready: sleep(1)
 
 proc serveTruncated(ctx: ServerCtx) {.thread.} =
@@ -674,8 +683,9 @@ proc serveTruncated(ctx: ServerCtx) {.thread.} =
   ## client raises rather than returning the partial body as a complete response.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   discard client.recvUntil("\r\n\r\n")
@@ -683,12 +693,12 @@ proc serveTruncated(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startTruncated*(th: var Thread[ServerCtx], port, bodyBytes: int) =
+proc startTruncated*(th: var Thread[ServerCtx], port: var int, bodyBytes: int) =
   ## Serve one connection: 200 with Content-Length 100 but only `bodyBytes` of body,
   ## then close.
   var ready = false
   createThread(th, serveTruncated,
-    ServerCtx(port: port, ready: addr ready, failures: bodyBytes))
+    ServerCtx(portOut: addr port, ready: addr ready, failures: bodyBytes))
   while not ready: sleep(1)
 
 proc serveChunkedTrailer(ctx: ServerCtx) {.thread.} =
@@ -709,8 +719,9 @@ proc serveChunkedTrailer(ctx: ServerCtx) {.thread.} =
   ## across writes, which TCP never guaranteed anyway.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   discard client.recvUntil("\r\n\r\n")
@@ -722,10 +733,10 @@ proc serveChunkedTrailer(ctx: ServerCtx) {.thread.} =
   try: client.close() except CatchableError, Defect: discard
   try: server.close() except CatchableError, Defect: discard
 
-proc startChunkedTrailer*(th: var Thread[ServerCtx], port: int) =
+proc startChunkedTrailer*(th: var Thread[ServerCtx], port: var int) =
   ## Serve one connection: a 3-chunk body ("Hello, chunked world!") plus a trailer.
   var ready = false
-  createThread(th, serveChunkedTrailer, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serveChunkedTrailer, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 proc serveGzipBody(ctx: ServerCtx) {.thread.} =
@@ -734,8 +745,9 @@ proc serveGzipBody(ctx: ServerCtx) {.thread.} =
   ## same encoding the decompress tests use).
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   discard client.recvUntil("\r\n\r\n")
@@ -745,10 +757,10 @@ proc serveGzipBody(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startGzipBody*(th: var Thread[ServerCtx], port: int) =
+proc startGzipBody*(th: var Thread[ServerCtx], port: var int) =
   ## Serve one gzip-encoded body ({"ok":true}).
   var ready = false
-  createThread(th, serveGzipBody, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serveGzipBody, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 proc serveStatusBody(ctx: ServerCtx) {.thread.} =
@@ -756,8 +768,9 @@ proc serveStatusBody(ctx: ServerCtx) {.thread.} =
   ## `payload` as the body. For the throw-on-non-2xx sink test (a 404 with a body).
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   discard client.recvUntil("\r\n\r\n")
@@ -766,11 +779,11 @@ proc serveStatusBody(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startStatusBody*(th: var Thread[ServerCtx], port, status: int, body: string) =
+proc startStatusBody*(th: var Thread[ServerCtx], port: var int, status: int, body: string) =
   ## Serve one response with an arbitrary `status` and `body`.
   var ready = false
   createThread(th, serveStatusBody,
-    ServerCtx(port: port, ready: addr ready, failures: status, payload: body))
+    ServerCtx(portOut: addr port, ready: addr ready, failures: status, payload: body))
   while not ready: sleep(1)
 
 proc serveHeadNoBody(ctx: ServerCtx) {.thread.} =
@@ -778,8 +791,9 @@ proc serveHeadNoBody(ctx: ServerCtx) {.thread.} =
   ## sink test can prove the sink is never called for a HEAD.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   discard client.recvUntil("\r\n\r\n")
@@ -787,17 +801,18 @@ proc serveHeadNoBody(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startHeadNoBody*(th: var Thread[ServerCtx], port: int) =
+proc startHeadNoBody*(th: var Thread[ServerCtx], port: var int) =
   var ready = false
-  createThread(th, serveHeadNoBody, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serveHeadNoBody, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 proc serve204(ctx: ServerCtx) {.thread.} =
   ## Answer one request with 204 No Content (no body at all).
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   discard client.recvUntil("\r\n\r\n")
@@ -805,9 +820,9 @@ proc serve204(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc start204*(th: var Thread[ServerCtx], port: int) =
+proc start204*(th: var Thread[ServerCtx], port: var int) =
   var ready = false
-  createThread(th, serve204, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serve204, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 proc serveDigestThenBody(ctx: ServerCtx) {.thread.} =
@@ -817,8 +832,9 @@ proc serveDigestThenBody(ctx: ServerCtx) {.thread.} =
   ## responses on one kept-alive connection.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   for i in 0 .. 1:
@@ -841,11 +857,11 @@ proc serveDigestThenBody(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startDigestThenBody*(th: var Thread[ServerCtx], port: int, body: string) =
+proc startDigestThenBody*(th: var Thread[ServerCtx], port: var int, body: string) =
   ## Serve a 401 Digest challenge then a 200 with `body` on the retry.
   var ready = false
   createThread(th, serveDigestThenBody,
-    ServerCtx(port: port, ready: addr ready, payload: body))
+    ServerCtx(portOut: addr port, ready: addr ready, payload: body))
   while not ready: sleep(1)
 
 proc serveTruncatedChunked(ctx: ServerCtx) {.thread.} =
@@ -853,8 +869,9 @@ proc serveTruncatedChunked(ctx: ServerCtx) {.thread.} =
   ## `0\r\n\r\n` -- a truncated chunked body.
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   var client = acceptClient(server)
   discard client.recvUntil("\r\n\r\n")
@@ -862,9 +879,9 @@ proc serveTruncatedChunked(ctx: ServerCtx) {.thread.} =
   client.close()
   server.close()
 
-proc startTruncatedChunked*(th: var Thread[ServerCtx], port: int) =
+proc startTruncatedChunked*(th: var Thread[ServerCtx], port: var int) =
   var ready = false
-  createThread(th, serveTruncatedChunked, ServerCtx(port: port, ready: addr ready))
+  createThread(th, serveTruncatedChunked, ServerCtx(portOut: addr port, ready: addr ready))
   while not ready: sleep(1)
 
 type StaleCtx* = object
@@ -1042,7 +1059,8 @@ proc startKeepAlive*(th: var Thread[KeepAliveCtx], port: var int, requests: int,
 # requests actually received, so a test can prove a cache hit skipped the network.
 
 type CacheSrv* = object
-  port*: int
+  port*: int            ## filled in by startCache
+  portOut: ptr int
   ready*: ptr bool
   count*: ptr int
   requests*, maxAge*: int
@@ -1052,8 +1070,9 @@ type CacheSrv* = object
 proc serveCache(ctx: CacheSrv) {.thread.} =
   var server = newSocket()
   server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(ctx.port), "127.0.0.1")
+  server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  ctx.portOut[] = server.getLocalAddr()[1].int
   ctx.ready[] = true
   for _ in 0 ..< ctx.requests:
     var client: Socket
@@ -1082,6 +1101,7 @@ proc startCache*(th: var Thread[CacheSrv], c: var CacheSrv) =
   ## Launch the cache server (fills `c.ready`) and block until it is listening.
   var ready = false
   c.ready = addr ready
+  c.portOut = addr c.port
   createThread(th, serveCache, c)
   while not ready: sleep(5)
 
@@ -1274,6 +1294,7 @@ type TrickleCtx* = object
   socks*: bool      ## drive a SOCKS5 handshake instead of an HTTP CONNECT
   reply*: string    ## the handshake reply, dribbled out one byte at a time
   gapMs*: int       ## pause between those bytes
+  seen*: ptr string ## when set, gets the CONNECT head the client sent
 
 proc trickleRecv(client: Socket, n: int): string =
   ## Exactly `n` bytes, or raise. Every wait is bounded so a client that says
@@ -1311,6 +1332,7 @@ proc serveTrickle(ctx: TrickleCtx) {.thread.} =
           if c.len == 0: break
           req.add c
           if req.len >= 4 and req[^4 .. ^1] == "\r\n\r\n": break
+        if ctx.seen != nil: ctx.seen[] = req
       # `flags = {}` (not SafeDisconn): a swallowed disconnect spins this loop on
       # Windows and `joinThread` then never returns. The client is expected to give
       # up on its own budget well before the last byte; its close fails the send and
@@ -1326,13 +1348,14 @@ proc serveTrickle(ctx: TrickleCtx) {.thread.} =
   server.close()
 
 proc startTrickleProxy*(th: var Thread[TrickleCtx], port: var int, reply: string,
-                        gapMs: int, socks = false) =
+                        gapMs: int, socks = false, seen: ptr string = nil) =
   ## Serve one connection on an ephemeral port (written to `port`) as a proxy whose
-  ## handshake reply arrives at one byte per `gapMs` ms.
+  ## handshake reply arrives at one byte per `gapMs` ms. `seen` receives the CONNECT
+  ## head; read it after `joinThread`.
   var ready = false
   createThread(th, serveTrickle,
     TrickleCtx(portOut: addr port, ready: addr ready, socks: socks,
-               reply: reply, gapMs: gapMs))
+               reply: reply, gapMs: gapMs, seen: seen))
   waitFlag(addr ready)
 
 # --- fixed-size payload servers for the memory-retention tests ----------------

@@ -10,7 +10,6 @@ import ./support_h2close
 
 const
   backendName = "chronos"
-  basePort = 9630
 
 template napMs(ms: int): untyped = sleepAsync(chronos.milliseconds(ms))
 

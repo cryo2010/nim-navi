@@ -43,10 +43,10 @@ type
   DeadOutcome = tuple[finished, tornDown: bool, elapsed: float]
   ParkOutcome = tuple[parked, drained: bool]
 
-proc driveDead(): Future[DeadOutcome] {.async.} =
+proc driveDead(port: int): Future[DeadOutcome] {.async.} =
   ## chronos strict-effects forbid `check` inside {.async.}; collect facts here and
   ## assert them in the test body (the convention in the other chronos suites).
-  let mux = await connectMux(9332)
+  let mux = await connectMux(port)
   let start = epochTime()
   let reqFut = requestTornDown(mux)
   let timer = sleepAsync(chronos.milliseconds(5000))
@@ -58,8 +58,8 @@ proc driveDead(): Future[DeadOutcome] {.async.} =
   result.elapsed = epochTime() - start
   await mux.close()
 
-proc drivePark(): Future[ParkOutcome] {.async.} =
-  let mux = await connectMux(9333)
+proc drivePark(port: int): Future[ParkOutcome] {.async.} =
+  let mux = await connectMux(port)
   let reqFut = requestTornDown(mux)
   # 1.5s is > 7 keepalive intervals: a false teardown would have fired long ago.
   await sleepAsync(chronos.milliseconds(1500))
@@ -69,8 +69,9 @@ proc drivePark(): Future[ParkOutcome] {.async.} =
 
 suite "http/2 PING keepalive (chronos)":
   test "a request should fail over when the connection stops answering pings":
-    startPeer(blackholeThread, 9332, answerPings = false)
-    let o = waitFor driveDead()
+    var port = 0
+    startPeer(blackholeThread, port, answerPings = false)
+    let o = waitFor driveDead(port)
     check o.finished             # keepalive tore the dead connection down
     check o.tornDown             # so the parked request failed
     check o.elapsed > 0.2        # it pinged and waited an interval, not failed instantly
@@ -78,8 +79,9 @@ suite "http/2 PING keepalive (chronos)":
     joinThread(blackholeThread)
 
   test "a request should stay parked when the peer keeps answering pings":
-    startPeer(pingThread, 9333, answerPings = true)
-    let o = waitFor drivePark()
+    var port = 0
+    startPeer(pingThread, port, answerPings = true)
+    let o = waitFor drivePark(port)
     check o.parked              # answered pings kept it alive
     check o.drained            # and the deliberate close then tore it down
     joinThread(pingThread)

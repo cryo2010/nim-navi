@@ -4,10 +4,11 @@ description: >-
   run time. Shared by every job in windows.yml.
 
 inputs:
-  chronos:
-    description: Also install the optional chronos package.
+  packages:
+    description: >-
+      Nim packages to install (see setup-nim). checksums is navi's only required one.
     required: false
-    default: "false"
+    default: "checksums"
   runtime-libs:
     description: >-
       Install the DLLs navi loads at run time. Not needed by jobs that only run
@@ -19,19 +20,8 @@ runs:
   using: composite
   steps:
     - uses: ./.github/actions/setup-nim
-
-    # navi's only required Nim dependency (MD5 + SHA-256 for Digest auth).
-    - name: Install checksums
-      shell: bash
-      run: nimble install -y checksums@0.2.2
-
-    - name: Install chronos
-      if: inputs.chronos == 'true'
-      shell: bash
-      # Exact versions, dependencies first, matching ci.yml's `TLS conformance` job.
-      run: >-
-        nimble install -y unittest2@0.3.1 results@0.5.1 stew@0.7.0
-        bearssl@0.2.15 httputils@0.6.0 chronos@4.6.0
+      with:
+        packages: ${{ inputs.packages }}
 
     # The Windows counterpart of Linux CI's `apt-get install libbrotli1 libzstd1`.
     # It has to cover more ground: Linux gets zlib and OpenSSL from the system,

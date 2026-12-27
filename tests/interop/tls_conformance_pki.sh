@@ -112,8 +112,8 @@ extendedKeyUsage = clientAuth
 subjectAltName = DNS:localhost,IP:127.0.0.1
 CNF
 
-request() { # name: a new key and a CSR with CN "navi test <name>"
-  NAVI_CN="navi test $1" quiet "$ossl" req -new -newkey rsa:2048 -nodes \
+request() { # name [bits]: a new key and a CSR with CN "navi test <name>"
+  NAVI_CN="navi test $1" quiet "$ossl" req -new -newkey "rsa:${2:-2048}" -nodes \
     -config pki.cnf -keyout "$1.key" -out "$1.csr"
 }
 sign() { # issuer name extensions from to [extra openssl-ca arguments]
@@ -123,8 +123,8 @@ sign() { # issuer name extensions from to [extra openssl-ca arguments]
     -keyfile "$issuer.key" -in "$name.csr" -out "$name.crt" \
     -extensions "$ext" -startdate "$from" -enddate "$to" "$@"
 }
-root() { # name: a self-signed trust anchor
-  request "$1"
+root() { # name [bits]: a self-signed trust anchor
+  request "$@"
   quiet "$ossl" ca -batch -notext -config pki.cnf -selfsign -keyfile "$1.key" \
     -in "$1.csr" -out "$1.crt" -extensions root -startdate "$ca_from" -enddate "$ca_to"
 }
@@ -138,10 +138,13 @@ leaf() { # case issuer extensions from to [extra]; the leaves share one key
 
 root ca
 root rogue
-for name in int expired-int non-ca; do request "$name"; done
+for name in int expired-int non-ca sha1-int; do request "$name"; done
+request weak-key-int 1024
 sign ca int intermediate "$ca_from" "$ca_to"
 sign ca expired-int intermediate "$past_from" "$past_to"
 sign ca non-ca not_a_ca "$ca_from" "$ca_to"
+sign ca sha1-int intermediate "$ca_from" "$ca_to" -md sha1
+sign ca weak-key-int intermediate "$ca_from" "$ca_to"
 
 quiet "$ossl" genrsa -out server.key 2048
 leaf valid int leaf "$now_from" "$now_to"
@@ -156,6 +159,28 @@ leaf expired-intermediate expired-int leaf "$now_from" "$now_to"
 leaf non-ca-issuer non-ca leaf "$now_from" "$now_to"
 leaf client-eku int leaf_client_eku "$now_from" "$now_to"
 leaf weak-digest int leaf "$now_from" "$now_to" -md md5
+leaf sha1-digest int leaf "$now_from" "$now_to" -md sha1
+leaf sha1-intermediate sha1-int leaf "$now_from" "$now_to"
+leaf weak-ca-key weak-key-int leaf "$now_from" "$now_to"
+request weak-key 1024
+sign int weak-key leaf "$now_from" "$now_to"
+
+# A root that replaces an old, weak one comes twice: self-signed, and signed by the old
+# root for whoever only knows that one. The servers send the second.
+root new-root
+root old-root
+root weak-old-root 1024
+cross() { # case old-root [extra openssl-ca arguments]
+  local name="$1" old="$2"
+  shift 2
+  cp new-root.csr "$name-root.csr"
+  sign "$old" "$name-root" intermediate "$ca_from" "$ca_to" "$@"
+  leaf "$name" new-root leaf "$now_from" "$now_to"
+  cat "$name.crt" "$name-root.crt" > "$name.pem"
+  cat new-root.crt "$old.crt" > "$name-both.crt"
+}
+cross cross-sha1 old-root -md sha1
+cross cross-weak-key weak-old-root
 
 request self-signed
 quiet "$ossl" ca -batch -notext -config pki.cnf -selfsign -keyfile self-signed.key \
@@ -170,11 +195,13 @@ open("bad-signature.crt", "w").write(ssl.DER_cert_to_PEM_cert(bytes(der)))'
 
 # What each server sends: the leaf, then whatever intermediates belong with it.
 for name in valid expired not-yet-valid wrong-name wrong-ip valid-ip6 wrong-ip6 \
-            client-eku weak-digest bad-signature; do
+            client-eku weak-digest sha1-digest weak-key bad-signature; do
   cat "$name.crt" int.crt > "$name.pem"
 done
 cat expired-intermediate.crt expired-int.crt > expired-intermediate.pem
 cat non-ca-issuer.crt non-ca.crt > non-ca-issuer.pem
+cat sha1-intermediate.crt sha1-int.crt > sha1-intermediate.pem
+cat weak-ca-key.crt weak-key-int.crt > weak-ca-key.pem
 cat untrusted.crt rogue.crt > untrusted-root.pem      # the root is sent along
 cat untrusted.crt > untrusted-root-omitted.pem
 cat valid.crt > missing-intermediate.pem
@@ -225,4 +252,24 @@ verify "26" client-eku "${chain[@]}" -verify_ip 127.0.0.1
 verify "7"  bad-signature "${chain[@]}" -verify_ip 127.0.0.1
 verify "68" weak-digest "${chain[@]}" -verify_ip 127.0.0.1
 verify ""   weak-digest "${chain[@]}" -verify_ip 127.0.0.1 -auth_level 0
+verify "68" sha1-digest "${chain[@]}" -verify_ip 127.0.0.1
+verify ""   sha1-digest "${chain[@]}" -verify_ip 127.0.0.1 -auth_level 0
+verify "68" sha1-intermediate -CAfile ca.crt -untrusted sha1-int.crt -verify_ip 127.0.0.1
+verify ""   sha1-intermediate -CAfile ca.crt -untrusted sha1-int.crt -verify_ip 127.0.0.1 -auth_level 0
+verify "66" weak-key "${chain[@]}" -verify_ip 127.0.0.1 -auth_level 2
+verify ""   weak-key "${chain[@]}" -verify_ip 127.0.0.1
+verify "67" weak-ca-key -CAfile ca.crt -untrusted weak-key-int.crt -verify_ip 127.0.0.1 -auth_level 2
+verify ""   weak-ca-key -CAfile ca.crt -untrusted weak-key-int.crt -verify_ip 127.0.0.1
+for name in cross-sha1 cross-weak-key; do
+  verify "" "$name" -CAfile new-root.crt -untrusted "$name-root.crt" -verify_ip 127.0.0.1 \
+    -auth_level 2
+  verify "" "$name" -CAfile "$name-both.crt" -untrusted "$name-root.crt" \
+    -verify_ip 127.0.0.1 -auth_level 2
+done
+old=(-CAfile old-root.crt -untrusted cross-sha1-root.crt -verify_ip 127.0.0.1)
+verify "68" cross-sha1 "${old[@]}"
+verify ""   cross-sha1 "${old[@]}" -auth_level 0
+old=(-CAfile weak-old-root.crt -untrusted cross-weak-key-root.crt -verify_ip 127.0.0.1)
+verify "67" cross-weak-key "${old[@]}" -auth_level 2
+verify ""   cross-weak-key "${old[@]}"
 echo "pki: $("$ossl" version | tr -d '\r'), all certificates have their one intended defect"

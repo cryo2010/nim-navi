@@ -7,6 +7,7 @@
 ## conversions in backend/jsws (#412): every byte value 0..255, and a message far
 ## larger than one frame, must round-trip unchanged in both directions. A mangled
 ## conversion still compiles, so it has to be run under Node.
+import std/strutils
 import navi/js
 
 const
@@ -93,10 +94,83 @@ proc closeCodeRound(api: Navi, path: string, want: uint16) {.async.} =
   # for a reserved one (parity with the native clients' documented behaviour).
   await ws.close(r.closeCode)
 
+proc failureOf(ws: WebSocket): Future[string] {.async.} =
+  ## What the next `receive` raises.
+  try: discard await ws.receive()
+  except CatchableError as e: return e.msg
+
+{.emit: """
+const sockets = [];
+globalThis.WebSocket = class extends globalThis.WebSocket {
+  constructor(url) { super(url); sockets.push(this); }
+};
+""".}
+proc lastState(): int {.importjs: "sockets[sockets.length - 1].readyState@".}
+  ## Of the WebSocket opened last; 3 is closed.
+
+proc pause(ms: int): Future[void] {.importjs: "new Promise(r => setTimeout(r, #))".}
+
+proc closedRound(api: Navi) {.async.} =
+  ## After a close there is nothing more to receive, whoever closed and whatever is
+  ## queued, and nothing more to send. A `receive` that waits is told so.
+  const closedErr = "navi: receive on a closed WebSocket"
+  let ws = await api.websocket(base & "/chat")
+  for i in 1 .. 3: await ws.send("m" & $i)
+  doAssert (await ws.receive()).data == "m1"
+  let left = await ws.stream()
+  await pause(200)                         # the rest is queued by now
+  await ws.close()
+  for _ in 1 .. 2:
+    let why = await failureOf(ws)
+    doAssert why == closedErr, "a queued message after close: '" & why & "'"
+  var why = ""
+  try: discard await left.readChunk()
+  except IOError as e: why = e.msg
+  doAssert why == closedErr, "a buffered message after close: '" & why & "'"
+  why = ""
+  try: await ws.send("x")
+  except IOError as e: why = e.msg
+  doAssert why == "navi: send on a closed WebSocket", why
+
+  let waiting = await api.websocket(base & "/chat")
+  let pending = failureOf(waiting)
+  await pause(20)
+  await waiting.close()
+  doAssert (await pending) == closedErr
+
+  let bye = await api.websocket(base & "/close-code")
+  await bye.send("go")
+  doAssert (await bye.receive()).kind == wmClose
+  doAssert (await failureOf(bye)) == closedErr
+
+  # Codes that the runtime refuses used to leave the connection open for good.
+  for code in [closeGoingAway, closeProtocolError]:
+    let refused = await api.websocket(base & "/chat")
+    await refused.close(code)
+    await pause(200)
+    doAssert lastState() == 3, "close(" & $code & ") left the connection open"
+  let wordy = await api.websocket(base & "/chat")
+  why = ""
+  try: await wordy.close(closeNormal, repeat('x', 124))
+  except ValueError as e: why = e.msg
+  doAssert "over 125 bytes" in why, why
+  await wordy.send("still open")
+  doAssert (await wordy.receive()).data == "still open"
+  await wordy.close(closeNormal, repeat('x', 123))
+  await pause(200)
+  doAssert lastState() == 3
+
+  let small = await api.websocket(base & "/chat", maxMessageBytes = 5)
+  for i in 1 .. 3: await small.send("more than five")
+  let first = await failureOf(small)
+  doAssert "maxMessageBytes" in first
+  doAssert (await failureOf(small)) == first
+
 proc main() {.async.} =
   let api = newNavi()
   await api.echoRound()
   await api.binaryRound()
+  await api.closedRound()
   await api.closeCodeRound("/close-code", explicitCode)
   await api.closeCodeRound("/close-nostatus", closeNoStatus)
   await api.closeCodeRound("/abrupt", closeAbnormal)

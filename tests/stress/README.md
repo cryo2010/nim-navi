@@ -496,7 +496,7 @@ NAVI_CHAOS=all NAVI_PROTO=h1 NAVI_CLIENT=all nimble stressRequests
 - `chaos/` — the Python asyncio misbehaving-server sidecar: `chaos_server.py`
   (entrypoint + control port), `modes.py` (registry + wire helpers), `h1.py`,
   `h2.py` (hyper-h2 decoder + raw-frame writer), `h3.py` (aioquic modes + the
-  TCP Alt-Svc discovery leg), `requirements.txt` (`h2`).
+  TCP Alt-Svc discovery leg); its one dependency, `h2`, is in `../requirements.in`.
 - `clients/`: the workload clients, plus `clients/parts/` holding the verified
   work procs they are composed from. One client per workload, and `mixed` /
   `mixed_js` compose all of them: `parts/*_part.nim` (native) and

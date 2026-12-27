@@ -191,6 +191,69 @@ echo ">>> building and running the SSE-over-h3 test (#466, chronos client)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/sse_chronos_test "$DIR/sse_chronos_test.nim"
 /tmp/sse_chronos_test
 
+echo ">>> building and running the h3 give-up test (asyncdispatch and chronos)"
+export NAVI_H3_SILENT_LOG=/tmp/silent.log
+python3 "$DIR/silent_origin.py" 4437 >"$NAVI_H3_SILENT_LOG" 2>&1 &
+SILENT_PID=$!
+trap 'kill "$SILENT_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do
+  if grep -q listening "$NAVI_H3_SILENT_LOG"; then break; fi
+  sleep 0.1
+done
+for client in Async Chronos; do
+  nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -d:"naviGiveUp$client" \
+    -o:"/tmp/giveup_test_$client" "$DIR/giveup_test.nim"
+  "/tmp/giveup_test_$client"
+done
+kill "$SILENT_PID" 2>/dev/null || true
+
+echo ">>> building and running the h3 handles test (all three clients, orc and arc)"
+export NAVI_H3_HANDLES_PORT=4438 NAVI_H3_HANDLES_LOG=/tmp/handles.log
+python3 "$DIR/handles_origin.py" "$NAVI_H3_HANDLES_PORT" "$WORK/cert.pem" "$WORK/key.pem" \
+  >"$NAVI_H3_HANDLES_LOG" 2>&1 &
+HANDLES_PID=$!
+trap 'kill "$HANDLES_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 100); do
+  if grep -q listening "$NAVI_H3_HANDLES_LOG"; then break; fi
+  sleep 0.1
+done
+for client in useSync useAsync useChronos; do
+  for mm in orc arc; do
+    nim c --hints:off --mm:$mm --path:"$ROOT/src" -d:ssl -d:naviHttp3 "-d:$client" \
+      -o:"/tmp/handles_test_${client}_$mm" "$DIR/handles_test.nim"
+    "/tmp/handles_test_${client}_$mm"
+  done
+  # What a late close touches must still be there. No leak detection: std/asyncdispatch
+  # loses some memory for each exception (see verify.sh).
+  nim c --hints:off --mm:orc -d:useMalloc --path:"$ROOT/src" -d:ssl -d:naviHttp3 \
+    "-d:$client" --passC:-fsanitize=address --passL:-fsanitize=address \
+    -o:"/tmp/handles_test_${client}_asan" "$DIR/handles_test.nim"
+  ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 "/tmp/handles_test_${client}_asan"
+done
+kill "$HANDLES_PID" 2>/dev/null || true
+trap - EXIT
+for flags in --mm:orc --mm:arc "-d:useMalloc --passC:-fsanitize=address --passL:-fsanitize=address"; do
+  echo ">>> building and running the h3 hostile server test (all three clients, $flags)"
+  NAVI_H3V_NIMFLAGS="$flags" NAVI_H3_HANDLES_PORT=4500 bash "$DIR/hostile.sh"
+done
+
+echo ">>> building and running the proxy-keeps-h3-off test (#483, all three clients)"
+MODE=split python3 "$ROOT/tests/interop/http_connect_proxy.py" 4436 >/tmp/h3proxy.log 2>&1 &
+H3PROXY_PID=$!
+trap 'kill "$H3PROXY_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 100); do
+  if grep -q ready /tmp/h3proxy.log; then break; fi
+  sleep 0.1
+done
+export NAVI_H3_PROXY=http://127.0.0.1:4436
+for client in useSync useAsync useChronos; do
+  nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 "-d:$client" \
+    -o:"/tmp/proxy_test_$client" "$DIR/proxy_test.nim"
+  "/tmp/proxy_test_$client"
+done
+kill "$H3PROXY_PID" 2>/dev/null || true
+trap - EXIT
+
 echo ">>> building and running the h3 SSL_CTX cache test (sharing, release, bound)"
 # A PKCS#12 client credential for the benchmark below: decoding one is the slowest
 # part of building the context, which is what #454 stopped doing per connection.
@@ -213,6 +276,13 @@ echo ">>> building and running the h3 sanitizer check (ASan + UBSan)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -d:useMalloc \
   --passC:"-fsanitize=address,undefined -fno-omit-frame-pointer" \
   --passL:"-fsanitize=address,undefined" -o:/tmp/leak_asan "$DIR/leak_test.nim"
-ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:print_stacktrace=1 \
-UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:suppressions="$ROOT/tests/leakcheck/navi.ubsan.supp" \
-  /tmp/leak_asan
+export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:print_stacktrace=1
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:suppressions="$ROOT/tests/leakcheck/navi.ubsan.supp"
+/tmp/leak_asan
+
+echo ">>> ... and the certificate verification suite, whose refused, dead and abandoned"
+echo ">>> connection attempts are the ones torn down half way, with leak detection"
+export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:print_stacktrace=1
+NAVI_H3V_NIMFLAGS="-d:useMalloc --passC:-fsanitize=address,undefined \
+  --passC:-fno-omit-frame-pointer --passL:-fsanitize=address,undefined" \
+  bash "$DIR/verify.sh"

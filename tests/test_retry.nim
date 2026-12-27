@@ -89,6 +89,16 @@ suite "HTTP/3 fall-back discipline (#378)":
     check mayFallBackFromH3(bodyless, submitted = false)
     check mayFallBackFromH3(plain(GET), submitted = true)
 
+  test "a request that the server did not process may be sent again whatever its method":
+    check mayFallBackFromH3(plain(POST), submitted = false, unprocessed = true)
+    check mayFallBackFromH3(plain(GET), submitted = false, unprocessed = true)
+    var once = plain(GET)
+    once.noReplay = true
+    check not mayFallBackFromH3(once, submitted = false, unprocessed = true)
+    var pulled = plain(POST)
+    pulled.bodyStream = proc(): string = ""
+    check not mayFallBackFromH3(pulled, submitted = false, unprocessed = true)
+
 suite "HTTP/3 fall-back with a streamed upload (#293)":
   proc streamed(verb: HttpVerb): Request =
     var r = Request(verb: verb, headers: initHeaders())

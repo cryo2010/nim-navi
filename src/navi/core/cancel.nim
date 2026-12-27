@@ -11,11 +11,13 @@ type
     ## Raised by a request whose `CancelToken` was cancelled.
 
   CancelHook* = proc() {.closure, gcsafe, raises: [].}
+
   CancelToken* = ref object
     fired: bool
-    hooks: seq[tuple[id: int, run: CancelHook]]
-      ## async wakeups, one per request in flight; none on the sync backend
     lastId: int
+    hooks: seq[tuple[id: int, run: CancelHook]]
+      ## What to wake or tear down, one entry for every request and every step of one
+      ## that is under way. Always empty on the sync backend.
 
 proc newCancelToken*(): CancelToken = CancelToken()
 
@@ -24,7 +26,7 @@ proc cancel*(t: CancelToken) =
   ## (for the async backends) another task in the same event loop.
   if t == nil or t.fired: return
   t.fired = true
-  let hooks = move(t.hooks)          # each may disarm others while it runs
+  let hooks = move t.hooks       # each runs once, and may disarm others
   for h in hooks: h.run()
 
 proc cancelled*(t: CancelToken): bool =
@@ -37,9 +39,9 @@ proc throwIfCancelled*(t: CancelToken) =
     raise newException(RequestCancelledError, "navi: request cancelled")
 
 proc armHook*(t: CancelToken, h: CancelHook): int {.discardable.} =
-  ## Backend-internal: register the wakeup that aborts an in-flight request, and return
-  ## the id to disarm it with. If the token is already tripped, fires it at once so no
-  ## cancellation is missed.
+  ## Backend-internal: register what aborts an in-flight request, and return the id to
+  ## `disarmHook` it with. If the token is already tripped, runs it at once so that no
+  ## cancellation is missed. A nil token or hook does nothing.
   if t == nil or h == nil: return
   if t.fired:
     h()
@@ -49,10 +51,19 @@ proc armHook*(t: CancelToken, h: CancelHook): int {.discardable.} =
   t.lastId
 
 proc disarmHook*(t: CancelToken, id: int) =
-  ## Backend-internal: drop one request's wakeup once it has settled, so the token
-  ## holds no reference to the finished request's future. Others keep theirs.
+  ## Backend-internal: drop a hook once what it aborts has settled, so the token holds
+  ## no reference to it. Does nothing if the hook has run or is gone.
   if t == nil: return
-  for i in 0 ..< t.hooks.len:
+  for i in countdown(t.hooks.high, 0):
     if t.hooks[i].id == id:
-      t.hooks.del i
+      t.hooks.delete(i)
       return
+
+template raiseCancellation*(e: typed) =
+  ## Re-raise `e` if it is a structured cancellation: an expired `timeouts.total` or
+  ## `attempt`, a CancelToken, or the caller cancelling the future. chronos delivers it
+  ## once, as an ordinary exception, so a handler that goes on to replay or retry has
+  ## swallowed it and the request runs on without any limit. `CancelledError` is looked
+  ## up where this is used, so it does nothing on the other backends.
+  when declared(CancelledError):
+    if e of CancelledError: raise

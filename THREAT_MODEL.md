@@ -93,22 +93,52 @@ QUIC handshake in the shared C driver (`src/navi/backend/h3client.cpp`, driven b
 credential and cipher selection are configured on the QUIC `SSL_CTX`, the chain and
 hostname are checked before the h3 session is bound, and the pins/verify callback run
 from Nim on the exported leaf before the connection carries a request or is pooled
-(#419). Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
+(#419). Those checks run after the server's handshake flight and before the client's is
+sent, so a refused server gets neither a request nor the client certificate, only a
+`CONNECTION_CLOSE` with a TLS alert (and never anything beyond the alert code). There is
+no session resumption or 0-RTT on this leg. Each address of a host is verified on its own
+connection; if all of them fail, a certificate rejection is the error reported, here even
+when the connect budget runs out, because a dead address looks like silence to QUIC. An
+h3 failure still falls back to h2/h1, which verifies the server itself, except for a
+refused pin or callback, which is an error for that request. After either, requests avoid
+the h3 endpoint for a while and use h2/h1, where the same checks apply. An origin that
+names a host with many addresses gets connection attempts to 16 of them at most, and
+forged ICMP errors are ignored once the server has sent an authentic packet. Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
-**Verified by:** `tls_conformance.sh` on Linux, Windows and macOS (expired, not yet
+An `https://` proxy gets the same verification, against the proxy's own name, before
+navi sends it a `CONNECT`, credentials or a request, and `insecureSkipVerify` does not
+switch that off. The target is then verified separately inside the tunnel, pins and
+callback included, so the proxy cannot stand in for it (#483).
+
+**Verified by:** `https_proxy.sh` on Linux for both hops of an `https://` proxy;
+`tls_conformance.sh` on Linux, Windows and macOS (expired, not yet
 valid, wrong DNS name, wrong IPv4 or IPv6 address, self-signed, untrusted root, missing
 or expired intermediate, non-CA issuer, client-only EKU, altered signature and MD5
 signature, each refused by every native client on a direct connection with the expected
 X509 error and before any application data is sent; for a wrong DNS name and an expired
 certificate also through a CONNECT and a SOCKS5 proxy, over `wss`, after a redirect,
-without timeouts, and over a Unix socket except on Windows), including acceptance through the default trust store on Linux and Windows
-but not macOS; `tls_sabotage.sh`, nightly, which removes parts of the verification and
-requires that suite to fail; `tests/interop/http3/verify.sh` for the QUIC path;
+without timeouts, and over a Unix socket except on Windows), including acceptance through
+the default trust store on all three; the same suite's `resumed` cases, where only the
+check after the handshake (`verifyPeer`) can refuse, on each of those paths;
+`tls_sabotage.sh`, nightly, which removes parts of the verification, each of the two
+layers alone included, and requires that suite to fail; `tests/interop/http3/verify.sh` for the QUIC path;
 `ca_verify.sh` with `host_verify.nim` and `host_wildcard.nim` (SAN, CN and wildcard
 rules); `tls_pin.sh` (SPKI pins and the verify callback); `mtls.sh`
 (client-certificate handshake). TESTING.md lists what these cannot catch.
 
-**Residual risk:** SPKI/public-key pinning (`tls.pinnedKeys`) and a custom verify
+On a Mac without OpenSSL 3, navi falls back to Apple's LibreSSL. The copy `std/openssl`
+loads there can neither be told the expected name nor refuse weak signatures, so on any
+LibreSSL, and any other library without those functions, navi runs that part of the
+verification itself, inside the handshake: the name or address, and OpenSSL's security
+level 2 for the chain (no MD5 or SHA-1 signature, no RSA key under 2048 or elliptic
+curve under 224 bits). A wrong server is therefore refused before a client certificate
+is shown to it. The configured roots are tried before the certificates the server sent, as
+OpenSSL does, so an old root that also signed a new one counts only for a client that does
+not trust the new one. `tls_conformance.sh` runs its whole list on that library on macOS. If
+the library lacks even what this check needs, building the TLS context fails.
+
+**Residual risk:** that LibreSSL is old (2.5.5) and unmaintained, and speaks at most TLS
+1.2. Prefer OpenSSL 3 (see README). SPKI/public-key pinning (`tls.pinnedKeys`) and a custom verify
 callback (`tls.verifyCallback`) are available but off by default; revocation is
 left to OpenSSL's defaults (no added OCSP/CRL). See
 [Application responsibilities](#application-responsibilities).
@@ -150,6 +180,15 @@ should not receive it.
   replayed verbatim), and degrades a non-idempotent method to `GET` (dropping the
   body) on 301/302/303, matching browser/fetch behavior; 307/308 preserve method
   and body.
+- **Proxy credentials.** `Proxy-Authorization` is written only into a `CONNECT` or
+  into an absolute-form request that the proxy itself reads. The route is decided
+  again for each redirect and retry, and a caller-set field is dropped wherever the
+  origin would be the reader: direct, inside a tunnel, over h2 or h3, and in a
+  WebSocket handshake. No error message quotes a proxy URL. To an `http://` proxy
+  the credentials travel in cleartext; an `https://` one protects them.
+- **Going around the proxy.** An unusable proxy setting raises when the client is
+  built instead of meaning "no proxy", HTTP/3 is off for proxied targets, and
+  `navi/js`, which cannot honor `proxy`, refuses it.
 - **Cookie scoping.** The jar enforces RFC 6265 domain and path matching
   (`src/navi/core/cookies.nim`): a host-only cookie is not sent to a subdomain, a
   `Domain` cookie is, a `Set-Cookie` for an unrelated domain is rejected, path
@@ -157,10 +196,11 @@ should not receive it.
   Secure cookie is never sent over plaintext).
 - **Session-cache scoping.** TLS session resumption is scoped per origin
   (`host:port`), so a cached session is only ever presented back to the server it
-  came from.
+  came from. Sessions with an `https://` proxy are kept under keys of their own.
 
 **Verified by:** `test_cookies.nim` (RFC 6265 scoping), redirect coverage in
-`test_entries.nim`.
+`test_entries.nim`, `test_proxy.nim` and `https_proxy.sh` (proxy credentials and
+routing), `tests/interop/http3/proxy_test.nim`.
 
 **Residual risk:** a secret placed directly in a URL (query string) is the
 application's to manage; navi re-scopes headers and cookies, not URL contents.
@@ -184,6 +224,10 @@ indefinitely, or spin.
 - **CONTINUATION flood.** A peer streaming endless CONTINUATION frames to grow one
   header list is bounded by a per-stream 128 KiB accumulation cap; the stream is
   RST past it (`src/navi/proto/h2/conn.nim`).
+- **Endless HTTP/3 header sections and datagrams.** Each header or trailer section of an h3
+  response is capped at 128 KiB, those of interim (1xx) responses are dropped, and at most
+  256 datagrams are read before the timeouts are looked at again
+  (`src/navi/backend/h3client.cpp`).
 - **Oversized chunks / framing.** The HTTP/1.1 chunk size is bounded and HTTP/2
   frame/padding violations raise, as under Tampering.
 - **WebSocket frames / messages.** A single WebSocket frame is capped at 64 MiB
@@ -196,7 +240,8 @@ indefinitely, or spin.
   `retry.maxDelay` (10 s default), so a server cannot park the client for hours
   (`src/navi/core/retry.nim`).
 - **Stalls.** Per-phase `connect` / `read` / `total` timeouts bound
-  establishment, a stalled response chunk, and the whole request. These are
+  establishment, a stall in either direction (no response bytes, or a peer that stops
+  taking what is sent), and the whole request. These are
   **opt-in**; `total` is enforced on all four backends, `connect`/`read` on the
   native ones.
 - **HTTP/2 flow control and push.** navi advertises a bounded flow-control window
@@ -205,7 +250,7 @@ indefinitely, or spin.
 
 **Verified by:** `test_h2_hpack.nim` (decoded-list bomb), `test_h2_conn.nim` (DoS
 limits, flow control, padding), `test_entries.nim` and `test_stream_decompress.nim`
-(`maxResponseBytes`), `test_ws.nim` (frame/message caps, reserved opcode, oversized
+(`maxResponseBytes`), `tests/interop/http3/hostile_test.nim` (HTTP/3), `test_ws.nim` (frame/message caps, reserved opcode, oversized
 length), `retry.nim` coverage in `test_async.nim`.
 
 ### Elevation of Privilege

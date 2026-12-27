@@ -57,7 +57,7 @@ proc pollWait*(fds: ptr PollFd, n, ms: int): int =
   else:
     var left = timeout
     var deadline: MonoTime
-    if left > 0: deadline = getMonoTime() + initDuration(milliseconds = left)
+    if left > 0: deadline = deadlineAfter(left)
     while true:
       result = posix.poll(fds, Tnfds(n), cint(left)).int
       if result >= 0: return

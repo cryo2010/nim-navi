@@ -4,126 +4,194 @@
 
 # --- Parallel batch requests (HTTP/2 multiplexing) ---
 
-type BatchItem = object
-  idx: int          ## position in the caller's target list
-  req: Request
-  attempt, hops: int
-  lastResp: Response  ## the most recent response; returned in place of a retry that
-                      ## the total-deadline budget no longer allows (issue #359)
+type
+  BatchItem = object
+    idx: int          ## position in the caller's target list
+    req: Request
+    attempt, hops: int
+    lastResp: Response  ## the most recent response; returned in place of a retry that
+                        ## the total-deadline budget no longer allows (issue #359)
+    unanswered: bool    ## the last attempt ended in an error, so there is no `lastResp`
+
+  BatchOutcome = object
+    ## What became of one request in `transportGroup`: `resp` counts only if `arrived`.
+    arrived: bool
+    resp: Response
+    error: ref CatchableError   ## why it did not; nil if it was never sent either
+    replayed: bool              ## sent again already, after an error that proves nothing
+
+proc settle(h2: H2Conn, sid: uint32, outcome: var BatchOutcome) =
+  ## Record how stream `sid` ended, by the same rules as for a single request.
+  let terminal = h2Terminal(h2, sid)
+  let resp = h2.takeResponse(sid)
+  try:
+    raiseH2Terminal(terminal)
+    outcome.resp = toResponse(resp)
+    outcome.arrived = true
+  except CatchableError as e: outcome.error = e
+
+proc runH2(client: Navi, pc: PooledConn[Conn], fresh: bool, items: seq[BatchItem],
+           members, open: seq[int], outcomes: var seq[BatchOutcome]):
+           tuple[reusable: bool, fault: ref CatchableError] =
+  ## Send the requests `open` (indices into `members`) over one h2 connection, as many at
+  ## a time as the server allows. Returns when each of them has an outcome or the
+  ## connection takes no more; `fault` is what it broke down with, if anything was raised.
+  let (conn, h2) = (pc.transport, pc.h2)
+  var
+    inFlight: Table[uint32, int]   ## stream id -> index into `members`
+    next = 0                       ## the first of `open` that has no stream yet
+    ended, deaf = false            ## the peer has closed, or takes nothing any more
+
+  proc put(data: string) =
+    ## What the server sent before it closed is still worth reading, so a failed write
+    ## ends only the writing.
+    if data.len == 0 or deaf: return
+    try: conn.sendAll(data)
+    except TimeoutError: raise
+    except IOError, OSError: deaf = true
+
+  proc receive() =
+    let chunk = conn.recvSome()
+    if chunk.len == 0: ended = true
+    else: put(h2.feed(chunk))
+
+  try:
+    # The server's SETTINGS come first, and with them the number of streams it allows:
+    # a large batch that did not wait for them would have the excess reset.
+    if fresh: receive()
+    while not ended and h2.connError.len == 0:
+      while next < open.len and not deaf and h2.canReuse and
+            inFlight.len < h2.maxConcurrentStreams:
+        template req: Request = items[members[open[next]]].req
+        let sid = h2.openStream()
+        h2.setStreamMaxBody(sid, max(client.config.maxResponseBytes, 0))
+        inFlight[sid] = open[next]
+        put(h2.encodeRequest(sid, h2HeaderList(req), req.body))
+        inc next
+      if inFlight.len == 0 and (next == open.len or deaf or not h2.canReuse): break
+      receive()
+      var finished: seq[uint32]
+      for sid, k in inFlight:
+        if h2.streamDone(sid):
+          h2.settle(sid, outcomes[k])
+          finished.add sid
+      for sid in finished: inFlight.del(sid)
+    result.reusable = not ended and not deaf and h2.canReuse
+  except CatchableError as e:
+    result.fault = e
+    for k in inFlight.values: outcomes[k].error = e
+    inFlight.clear()
+  for sid, k in inFlight: h2.settle(sid, outcomes[k])      # cut off
+
+proc runH1(client: Navi, conn: Conn, items: seq[BatchItem], members, open: seq[int],
+           outcomes: var seq[BatchOutcome]):
+           tuple[reusable: bool, fault: ref CatchableError] =
+  ## `runH2` for http/1.1: one request after the other, up to the first that fails or
+  ## whose answer leaves the connection unfit for another.
+  for i, k in open:
+    let req = items[members[k]].req
+    var parser: H1Parser
+    try:
+      let d = h1OpenDuplex(conn, req, newUpload(req), streaming = false, parser)
+      h1DrainBody(d, parser, BodySink(nil), result.reusable, client.config.wantsDecompress,
+                  client.config.maxResponseBytes)
+      result.reusable = d.finish() and d.sent and result.reusable
+    except CatchableError as e:
+      outcomes[k].error = e
+      return (false, e)
+    outcomes[k].resp = parser.toResponse()
+    outcomes[k].arrived = true
+    if i < open.high and not (result.reusable and conn.quiet()):
+      result.reusable = false
+      return
 
 proc transportGroup(client: Navi, items: seq[BatchItem],
-                    members: seq[int]): seq[Response] =
-  ## Raw transport for one origin's requests (no policy). Multiplexes over a
-  ## single h2 connection when negotiated, else runs them sequentially on
-  ## reused http/1.1 connections.
+                    members: seq[int]): seq[BatchOutcome] =
+  ## Raw transport for one origin's requests (no policy). Multiplexes over a single h2
+  ## connection when negotiated, else runs them one after the other on a kept http/1.1
+  ## connection. Every request ends with a response or an error.
+  ##
+  ## Goes on with another connection for the requests that the last one did not take, or
+  ## that the server says it did not process, for as long as each connection answers
+  ## something. After any other error a request is sent again once at most, if
+  ## `replayableAfterError` allows it, and only if the connection had served a request
+  ## before: it may have been closed while idle, as for a single request.
   result.setLen(members.len)
-  let url0 = items[members[0]].req.url
-  let origin = originKey(url0)
+  let req0 = items[members[0]].req
+  let url0 = req0.url
+  let proxy = resolveProxy(client.config, url0)
+  let key = connKey(url0, proxy)
   let alpn = if client.config.wantsH2 and url0.isTls: @["h2", "http/1.1"] else: @[]
+  let budgetMs = totalMsFor(client.config, req0)
+  let deadline = deadlineAfter(budgetMs)
+  var open: seq[int]
+  for k in 0 ..< members.len: open.add k
+  var firstTry = true
 
-  var (found, pc) = popIdle(client.pool, origin)
-  for dead in reapExpired(client.pool):    # what popIdle found too old or not quiet
-    try: dead.transport.close() except CatchableError: discard
-  var transport: Conn
-  var h2: H2Conn
-  if found:
-    transport = pc.transport
-    # A pooled connection adopts the CURRENT config timeouts, not the ones it was
-    # opened with, honoring navi's live-config contract (issue #360).
-    rearm(transport, client.config.readMs,
-          totalMsFor(client.config, items[members[0]].req))
-    h2 = pc.h2
-  else:
-    transport = connect(url0.host, url0.port, url0.isTls, client.config.tls,
-                        resolveProxy(client.config, url0), alpn,
-                        client.config.connectMs, client.config.readMs,
-                        totalMsFor(client.config, items[members[0]].req))
-    pc = PooledConn[Conn](transport: transport)
-    if transport.protocol == "h2":
-      # `sharedConnCap` (the connection DEFAULT), not `config.maxResponseBytes`: this
-      # connection is pooled and may later serve an `sse()` view, whose cap is 0
-      # (#466). Each request still registers its own cap on its own stream.
-      h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
-                      client.config.h2ConnWindow)
-      pc.h2 = h2
-      transport.sendAll(h2.preamble())
+  while open.len > 0:
+    var pc: PooledConn[Conn]
+    var pooled, connected, reusable = false
+    var fault: ref CatchableError
+    let leftMs = if budgetMs > 0: remainingMs(deadline) else: 0
+    if firstTry:
+      (pooled, pc) = popIdle(client.pool, key)
+      for dead in reapExpired(client.pool):    # what popIdle found too old or not quiet
+        try: dead.transport.close() except CatchableError: discard
+      firstTry = false
+    try:
+      if budgetMs > 0 and leftMs <= 0:
+        raise newException(TimeoutError, "navi: request timed out")
+      if pooled:
+        # A pooled connection adopts the CURRENT config timeouts, not the ones it was
+        # opened with, honoring navi's live-config contract (issue #360).
+        rearm(pc.transport, client.config.readMs, leftMs)
+      else:
+        pc = PooledConn[Conn](transport:
+          connect(url0.host, url0.port, url0.isTls, client.config.tls, proxy, alpn,
+                  client.config.connectMs, client.config.readMs, leftMs))
+      connected = true
+      try:
+        if not pooled and pc.transport.protocol == "h2":
+          # `sharedConnCap` (the connection DEFAULT), not `config.maxResponseBytes`: this
+          # connection is pooled and may later serve an `sse()` view, whose cap is 0
+          # (#466). Each request still registers its own cap on its own stream.
+          pc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
+                             client.config.h2ConnWindow)
+          pc.transport.sendAll(pc.h2.preamble())
+        (reusable, fault) =
+          if pc.h2 != nil: client.runH2(pc, not pooled, items, members, open, result)
+          else: client.runH1(pc.transport, items, members, open, result)
+      finally:
+        if not (reusable and pushIdle(client.pool, key, pc)): pc.transport.close()
+    except CatchableError as e: fault = e
 
-  if h2 != nil:
-    # On a fresh connection the server's SETTINGS (carrying MAX_CONCURRENT_
-    # STREAMS) arrive first; read them before opening streams so a large batch
-    # honors the cap from the start instead of over-committing and having the
-    # excess streams reset. A pooled connection already processed its settings.
-    if not found:
-      let chunk = transport.recvSome()
-      if chunk.len > 0:
-        let toSend = h2.feed(chunk)
-        if toSend.len > 0: transport.sendAll(toSend)
-
-    var sidK: Table[uint32, int]   ## in-flight stream id -> index into `members`
-    var opened = 0                 ## members whose stream has been opened
-    var completed = 0
-
-    proc openMore() =
-      ## Open as many queued requests as the peer's stream limit allows now. Stop once
-      ## the peer sent GOAWAY: a stream above its last-stream-id would be ignored (RFC
-      ## 9113 6.8), so leave the rest for a retry on a fresh connection.
-      while not h2.goneAway and sidK.len < h2.maxConcurrentStreams and opened < members.len:
-        let sid = h2.openStream()
-        sidK[sid] = opened
-        transport.sendAll(h2.encodeRequest(sid, h2HeaderList(items[members[opened]].req),
-                                           items[members[opened]].req.body))
-        inc opened
-
-    openMore()
-    while completed < members.len:
-      let chunk = transport.recvSome()
-      if chunk.len == 0: break                 # peer closed mid-batch
-      let toSend = h2.feed(chunk)
-      if toSend.len > 0: transport.sendAll(toSend)
-      var finished: seq[uint32]
-      for sid in sidK.keys:
-        if h2.streamDone(sid): finished.add sid
-      for sid in finished:
-        result[sidK[sid]] = toResponse(h2.takeResponse(sid))
-        sidK.del(sid)
-        inc completed
-      openMore()                               # a freed slot admits the next request
-    if not (h2.canReuse and pushIdle(client.pool, origin, pc)):
-      transport.close()
-  else:
-    for k in 0 ..< members.len:
-      transport.sendAll(serializeRequest(items[members[k]].req))
-      var parser = initH1Parser(closing = items[members[k]].req.headers.asksToClose)
-      while not parser.finished:
-        let chunk = transport.recvSome()
-        if chunk.len == 0:
-          parser.eof()                       # completes a read-until-close body
-          # A length- or chunked-delimited body that isn't `finished` at EOF was cut
-          # short by a premature close. Raise rather than return the partial body as a
-          # complete response (silent truncation), mirroring h1DrainBody in engine.nim.
-          if not parser.finished:
-            raise newException(IOError, h1TruncatedErr)
-          h1RequireCleanEof(transport, parser)
-          break
-        parser.feed(chunk)
-      result[k] = parser.toResponse()
-      let keep = parser.keepAliveAfter()
-      if k == members.len - 1:
-        if not (keep and pushIdle(client.pool, origin, pc)): transport.close()
-      elif not (keep and transport.quiet()):
-        transport.close()
-        transport = connect(url0.host, url0.port, url0.isTls, client.config.tls,
-                            resolveProxy(client.config, url0), alpn,
-                            client.config.connectMs, client.config.readMs,
-                            totalMsFor(client.config, items[members[k]].req))
-        pc = PooledConn[Conn](transport: transport)
+    var answered = false
+    for k in open: answered = answered or result[k].arrived
+    var again: seq[int]
+    for k in open:
+      if result[k].arrived: continue
+      let req = items[members[k]].req
+      let e = result[k].error
+      if e == nil:                             # never sent
+        if answered or pooled: again.add k
+        elif not connected: result[k].error = fault
+        else:
+          result[k].error = newException(UnprocessedError, "navi: request not sent: " &
+            (if fault != nil: fault.msg else: "the server takes none on this connection"))
+      elif (answered or pooled) and isReplayable(req) and replayableAfterError(req, e) and
+           (e of UnprocessedError or not result[k].replayed):
+        result[k].replayed = not (e of UnprocessedError)
+        result[k].error = nil
+        again.add k
+    open = again
 
 proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   ## Fetch many URLs (GET) concurrently. Same-origin requests are multiplexed
   ## over one HTTP/2 connection when the server supports h2, otherwise run
   ## sequentially, each through the policy layer (cookies, decompression,
   ## redirects, retries). Non-2xx responses are returned (not raised) so every
-  ## result is available; inspect `.ok`.
+  ## result is available; inspect `.ok`. A request that gets no response, once its
+  ## retries are spent, raises its error, as it would by itself.
   ##
   ## When middleware is configured it wraps each request individually, which
   ## forgoes the shared-connection multiplexing (every request stands alone).
@@ -148,12 +216,10 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   # honors via `RetryDeadline` (issue #359). Armed once, before the first round.
   var deadline = initRetryDeadline(client.config.totalMs)
   while pending.len > 0:
-    # Each round's connects get the remaining whole-batch budget, capped by the
-    # per-attempt limit when set (issue #375); mirrors the single-request loop.
-    let remaining = effectiveAttemptMs(deadline.attemptBudgetMs, client.config.attemptMs)
     for pi in 0 ..< pending.len:
+      validateRequest(pending[pi].req)       # CR/LF injection, also by a redirect
       applyCookies(client.jar, pending[pi].req)
-      pending[pi].req.deadlineMs = remaining
+      pending[pi].req.applyProxy(resolveProxy(client.config, pending[pi].req.url))
 
     var groups: OrderedTable[string, seq[int]]
     for pi in 0 ..< pending.len:
@@ -163,10 +229,30 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
     var retriers: seq[BatchItem]   # items that want another attempt after a backoff
     var backoff = 0
     for origin, members in groups:
-      let raw = client.transportGroup(pending, members)
+      # The groups run one after the other: each gets what is left of the whole-batch
+      # budget, capped by the per-attempt limit when set (issue #375).
+      if deadline.remainingMs <= 0:
+        raise newException(TimeoutError,
+          "navi: request timed out after " & $client.config.totalMs & " ms")
+      for m in members:
+        pending[m].req.deadlineMs =
+          effectiveAttemptMs(deadline.attemptBudgetMs, client.config.attemptMs)
+      var raw = client.transportGroup(pending, members)
       for k in 0 ..< members.len:
         var item = pending[members[k]]
-        var resp = raw[k]
+        if not raw[k].arrived:
+          # Policy as in `performRequest`.
+          let e = raw[k].error
+          if e of ClientClosedError or
+             not shouldRetryAfterError(item.attempt, isReplayable(item.req),
+                                       replayableAnyMethod(item.req, e), item.req.verb,
+                                       client.config.retry): raise e
+          inc item.attempt
+          backoff = max(backoff, backoffMs(item.attempt, Response(), client.config.retry))
+          item.unanswered = true
+          retriers.add item
+          continue
+        var resp = move raw[k].resp
         decodeBody(resp, client.config)
         storeCookies(client.jar, item.req.url, resp)
         let location = resp.headers.get("location")
@@ -182,16 +268,23 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
           inc item.attempt
           backoff = max(backoff, backoffMs(item.attempt, resp, client.config.retry))
           item.lastResp = resp   # surface this if the deadline forbids the retry
+          item.unanswered = false
           retriers.add item
         else:
+          enforceMaxResponse(resp, client.config.maxResponseBytes)
+          enforceProtocol(client.config, resp.httpVersion)
           result[item.idx] = resp
     # Bound the inter-round backoff by the remaining budget. When it is exhausted (or
     # a backoff sleep would overrun it) the retry candidates give up and their last
-    # response is returned, matching the single-request engine's `if gotResp: break`
-    # and keeping `parallel`'s non-throwing contract.
+    # response is returned, matching the single-request engine's `if gotResp: break`;
+    # one without a response is a timeout, as it is there.
     let sleepMs = backoffWithinDeadline(deadline, backoff)
     if sleepMs < 0:
-      for item in retriers: result[item.idx] = item.lastResp
+      for item in retriers:
+        if item.unanswered:
+          raise newException(TimeoutError,
+            "navi: request timed out after " & $client.config.totalMs & " ms")
+        result[item.idx] = item.lastResp
     else:
       if sleepMs > 0: sleep(sleepMs)
       for item in retriers: nextRound.add item

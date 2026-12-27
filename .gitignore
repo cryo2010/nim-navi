@@ -88,8 +88,7 @@ examples/websocket/wss_chronos
 examples/websocket/.certs/
 
 # bench build artifacts
-bench/clients/rust_client/target/
-bench/clients/rust_client/Cargo.lock
+tests/bench/clients/rust_client/target/
 
 # checkmate test-runner cache (disposable)
 .checkmate/

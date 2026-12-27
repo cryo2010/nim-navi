@@ -236,7 +236,8 @@ value), so wipe that yourself; the same `cleanse` is exported for any other secr
 string you hold. And it is refused with a `ValueError` while HTTP/3 is enabled on
 a `-d:naviHttp3` build, because the h3 driver rebuilds its TLS context from these
 fields per connection: drop `H3` from `config.http` if you want the wipe, or keep
-the material in memory. Whichever you choose, the plaintext navi reads out of
+the material in memory until the client is closed, after which the wipe always works.
+Whichever you choose, the plaintext navi reads out of
 `certFile`/`keyFile`/`pkcs12File` is now zeroed before its buffer is freed.
 
 One thing no wipe can do is reach a secret that was compiled in. A string built
@@ -336,7 +337,10 @@ config.timeouts.total   = 60_000   # whole request, incl. retries/redirects
 ```
 
 All default `0` (off). Set all three against servers that might stall. `total`
-is enforced on all four backends; `connect`/`read` on the native ones.
+is enforced on all four backends; `connect`/`read` on the native ones. A request that
+times out or is cancelled closes its connection (or resets its h2 stream) and sends
+nothing more, but a server may act on what it had received by then: retry a `POST` only
+if it is safe to repeat.
 
 ### Retries
 
@@ -392,7 +396,8 @@ can make every read or write complete without the event loop running in between.
 has run this long without a real wait, so one fast or hostile connection cannot
 hold every other request, timer and timeout on that loop hostage. It is checked
 when a read starts or a write ends, so a single large call (one `sendAll` of a big
-in-memory body) still runs to completion, and the HTTP/3 leg is not covered.
+in-memory body) still runs to completion. Over HTTP/3 only a streamed upload checks it; reads are
+bounded by a number of datagrams instead.
 Smaller values hand the loop back more often at the cost of an extra poll per
 slice; `0` yields at every I/O call that follows an in-place completion. There
 is no runtime setting: it is one slice per thread, shared by every client on it.
@@ -423,10 +428,29 @@ the connection is used. QUIC is TLS 1.3 only, so a `maxVersion` below TLS 1.3 ru
 h3 out: navi skips the advertised endpoint and stays on h2/h1 rather than failing
 the request.
 
-The QUIC handshake is bounded by `connectMs` (then `totalMs`, else 30 s), and an h3
-endpoint whose handshake fails before anything is submitted is marked broken for a
-doubling backoff window (RFC 7838 2.4), so a network that drops UDP/443 costs one
-stalled handshake rather than one per request.
+The QUIC handshake is bounded for all addresses of the endpoint together: they are
+raced 250 ms apart, so a dead one does not use up the budget. The bound is
+`timeouts.connect` or, if that is unset or would leave nothing of the request's budget,
+half of what `timeouts.attempt` and `timeouts.total` leave, so that a network that drops
+UDP still has time for the h2/h1 fallback; with none of them set it is 30 s.
+`timeouts.read` does not bound the handshake, as it does not bound a TCP connect. A
+WebSocket over h3 has no fallback, so its open gets all of `connect`, else `total`.
+
+At most 16 addresses of an endpoint are tried, each with one UDP socket, since an origin
+chooses them through Alt-Svc and DNS. Once one of them has presented a certificate navi
+refuses and all have been started, the others get 2 s more before the rejection is
+reported. ICMP and other socket errors end an attempt only until the first authentic
+packet from the server; a forged one cannot break a connection after that.
+
+An h3 endpoint whose handshake fails before anything is submitted, or whose certificate a
+pin or the verify callback refuses, is marked broken for a doubling backoff window
+(RFC 7838 2.4), so a network that drops UDP/443 costs one stalled handshake rather than
+one per request. A refused pin or callback is still an error for the request that met it,
+never a silent fallback; later requests go over TCP, where the pins are checked again.
+
+On the async clients a failed h3 connect leaks its exception, about 1 KB or less: chronos
+4.6 does not free one that crosses an async proc, and std/asyncdispatch (Nim 2.2.10) one
+that an async proc catches, as the fallback does. The backoff keeps that rare.
 
 ### Proxy
 
@@ -434,10 +458,33 @@ stalled handshake rather than one per request.
 config.proxy = "http://proxy.internal:8080"
 ```
 
-Default `""` falls back to the `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`
-environment variables. For an https target the backend issues a `CONNECT` tunnel,
-so TLS is still end-to-end to the origin and the proxy sees only the encrypted
-stream. Set `proxy` explicitly to avoid depending on ambient environment.
+Default `""` falls back to the `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` /
+`NO_PROXY` environment variables. In a CGI process (`REQUEST_METHOD` is set)
+`HTTP_PROXY` is ignored, because a client's `Proxy:` header can set it ("httpoxy").
+Set `proxy` explicitly to avoid depending on ambient environment.
+
+For an https target the backend issues a `CONNECT` tunnel, so TLS is still
+end-to-end to the origin and the proxy sees only the encrypted stream. The way to an
+`http://` proxy is cleartext, though: the target's host name, the proxy credentials
+and the whole of any http request can be read on it. An `https://` proxy closes that:
+
+```nim
+config.proxy = "https://user:pass@proxy.internal"
+config.tls.caFile = "/etc/ssl/corp-ca.pem"   # only if the proxy's CA is private
+```
+
+* The proxy's certificate is verified (chain, dates, host name) before the `CONNECT`,
+  the credentials or any request byte is written, and there is no fallback to
+  cleartext. A refusal reads `the proxy's certificate was refused`.
+* `insecureSkipVerify` does **not** apply to the proxy, so switching the checks off
+  for a test origin cannot hand the proxy password to an interceptor.
+* `pinnedKeys` and `verifyCallback` are not applied to the proxy, and the client
+  certificate is never offered to it. All three stay in force for the target, inside
+  the tunnel. To narrow who may be the proxy, use a `caFile` with only its CA; it
+  then has to vouch for the target as well.
+* navi sends proxy credentials to the proxy only: not to the origin through a tunnel,
+  not to a host reached directly after a redirect, and not over h2 or h3.
+* HTTP/3 is not used for a target that has a proxy.
 
 ### Auth
 

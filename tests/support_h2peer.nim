@@ -9,18 +9,18 @@
 ## out from under the other. It binds to 127.0.0.1 explicitly (the CI sandbox
 ## rejects the 0.0.0.0 wildcard) and unbuffered (a buffered recv batches reads and
 ## stalls the PING/ACK exchange).
-import std/net
+import std/[atomics, net]
+import ./support_port
 from navi/proto/h2/frame import encodeSettings, encodePing
 
-type PeerArg* = tuple[port: int, answerPings: bool]
+var headersSeen*, resetsSeen*: Atomic[int]   ## frames the current peer has received
+
+type PeerArg* = tuple[answerPings: bool]
 
 const clientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"   # 24 bytes, precedes the frames
 
 proc runPeer*(arg: PeerArg) {.thread.} =
-  let listener = newSocket(buffered = false)
-  listener.setSockOpt(OptReuseAddr, true)
-  listener.bindAddr(Port(arg.port), "127.0.0.1")
-  listener.listen()
+  let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)                        # inherits the listener's unbuffered mode
   client.send(encodeSettings([]))                # empty SETTINGS: a real h2 peer, then dark
@@ -39,11 +39,16 @@ proc runPeer*(arg: PeerArg) {.thread.} =
       if rest.len < 9 + length: break
       let (ftype, flags) = (rest[3].int, rest[4].int)
       let payload = rest[9 ..< 9 + length]
+      if ftype == 0x1: discard headersSeen.fetchAdd(1)
+      elif ftype == 0x3: discard resetsSeen.fetchAdd(1)
       rest = rest[9 + length .. ^1]
       if arg.answerPings and ftype == 0x6 and (flags and 0x1) == 0:  # a PING, not an ACK
         client.send(encodePing(payload, ack = true))
   client.close()
   listener.close()
 
-proc startPeer*(t: var Thread[PeerArg], port: int, answerPings: bool) =
-  createThread(t, runPeer, (port, answerPings))
+proc startPeer*(t: var Thread[PeerArg], port: var int, answerPings: bool) =
+  headersSeen.store(0)
+  resetsSeen.store(0)
+  createThread(t, runPeer, (answerPings: answerPings))
+  port = awaitPort()

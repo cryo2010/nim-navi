@@ -14,7 +14,6 @@ import ./support_h2cap
 
 const
   h2BackendName = "asyncdispatch"
-  h2CapBasePort = 9460
 
 template napMs(ms: int): untyped = sleepAsync(ms)
 

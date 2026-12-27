@@ -15,9 +15,10 @@
 when defined(ssl):
   import pkg/chronos, pkg/chronos/transports/stream
   when not defined(windows):
-    from pkg/chronos/osdefs import SocketHandle, recv
+    from pkg/chronos/osdefs import recv
   import std/openssl
-  import ./openssl_ctx, ./chronos_idle
+  from std/nativesockets import SocketHandle
+  import ./openssl_ctx, ./chronos_write, ./unsent, ./chronos_idle
 
   export openssl_ctx
 
@@ -25,6 +26,10 @@ when defined(ssl):
     ChronosTls* = ref object
       transport: StreamTransport
       sslp: SslPtr
+      hop: SslPtr           ## the https:// proxy's session that `sslp` runs inside
+                            ## (`stackTls`), owned by it; nil without one. The BIOs
+                            ## below are then its BIOs
+      hopSlot: SessionSlot  ## `slot`, for the proxy's session
       host: string          ## who the peer has to prove to be, for the error text
       verify: bool          ## whether a certificate problem fails the handshake
       rbio, wbio: BIO       ## owned by `sslp` (freed by SSL_free); handles for pumping
@@ -43,8 +48,14 @@ when defined(ssl):
       uncleanEof: bool      ## the transport ended before OpenSSL reported a
                             ## close_notify, so the end of the byte stream is not
                             ## authenticated (see `closedCleanly`)
+      stallMs*: int         ## how long the peer may take nothing of a write before it
+                            ## fails with a TimeoutError; 0 waits forever
+      waits*: ref WriteQueue ## the writes under way, shared with the Conn once there is one
 
   const tlsBufSize = 65536   # drain multiple TLS records per read (see naviReadBufSize)
+  const maxEncrypt = 1 shl 20
+    ## How much to encrypt before sending it: the memory BIO in between holds all of it
+    ## (and at most about 1.5 GB), and SSL_write takes a C int.
   const closeNotifyMs = 1000
     ## upper bound on pushing the close_notify alert out in `close`, so a peer that
     ## has stopped reading cannot stall a teardown
@@ -68,8 +79,24 @@ when defined(ssl):
     let (ssl, rbio, wbio) = newClientSslMem(ctx, host, verify, slot)
     ChronosTls(transport: transport, sslp: ssl, host: host, verify: verify,
                rbio: rbio, wbio: wbio,
-               slot: slot, writeLock: newAsyncLock(),
+               slot: slot, writeLock: newAsyncLock(), waits: new(WriteQueue),
                inBuf: newStringUninit(tlsBufSize))   # overwritten by every readOnce
+
+  proc stackTls*(t: ChronosTls, ctx: SslContext, host: string, verify: bool,
+                 slot: SessionSlot = nil) =
+    ## Turn an established session with an https:// proxy into one with `host` running
+    ## inside it, once the CONNECT has gone through. The caller then `await`s
+    ## `handshake`, as after `newChronosTls`. The pump does not change: it moves the
+    ## outer layer's ciphertext, and a target layer that wants bytes makes the proxy
+    ## layer want them. On an exception both sessions are gone; `close` still works.
+    let outer = t.sslp
+    t.sslp = nil                 # `newClientSslOver` owns it from here on
+    t.sslp = newClientSslOver(ctx, outer, host, verify, slot)
+    t.hop = outer
+    t.hopSlot = t.slot
+    t.slot = slot
+    t.host = host
+    t.verify = verify
 
   template checkOpen(t: ChronosTls) =
     ## `closeSync` frees the SSL and its BIOs under whatever is suspended here (a
@@ -84,11 +111,12 @@ when defined(ssl):
       t.checkOpen()
       let pending = bioCtrlPending(t.wbio)
       if pending <= 0: break
-      var buf = newStringUninit(pending)   # bioRead fills it, then setLen(n): no zero-fill
-      let n = bioRead(t.wbio, cast[cstring](addr buf[0]), pending.cint)
+      let buf = new(string)
+      buf[] = newStringUninit(pending)     # bioRead fills it, then setLen(n): no zero-fill
+      let n = bioRead(t.wbio, cast[cstring](addr buf[][0]), pending.cint)
       if n <= 0: break
-      buf.setLen(n)
-      discard await t.transport.write(buf)
+      buf[].setLen(n)
+      await t.transport.boundedWrite(buf, t.stallMs, t.waits)
 
   proc flushOut(t: ChronosTls) {.async.} =
     ## Drain the write-BIO under `writeLock`, waiting for the lock if a writer holds
@@ -210,50 +238,66 @@ when defined(ssl):
       else:
         raise tlsHandshakeError(IOError, t.sslp, t.host, t.verify)
 
-  proc write*(t: ChronosTls, data: string) {.async.} =
-    ## Encrypt and send `data`. Serialized so concurrent h2 streams (and the mux
-    ## reader's control frames) never interleave records.
-    if data.len == 0: return
+  proc encryptAndSend(t: ChronosTls, data: ref string) {.async.} =
+    ## The write itself. Never cancelled, and it owns `writeLock`, which it releases.
+    try:
+      var off = 0
+      while off < data[].len:
+        # `close` may have freed the session while the last piece was on its way.
+        if t.sslp.isNil or t.transport.closed():
+          raise newException(IOError, "navi: connection closed")
+        ErrClearError()   # see `readSome`: SSL_get_error needs an empty error queue
+        let n = SSL_write(t.sslp, cast[cstring](addr data[][off]),
+                          min(maxEncrypt, data[].len - off))
+        if n > 0:
+          off += n
+          await t.drainOut()
+        else:
+          let err = SSL_get_error(t.sslp, n)
+          case err
+          of SSL_ERROR_WANT_WRITE:
+            await t.drainOut()
+          of SSL_ERROR_WANT_READ:
+            # SSL_write wants input: post-handshake that means the peer asked for a
+            # TLS 1.2 renegotiation. This path cannot read the transport itself --
+            # chronos allows one pending read per transport and the read path (the
+            # h2 mux reader, or a ws receive) normally owns it, so a second
+            # `readOnce` raises "Read operation already pending!" at once, which
+            # used to surface as a bogus EOF and tear the connection down (#444).
+            # Renegotiation is now off (SSL_OP_NO_RENEGOTIATION on the context, as
+            # RFC 9113 9.2.1 requires for h2), so a peer that still drives us here
+            # is misbehaving: drain whatever alert OpenSSL queued and report it.
+            await t.drainOut()
+            raise newException(IOError,
+              "navi: TLS peer requested renegotiation during a write, which navi " &
+              "does not allow")
+          else:
+            raise newException(IOError, "navi: TLS write failed")
+    finally:
+      dec t.writers
+      t.writeLock.release()
+
+  proc writeBytes(t: ChronosTls, data: ref string) {.async.} =
     # `writers` tells the read path a writer owns (or is queued for) `writeLock`,
     # so it can skip its opportunistic flush instead of waiting for the lock. It
     # must cover the acquire too, and a cancelled acquire must still clear it.
     inc t.writers
-    try:
-      await t.writeLock.acquire()
-      try:
-        var off = 0
-        while off < data.len:
-          t.checkOpen()
-          ErrClearError()   # see `readSome`: SSL_get_error needs an empty error queue
-          let n = SSL_write(t.sslp, cast[cstring](addr data[off]), data.len - off)
-          if n > 0:
-            off += n
-            await t.drainOut()
-          else:
-            let err = SSL_get_error(t.sslp, n)
-            case err
-            of SSL_ERROR_WANT_WRITE:
-              await t.drainOut()
-            of SSL_ERROR_WANT_READ:
-              # SSL_write wants input: post-handshake that means the peer asked for a
-              # TLS 1.2 renegotiation. This path cannot read the transport itself --
-              # chronos allows one pending read per transport and the read path (the
-              # h2 mux reader, or a ws receive) normally owns it, so a second
-              # `readOnce` raises "Read operation already pending!" at once, which
-              # used to surface as a bogus EOF and tear the connection down (#444).
-              # Renegotiation is now off (SSL_OP_NO_RENEGOTIATION on the context, as
-              # RFC 9113 9.2.1 requires for h2), so a peer that still drives us here
-              # is misbehaving: drain whatever alert OpenSSL queued and report it.
-              await t.drainOut()
-              raise newException(IOError,
-                "navi: TLS peer requested renegotiation during a write, which navi " &
-                "does not allow")
-            else:
-              raise newException(IOError, "navi: TLS write failed")
-      finally:
-        t.writeLock.release()
-    finally:
+    try: await t.writeLock.acquire()
+    except CancelledError as e:
       dec t.writers
+      raise e
+    let sending = t.encryptAndSend(data)
+    await sending.join()           # not `sending` itself: a cancellation would reach it
+    await sending
+
+  proc write*(t: ChronosTls, data: string): Future[void] =
+    ## Encrypt and send `data`. Serialized so concurrent h2 streams (and the mux
+    ## reader's control frames) never interleave records. A caller that is cancelled
+    ## while it waits for its turn sends nothing; after that all of it goes out, in the
+    ## background, because the other streams could not live with half a frame.
+    let bytes = new(string)
+    bytes[] = data
+    t.writeBytes(bytes)
 
   proc readSome*(t: ChronosTls): Future[string] {.async.} =
     ## Decrypt and return one chunk of application data, or "" on a clean close
@@ -275,6 +319,9 @@ when defined(ssl):
         buf.setLen(n)
         return buf
       let err = SSL_get_error(t.sslp, n)
+      if err != SSL_ERROR_ZERO_RETURN and hopEnded(t.hop):
+        t.uncleanEof = true
+        return ""
       case err
       of SSL_ERROR_WANT_READ:
         await t.tryFlushOut()                # rare post-handshake output, never waiting
@@ -298,7 +345,7 @@ when defined(ssl):
     ## of the event loop could deliver is not waited for and counts as data.
     if t.sslp.isNil or t.uncleanEof or t.writers > 0: return false
     while true:
-      if not t.sslp.tlsQuiet(): return false
+      if not tlsQuiet(t.sslp, t.hop): return false
       var n = 0
       case t.transport.waiting()
       of inNothing: return true
@@ -333,9 +380,14 @@ when defined(ssl):
     if not t.sslp.isNil:
       ErrClearError()          # see `readSome`: keep the thread's error queue clean
       discard SSL_shutdown(t.sslp)
-      try:
-        discard await noCancel withTimeout(t.flushOut(), closeNotifyMs.milliseconds)
-      except CatchableError: discard
+      if not t.hop.isNil: discard SSL_shutdown(t.hop)   # the proxy gets one as well
+      # Nothing can follow a write that is still queued, and `shutdownWait` with one
+      # trips an assertion in chronos on kqueue, which reports the end of the write
+      # side to the reader as well.
+      if t.waits.queued == 0:
+        try:
+          discard await noCancel withTimeout(t.flushOut(), closeNotifyMs.milliseconds)
+        except CatchableError: discard
     # FIN before closesocket, so the close_notify (and any last record) written just
     # before this is delivered rather than dropped with the socket (see
     # `gracefulShutdown` in chronos.nim for the Windows failure this prevents).
@@ -344,10 +396,7 @@ when defined(ssl):
     # here would either be swallowed (hiding the cancel) or re-raised before the SSL
     # is freed (leaking it and its BIOs). Shielding the awaits instead means the
     # teardown always finishes and no cancellation is lost.
-    # Not with a write still parked: nothing after it can be delivered, and on kqueue the
-    # FIN fails that write's filter, which chronos also reports to a registered reader
-    # that has nothing to read and asserts that it has.
-    if not t.transport.isNil and t.writers == 0:
+    if not t.transport.isNil and t.waits.queued == 0:
       try:
         discard await noCancel withTimeout(t.transport.shutdownWait(),
                                            1000.milliseconds)
@@ -355,7 +404,7 @@ when defined(ssl):
     try: await noCancel t.transport.closeWait()
     except CatchableError: discard
     if not t.sslp.isNil:
-      SSL_free(t.sslp); t.sslp = nil
+      SSL_free(t.sslp); t.sslp = nil; t.hop = nil
 
   proc closeSync*(t: ChronosTls) =
     ## Non-awaiting teardown for a GC-reclaimed handle: free the SSL and initiate
@@ -368,8 +417,17 @@ when defined(ssl):
       # backends' teardown.
       ErrClearError()
       discard SSL_shutdown(t.sslp)
-      SSL_free(t.sslp); t.sslp = nil
+      SSL_free(t.sslp); t.sslp = nil; t.hop = nil
     if not t.transport.isNil: t.transport.close()
+
+  proc takenBytes*(t: ChronosTls): int =
+    look(t.waits, SocketHandle(t.transport.fd)).taken
+
+  proc peerBusy*(t: ChronosTls, last: var int): bool =
+    busyPeer(last, t.waits, SocketHandle(t.transport.fd), t.waits.queued > 0)
+
+  proc isOpen*(t: ChronosTls): bool =
+    not t.sslp.isNil and not t.transport.isNil and not t.transport.closed
 
   proc shutdownTransport*(t: ChronosTls) =
     ## Initiate transport close without awaiting, to unblock a reader parked on a

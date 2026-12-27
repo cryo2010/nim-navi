@@ -1,0 +1,555 @@
+## What an h3 server can do to a client at the wrong moment, or over and over. Built and
+## run by hostile.sh with -d:useSync, -d:useAsync or -d:useChronos, against
+## hostile_origin.py on NAVI_H3_HANDLES_PORT. `--list` prints the names of the tests, any
+## of which may be given as arguments.
+include ./clients
+from navi/core/headers as naviheaders import nil
+
+{.compile: "endless_recv.c".}
+var flood {.importc: "navi_flood", nodecl.}: cint
+{.emit: "/*VARSECTION*/ extern int navi_flood;".}
+
+{.compile: "failed_submit.c".}
+{.passL: "-ldl".}
+var failingSubmits {.importc: "navi_failing_submits", nodecl.}: cint
+{.emit: "/*VARSECTION*/ extern int navi_failing_submits;".}
+var failingWrites {.importc: "navi_failing_writes", nodecl.}: cint
+var writesAfterwards {.importc: "navi_writes_afterwards", nodecl.}: cint
+{.emit: "/*VARSECTION*/ extern int navi_failing_writes, navi_writes_afterwards;".}
+
+let relayed = port + 2         # hostile_origin.py's relay, which loses what /hole wants lost
+let lossy = port + 3           # and the one that loses every eighth datagram
+let unwilling = port + 4       # sends a GOAWAY after each handshake
+let stingy = port + 6          # allows five requests, and ends none that is given up
+let careless = port + 7        # allows any number, and ends none that is given up either
+let slow = port + 5            # a relay that lets about 1 MB a second through
+
+proc logged(start: string): int =
+  for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
+    if line.startsWith(start): inc result
+
+template comesTrue(api: Navi, cond: untyped): bool =
+  ## Whether `cond` becomes true, with the connection of `api` in use: nothing else moves
+  ## that of the sync client.
+  waitUntil(block:
+    when isSync: api.served("/ok")
+    cond, 20_000)
+
+type Body = enum bBuffered, bProduced, bUpload
+
+const chunk = 50_000
+
+proc producer(chunks: int): BodyProducer =
+  var left = chunks
+  result = proc(): string =
+    if left == 0: return ""
+    dec left
+    repeat('b', chunk)
+
+proc send(api: Navi, path: string, body: Body, chunks: int): (int, string) =
+  case body
+  of bBuffered:
+    let r = now api.post(origin & path, body = repeat('b', chunks * chunk))
+    result = (r.status, r.body)
+  of bProduced:
+    let r = now api.post(origin & path, body = producer(chunks))
+    result = (r.status, r.body)
+  of bUpload:
+    let s = now api.stream(POST, origin & path, body = producer(chunks))
+    result[0] = s.status
+    while true:
+      let part = now s.readChunk()
+      if part.len == 0: break
+      result[1].add part
+    now s.close()
+
+proc testEarlyAnswer() =
+  ## The answer comes before the body is out. The caller gets it, and the server a reset:
+  ## never the end of a request that is not all there, nor a byte that was not in it, though
+  ## the memory of the body is given back and filled with another client's secrets.
+  for (via, rounds) in [(port, 1), (lossy, 3)]:
+    let api = client(via = via)
+    let other = client()
+    api.config.throwHttpErrors = false
+    api.served("/ok")
+    other.served("/ok")
+    for round in 1 .. rounds:
+      for path in ["/early/200", "/early/413", "/stop", "/cut"]:
+        if path == "/cut" and via == lossy: continue   # what is lost of the answer then is
+        for body in Body:
+          let what = path & " " & $body & " via " & $via
+          let (resets, done) = (seen("reset " & path), logged("complete " & path))
+          let (status, text) = api.send(path, body, 100)
+          doAssert (status, text) == ((if path == "/early/413": 413 else: 200), "ok"), what
+          for _ in 1 .. 3:
+            discard now other.post(origin & "/ok", body = repeat("SECRET", 20_000))
+          if not (isSync and body == bUpload):     # (which has a connection of its own)
+            doAssert api.comesTrue(seen("reset " & path) == resets + 1), what & ": no reset"
+          doAssert logged("complete " & path) == done, what & ": taken for a whole request"
+          doAssert seen("foreign " & path) == 0, what & ": somebody else's bytes"
+    api.served("/ok")
+    now api.close()
+    now other.close()
+  echo "an early answer cost nobody a byte"
+
+proc testLostTail() =
+  ## The request is out in full when the answer comes, but its body is lost on the way. It
+  ## is sent again when the caller has long had the answer, from memory that is still there.
+  let api = client(via = relayed)
+  let other = client()
+  api.served("/ok")
+  for body in [bBuffered, bProduced]:
+    for trailers in [initHeaders(), initHeaders({"x-sum": "1"})]:
+      let done = seen("complete /hole 9000")
+      let sent = repeat('b', 9000)
+      var asked = 0
+      let r =
+        if body == bBuffered:
+          now api.request(POST, origin & "/hole", body = sent, trailers = trailers)
+        else:
+          now api.request(POST, origin & "/hole", trailers = trailers,
+                       body = BodyProducer(proc(): string =
+            inc asked
+            if asked <= 3: sent[0 ..< 3000] else: ""))
+      doAssert (r.status, r.body) == (200, "ok")
+      doAssert seen("complete /hole 9000") == done, "nothing was lost"
+      for _ in 1 .. 3: discard now other.post(origin & "/ok", body = repeat("SECRET", 1500))
+      pause(300)
+      doAssert api.comesTrue(seen("complete /hole 9000") == done + 1),
+        $body & ": the rest never came"
+  doAssert seen("foreign /hole") == 0, "somebody else's bytes"
+  doAssert seen("reset /hole") == 0
+  now api.close()
+  now other.close()
+  echo "a lost body was sent again after the answer"
+
+proc testHoard() =
+  ## A server that does not acknowledge a reset keeps the body in our memory. That is
+  ## bounded: the connection gets no new request once it is too much.
+  let api = client(via = relayed)
+  api.served("/ok")
+  for (size, more) in [(1, 0), (70, 1)]:
+    let connections = seen("joined")
+    let r = now api.post(origin & "/hole", body = repeat('b', size * 1024 * 1024))
+    doAssert (r.status, r.body) == (200, "ok")
+    api.served("/ok")
+    doAssert seen("joined") == connections + more, $size & " MiB"
+  now api.close()
+  echo "a client did not hoard what nobody acknowledged"
+
+proc testBusyProducer() =
+  ## A producer is asked for the body in the middle of a packet. Whatever it does with the
+  ## client then must wait for the end of that, or go elsewhere.
+  let api = client()
+  api.served("/ok")
+  when isSync:
+    var asked = 0
+    let r = api.post(origin & "/ok", body = BodyProducer(proc(): string =
+      inc asked
+      api.served("/ok")
+      if asked < 3: "bbb" else: ""))
+    doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
+    doAssert seen("complete /ok 6") == 1
+    api.served("/ok")
+    asked = 0
+    var why = ""
+    try:
+      discard api.post(origin & "/never", body = BodyProducer(proc(): string =
+        inc asked
+        api.close()
+        "bbb"))
+    except ClientClosedError: why = "closed"
+    doAssert why == "closed" and asked == 1, why & " " & $asked
+  else:
+    var inner: seq[Future[Response]]
+    var asked = 0
+    let body: BodyProducer = proc(): string {.closure, raises: [CatchableError].} =
+      inc asked
+      {.cast(gcsafe).}:
+        {.cast(raises: [CatchableError]).}: inner.add api.get(origin & "/ok")
+      if asked < 3: "bbb" else: ""
+    let r = now api.post(origin & "/ok", body = body)
+    doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
+    doAssert seen("complete /ok 6") == 1
+    for f in inner: doAssert failure(f) == nil and f.read.httpVersion == "HTTP/3"
+    let connections = seen("joined")
+    for body in [bProduced, bUpload]:
+      let token = newCancelToken()
+      asked = 0
+      let given = BodyProducer(proc(): string =
+        inc asked
+        if asked == 2: token.cancel()
+        "bbb")
+      if body == bProduced:
+        failure(api.post(origin & "/never", body = given, cancel = token)).must(
+          RequestCancelledError, "request()")
+      else:
+        failure(api.stream(POST, origin & "/never", body = given, cancel = token)).must(
+          RequestCancelledError, "stream()")
+      doAssert asked == 2, $asked
+      doAssert waitUntil(seen("reset /never") == seen("open /never")), $body & ": no reset"
+      doAssert logged("complete /never") == 0
+      pause(100)
+    api.served("/ok")
+    doAssert seen("joined") == connections, "the connection was lost"
+  now api.close()
+  echo "a producer that used its own client did no harm"
+
+type Failing = enum
+  fOwn = "IOError: the producer broke"
+  fQuic = "QuicSubmittedError: the producer broke"
+  fLate = "TimeoutError: "
+
+proc failing(how: Failing): BodyProducer =
+  ## Gives one part of a body and then fails, with `fLate` by nothing but its silence.
+  var asked = 0
+  result = proc(): string {.closure, raises: [CatchableError].} =
+    inc asked
+    if asked == 1: return "bbb"
+    case how
+    of fOwn: raise newException(IOError, "the producer broke")
+    of fQuic: raise newException(QuicError, "the producer broke")
+    of fLate: os.sleep(400)
+
+proc testProducerFails() =
+  ## The end of a body whose producer gives up is a reset, and the caller hears why at
+  ## once, though the server says nothing.
+  let api = client()
+  api.served("/ok")
+  let connections = seen("joined")
+  for how in Failing:
+    let (opened, resets) = (logged("open /never"), seen("reset /never"))
+    api.config.timeouts.attempt = if how == fLate: 300 else: 0
+    var why = ""
+    let ms = timed:
+      try: discard now api.post(twoWay & "/never", body = failing(how))
+      except CatchableError as e: why = $e.name & ": " & e.msg
+    doAssert why.startsWith($how), $how & ": " & why
+    doAssert ms < 1000, $ms
+    pause(100)
+    doAssert waitUntil(seen("reset /never") - resets == logged("open /never") - opened)
+    doAssert logged("complete /never") == 0, $how & ": taken for a whole request"
+    doAssert logged("tcp POST /never") == 0, $how & ": sent again without its body"
+  api.config.timeouts.attempt = 0
+  api.config.timeouts.total = 300
+  for lateTrailers in [false, true]:
+    var left = 2
+    let parts: BodyProducer = proc(): string =
+      dec left
+      if left > 0: return "bbb"
+      if not lateTrailers: os.sleep(400)
+    let trailers: TrailerProducer = proc(): naviheaders.Headers =
+      if lateTrailers: os.sleep(400)
+    var why = ""
+    try: discard now api.stream(POST, origin & "/never", body = parts, trailersAtEnd = trailers)
+    except naviresp.TimeoutError: why = "timed out"
+    doAssert why == "timed out", "lateTrailers=" & $lateTrailers
+    pause(100)
+    doAssert logged("complete /never") == 0, "ended late, but taken for a whole request"
+  api.config.timeouts.total = 0
+  let r = now api.get(twoWay & "/ok")
+  doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
+  when not isSync: doAssert seen("joined") == connections + 1, "the connection was lost"
+  now api.close()
+  echo "a producer that failed ended its request"
+
+proc testFlood() =
+  ## More datagrams than one can read keep no request from its limits, nor from its answer.
+  for (total, read) in [(500, 0), (0, 500)]:
+    let api = client(total = total, read = read)
+    api.served("/ok")
+    flood = 1
+    var why = ""
+    let ms = timed:
+      try: discard now api.get(origin & "/never")
+      except naviresp.TimeoutError: why = "timed out"
+    doAssert why == "timed out" and ms in 490 .. 1500, why & " after " & $ms & " ms"
+    api.served("/ok")
+    let s = now api.stream(POST, origin & "/ok", body = producer(3))
+    doAssert (now s.readChunk()) == "ok"
+    now s.close()
+    now api.close()
+    flood = 0
+  echo "a flood of datagrams outran nothing"
+
+proc testInterim() =
+  ## Nothing of an interim response gets into the final one, however many there are.
+  let api = client()
+  for path in ["/hints/1", "/hints/2000"]:
+    let r = now api.get(origin & path)
+    doAssert (r.status, r.body) == (200, "ok")
+    doAssert "x-early" notin r.headers and "set-cookie" notin r.headers, $r.headers
+    doAssert api.jar.len == 0, "a cookie of an interim response was kept"
+    let s = now api.stream.get(origin & path)
+    doAssert s.status == 200 and "x-early" notin s.headers
+    now s.close()
+  now api.close()
+  echo "interim responses left no trace"
+
+proc testFatFields() =
+  ## A header section is bounded, as on http/1.1 and h2, whichever it is.
+  let api = client()
+  api.served("/ok")
+  let connections = seen("joined")
+  for where in ["head", "interim", "tail"]:
+    for streamed in [false, true]:
+      var why = ""
+      try:
+        if streamed:
+          let s = now api.stream.get(origin & "/fat/" & where)
+          while (now s.readChunk()).len > 0: discard
+        else: discard now api.get(origin & "/fat/" & where)
+      except naviresp.HeaderTooLargeError: why = "too large"
+      doAssert why == "too large", where & " streamed=" & $streamed
+  # Just over the limit, so that the section is complete when it is looked at: what there
+  # is of it must not pass for all of it, though nobody reads the body.
+  for count in [126, 127, 128, 130]:
+    for round in 1 .. 3:
+      var got = -1
+      try:
+        let s = now api.stream.get(origin & "/fields/" & $count)
+        got = 0
+        for name, _ in s.headers:
+          if name.startsWith("x-"): inc got
+        now s.close()
+      except naviresp.HeaderTooLargeError: discard
+      doAssert got == (if count == 126: 126 else: -1), $got & " of " & $count & " fields"
+  api.served("/ok")
+  when not isSync: doAssert seen("joined") == connections, "the connection was lost"
+  now api.close()
+  echo "a header section without end was refused"
+
+proc testCappedDrip() =
+  ## `maxResponseBytes` ends a response that never does.
+  let api = client(read = 1000)
+  api.config.maxResponseBytes = 5000
+  api.served("/ok")
+  let gone = seen("gone /drip")
+  var why = ""
+  let ms = timed:
+    try: discard now api.get(origin & "/drip")
+    except naviresp.ResponseTooLargeError: why = "too large"
+  doAssert why == "too large" and ms < 1000, why & " after " & $ms & " ms"
+  doAssert waitUntil(seen("gone /drip") == gone + 1), "the server was not told"
+  now api.close()
+  echo "a response was cut off at maxResponseBytes"
+
+proc testCapChanges() =
+  ## `maxResponseBytes` is that of the request, not the one its connection was opened with.
+  let api = client(total = 3000)
+  proc outcome(path: string): string =
+    try:
+      let r = now api.get(origin & path)
+      doAssert r.httpVersion == "HTTP/3"
+      result = $r.body.len
+    except naviresp.ResponseTooLargeError: result = "too large"
+    except CatchableError as e: result = e.msg
+  doAssert outcome("/give/20000") == "20000"
+  api.config.maxResponseBytes = 5000
+  doAssert outcome("/drip") == "too large", outcome("/drip")
+  doAssert outcome("/give/5000") == "5000"
+  api.config.maxResponseBytes = 0
+  doAssert outcome("/give/20000") == "20000"
+  when not isSync: doAssert seen("joined") == 1    # (it closes one after an error)
+  now api.close()
+  echo "a changed maxResponseBytes applied at once"
+
+proc testRefusedBody() =
+  ## A producer keeps nothing alive once the server has refused the rest of the body.
+  proc mustTimeOut(what: string, open: proc(api: Navi)) =
+    let api = client(read = 500)
+    var why = "it succeeded"
+    let ms = timed:
+      try: open(api)
+      except CatchableError as e: why = e.msg
+    doAssert "read timed out" in why and ms < 1500, what & ": " & why & " after " & $ms & " ms"
+    now api.close()
+  var asked = 0
+  let slow: BodyProducer = proc(): string {.closure, raises: [CatchableError].} =
+    inc asked
+    os.sleep(60)
+    "b"
+  mustTimeOut("request()", proc(api: Navi) = discard now api.post(origin & "/refuse", body = slow))
+  doAssert asked < 12, "asked " & $asked & " times"
+  mustTimeOut("stream()", proc(api: Navi) =
+    discard now api.stream(POST, origin & "/refuse", body = slow))
+  when not isSync:
+    let never = newFuture[string]("never")
+    var pulls = 0
+    let stuck: AsyncBodyProducer = proc(): Future[string] =
+      inc pulls
+      if pulls > 1: return never
+      result = newFuture[string]("first")
+      result.complete("b")
+    mustTimeOut("a producer that waits", proc(api: Navi) =
+      discard now api.stream(POST, origin & "/refuse", body = stuck))
+  echo "a refused body kept no request alive"
+
+proc testUnwilling() =
+  ## A server that sends a GOAWAY after every handshake costs one connection for all who
+  ## wait for it, not one for each. The connection is closed once nobody can use it.
+  let api = client(via = unwilling)
+  proc overTcp(): string =
+    let r = now api.post(twoWay & "/x", body = "b")
+    r.httpVersion & " " & r.body
+  when isSync: doAssert overTcp() == "HTTP/1.1 tcp"
+  else:
+    var all: seq[Future[Response]]
+    for i in 1 .. 30: all.add api.post(twoWay & "/x", body = "b")
+    for fut in all:
+      doAssert waitUntil(fut.finished)
+      let r = now fut
+      doAssert (r.httpVersion, r.body) == ("HTTP/1.1", "tcp")
+    doAssert seen("joined") <= 2, $seen("joined") & " connections"
+  for _ in 1 .. 3:
+    let left = seen("left")
+    doAssert overTcp() == "HTTP/1.1 tcp"        # finds that the last one is of no use
+    doAssert waitUntil(seen("left") > left), "a useless connection stays"
+  now api.close()
+  doAssert waitUntil(seen("left") == seen("joined"))
+  echo "an unwilling server was left alone"
+
+proc testUsedUp() =
+  ## A connection on which the server allows no more requests, and has none to answer, is
+  ## replaced. It would be of no use for as long as it lives.
+  let api = client(via = stingy)
+  for connection in 1 .. 3:
+    api.config.timeouts.total = 0
+    api.served("/ok")
+    when not isSync: doAssert seen("joined") == connection
+    api.config.timeouts.total = 100
+    for _ in 1 .. 4:
+      var why = ""
+      try: discard now api.get(origin & "/never")
+      except naviresp.TimeoutError: why = "timeout"
+      doAssert why == "timeout"
+  when not isSync:
+    # Also while something else goes on there, which is left to finish.
+    api.config.timeouts.total = 0
+    let s = now api.stream.get(origin & "/drip")
+    for _ in 1 .. 4:
+      let token = newCancelToken()
+      let request = api.request(GET, origin & "/never", cancel = token)
+      pause(20)
+      token.cancel()
+      doAssert request.failure of RequestCancelledError
+    pause(1100)
+    let connections = seen("joined")
+    api.served("/ok")
+    doAssert seen("joined") == connections + 1
+    doAssert (now s.readChunk()).len > 0
+    now s.close()
+  now api.close()
+  echo "a used up connection was replaced"
+
+proc testAbandoned() =
+  ## What the server does not end stays in our memory. That is bounded for requests without
+  ## a body too, here by their headers.
+  when not isSync:                              # which closes the connection
+    let api = client(via = careless)
+    let headers = initHeaders({"x-pad": repeat('p', 60_000)})
+    for round in 1 .. 24:
+      if round == 20: doAssert seen("joined") == 1
+      var requests: seq[Future[Response]]
+      let token = newCancelToken()
+      for _ in 1 .. 50:
+        requests.add api.request(GET, origin & "/never", headers = headers, cancel = token)
+      pause(5)
+      token.cancel()
+      for request in requests: doAssert request.failure of RequestCancelledError
+      api.served("/ok")
+    doAssert seen("joined") == 2, $seen("joined")
+    now api.close()
+  echo "abandoned requests did not pile up"
+
+proc testSlowUpload() =
+  ## A body that the network takes slowly outlives `timeouts.read`: each acknowledgement
+  ## is progress, also when nothing else is left to do but to wait for them.
+  let api = client(read = 700, via = slow)
+  api.served("/ok")
+  for body in [bBuffered, bUpload]:
+    let ms = timed: doAssert api.send("/ok", body, 60) == (200, "ok")
+    doAssert ms > 2100, "it took only " & $ms & " ms"
+  now api.close()
+  echo "a slow upload was let finish"
+
+proc testFailedSubmits() =
+  ## Requests that fail before their first byte use up nothing of what the server grants.
+  let api = client()
+  api.served("/ok")
+  when isSync:                                  # it takes a new connection after that
+    failingSubmits = 1
+    api.served("/ok")
+    doAssert seen("joined") == 2
+  else:
+    for body in Body:
+      for _ in 1 .. 150:                        # the origin allows 128 at a time
+        failingSubmits = 1
+        var failed = false
+        try: discard api.send("/ok", body, 1)
+        except CatchableError: failed = true
+        doAssert failed and failingSubmits == 0, $body
+        pause(1)
+      api.served("/ok")
+    doAssert seen("joined") == 1
+  now api.close()
+  echo "failed requests gave their streams back"
+
+proc testFailedWrite() =
+  ## When a packet cannot be finished, nothing more is written on the connection: the
+  ## library may still hold a pointer to the buffer of the call that failed.
+  let api = client()
+  for body in Body:
+    api.served("/ok")
+    let connections = seen("joined")
+    failingWrites = 2                            # the first has begun a packet
+    var why = ""
+    try: discard api.send("/ok", body, 1)
+    except CatchableError as e: why = e.msg
+    doAssert (if isSync: "nghttp3 writev_stream" else: "closed") in why, $body & ": " & why
+    doAssert failingWrites == 0 and writesAfterwards == 0, $writesAfterwards & " writes"
+    api.served("/ok")
+    doAssert seen("joined") == connections + 1
+  now api.close()
+  echo "a failed connection was not written to"
+
+proc testLargeAnswer() =
+  ## A buffered response larger than the stream's flow-control window (8 MiB).
+  let api = client(read = 3000)
+  const size = 20_000_000
+  let r = now api.get(origin & "/give/" & $size)
+  doAssert (r.httpVersion, r.body.len) == ("HTTP/3", size)
+  let s = now api.stream.get(origin & "/give/" & $size)
+  var got = 0
+  while true:
+    let part = now s.readChunk()
+    if part.len == 0: break
+    if got < size div 2 and got + part.len >= size div 2: pause(1000)
+    got += part.len
+  doAssert got == size
+  now api.close()
+  echo "a large response arrived"
+
+let all = commandLineParams()
+template run(name: untyped) =
+  if all == ["--list"]: echo astToStr(name)
+  elif all.len == 0 or astToStr(name) in all: name()
+
+run testEarlyAnswer
+run testLostTail
+run testHoard
+run testBusyProducer
+run testProducerFails
+run testLargeAnswer
+run testFlood
+run testUnwilling
+run testUsedUp
+run testAbandoned
+run testSlowUpload
+run testFailedSubmits
+run testFailedWrite
+run testInterim
+run testFatFields
+run testCappedDrip
+run testCapChanges
+run testRefusedBody

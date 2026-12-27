@@ -6,14 +6,19 @@
 ##
 ##   /ok       nothing
 ##   /twice    a second response, in the same write
+##   /pair     a second response, in a write of its own right after the first
 ##   /late     a second response, 50 ms later
 ##   /byte     one byte, 50 ms later
 ##   /bye      the end of the connection
 ##   /cut      the end of the connection, over TLS without a close_notify
+##   /first    nothing, but only the first request of a connection is answered: later ones
+##             get the end of the connection
+##   /half     the end of the connection, in the middle of the answer
 ##   /ticket   over TLS a new session ticket, 50 ms later
 ##
 ## A HEAD is answered with the head and, wrongly and 50 ms later, the body.
 import std/[atomics, nativesockets, net, os, strutils]
+import ./support_port
 when defined(ssl):
   import std/openssl
   proc SSL_new_session_ticket(ssl: SslPtr): cint
@@ -24,10 +29,12 @@ else: from std/winlean import accept
 
 type
   Conn = tuple[fd: SocketHandle, tls: bool, number: int]
-  Listener = tuple[fd: SocketHandle, tls: bool]
+  Listener = tuple[fd: SocketHandle, tls, proxy: bool]
 
 var
   answering*: Atomic[int]          ## answers whose "what follows" is not all sent yet
+  proxied*: Atomic[int]            ## connections through the proxy that are still open
+  proxyIdle*: Atomic[int]          ## looks in a row at which the proxy had nothing to do
   inAnswer {.threadvar.}: bool
 
 proc answers(on: bool) =
@@ -39,6 +46,7 @@ proc response(body: string): string =
 
 proc serve(c: Socket, arg: Conn) =
   # `{}`: with the default SafeDisconn, a send to a client that left is tried forever.
+  var served = 0
   while true:
     answers false
     var head = ""
@@ -51,6 +59,12 @@ proc serve(c: Socket, arg: Conn) =
       discard c.recv(parseInt($head.toLowerAscii.split("content-length: ")[1][0]))
     answers true
     let answer = response($arg.number & " " & path)
+    inc served
+    if path == "/half": c.send(answer[0 .. ^2], {})
+    if path == "/half" or (path == "/first" and served > 1):
+      when defined(ssl):
+        if arg.tls: discard SSL_shutdown(c.sslHandle)
+      return
     if head.startsWith("HEAD"):
       let stop = answer.find("\r\n\r\n") + 4
       c.send(answer[0 ..< stop], {})
@@ -60,6 +74,7 @@ proc serve(c: Socket, arg: Conn) =
     c.send(if path == "/twice": answer & response("stray") else: answer, {})
     if path in ["/late", "/byte", "/ticket"]: sleep(50)
     case path
+    of "/pair": c.send(response("stray"), {})
     of "/late": c.send(response("stray"), {})
     of "/byte": c.send("H", {})
     of "/bye":
@@ -87,8 +102,57 @@ proc connection(arg: Conn) {.thread.} =
           ctx.wrapConnectedSocket(c, handshakeAsServer)
       serve(c, arg)
     except CatchableError: discard
-    arg.fd.close()               # not `c.close`, which would say goodbye on /cut
+    arg.fd.hangUp()              # not `c.close`, which would say goodbye on /cut
     answers false
+
+when defined(ssl):
+  proc wrapServer(fd: SocketHandle): Socket =
+    result = newSocket(fd, buffered = false)
+    let dir = currentSourcePath.parentDir / "fixtures" / "tls"
+    let ctx = newContext(verifyMode = CVerifyNone, certFile = dir / "localhost.cert.pem",
+                         keyFile = dir / "localhost.key.pem")
+    ctx.wrapConnectedSocket(result, handshakeAsServer)
+
+  proc relay(arg: Conn) {.thread.} =
+    ## One connection of an https:// proxy. What the origin sends is collected for a
+    ## moment, so that several TLS records of its session travel in one of the proxy's.
+    {.cast(gcsafe).}:
+      let up = newSocket(buffered = false)
+      discard proxied.fetchAdd(1)
+      try:
+        let c = wrapServer(arg.fd)
+        var head = ""
+        while not head.endsWith("\r\n\r\n"):
+          let b = c.recv(1)
+          if b.len == 0: return
+          head.add b
+        doAssert head.startsWith("CONNECT ")
+        up.connect("127.0.0.1", Port(parseInt(head.split(' ')[1].split(':')[1])))
+        c.send("HTTP/1.1 200 OK\r\n\r\n", {})
+        var buf = newString(16_000)              # what fits into one record
+        while true:
+          var fds = @[arg.fd, up.getFd]
+          let ready = selectRead(fds, 10)
+          if ready < 0: break
+          if ready == 0:
+            discard proxyIdle.fetchAdd(1)
+            continue
+          proxyIdle.store(0)
+          if up.getFd in fds:        # first: the origin may be gone when we write to it
+            sleep(20)
+            let n = nativesockets.recv(up.getFd, addr buf[0], buf.len.cint, 0)
+            if n <= 0: break
+            c.send(buf[0 ..< n], {})
+            proxyIdle.store(0)
+          if arg.fd in fds or SSL_pending(c.sslHandle) > 0:
+            let n = SSL_read(c.sslHandle, addr buf[0], buf.len)
+            if n <= 0: break
+            up.send(buf[0 ..< n], {})
+      except CatchableError: discard
+      finally:
+        discard proxied.fetchAdd(-1)
+        up.close()
+        arg.fd.hangUp()
 
 proc accepting(arg: Listener) {.thread.} =
   var number = 0
@@ -96,14 +160,16 @@ proc accepting(arg: Listener) {.thread.} =
     let (fd, _) = accept(arg.fd)
     if fd == osInvalidSocket: return
     inc number
-    createThread(create(Thread[Conn])[], connection, (fd, arg.tls, number))
+    let serve = if not arg.proxy: connection else: (when defined(ssl): relay else: connection)
+    createThread(create(Thread[Conn])[], serve, (fd, arg.tls, number))
 
-proc startOrigin*(tls: bool): string =
-  ## Serve on a free port for the rest of the process. Returns the base URL.
+proc startOrigin*(tls: bool, proxy = false): string =
+  ## Serve on a free port for the rest of the process. Returns the base URL. With `proxy`
+  ## it is an https:// proxy that is served, for CONNECT to origins on this machine.
   when defined(posix): signal(SIGPIPE, SIG_IGN)
   let l = newSocket(buffered = false)
   l.setSockOpt(OptReuseAddr, true)
   l.bindAddr(Port(0), "127.0.0.1")
   l.listen()
-  createThread(create(Thread[Listener])[], accepting, (l.getFd(), tls))
-  (if tls: "https" else: "http") & "://127.0.0.1:" & $l.getLocalAddr()[1].int
+  createThread(create(Thread[Listener])[], accepting, (l.getFd(), tls, proxy))
+  (if tls: "https" else: "http") & (if proxy: "://localhost:" else: "://127.0.0.1:") & $l.getLocalAddr()[1].int

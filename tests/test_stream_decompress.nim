@@ -91,7 +91,7 @@ suite "CappedDecoder (the shared decode-and-cap helper)":
 
 suite "stream() decompresses the response body":
   test "stream should deliver a gzip body to the sink decoded":
-    const port = 9230
+    var port = 0
     let gz = hexToBytes("1f8b0800000000000003ab56cacf56b22a292a4dad0500905fd4a70b000000")
     let payload = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n" &
                   "Content-Length: " & $gz.len & "\r\nConnection: close\r\n\r\n" & gz
@@ -107,7 +107,7 @@ suite "stream() decompresses the response body":
     joinThread(th)
 
   test "stream should leave the body compressed when decompress is false":
-    const port = 9231
+    var port = 0
     let gz = hexToBytes("1f8b0800000000000003ab56cacf56b22a292a4dad0500905fd4a70b000000")
     let payload = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n" &
                   "Content-Length: " & $gz.len & "\r\nConnection: close\r\n\r\n" & gz
@@ -126,7 +126,7 @@ suite "stream() decompresses the response body":
 
 suite "stacked content-encoding":
   test "a buffered get should decode a doubly-encoded body (gzip, gzip)":
-    const port = 9232
+    var port = 0
     # {"ok":true} gzipped twice; Content-Encoding lists them in applied order.
     let body = hexToBytes(
       "1f8b08000000000002ff93efe6600001a6ffabc34e9d0fdba4a5a9e5bb9" &
@@ -144,7 +144,7 @@ suite "stacked content-encoding":
 
 suite "multi-member gzip (RFC 1952)":
   test "a buffered get should decode all concatenated gzip members (#244)":
-    const port = 9233
+    var port = 0
     # Two independent gzip members of {"ok":true} concatenated: a valid gzip body
     # that curl/Go decode whole. The buffered path used to stop after the first.
     let member = hexToBytes("1f8b0800000000000003ab56cacf56b22a292a4dad0500905fd4a70b000000")
@@ -162,7 +162,7 @@ suite "multi-member gzip (RFC 1952)":
 
 suite "multi-frame zstd (RFC 8878)":
   test "a buffered get should decode all concatenated zstd frames (#244)":
-    const port = 9234
+    var port = 0
     # Two independent zstd frames of {"ok":true} concatenated: a valid zstd body, the
     # zstd counterpart of a multi-member gzip body.
     let frame = hexToBytes("28b52ffd04585900007b226f6b223a747275657d6abe13c7")
@@ -181,10 +181,11 @@ suite "the buffered path runs on the streaming decoder":
   # `decodeBody` has no codec implementation of its own any more: it feeds the whole
   # body to the same StreamDecoder a streamed response uses. These cover the rules
   # that used to live in the deleted buffered trio, so the two paths cannot drift.
-  proc rawGet(port: int, body, encoding: string, retries = 0): Response =
+  proc rawGet(body, encoding: string, retries = 0): Response =
     let payload = "HTTP/1.1 200 OK\r\nContent-Encoding: " & encoding & "\r\n" &
                   "Content-Length: " & $body.len & "\r\nConnection: close\r\n\r\n" & body
     var th: Thread[ServerCtx]
+    var port = 0
     startRaw(th, port, payload)
     var cfg = initNaviConfig()
     cfg.retry.limit = retries
@@ -198,7 +199,7 @@ suite "the buffered path runs on the streaming decoder":
       joinThread(th)
 
   test "a zlib-wrapped deflate body should decode":
-    let res = rawGet(9235, hexToBytes("789cab56cacf56b22a292a4dad050016e30411"), "deflate")
+    let res = rawGet(hexToBytes("789cab56cacf56b22a292a4dad050016e30411"), "deflate")
     check res.status == 200
     check res.body == """{"ok":true}"""
     check not res.headers.contains("content-encoding")
@@ -208,12 +209,12 @@ suite "the buffered path runs on the streaming decoder":
     # Officially `deflate` is zlib-wrapped, but servers send it bare. The buffered
     # path used to get that from its own decode-twice try/except; it now rides the
     # streaming decoder's one-shot raw retry, which is the only copy of the rule.
-    let res = rawGet(9236, hexToBytes("ab56cacf56b22a292a4dad0500"), "deflate")
+    let res = rawGet(hexToBytes("ab56cacf56b22a292a4dad0500"), "deflate")
     check res.status == 200
     check res.body == """{"ok":true}"""
 
   test "a brotli body should decode":
-    let res = rawGet(9237, hexToBytes("0f05807b226f6b223a747275657d03"), "br")
+    let res = rawGet(hexToBytes("0f05807b226f6b223a747275657d03"), "br")
     check res.status == 200
     check res.body == """{"ok":true}"""
 
@@ -224,12 +225,12 @@ suite "the buffered path runs on the streaming decoder":
     # truncation, not a transport one.
     let gz = hexToBytes("1f8b0800000000000003ab56cacf56b22a292a4dad0500905fd4a70b000000")
     expect IOError:
-      discard rawGet(9238, gz[0 ..< gz.len - 6], "gzip")
+      discard rawGet(gz[0 ..< gz.len - 6], "gzip")
 
   test "trailing bytes after the last member should raise":
     let gz = hexToBytes("1f8b0800000000000003ab56cacf56b22a292a4dad0500905fd4a70b000000")
     expect ValueError:
-      discard rawGet(9239, gz & "trailing garbage", "gzip")
+      discard rawGet(gz & "trailing garbage", "gzip")
 
   test "maxResponseBytes should abort a buffered decode mid-inflate":
     let gz = hexToBytes("1f8b0800000000000003ab56cacf56b22a292a4dad0500905fd4a70b000000")
@@ -239,9 +240,10 @@ suite "the buffered path runs on the streaming decoder":
     let payload = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n" &
                   "Content-Length: " & $gz.len & "\r\nConnection: close\r\n\r\n" & gz
     var th: Thread[ServerCtx]
-    startRaw(th, 9240, payload)
+    var port = 0
+    startRaw(th, port, payload)
     expect ResponseTooLargeError:
-      discard newNavi(cfg).get("http://127.0.0.1:9240/")
+      discard newNavi(cfg).get("http://127.0.0.1:" & $port & "/")
     joinThread(th)
 
 
@@ -414,7 +416,7 @@ suite "output that fills the decode scratch buffer exactly (#405)":
     # The same shape over a real socket: a headerless `deflate` body whose decode
     # fills the scratch exactly and leaves zlib holding the tail. This used to stop
     # at 16384 bytes and fail the read with "compressed response body truncated".
-    const port = 9241
+    var port = 0
     let plain = repeat('x', scratch + 67)
     let body = zdeflate(plain, "raw")
     let payload = "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n" &

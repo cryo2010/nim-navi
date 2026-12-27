@@ -108,14 +108,18 @@ proc requestTarget*(u: Url): string =
     result.add('?')
     result.add(u.raw.query)
 
+proc authority*(u: Url): string =
+  ## The request authority: the host, bracketed if it is an IPv6 literal, plus the port
+  ## unless it is the scheme's default. What :authority and Host carry.
+  result = u.hostLiteral
+  let p = u.port
+  if not ((u.isTls and p == 443) or (not u.isTls and p == 80)):
+    result.add(":" & $p)
+
 proc absoluteTarget*(u: Url): string =
   ## The absolute-form target sent to an HTTP proxy: scheme://host[:port]/path.
   let scheme = if u.isTls: "https" else: "http"
-  var authority = u.hostLiteral
-  let p = u.port
-  if not ((u.isTls and p == 443) or (not u.isTls and p == 80)):
-    authority.add(":" & $p)
-  scheme & "://" & authority & u.requestTarget
+  scheme & "://" & u.authority & u.requestTarget
 
 proc join*(prefix: string, target: string): Url =
   ## Resolve `target` against `prefix` (ky's prefixUrl semantics). An absolute

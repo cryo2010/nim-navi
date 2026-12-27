@@ -14,7 +14,6 @@ import ./support_h2flood
 
 const
   h2BackendName = "asyncdispatch"
-  h2FairBasePort = 9500
 
 template napMs(ms: int): untyped = sleepAsync(ms)
 

@@ -2,13 +2,13 @@
 # the global fetch the js backend uses). Build context is the repo root so the
 # navi sources under src/ are available to the compiler.
 
-FROM nimlang/nim:2.2.10 AS build
+FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e AS build
 WORKDIR /build
 COPY src ./src
 COPY demos/hello/hello.nim ./hello.nim
 RUN nim js --path:src -d:release --hints:off -o:hello.js hello.nim
 
-FROM node:20-slim
+FROM node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 WORKDIR /app
 COPY --from=build /build/hello.js ./hello.js
 CMD ["node", "hello.js"]

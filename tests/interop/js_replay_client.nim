@@ -63,6 +63,27 @@ proc main() {.async.} =
     check("refused connect is a plain IOError carrying the cause",
           "ECONNREFUSED" in e.msg, e.msg)
 
+  # `fetch` cannot be told which proxy to use, so ignoring the setting would send
+  # every request around it (#483).
+  var proxied = initNaviConfig()
+  proxied.proxy = "https://proxy.test"
+  try:
+    discard newNavi(proxied)
+    check("config.proxy is refused", false, "newNavi accepted it")
+  except ValueError as e:
+    check("config.proxy is refused", "config.proxy" in e.msg, e.msg)
+  try:
+    discard api.extend(proxied)
+    check("config.proxy is refused by extend", false, "extend accepted it")
+  except ValueError as e:
+    check("config.proxy is refused by extend", "config.proxy" in e.msg, e.msg)
+
+  var h = hdrs("auth")
+  h["Proxy-Authorization"] = "Basic c2VjcmV0"
+  let r5 = await api.request(GET, base & "/proxy-auth", headers = h)
+  check("a caller-set Proxy-Authorization does not reach the origin",
+        r5.body == "none", r5.body)
+
   if fails > 0: quit(1)
   echo "ALL OK: navi/js keep-alive race replay"
 

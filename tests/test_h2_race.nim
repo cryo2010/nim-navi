@@ -45,9 +45,10 @@ var resetThread, refusedThread: Thread[RacePeerArg]
 
 suite "http/2 keep-alive race":
   test "a drop before response headers surfaces as KeepAliveRaceError":
-    startRacePeer(beforeThread, 9340, pmCloseBeforeHeaders)
+    var port = 0
+    startRacePeer(beforeThread, port, pmCloseBeforeHeaders)
     proc run() {.async.} =
-      let mux = await connectMux(9340)
+      let mux = await connectMux(port)
       let fut = post(mux)
       check await withTimeout(fut, 5000)   # completed within the timeout (did not hang)
       let e = fut.read
@@ -58,9 +59,10 @@ suite "http/2 keep-alive race":
     joinThread(beforeThread)
 
   test "a drop after response headers stays a plain IOError (not a race)":
-    startRacePeer(afterThread, 9341, pmCloseAfterHeaders)
+    var port = 0
+    startRacePeer(afterThread, port, pmCloseAfterHeaders)
     proc run() {.async.} =
-      let mux = await connectMux(9341)
+      let mux = await connectMux(port)
       let fut = post(mux)
       check await withTimeout(fut, 5000)
       let e = fut.read
@@ -72,9 +74,10 @@ suite "http/2 keep-alive race":
     joinThread(afterThread)
 
   test "a request on a mux that died before it was sent is UnprocessedError":
-    startRacePeer(preThread, 9342, pmCloseBeforeHeaders)
+    var port = 0
+    startRacePeer(preThread, port, pmCloseBeforeHeaders)
     proc run() {.async.} =
-      let mux = await connectMux(9342)
+      let mux = await connectMux(port)
       await mux.close()                    # force the mux dead BEFORE any request is sent
       let fut = post(mux)
       check await withTimeout(fut, 5000)
@@ -86,9 +89,10 @@ suite "http/2 keep-alive race":
     joinThread(preThread)
 
   test "a 1xx interim response before the drop is NOT a race (the peer began responding)":
-    startRacePeer(interimThread, 9343, pmInterimThenClose)
+    var port = 0
+    startRacePeer(interimThread, port, pmInterimThenClose)
     proc run() {.async.} =
-      let mux = await connectMux(9343)
+      let mux = await connectMux(port)
       let fut = post(mux)
       check await withTimeout(fut, 5000)
       let e = fut.read
@@ -103,9 +107,10 @@ suite "http/2 keep-alive race":
     # The peer reset the stream (not REFUSED), so it may have processed the request:
     # `connDeathError` must surface a plain reset IOError, not a KeepAliveRaceError that
     # would replay a non-idempotent request. Exercises the reset-flag consultation.
-    startRacePeer(resetThread, 9344, pmResetThenClose)
+    var port = 0
+    startRacePeer(resetThread, port, pmResetThenClose)
     proc run() {.async.} =
-      let mux = await connectMux(9344)
+      let mux = await connectMux(port)
       let fut = post(mux)
       check await withTimeout(fut, 5000)
       let e = fut.read
@@ -121,9 +126,10 @@ suite "http/2 keep-alive race":
     # REFUSED_STREAM is the peer's proof it did not process the request, so it is
     # retryable for any method (`UnprocessedError`), NOT the ambiguous race. Exercises
     # the unprocessed-flag consultation in `connDeathError`.
-    startRacePeer(refusedThread, 9345, pmRefusedThenClose)
+    var port = 0
+    startRacePeer(refusedThread, port, pmRefusedThenClose)
     proc run() {.async.} =
-      let mux = await connectMux(9345)
+      let mux = await connectMux(port)
       let fut = post(mux)
       check await withTimeout(fut, 5000)
       let e = fut.read

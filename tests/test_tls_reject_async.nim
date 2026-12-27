@@ -11,9 +11,10 @@ import ./support_tls
 const backendName = "asyncdispatch"
 type HandshakeFailure = ValueError
 
-proc dial(host: string, port: int, cfg: TlsConfig, connectMs: int) =
+proc dial(host: string, port: int, cfg: TlsConfig, connectMs: int,
+          proxy = ProxyTarget()) =
   proc run() {.async.} =
-    let conn = await be.connect(host, port, true, cfg, ProxyTarget(),
+    let conn = await be.connect(host, port, not proxy.isSet, cfg, proxy,
                                 connectMs = connectMs)
     await be.close(conn)
   waitFor run()

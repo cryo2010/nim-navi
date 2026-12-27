@@ -60,12 +60,8 @@ proc main() =
     after.httpVersion
   cold.close()
   echo "an Alt-Svc learned by the SSE response moved the caller to ", after.httpVersion
-  # 4. The OWNER's `maxResponseBytes` does not reach the stream. On the sync client a
-  #    streamed h3 read runs on a dedicated QUIC connection, opened with the owner's
-  #    cap as its `max_body` (`sharedConnCap`, like every other h3 opener), so a
-  #    streaming submit deliberately asks for NO connection-wide enforcement
-  #    (`cap_body = 0`) and the cap applied to a streamed read is the REQUESTING
-  #    client's, navi-side per chunk (#466). With a cap far under the SSE body the
+  # 4. The OWNER's `maxResponseBytes` does not reach the stream. The cap applied to a
+  #    streamed read is the REQUESTING client's, navi-side per chunk (#466). With a cap far under the SSE body the
   #    stream must still deliver every event, while the owner's own reads keep
   #    stopping at the cap.
   var capped = cfg

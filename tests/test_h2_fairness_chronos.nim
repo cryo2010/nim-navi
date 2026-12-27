@@ -10,7 +10,6 @@ import ./support_h2flood
 
 const
   h2BackendName = "chronos"
-  h2FairBasePort = 9510
 
 template napMs(ms: int): untyped = sleepAsync(chronos.milliseconds(ms))
 

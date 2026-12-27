@@ -4,7 +4,8 @@
 # context as a trivial success, which is GitHub's documented pattern for
 # skipped-but-required checks.
 #
-# Job names here must match the required contexts (all ci.yml jobs) exactly. Add a
+# Job names here must match the required contexts (all ci.yml jobs) exactly. One stub is
+# ahead of the ruleset: "pinned inputs and workflow lint" can be made required. Add a
 # new stub here BEFORE its context becomes required in the ruleset, and remove one
 # only after: a required context nobody reports blocks every PR.
 #
@@ -77,6 +78,7 @@ jobs:
     strategy:
       matrix:
         check:
+          - "pinned inputs and workflow lint"
           - "tests (--mm:orc)"
           - "tests (--mm:arc)"
           - "compile entries (--mm:orc, -d:ssl)"

@@ -24,7 +24,8 @@ proc sendsExpectContinue*(req: Request): bool =
     if cmpIgnoreCase(v.strip(), "100-continue") == 0: return true
   not present
 
-proc serializeHead*(req: Request, chunked = false, expectContinue = false): string =
+proc serializeHead*(req: Request, chunked = false, expectContinue = false,
+                    proxyAuth = ""): string =
   ## Request line, headers, and the terminating blank line (no body). Adds Host
   ## when missing, and either Transfer-Encoding: chunked (streaming upload) or
   ## Content-Length. HTTP/1.1 keeps connections alive by default, which pooling
@@ -36,6 +37,8 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false): stri
   ## which is the very copy #244 removed from this path. Building it into the head
   ## string costs the field and nothing else, and keeps the header off `req`, so h2/h3
   ## (which build their field lists from `req`) can never pick it up.
+  ##
+  ## `proxyAuth` is the connection's `Proxy-Authorization` value (`absoluteFormAuth`).
   # navi owns transfer framing: a streamed body (`bodyStream`) or trailers select the
   # chunked path (`chunked = true`, which frames the body and adds the header). A caller
   # must not set Transfer-Encoding by hand -- on the buffered path (`chunked = false`)
@@ -65,14 +68,18 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false): stri
   let target = if req.absoluteForm: req.url.absoluteTarget else: req.url.requestTarget
   result = $req.verb & " " & target & " HTTP/1.1\r\n"
   if not req.headers.contains("host"):
-    var hostLine = req.url.hostLiteral   # IPv6 literals stay bracketed
-    let p = req.url.port
-    if not ((req.url.isTls and p == 443) or (not req.url.isTls and p == 80)):
-      hostLine.add(":" & $p)
-    result.add("Host: " & hostLine & "\r\n")
+    result.add("Host: " & req.url.authority & "\r\n")
+  var callerProxyAuth = false
   for (k, v) in req.headers.pairs:
     if chunked and cmpIgnoreCase(k, "content-length") == 0: continue
+    if cmpIgnoreCase(k, "proxy-authorization") == 0:
+      # Credentials for a proxy. Without absolute form the reader is the origin
+      # (direct, or inside a CONNECT or SOCKS5 tunnel), which must not see them (#483).
+      if not req.absoluteForm: continue
+      callerProxyAuth = true
     result.add(k & ": " & v & "\r\n")
+  if req.absoluteForm and proxyAuth.len > 0 and not callerProxyAuth:
+    result.add("Proxy-Authorization: " & proxyAuth & "\r\n")
   if chunked:
     if not req.headers.contains("transfer-encoding"):
       result.add("Transfer-Encoding: chunked\r\n")
@@ -101,9 +108,9 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false): stri
     result.add("Expect: 100-continue\r\n")
   result.add("\r\n")
 
-proc serializeRequest*(req: Request): string =
+proc serializeRequest*(req: Request, proxyAuth = ""): string =
   ## Full request with a buffered body.
-  serializeHead(req) & req.body
+  serializeHead(req, proxyAuth = proxyAuth) & req.body
 
 const chunkTerminator* = "0\r\n\r\n"
 
@@ -335,6 +342,10 @@ proc takeLine(p: var H1Parser, line: var string): bool =
   p.scanned = p.pos                  # nothing past the consumed line is scanned yet
   p.lineSectionCap(line.len + 2)     # also catches one huge line inside a single feed
   p.lineBytes += line.len + 2
+  # A bare CR, LF or NUL in a field would start a new one wherever it is passed on as text
+  # (RFC 9110 5.5).
+  if hasCtlChars(line):
+    raise newException(ValueError, "h1: control character in a header or chunk line")
   true
 
 proc scanHeadEnd*(buf: string, scanned: var int): int =
@@ -362,12 +373,11 @@ proc parseStatusLine(p: var H1Parser, line: string) =
   p.version = line[0 ..< sp1]
   let rest = line[sp1 + 1 .. ^1]
   let sp2 = rest.find(' ')
-  if sp2 < 0:
-    p.status = parseInt(rest.strip())
-    p.reason = ""
-  else:
-    p.status = parseInt(rest[0 ..< sp2])
-    p.reason = rest[sp2 + 1 .. ^1]
+  let code = if sp2 < 0: rest.strip() else: rest[0 ..< sp2]
+  if code.len != 3 or not code.allCharsInSet(Digits):
+    raise newException(ValueError, "malformed status line: " & line)
+  p.status = parseInt(code)
+  p.reason = if sp2 < 0: "" else: rest[sp2 + 1 .. ^1]
   p.state = stHeaders
 
 proc finishHeaders(p: var H1Parser) =

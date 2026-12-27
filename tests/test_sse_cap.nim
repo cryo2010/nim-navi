@@ -72,7 +72,7 @@ suite "sync SSE size cap (#292)":
     # open, leaking the socket (and, on h2, a mux slot) for the life of the stream.
     # `httpVersion` is "" exactly when the handle has been released.
     check s.httpVersion() == ""
-    check s.next().isNone                  # no handle, reconnect off: cleanly ended
+    expect ValueError: discard s.next()    # not none, which would tell of a clean end
     s.close()                              # idempotent; unblocks a still-sending server
     joinThread(th)
     portChan.close()

@@ -9,19 +9,17 @@ import std/[net, monotimes, times]
 from std/nativesockets import selectRead
 when defined(posix):
   from std/posix import TLinger, SOL_SOCKET, SO_LINGER, SockLen, setsockopt
+import ./support_port
 from navi/proto/h2/frame import encodeSettings, encodeSettingsAck, encodeHeaders,
   encodeData, encodeGoAway
 
-type ClosePeerArg* = tuple[port: int, bodyBytes: int, closeDelayMs: int,
+type ClosePeerArg* = tuple[bodyBytes: int, closeDelayMs: int,
                            goaway: bool, endStream: bool, reset: bool]
 
 const clientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
 proc runClosePeer*(arg: ClosePeerArg) {.thread.} =
-  let listener = newSocket(buffered = false)
-  listener.setSockOpt(OptReuseAddr, true)
-  listener.bindAddr(Port(arg.port), "127.0.0.1")
-  listener.listen()
+  let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)
   client.send(encodeSettings([]))

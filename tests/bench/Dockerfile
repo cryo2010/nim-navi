@@ -3,44 +3,40 @@
 #
 #   docker build -f tests/bench/Dockerfile -t navi-bench .
 #   docker run --rm -e NAVI_WORKLOAD=requests -e NAVI_PROTO=h2 navi-bench
-FROM debian:bookworm-slim
+FROM golang:1.22.12-bookworm@sha256:3d699e4d15d0f8f13c9195c0632a16702b8cbdece2955af1c23b37ae5d55a253 AS go
+
+# The Rust reference client, built here so the image carries no Rust toolchain.
+FROM rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS rust-client
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY tests/bench/clients/rust_client ./
+RUN cargo build --release --locked
+
+FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential cmake curl git ca-certificates xz-utils pkg-config \
-      libssl-dev libpcre3-dev openssl \
+      build-essential git ca-certificates pkg-config openssl \
+      iproute2 python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
-# Go
-ARG GO_VERSION=1.22.5
-RUN arch="$(dpkg --print-architecture)" && \
-    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${arch}.tar.gz" | tar -C /usr/local -xz
+COPY --from=go /usr/local/go /usr/local/go
 ENV PATH="/usr/local/go/bin:${PATH}" GOFLAGS=-buildvcs=false GOTOOLCHAIN=local
 
-# Rust (minimal profile)
-RUN curl -fsSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-ENV PATH="/root/.cargo/bin:${PATH}"
+COPY tests/packaging/nimble_deps.sh /opt/nimble_deps.sh
+RUN sh /opt/nimble_deps.sh checksums zippy chronos
 
-# Nim from source
-ARG NIM_VERSION=2.2.10
-RUN curl -fsSL "https://nim-lang.org/download/nim-${NIM_VERSION}.tar.xz" -o /tmp/nim.tar.xz && \
-    mkdir -p /opt && tar -xJf /tmp/nim.tar.xz -C /opt && rm /tmp/nim.tar.xz && \
-    cd "/opt/nim-${NIM_VERSION}" && sh build.sh && bin/nim c --skipUserCfg koch && \
-    ./koch boot -d:release && ./koch tools
-ENV PATH="/opt/nim-2.2.10/bin:/root/.nimble/bin:${PATH}"
-RUN nimble install -y checksums zippy "chronos@>= 4.0.0"
-
-# Node.js 22 (nodesource; the global WebSocket the navi/js + node WS clients need is
-# not in Debian's Node 18) + Python + netem (tc). After the toolchains so cached.
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
- && apt-get install -y --no-install-recommends nodejs python3 python3-pip iproute2 \
- && rm -rf /var/lib/apt/lists/* \
- && pip3 install --no-cache-dir --break-system-packages "httpx[http2]" websockets
+# The navi/js and node clients need the global WebSocket of Node >= 22. The base image
+# carries Node 24; fail here if a later one does not.
+RUN node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)'
+COPY tests/bench/requirements.txt /opt/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages -r /opt/requirements.txt
 
 WORKDIR /app
 COPY src ./src
 COPY tests/bench ./tests/bench
-RUN if [ -f tests/bench/clients/rust_client/Cargo.toml ]; then \
-      cd tests/bench/clients/rust_client && cargo build --release; fi
+COPY --from=rust-client /build/target/release/rust_client \
+     ./tests/bench/clients/rust_client/target/release/rust_client
 
 ENTRYPOINT ["bash", "/app/tests/bench/run.sh"]

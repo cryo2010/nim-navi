@@ -3,7 +3,7 @@
 # `nim js` without pulling in std/asyncdispatch (which has no JS backend).
 
 import std/[options, tables]
-import navi/private/[entryguard, streamguard, guard_common]
+import navi/private/[entryguard, streamguard, guard_common, remembered]
 import navi/proto/sse
 import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs
@@ -13,12 +13,17 @@ import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[asyncdispatch, h2mux]
+from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
+  maxBudgetMs, naviTimerSliceMs
+from navi/backend/lifetime import isClosed
+from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
-from std/monotimes import getMonoTime, MonoTime, `+`, `-`, `<`  # stream whole-exchange
+from std/monotimes import getMonoTime, MonoTime, ticks, `+`, `-`, `<`  # stream whole-exchange
 from std/times import Duration, initDuration, inMilliseconds  # deadline (sync parity)
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic_async
+  from navi/backend/timing import readTimeoutMsg, writeTimeoutMsg
 
 claimEntry("navi/asyncdispatch")
 export public, asyncdispatch
@@ -29,9 +34,9 @@ export public, asyncdispatch
 
 when defined(naviHttp3):
   type QuicConn = QuicConnAsync
-  template openQuicConn(host, port, sni, tls, maxBody, connectMs,
-                        totalMs: untyped): untyped =
-    openConnAsync(host, port, sni, tls, maxBody, connectMs, totalMs)
+  template openQuicConn(host, port, sni, tls, connectMs,
+                        totalMs, authority: untyped): untyped =
+    openConnAsync(host, port, sni, tls, connectMs, totalMs, authority)
 
 template msOf(ms: int): int = ms
 
@@ -68,11 +73,24 @@ proc awaitWithin[T](fut: Future[T], deadline: Future[void]): Future[bool] =
   deadline.addCallback(settle)
   res
 
-proc guard[T](totalMs: int; fut: Future[T];
-              cancel: CancelToken): Future[T] {.async.} =
-  ## Bound the whole request (all attempts) by `timeout` and `cancel`. On expiry
-  ## or cancellation the abandoned future runs to completion in the background
-  ## (asyncdispatch has no true cancellation); its socket is later reclaimed.
+proc newAbort(ms: int; cancel: CancelToken): CancelToken =
+  ## What `guard` trips when it stops waiting; nil if it always waits to the end.
+  if ms > 0 or cancel != nil: newCancelToken() else: nil
+
+proc retireFailure[T](fut: Future[T]) =
+  ## Nobody waits for `fut` any more: observe its failure from a callback, since one
+  ## that is never read orphans its stack trace at process exit.
+  fut.addCallback(proc() {.gcsafe.} =
+    if fut.failed: discard fut.error)
+
+proc guard[T](totalMs: int; fut: Future[T]; cancel: CancelToken;
+              abort: CancelToken = nil): Future[T] {.async.} =
+  ## Bound the whole request (all attempts) by `timeout` and `cancel`. asyncdispatch has
+  ## no true cancellation, so on expiry or cancellation the code behind `fut` keeps
+  ## running with nobody to wait for it. `abort` is tripped then: the hooks on it take
+  ## down whatever that code waits for (see `Request.abort`), so that it ends at once and
+  ## a request reported as timed out cannot complete later. Without `abort` the caller
+  ## has to see to that.
   ## Shared scaffolding (hook arming + expiry error) lives in guard_common; the
   ## await/timeout CORE below is asyncdispatch-specific and must not be unified.
   ##
@@ -96,9 +114,9 @@ proc guard[T](totalMs: int; fut: Future[T];
   ## request wins, and slices a long bound so the spent entry (which cannot be
   ## removed) is reclaimed within a second instead of in `totalMs`.
   ##
-  ## The reverse case is unchanged: on expiry or cancellation `fut` is abandoned and
-  ## drains in the background, and the callback `withinMs` leaves on it holds an
-  ## emptied env, so the losers do not keep each other (or the timer) alive either.
+  ## In the reverse case, on expiry or cancellation, the callback `withinMs` leaves on
+  ## `fut` holds an emptied env, so the losers do not keep each other (or the timer)
+  ## alive either.
   ## (chronos never had this: its guard cancels the timer in its `finally`.)
   let ms = totalMs
   if ms <= 0 and cancel == nil:
@@ -112,7 +130,12 @@ proc guard[T](totalMs: int; fut: Future[T];
     # fails, so a failed request surfaces through `fut.read` below, as before.
     discard await withinMs(fut, ms, cancelFut)
     if fut.finished:
+      if fut.failed and cancel.cancelled:   # a cancel wins over a failure at that moment
+        discard fut.error
+        throwIfCancelled(cancel)
       return fut.read
+    retireFailure(fut)
+    abort.cancel()
     raiseGuardExpiry(ms, cancel)
   finally:
     # Completing `cancelFut` here runs (and so clears) the callback `withinMs` left
@@ -120,36 +143,53 @@ proc guard[T](totalMs: int; fut: Future[T];
     cancel.disarmHook(hook)
     if not cancelFut.finished: cancelFut.complete()
 
-include navi/private/impl_common
+proc sharedWait[T](task: Future[T]; abort: CancelToken = nil) {.async.} =
+  ## Wait for a task that others wait for too, without reading its outcome. Raises
+  ## `RequestCancelledError` once `abort` is tripped; the task goes on.
+  if task.finished: return
+  let gaveUp = newFuture[void]("navi.sharedWait")
+  let hook = armCancelHook(abort, gaveUp)
+  discard await withinMs(task, 0, gaveUp)
+  abort.disarmHook(hook)
+  throwIfCancelled(abort)
 
-# kaRecv: per-backend (forward-declared in the shared body). asyncdispatch has no
-# cancellation, so a single in-flight read is parked in `pendingRecv` and raced
-# against a timeout via withTimeout, kept across timeouts so it is never orphaned.
-# This one keeps `withTimeout` rather than the backend's `withinMs` (issue #468):
-# the SAME parked read is re-raced once per keepalive interval, and withTimeout's
-# replacing `callback=` leaves exactly one callback on it however long it is parked
-# (and clears it on a timeout), where an appending race would leave one spent
-# callback per interval. The timer it loses is a keepalive interval long, bounded by
-# one per parked read rather than one per request, and holds no request state.
-proc kaRecv(ws: WebSocket): Future[string] {.async.} =
-  ## One read chunk. With keepalive off, a plain read. With it on, a single
-  ## outstanding read is kept in `pendingRecv` (so a timed-out read is never
-  ## orphaned to steal the next bytes): on an idle interval send a ping, and on a
-  ## second idle interval with a ping still unanswered, declare the peer dead.
-  if ws.keepAlive <= 0: return await ws.recvRaw()
-  while true:
-    if ws.pendingRecv == nil: ws.pendingRecv = ws.recvRaw()
-    if await withTimeout(ws.pendingRecv, ws.keepAlive):
-      let chunk = ws.pendingRecv.read()     # completed (re-raises a read error)
-      ws.pendingRecv = nil
-      ws.pingOutstanding = false            # any inbound byte proves liveness
-      return chunk
-    if ws.pingOutstanding:                   # pinged last interval, still nothing back
-      ws.open = false
-      # Drop the parked read with the transport it was reading from: kept, it would
-      # be awaited again by the next receive() and never complete.
-      ws.pendingRecv = nil
-      try: await ws.closeRaw() except CatchableError: discard
-      raise newException(TimeoutError, "navi: websocket keepalive timed out")
-    await ws.sendControl(opPing, "")
-    ws.pingOutstanding = true
+template giveUp(task: Future[void]; stop: CancelToken) =
+  ## End a connect that nobody waits for any more.
+  stop.cancel()
+
+proc settlesWithin(fut: Future[void]; ms: int): Future[bool] =
+  ## Whether `fut` finishes within `ms`. It is left running if not.
+  withinMs(fut, ms)
+
+proc runSoon(work: proc() {.gcsafe, raises: [].}) {.gcsafe, raises: [].} =
+  ## Have the event loop run `work`.
+  try: callSoon(proc() {.gcsafe.} = work())
+  except Exception: discard
+
+template dropTask(fut: Future[void]) =
+  ## Leave a task behind that will end by itself, its connection being gone.
+  retireFailure(fut)
+
+proc arrives(reading: Future[string]; ms: int; wait: var Future[bool]): Future[bool] =
+  ## Whether the read a WebSocket keeps has ended, with data or an error, within `ms` or
+  ## `naviTimerSliceMs`, if that is less: the timer of a wait that ends sooner stays with
+  ## the dispatcher until it is due, and there is one for every message. It never fails.
+  ##
+  ## Not `withinMs`: the same read is waited for again and again, and that would add a
+  ## callback each time, where this replaces the last one. Nor `withTimeout`, which fails
+  ## with the read. `wait` is the one under way, which a second `receive` shares.
+  if wait != nil and not wait.finished: return wait
+  let res = newFuture[bool]("navi.arrives")
+  wait = res
+  if reading.finished:
+    res.complete(true)
+    return res
+  let timer = sleepAsync(min(ms, naviTimerSliceMs))
+  reading.callback = proc() {.gcsafe.} =
+    timer.clearCallbacks()
+    if not res.finished: res.complete(true)
+  timer.addCallback(proc() {.gcsafe.} =
+    if not res.finished: res.complete(false))
+  res
+
+include navi/private/impl_common

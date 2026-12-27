@@ -21,10 +21,11 @@
 ## Binds 127.0.0.1 explicitly (the CI sandbox rejects the wildcard) and unbuffered,
 ## and owns its whole listener, like support_h2peer.
 import std/[net, os, atomics, monotimes, times]
+import ./support_port
 from navi/proto/h2/frame import encodeSettings, encodeSettingsAck, encodeHeaders,
   encodeData, encodeWindowUpdate
 
-type FloodArg* = tuple[port: int, downloadBytes: int]
+type FloodArg* = tuple[downloadBytes: int]
 
 var
   floodUploadBlocked*: Atomic[bool]   ## a whole first upload window has arrived
@@ -48,10 +49,7 @@ proc readU31(s: string, i: int): uint32 =
     (uint32(s[i+2].uint8) shl 8) or uint32(s[i+3].uint8)
 
 proc runFlood*(arg: FloodArg) {.thread.} =
-  let listener = newSocket(buffered = false)
-  listener.setSockOpt(OptReuseAddr, true)
-  listener.bindAddr(Port(arg.port), "127.0.0.1")
-  listener.listen()
+  let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)
   client.send(encodeSettings([]), flags = {})   # defaults: 64 KiB windows for the upload
@@ -108,8 +106,10 @@ proc runFlood*(arg: FloodArg) {.thread.} =
   client.close()
   listener.close()
 
-proc startFlood*(t: var Thread[FloodArg], port: int, downloadBytes: int) =
+proc startFlood*(t: var Thread[FloodArg], port: var int,
+                 downloadBytes: int) =
   floodUploadBlocked.store(false)
   floodRelease.store(false)
   floodGranted.store(false)
-  createThread(t, runFlood, (port, downloadBytes))
+  createThread(t, runFlood, (downloadBytes: downloadBytes))
+  port = awaitPort()

@@ -259,9 +259,7 @@ proc encodeContinuation*(streamId: uint32, headerBlock: string,
 
 iterator dataFrameLens*(wire: string): (uint32, int) =
   ## The stream id and payload length of every DATA frame in `wire`, a run of whole
-  ## frames as the connection encodes them (the bytes a send was about to write).
-  ## The payload length is what the frame cost in flow-control credit: navi pads
-  ## nothing, and padding would count in full anyway (RFC 9113 6.9.1).
+  ## frames as the connection encodes them.
   var p = 0
   while p + 9 <= wire.len:
     let length = readU24(wire, p)

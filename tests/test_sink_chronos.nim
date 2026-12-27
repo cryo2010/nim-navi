@@ -11,6 +11,5 @@ import ./support
 
 const
   sinkBackendName = "chronos"
-  sinkBasePort = 9760
 
 include ./sink_spec

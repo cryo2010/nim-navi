@@ -2,6 +2,8 @@
 ## their readers (`quic_common.nim`, the rest of the shared part, comes after them). Not a
 ## standalone module.
 
+proc wake(qc: QuicConn)
+
 proc freeDriver(qc: QuicConn) =
   let c = qc.c
   qc.c = nil
@@ -17,9 +19,48 @@ proc ended(qc: QuicConn) =
   if not qc.readerDone.finished: qc.readerDone.complete()
 
 proc wasRead(qc: QuicConn, sid: int64) =
-  ## `sid` is read or abandoned. The last one on a dead connection frees the driver.
+  ## `sid` is read or abandoned. The last one on a dead connection frees the driver, and
+  ## the last one on a connection that is being retired ends it.
   qc.unread.excl sid
+  qc.limits.del sid
+  if qc.alive and navi_h3_reset_waiting(qc.c) != 0:   # the server is to know at once
+    {.cast(gcsafe).}:
+      {.cast(raises: []).}: wake(qc)
+  if qc.retiring and qc.alive and qc.unread.len == 0:
+    qc.alive = false
+    {.cast(gcsafe).}:
+      {.cast(raises: []).}: wake(qc)
   if qc.leftover.c != nil and qc.unread.len == 0: qc.freeDriver()
+
+const sendKeys = low(int64) div 2
+  ## `recvReady` keys from here down belong to `tunnelSend`.
+
+proc wakeSenders(qc: QuicConn) =
+  ## Datagrams have gone out: a `tunnelSend` may be done. The end of the reader's cycle
+  ## would be late for that, since the peer has to answer first.
+  for key, fut in qc.recvReady:
+    if key <= sendKeys and not fut.finished: fut.complete()
+
+proc checkReads(qc: QuicConn) =
+  ## End the waits for a response in which the server has done nothing for that stream for
+  ## `timeouts.read`, neither sent something nor taken some of the request body. Runs
+  ## after each cycle of the reader, of which there are at least ten a second.
+  if qc.limits.len == 0 or not qc.alive: return
+  let now = getMonoTime()
+  for sid, l in qc.limits.mpairs:
+    if not l.waiting or l.expired: continue
+    let moved = navi_h3_stream_moved(qc.c, sid)
+    # A producer is not waited for either once the server has refused the rest of the body.
+    if l.held and navi_h3_upload_pending(qc.c, sid) >= 0 or moved != l.moved:
+      l.moved = moved
+      l.since = now
+    elif (now - l.since).inMilliseconds >= l.ms:
+      l.expired = true
+      # An acknowledgement takes one round trip. Without anything in flight there is none.
+      if navi_h3_in_flight(qc.c) != 0 and (now - qc.heardAt).inMilliseconds >= l.ms div 2:
+        qc.silent = true
+      for fut in [qc.waiters.getOrDefault(sid, nil), qc.recvReady.getOrDefault(sid, nil)]:
+        if fut != nil and not fut.finished: fut.complete()
 
 proc finishWaiters(qc: QuicConn) =
   ## End every wait on a connection that is over.

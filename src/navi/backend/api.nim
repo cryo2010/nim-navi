@@ -20,6 +20,8 @@
 ## TLS is negotiated inside `connect` based on the `tls` flag, so the engine
 ## stays transport- and scheme-agnostic.
 
+from std/base64 import nil
+
 const naviReadBufSize* = 65536
   ## Socket read chunk size in bytes. Draining the socket in 64 KiB reads instead of
   ## 4 KiB cuts read syscalls, per-read allocations, and framing/parse/decode passes
@@ -120,7 +122,8 @@ type
                            ## "TLS_AES_128_GCM_SHA256"); "" = library default
 
   ProxyKind* = enum
-    pkHttp     ## an HTTP proxy: CONNECT tunnel for https, absolute-URI for http
+    pkHttp     ## an HTTP proxy: CONNECT tunnel for https, absolute-URI for http.
+               ## `ProxyTarget.tls` says whether the proxy itself is spoken to over TLS
     pkSocks5   ## a SOCKS5 proxy: a raw TCP tunnel for both http and https targets
     pkUnix     ## not a proxy: dial this Unix socket path directly (`host` holds the
                ## path). The request still uses origin form and the URL host for
@@ -130,12 +133,30 @@ type
     ## The proxy to dial through. An empty `host` means a direct connection. An
     ## HTTP proxy issues a CONNECT tunnel for https targets; a SOCKS5 proxy tunnels
     ## every target. `user`/`pass` authenticate to the proxy (Proxy-Authorization
-    ## for HTTP CONNECT, RFC 1929 for SOCKS5).
+    ## for an HTTP proxy, RFC 1929 for SOCKS5) and are already percent-decoded.
     kind*: ProxyKind
+    tls*: bool             ## an `https://` proxy: TLS to the proxy, verified against
+                           ## `host`, before anything else is written (#483). Only
+                           ## ever set together with `pkHttp`.
+    alwaysTunnel*: bool    ## CONNECT for a plain-http target too. Set by the WebSocket
+                           ## openers: an Upgrade is hop-by-hop, so RFC 6455 4.1 has
+                           ## `ws://` go through a tunnel like `wss://`.
     host*: string
     port*: int
     user*: string
     pass*: string
+    id*: string            ## what makes a connection through this proxy different from
+                           ## one through another (scheme, host, port, credentials);
+                           ## part of the pool key. Holds a hash, never the password.
+
+  NoProxyKind* = enum nkNone, nkAll, nkName, nkNet
+  NoProxyEntry* = object
+    ## One target that NO_PROXY keeps away from the proxy (see core/proxy.nim).
+    kind*: NoProxyKind
+    name*: string            ## `nkName`: the name, which covers its subdomains
+    ip*: array[16, uint8]    ## `nkNet`: the address, IPv4 in its IPv4-mapped form,
+    bits*: int               ## and how many of its leading bits have to match
+    port*: int               ## 0 for any
 
   ResolvedProxy* = ref object
     ## The proxy configuration resolved ONCE at client construction (see
@@ -150,7 +171,7 @@ type
     unix*: ProxyTarget
     httpTarget*: ProxyTarget
     httpsTarget*: ProxyTarget
-    noProxy*: seq[string]
+    noProxy*: seq[NoProxyEntry]
 
 proc wantsVerify*(tls: TlsConfig): bool = not tls.insecureSkipVerify
   ## Whether to verify the cert chain and hostname. On unless
@@ -281,4 +302,36 @@ proc usesAbsoluteForm*(p: ProxyTarget, isTls: bool): bool =
   ## Whether a request should use absolute-URI form on its request line: only for a
   ## plain-http target through an HTTP proxy. A SOCKS5 proxy tunnels raw TCP, so the
   ## request uses origin form as if talking to the server directly.
-  p.isSet and p.kind == pkHttp and not isTls
+  p.isSet and p.kind == pkHttp and not isTls and not p.alwaysTunnel
+
+proc absoluteFormAuth*(p: ProxyTarget, isTls: bool): string =
+  ## The `Proxy-Authorization` value for the requests that `p` reads itself, "" if there
+  ## is none. It stays with the connection to the proxy (`Conn.proxyAuth`), which adds it
+  ## to the bytes it writes. A `Request` is what a middleware sees and may log, so it
+  ## never holds the credentials.
+  if p.usesAbsoluteForm(isTls) and (p.user.len > 0 or p.pass.len > 0):
+    result = "Basic " & base64.encode(p.user & ":" & p.pass)
+
+proc usesConnect*(p: ProxyTarget, isTls: bool): bool =
+  ## Whether the target is reached through a CONNECT tunnel: every https target of an
+  ## HTTP proxy, and every target when the caller needs an end-to-end connection.
+  p.isSet and p.kind == pkHttp and (isTls or p.alwaysTunnel)
+
+proc proxyTlsConfig*(cfg: TlsConfig): TlsConfig =
+  ## The TLS policy for the hop to an `https://` proxy. A client has one `TlsConfig`,
+  ## written with the target in mind, so what crosses over is chosen field by field
+  ## (a new field stays out until somebody decides otherwise):
+  ##
+  ## * trust anchors, version bounds, ciphers and session resumption apply;
+  ## * `pinnedKeys` and `verifyCallback` do not: they describe the target, and are
+  ##   still enforced on it inside the tunnel;
+  ## * the client certificate does not: presenting it would tell the proxy who the
+  ##   user is to the target;
+  ## * `insecureSkipVerify` does not: skipping the checks for a test server must not
+  ##   hand the proxy password to whoever answers on the proxy's address. A proxy with
+  ##   a private certificate needs its CA in `caFile` or `caBundle`.
+  TlsConfig(caFile: cfg.caFile, caBundle: cfg.caBundle,
+            resumeSessions: cfg.resumeSessions, sessionCache: cfg.sessionCache,
+            contextStore: cfg.contextStore,
+            minVersion: cfg.minVersion, maxVersion: cfg.maxVersion,
+            ciphers: cfg.ciphers, cipherSuites: cfg.cipherSuites)
