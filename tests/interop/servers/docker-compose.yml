@@ -6,7 +6,7 @@
 # (set by servers.sh).
 services:
   nginx:
-    image: nginx:1.27.5@sha256:6784fb0834aa7dbbe12e3d7471e69c290df3e6ba810dc38b34ae33d3c1c05f7d
+    image: nginx:1.31.0@sha256:800e7c98538c6bf725f5177e841aa720ae0ed1c378bbea368b6330bfe18a36b3
     command: ["nginx", "-c", "/nginx.conf", "-g", "daemon off;"]
     volumes:
       - ./nginx.conf:/nginx.conf:ro
@@ -15,7 +15,7 @@ services:
     ports: ["127.0.0.1:8443:8443"]
 
   caddy:
-    image: caddy:2.11.4@sha256:844f60b64e4724a5aa8245e019dace0d3f199f7433ce6c57676cb30a920dbad9
+    image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     command: ["caddy", "run", "--config", "/Caddyfile", "--adapter", "caddyfile"]
     volumes:
       - ./Caddyfile:/Caddyfile:ro

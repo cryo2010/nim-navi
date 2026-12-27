@@ -11,7 +11,7 @@ services:
     expose: ["80"]          # reachable only on the compose network, via caddy
 
   caddy:
-    image: caddy:2.11.4@sha256:844f60b64e4724a5aa8245e019dace0d3f199f7433ce6c57676cb30a920dbad9
+    image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     command: ["caddy", "run", "--config", "/Caddyfile", "--adapter", "caddyfile"]
     volumes:
       - ./Caddyfile:/Caddyfile:ro
