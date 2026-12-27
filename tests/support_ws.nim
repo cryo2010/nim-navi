@@ -6,7 +6,7 @@
 ## does not treat it as a suite.
 
 import std/[net, strutils, os]
-from std/nativesockets import setSockOptInt
+from std/nativesockets import setSockOptInt, send
 when defined(posix): from std/posix import SO_RCVBUF, SOL_SOCKET
 else:
   from std/winlean import SOL_SOCKET
@@ -32,6 +32,7 @@ type WsSrv* = object
   echoBody: ptr string ## optional: set to the body of the client's close echo
   rcvBuf: int          ## the receive buffer of the connection; 0 for the default
   closeBody: ptr string  ## optional: the payload of the close frame the client sent back
+  cert, key: string    ## PEM files, for a server that speaks TLS
 
 proc wsBind(ctx: WsSrv): Socket =
   ## Ephemeral loopback listener; report the bound port, then mark ready.
@@ -74,6 +75,10 @@ template wsAcceptOne(ctx: WsSrv, server, c: untyped; body: untyped) =
   let server = wsBind(ctx)
   var c: Socket
   server.accept(c)
+  var tls: SslContext
+  if ctx.cert.len > 0:
+    tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert, keyFile = ctx.key)
+    tls.wrapConnectedSocket(c, handshakeAsServer)
   body
   c.close(); server.close()
 
@@ -406,6 +411,21 @@ proc serveWsSlow(ctx: WsSrv) {.thread.} =
         discard c.recv(4096)
       except CatchableError: discard
 
+proc serveWsBreak(ctx: WsSrv) {.thread.} =
+  ## Handshake and one message, then nothing but noise on the connection, below TLS if
+  ## that is in use, and wait until the client is gone: `sawEof`.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      try:
+        c.send(encodeFrame(opText, "one", masked = false), flags = {})
+        discard c.recv(1)                    # the client's go-ahead
+        var noise = repeat('\xff', 64)
+        discard c.getFd.send(addr noise[0], noise.len.cint, 0'i32)
+        while c.recv(4096, timeout = 3000).len > 0: discard
+        ctx.sawEof[] = true
+      except TimeoutError: discard
+      except CatchableError: ctx.sawEof[] = true
+
 proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var int,
              rcvBuf = 0) =
   ## Launch a WS server on an ephemeral port, write it to `port` (a mutable `var`),
@@ -427,6 +447,13 @@ proc startWsPingCounter*(th: var Thread[WsSrv], port: var int) = startWs(th, ser
 proc startWsStreamEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStreamEcho, port)
 proc startWsLastWords*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLastWords, port)
 proc startWsHeaderFlood*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsHeaderFlood, port)
+
+proc startWsBreak*(th: var Thread[WsSrv], port: var int, sawEof: var bool,
+                   cert = "", key = "") =
+  var ready = false
+  createThread(th, serveWsBreak, WsSrv(ready: addr ready, portOut: addr port,
+                                       sawEof: addr sawEof, cert: cert, key: key))
+  while not ready: sleep(1)
 
 proc startWsCodelessClose*(th: var Thread[WsSrv], port: var int, echoBody: var string) =
   ## The codeless-close server, plus the string it records the client's close echo

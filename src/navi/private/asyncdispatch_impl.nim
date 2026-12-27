@@ -14,7 +14,7 @@ import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[asyncdispatch, h2mux]
 from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
-  maxBudgetMs
+  maxBudgetMs, naviTimerSliceMs
 from navi/backend/lifetime import isClosed
 from navi/backend/unsent import ReadLimit, waitMs
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
@@ -171,11 +171,23 @@ template dropTask(fut: Future[void]) =
   retireFailure(fut)
 
 proc arrives(reading: Future[string]; ms: int): Future[bool] =
-  ## Whether the read a WebSocket keeps brings something within `ms`. `withTimeout` and
-  ## not the backend's `withinMs` (issue #468): the same read is waited for again and
-  ## again, and `withTimeout` leaves one callback on it however often that is, where an
-  ## appending race would leave one each time. There is one lost timer per wait, which
-  ## holds no request state.
-  withTimeout(reading, ms)
+  ## Whether the read a WebSocket keeps has ended, with data or an error, within `ms` or
+  ## `naviTimerSliceMs`, if that is less: the timer of a wait that ends sooner stays with
+  ## the dispatcher until it is due, and there is one for every message. It never fails.
+  ##
+  ## Not `withinMs`: the same read is waited for again and again, and that would add a
+  ## callback each time, where this replaces the last one. Nor `withTimeout`, which fails
+  ## with the read.
+  let res = newFuture[bool]("navi.arrives")
+  if reading.finished:
+    res.complete(true)
+    return res
+  let timer = sleepAsync(min(ms, naviTimerSliceMs))
+  reading.callback = proc() {.gcsafe.} =
+    timer.clearCallbacks()
+    if not res.finished: res.complete(true)
+  timer.addCallback(proc() {.gcsafe.} =
+    if not res.finished: res.complete(false))
+  res
 
 include navi/private/impl_common

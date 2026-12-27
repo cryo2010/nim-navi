@@ -229,6 +229,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   application keeps sending**, pings for example.
 - **chronos: a send on a connection that the peer has reset fails** instead of
   reporting success.
+- **asyncdispatch, chronos: a long timeout costs no memory per message.** Every message of
+  a WebSocket with `keepAlive`, and on chronos every request and read, left a small timer
+  behind until its timeout would have been up. With thousands of messages a second and a
+  timeout of minutes that was hundreds of thousands of them.
 - **asyncdispatch, chronos: `ws.close()` does not wait for a send that the peer does not
   take.** After a second without progress the connection is closed.
 - **A cancel token covers the body of a `stream()` and the life of an `sse()`**, which it

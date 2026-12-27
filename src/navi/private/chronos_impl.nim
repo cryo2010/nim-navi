@@ -12,9 +12,9 @@ import navi/core/[redirect, cookies, digest, cancel, retry, response]
 import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 import navi/proto/h1
 import navi/proto/ws
-import navi/backend/[chronos, h2mux_chronos]
+import navi/backend/[chronos, chronos_timers, h2mux_chronos]
 from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
-  maxBudgetMs
+  maxBudgetMs, naviTimerSliceMs
 from navi/backend/lifetime import isClosed
 from navi/backend/unsent import ReadLimit, waitMs
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
@@ -77,13 +77,21 @@ proc guard[T](totalMs: int; fut: Future[T]; cancel: CancelToken;
   var cancelFut = newFuture[void]("navi.cancel")
   let hook = armCancelHook(cancel, cancelFut)
   var timer: Future[void] = nil
-  if ms > 0: timer = sleepAsync(ms.milliseconds)
+  let ends = Moment.now() + ms.milliseconds
   try:
     # CORE (chronos): race the future against cancel and a timer; on expiry the
     # future is structurally cancelled (cancelAndWait runs its cleanup).
-    var cands = @[FutureBase(fut), FutureBase(cancelFut)]
-    if timer != nil: cands.add(FutureBase(timer))
-    try: discard await race(cands)
+    # The timer runs in slices, since a cancelled one stays in the loop's heap until it
+    # is due: one per request, or per message of a WebSocket.
+    try:
+      while not (fut.finished or cancelFut.finished):
+        if ms <= 0:
+          discard await race(fut, cancelFut)
+          break
+        let left = ends - Moment.now()
+        if left <= ZeroDuration: break
+        timer = sleepAsync(min(left, naviTimerSliceMs.milliseconds))
+        discard await race(fut, cancelFut, timer)
     except CancelledError as e:        # by the caller; `race` does not pass it on
       await noCancel fut.cancelAndWait()
       if not fut.completed: raise e
@@ -111,7 +119,7 @@ template giveUp(task: Future[void]; stop: CancelToken) =
 
 proc settlesWithin(fut: Future[void]; ms: int): Future[bool] {.async.} =
   ## Whether `fut` finishes within `ms`. It is left running if not.
-  return await withTimeout(fut.join(), ms.milliseconds)
+  return await fut.withinMs(ms)
 
 proc runSoon(work: proc() {.gcsafe, raises: [].}) {.gcsafe, raises: [].} =
   ## Have the event loop run `work`.
@@ -121,8 +129,9 @@ template dropTask(fut: Future[void]) =
   if not fut.finished: fut.cancelSoon()
 
 proc arrives(reading: Future[string]; ms: int): Future[bool] {.async.} =
-  ## Whether the read a WebSocket keeps brings something within `ms`. `join`, since
+  ## Whether the read a WebSocket keeps has ended, with data or an error, within `ms` or
+  ## `naviTimerSliceMs`, if that is less (see the asyncdispatch twin). `join`, since
   ## cancelling the read could lose the bytes it has already taken.
-  return await withTimeout(reading.join(), ms.milliseconds)
+  return await withTimeout(reading.join(), min(ms, naviTimerSliceMs).milliseconds)
 
 include navi/private/impl_common

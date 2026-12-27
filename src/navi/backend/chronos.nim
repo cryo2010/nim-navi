@@ -12,7 +12,7 @@ from std/nativesockets import SocketHandle
 import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
-import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./unsent,
+import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./chronos_timers, ./unsent,
   ./chronos_idle
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
@@ -437,9 +437,9 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
     await est.cancelAndWait()
     if est.completed: await conn.close()
   try:
-    # `join`, so that a CancelledError here can only mean that the caller was cancelled,
-    # and is reported as that even if the client closes at the same moment.
-    let done = if connectMs > 0: await withTimeout(est.join(), connectMs.milliseconds)
+    # Not `est` itself, so that a CancelledError here can only mean that the caller was
+    # cancelled, and is reported as that even if the client closes at the same moment.
+    let done = if connectMs > 0: await est.withinMs(connectMs)
                else: (await est.join(); true)
     if not done:
       await noCancel dispose()
@@ -590,8 +590,7 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
     let fd = SocketHandle(c.transport.fd)
     var limit = unsent.startRead(c.waits, fd, c.readMs)
     try:
-      # `join`, because `withTimeout` would cancel the read itself.
-      while not await withTimeout(readFut.join(), limit.waitMs.milliseconds):
+      while not await readFut.withinMs(limit.waitMs):
         if limit.expired(c.waits, fd):
           raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
     except CatchableError as e:            # expired, or this task was cancelled
