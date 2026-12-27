@@ -164,6 +164,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
     # The stream was reset/aborted, not answered. The defer frees its C-side entry;
     # raise so the engine falls back to h2/h1 instead of a bogus empty response.
     raise newException(QuicSubmittedError, "navi HTTP/3 stream was reset")
+  checkFields(qc.c, sid)
   if navi_h3_stream_too_large(qc.c, sid) != 0:
     # Body exceeded maxResponseBytes: the driver stopped buffering. A real (received)
     # response, so raise the same error the h1/h2 paths do rather than fall back.
@@ -272,6 +273,7 @@ proc awaitHeaders*(qc: QuicConn, sid: int64):
     # the reader only fails on whole-connection death) -- the streaming/tunnel hang of
     # #277. Mirror the sync awaitHeaders and raise; the caller frees the stream.
     if navi_h3_stream_done(qc.c, sid) != 0:
+      checkFields(qc.c, sid)
       if navi_h3_stream_rejected(qc.c, sid) != 0: raise rejectedError()
       raise newException(QuicSubmittedError, "navi HTTP/3 stream ended before headers")
     if not qc.alive:                    # checked last: the headers may have come first
@@ -311,7 +313,9 @@ proc readStreamBody*(qc: QuicConn, sid: int64): Future[string] {.async.} =
       var chunk = newString(int(n))
       copyMem(addr chunk[0], addr qc.scratch[0], int(n))
       return chunk
-    if eof != 0: return ""
+    if eof != 0:
+      checkFields(qc.c, sid)
+      return ""
     if not qc.alive: raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
     qc.checkExpired(sid)
     await waitProgress(qc, sid)
@@ -342,7 +346,7 @@ proc streamLengthMismatch*(qc: QuicConn, sid: int64): bool =
 proc streamTooLarge*(qc: QuicConn, sid: int64): bool =
   ## Whether `sid`'s body exceeded maxResponseBytes (the driver stopped buffering and
   ## flagged it; readStreamBody then reports EOF). Check at EOF, before freeStream.
-  qc.c != nil and navi_h3_stream_too_large(qc.c, sid) != 0
+  qc.c != nil and navi_h3_stream_too_large(qc.c, sid) == 1
 
 proc uploadKey(sid: int64): int64 = -2 - sid
   ## `recvReady` key an upload parks on, apart from the reader of the same stream. Real

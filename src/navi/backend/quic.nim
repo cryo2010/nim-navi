@@ -18,6 +18,7 @@ when not defined(naviHttp3):
 
 import std/[strutils, os, times, monotimes]
 import ../core/altsvc
+from ../core/headers import maxHeaderListBytes
 import ../core/response   # ResponseTooLargeError, raised when a body exceeds maxResponseBytes
 import ./api              # TlsConfig: the full TLS policy the QUIC leg honours (#419)
 import ./timing           # establishMs precedence + shared timeout wording
@@ -240,7 +241,6 @@ proc navi_h3_in_flight*(c: pointer): cint {.importc, cdecl.}
   ## 1 if the stream ended by reset/abort rather than a normal response.
 proc navi_h3_stream_length_mismatch*(c: pointer, sid: int64): cint {.importc, cdecl.}
   ## 1 if the stream ended cleanly but its body length disagreed with Content-Length.
-proc navi_h3_stream_too_large*(c: pointer, sid: int64): cint {.importc, cdecl.}
   ## 1 if the response body exceeded maxResponseBytes (the driver stopped buffering).
 
 const h3BodyLengthErr* =
@@ -777,6 +777,14 @@ proc freeStream*(c: QuicConn, sid: int64) =
   navi_h3_stream_free(c.handle, sid)
   c.sendResets()
 
+proc navi_h3_stream_too_large*(c: pointer, sid: int64): cint {.importc, cdecl.}
+
+proc checkFields*(c: pointer, sid: int64) =
+  ## Raise if a header or trailer section of the response was too large.
+  if navi_h3_stream_too_large(c, sid) == 2:
+    raise newException(HeaderTooLargeError,
+      "navi: h3 header section exceeds maxHeaderListBytes (" & $maxHeaderListBytes & " bytes)")
+
 proc givenUp(c: QuicConn, deadlineMs: int, deadline: MonoTime):
     proc() {.closure, raises: [CatchableError].} =
   result = proc() =
@@ -878,7 +886,8 @@ proc request*(c: QuicConn, verb: string, path = "/",
     raise newException(QuicSubmittedError,
                        "navi HTTP/3 " & verb & " " & path & " was reset")
   if navi_h3_stream_too_large(c.handle, sid) != 0:
-    c.freeStream(sid)
+    defer: c.freeStream(sid)
+    checkFields(c.handle, sid)
     raise newException(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
   if navi_h3_stream_length_mismatch(c.handle, sid) != 0:
     c.freeStream(sid)
@@ -1041,6 +1050,7 @@ proc awaitHeaders*(c: QuicConn, sid: int64, turn: H3Turn = nil):
       while i + 1 < parts.len: hs.add((parts[i], parts[i + 1])); i += 2
       return (int(status), hs)
     if navi_h3_stream_done(c.handle, sid) != 0:   # ended before any headers => reset
+      checkFields(c.handle, sid)
       if navi_h3_stream_rejected(c.handle, sid) != 0: raise rejectedError()
       raise newException(QuicSubmittedError, "navi HTTP/3 stream ended before headers")
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully (#278)
@@ -1063,7 +1073,9 @@ proc readStreamBody*(c: QuicConn, sid: int64, turn: H3Turn = nil): string =
                               csize_t(buf.len), addr eof)
     if n < 0: raise newException(QuicSubmittedError, "navi HTTP/3 stream gone")
     if n > 0: buf.setLen(int(n)); return buf
-    if eof != 0: return ""
+    if eof != 0:
+      checkFields(c.handle, sid)
+      return ""
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully mid-stream (#278)
       raise newException(QuicSubmittedError, "navi HTTP/3 connection closed mid-stream")
     c.pump(sid, turn, wait)
@@ -1095,7 +1107,7 @@ proc streamLengthMismatch*(c: QuicConn, sid: int64): bool =
 proc streamTooLarge*(c: QuicConn, sid: int64): bool =
   ## Whether `sid`'s body exceeded maxResponseBytes (the driver stopped buffering and
   ## flagged it; read_body then reports EOF). Check at EOF, before freeStream.
-  c.handle != nil and navi_h3_stream_too_large(c.handle, sid) != 0
+  c.handle != nil and navi_h3_stream_too_large(c.handle, sid) == 1
 
 proc h3Get*(host: string, port: int, sni = "", path = "/", caFile = "",
             verify = true, pinnedKeys: seq[string] = @[]): Http3Response =
@@ -1265,6 +1277,10 @@ when compileOption("threads"):
         hbuf = newString(int(hlen))                # it did not fit: grow and re-read
         continue
       if navi_h3_stream_done(h, sid) != 0:         # reset: no response will come
+        try: checkFields(h, sid)
+        except CatchableError:
+          navi_h3_close(h)
+          raise
         failWs("navi: the server reset the Extended CONNECT stream")
       pumpWs("the CONNECT response")
     navi_h3_enable_wake(h)

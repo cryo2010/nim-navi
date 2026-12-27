@@ -216,8 +216,11 @@ struct Stream {
   bool cap_body = false;          // a buffered request: max_body applies to its response,
                                   // which is taken as a whole (a streaming read drains
                                   // the body incrementally and caps it navi-side)
-  bool too_large = false;         // body exceeded the connection's max_body cap; the
-                                  // driver stops buffering and navi raises TooLarge
+  int too_large = 0;              // 1: the body exceeded the connection's max_body cap,
+                                  // 2: a header section exceeded kMaxFields. Nothing
+                                  // more is taken in, nor waited for: navi raises
+  std::size_t fields = 0;         // size of the header section that is being received
+  bool began = false;             // some response came, an interim (1xx) one or the final
   // Streaming request body (navi bodyStream): chunks pulled from Nim on demand and
   // kept until acked. `pull` null => this stream has no streamed body.
   std::deque<BodyChunk> out;
@@ -340,6 +343,27 @@ struct H3Conn {
 // Released streams may keep this much of their requests before the connection gets no new
 // ones: a server that acknowledges nothing must not make a client hoard bodies.
 constexpr std::size_t kMaxHeld = 64 * 1024 * 1024;
+
+// The most a header or trailer section of a response may hold, as on http/1.1 and h2
+// (maxHeaderListBytes in core/headers.nim).
+constexpr std::size_t kMaxFields = 128 * 1024;
+
+// Whether there is room for one more field of a section, counted as in RFC 9114 4.2.2.
+bool admit_field(Stream &s, std::string_view name, std::string_view value) {
+  if (s.too_large) return false;
+  s.fields += name.size() + value.size() + 32;
+  if (s.fields <= kMaxFields) return true;
+  s.too_large = 2;
+  return false;
+}
+
+// How long body producers may be asked for more before the connection is looked after again.
+// One that takes its time would otherwise be asked until a packet is full, or the peer's
+// window, and nothing that the server says would be heard meanwhile.
+constexpr std::uint64_t kPullBudget = 20 * NGTCP2_MILLISECONDS;
+
+// Whether there is nothing to wait for on this stream any more.
+bool over(const Stream &s) { return s.done || s.too_large; }
 
 // The stream `sid` as long as navi has not released it, or null.
 Stream *find_stream(H3Conn *c, std::int64_t sid) {
@@ -542,7 +566,7 @@ void end_stream(Stream &s, std::uint64_t app_error_code) {
   if (s.done) return;
   s.reset = true;
   s.done = true;
-  s.rejected = app_error_code == NGHTTP3_H3_REQUEST_REJECTED && !s.headers_done;
+  s.rejected = app_error_code == NGHTTP3_H3_REQUEST_REJECTED && !s.began;
 }
 
 int on_stream_close(ngtcp2_conn *, std::uint32_t, std::int64_t stream_id,
@@ -605,6 +629,7 @@ int on_recv_header(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
   nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
   std::string_view nm{reinterpret_cast<char *>(n.base), n.len};
   std::string_view val{reinterpret_cast<char *>(v.base), v.len};
+  if (!admit_field(*s, nm, val)) return 0;
   try {
     if (nm == ":status") {
       // RFC 9110: :status is exactly three digits. Parse strictly rather than with
@@ -645,6 +670,7 @@ int on_recv_trailer(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
   nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
   std::string_view nm{reinterpret_cast<char *>(n.base), n.len};
   std::string_view val{reinterpret_cast<char *>(v.base), v.len};
+  if (!admit_field(*s, nm, val)) return 0;
   try {
     if (!nm.empty() && nm.front() != ':')      // pseudo-headers are invalid in trailers
       s->resp_trailers.append(nm).append("\n").append(val).append("\n");
@@ -658,12 +684,21 @@ int on_recv_trailer(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
 // response (>= 200) mark the headers ready now -- crucial for a bodyless 200 such
 // as a WebSocket Extended CONNECT accept (RFC 9220), which carries no DATA and no
 // END_STREAM, so on_recv_data / on_end_stream would never fire to unblock the
-// handshake. Interim 1xx sections (status < 200) are ignored; the final one follows.
+// handshake. The fields of an interim (1xx) section are dropped, as on http/1.1 and h2: they
+// are not the response's, whose own section follows.
 int on_end_headers(nghttp3_conn *, std::int64_t stream_id, int, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
   auto it = c->streams.find(stream_id);
-  if (it != c->streams.end() && it->second.status >= 200)
-    it->second.headers_done = true;
+  if (it == c->streams.end()) return 0;
+  Stream &s = it->second;
+  s.began = true;
+  s.fields = 0;
+  if (s.status >= 200) {
+    s.headers_done = true;
+  } else {
+    s.status = 0;
+    s.resp_headers.clear();
+  }
   return 0;
 }
 
@@ -683,9 +718,9 @@ int on_recv_data(nghttp3_conn *, std::int64_t stream_id, const std::uint8_t *dat
     // buffering (so a hostile/huge body cannot grow C memory without bound, matching
     // the h1/h2 cap) and flag it -- navi raises ResponseTooLargeError and frees the
     // stream. Flow control is still credited below so the peer is not stalled meanwhile.
-    if (s.cap_body && c->max_body > 0 && s.body_total > c->max_body)
-      s.too_large = true;
-    else
+    if (s.cap_body && c->max_body > 0 && s.body_total > c->max_body && !s.too_large)
+      s.too_large = 1;
+    if (!s.too_large)
       s.body.append(reinterpret_cast<const char *>(data), datalen);
   } catch (...) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -823,7 +858,7 @@ nghttp3_ssize read_body_stream(nghttp3_conn *, std::int64_t stream_id, nghttp3_v
                                std::size_t, std::uint32_t *pflags, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
   Stream *sp = find_stream(c, stream_id);
-  if (!sp || sp->done || sp->write_shut || sp->abort) return NGHTTP3_ERR_WOULDBLOCK;
+  if (!sp || over(*sp) || sp->write_shut || sp->abort) return NGHTTP3_ERR_WOULDBLOCK;
   Stream &s = *sp;
   // End of body: EOF, plus (if the request carries trailers) keep the stream open for
   // a trailing HEADERS section (NO_END_STREAM) and submit it.
@@ -2507,9 +2542,11 @@ int navi_h3_upload_sent(H3Conn *c, std::int64_t sid) {
   return (s && s->fin_sent) ? 1 : 0;
 }
 
+// 1 once there is nothing more to wait for: the response is complete, the stream was reset,
+// or the response is too large (navi_h3_stream_too_large), however long it goes on.
 int navi_h3_stream_done(H3Conn *c, std::int64_t sid) {
   const Stream *s = find_stream(c, sid);
-  return (s && s->done) ? 1 : 0;
+  return (s && over(*s)) ? 1 : 0;
 }
 
 // 1 if stream `sid` finished by a reset/abort rather than a normal response, else
@@ -2548,10 +2585,11 @@ int navi_h3_stream_length_mismatch(H3Conn *c, std::int64_t sid) {
 }
 
 // 1 if stream `sid`'s response body exceeded the connection's max_body cap (navi
-// maxResponseBytes). The driver stopped buffering; navi raises ResponseTooLargeError.
+// maxResponseBytes), for which navi raises ResponseTooLargeError. 2 if a header or trailer
+// section of it exceeded kMaxFields: HeaderTooLargeError.
 int navi_h3_stream_too_large(H3Conn *c, std::int64_t sid) {
   const Stream *s = find_stream(c, sid);
-  return (s && s->too_large) ? 1 : 0;
+  return s ? s->too_large : 0;
 }
 
 // Copy stream `sid`'s completed response into the caller's buffers and drop it.
