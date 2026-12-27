@@ -4,7 +4,7 @@
 #
 #   docker build -f tests/bench/Dockerfile.h3 -t navi-bench-h3 .
 #   docker run --rm -e NAVI_WORKLOAD=requests -e NAVI_PROTO=h3 navi-bench-h3
-FROM caddy:2.11.4@sha256:844f60b64e4724a5aa8245e019dace0d3f199f7433ce6c57676cb30a920dbad9 AS caddy
+FROM caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7 AS caddy
 FROM golang:1.22.12-bookworm@sha256:3d699e4d15d0f8f13c9195c0632a16702b8cbdece2955af1c23b37ae5d55a253 AS go
 
 # The Rust reference client, built here so the image carries no Rust toolchain.

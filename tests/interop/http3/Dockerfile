@@ -11,7 +11,7 @@
 # by digest, the C libraries and Nim packages by commit, the Python ones by hash. How each
 # is moved: "Pinned inputs" in TESTING.md. (Debian's own packages are not pinned; within a
 # stable release they only take fixes.)
-FROM caddy:2.11.4@sha256:844f60b64e4724a5aa8245e019dace0d3f199f7433ce6c57676cb30a920dbad9 AS caddy
+FROM caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7 AS caddy
 
 FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e
 
