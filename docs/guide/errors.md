@@ -1,0 +1,69 @@
+---
+description: "What navi raises, and how to handle status codes yourself."
+---
+
+# Errors
+
+By default a non-2xx response raises `HttpError`, which carries the full response:
+
+```nim
+try:
+  discard api.get("https://example.com/missing")
+except HttpError as e:
+  echo e.response.status   # 404
+  echo e.response.body
+```
+
+## Handling status codes yourself
+
+Turn `throwHttpErrors` off to get every response back:
+
+```nim
+api.config.throwHttpErrors = false
+
+let res = api.get("https://example.com/missing")
+if not res.ok:
+  echo "failed with ", res.status
+```
+
+[`stream()`](/guide/downloads) and [`parallel()`](/guide/http2-and-http3#parallel-on-the-sync-client) never
+raise for a status, whatever this setting says. Check `ok` or `status` on what they return.
+
+## Exceptions
+
+| Exception | Raised when |
+| --- | --- |
+| `HttpError` | The response is not 2xx. `e.response` has all of it. |
+| `TimeoutError` | A [timeout](/guide/timeouts) expired. |
+| `RequestCancelledError` | The request's [`CancelToken`](/guide/cancellation) was cancelled. |
+| `ResponseTooLargeError` | The body is over [`maxResponseBytes`](/guide/responses#size-limits). |
+| `HeaderTooLargeError` | The response's header section is over 128 KiB. |
+| `ProtocolError` | The server does not speak a protocol that [`config.http`](/guide/http2-and-http3#choosing-protocols) allows. |
+| `UnprocessedError` | The server did not process the request, and trying again did not help. It is safe to send again. |
+| `KeepAliveRaceError` | The connection closed after the request was sent and before a response began. The server may have acted on it. An `IOError`. |
+| `ClientClosedError` | The request needs a new connection and the client is closed. An `IOError`. |
+| `WsHandshakeError` | The server refused a [WebSocket](/guide/websockets) handshake. An `IOError`, with `status` and `headers`. |
+| `WsMessageTooLarge` | A WebSocket message is over `maxMessageBytes`. |
+| `ValueError` | The request or the configuration is invalid: a URL without a host, a line break in a header, a bad proxy URL. |
+| `JsonParsingError` | `res.data` on a body that is not JSON. |
+
+Other network failures surface as the error of the socket layer, such as `OSError` or `IOError`.
+
+## TLS failures
+
+A failed handshake raises `ValueError` on the sync and asyncdispatch clients and `IOError` on chronos. If
+the server's certificate was refused, the message has the reason and its X509 code:
+
+```txt
+certificate verification failed: certificate has expired (10)
+```
+
+When a host has several addresses and all of them fail, that rejection is the error you get, even if the
+last address merely refused the connection. A connect timeout still reports as a timeout, except over
+HTTP/3, where silence is how a dead address looks.
+
+::: details HTTP/3
+A handshake that TLS refuses raises `QuicTlsError`, a `QuicError`, and navi falls back to HTTP/2 or
+HTTP/1.1 as usual. The message names the cause, and nothing is written to stderr. The entry modules do not
+re-export the type, so import `navi/backend/quic` to catch it by name.
+:::

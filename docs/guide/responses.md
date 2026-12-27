@@ -1,0 +1,82 @@
+---
+description: "Read responses: status, headers, JSON, text, decompression and size limits."
+---
+
+# Responses
+
+```nim
+let res = api.get("https://example.com")
+
+echo res.status        # int, such as 200
+echo res.ok            # true for a 2xx status
+echo res.httpVersion   # "HTTP/1.1", "HTTP/2" or "HTTP/3"
+echo res.headers.get("content-type")
+echo res.body          # the raw body, as a string
+```
+
+| Accessor | Gives you |
+| --- | --- |
+| `res.status`, `res.reason` | The status code, and its reason phrase |
+| `res.ok` | Whether the status is 2xx |
+| `res.headers` | The response [`Headers`](/guide/requests#headers) |
+| `res.body` | The body as a `string`. View it as bytes with `res.body.toOpenArrayByte(0, res.body.high)` |
+| `res.text` | The body decoded to UTF-8 |
+| `res.data` | The body parsed as a `JsonNode` |
+| `res.trailers` | Trailing header fields, if there were any |
+| `res.httpVersion` | The protocol used. Empty on `navi/js` |
+| `res.bodyTruncated` | Whether a [download sink](/guide/downloads#push-with-a-sink) stopped early |
+
+A non-2xx response [raises `HttpError`](/guide/errors) unless you opt out.
+
+## JSON
+
+`res.data` parses the body once and caches the result on the native clients. It ignores `Content-Type`
+and raises `JsonParsingError` if the body is not JSON.
+
+```nim
+let user = api.get("users/42").data
+echo user["name"].getStr
+
+type User = object
+  id: int
+  name: string
+
+echo api.get("users/42").data.to(User)
+```
+
+## Text and charsets
+
+`res.body` holds the bytes as they came. `res.text` decodes them to UTF-8, from a byte order mark or the
+charset in `Content-Type`. It knows UTF-8, US-ASCII, Latin-1, Windows-1252 and UTF-16 LE/BE, and returns
+the raw bytes for any other charset.
+
+## Decompression
+
+navi sends `Accept-Encoding: gzip, deflate, br, zstd` and decodes the body transparently. gzip and deflate
+use the system zlib. `br` and `zstd` use `libbrotlidec` and `libzstd`, which load only when a server sends
+those encodings.
+
+To get the encoded bytes instead:
+
+```nim
+api.config.decompress = false
+```
+
+On `navi/js` the runtime decodes bodies.
+
+## Size limits
+
+`maxResponseBytes` caps the body. A larger response raises `ResponseTooLargeError`.
+
+```nim
+api.config.maxResponseBytes = 10 * 1024 * 1024   # 10 MiB; 0, the default, is unlimited
+```
+
+On the native clients the cap counts decompressed bytes, so it also stops decompression bombs. A streamed
+body is checked chunk by chunk.
+
+::: warning Set a cap for servers you do not trust
+Without one, a server can send as much as it likes. The cap does not cover WebSockets, which have
+[`maxMessageBytes`](/guide/websockets#limits), or [event streams](/guide/server-sent-events), which are
+unbounded by design.
+:::

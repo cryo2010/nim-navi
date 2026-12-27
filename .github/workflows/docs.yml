@@ -1,0 +1,74 @@
+name: docs
+
+# Builds the VitePress site in docs/ and publishes it to
+# https://cryo2010.github.io/nim-navi/ (repo setting: Pages source = "GitHub Actions").
+#
+# The site is deployed from the `vitepress-site` branch and from no other: the
+# `github-pages` environment refuses every other branch too. A pull request that touches
+# the site only builds it, which fails on dead links and anchors.
+#
+# The examples page includes files from examples/, so those paths build the site as well.
+on:
+  push:
+    branches: [vitepress-site]
+    paths:
+      - 'docs/**'
+      - 'examples/**'
+      - '.github/workflows/docs.yml'
+  pull_request:
+    paths:
+      - 'docs/**'
+      - 'examples/**'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    name: build the documentation site
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0          # "Last updated" reads each page's git history
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.24.0"
+
+      - name: Install VitePress
+        working-directory: docs
+        run: npm ci --ignore-scripts
+
+      - name: Build the site and check its links
+        working-directory: docs
+        run: npm run build
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/vitepress-site'
+        with:
+          path: docs/.vitepress/dist
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/vitepress-site'
+    runs-on: ubuntu-latest
+    name: deploy to GitHub Pages
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    # A newer deploy waits for a running one instead of cancelling it.
+    concurrency:
+      group: docs-deploy
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

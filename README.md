@@ -5,6 +5,8 @@
 
 A fast HTTP/1.1-3 client for Nim with TLS, streaming, SSE and WebSockets. One API, four interchangeable clients for sync, async, async (chronos) and JavaScript; pick one via import.
 
+**Documentation:** <https://cryo2010.github.io/nim-navi/>
+
 ```nim
 # Imports the synchronous client
 import navi
@@ -337,7 +339,7 @@ set the `Content-Type` based on the provided `body` type if it has not been set.
 let headers = initHeaders({"accept": "application/json"})
 
 discard api.get(url, headers = headers)
-discard api.post(url, body = "Hi.")                       # string -> application/text
+discard api.post(url, body = "Hi.")                       # string -> sent as is
 discard api.post(url, body = %*{"name": "navi"})          # JsonNode -> application/json
 discard api.post(url, form = @[("a", "1"), ("b", "2")])   # url-encoded
 discard api.put(url, body = payload)
@@ -669,7 +671,7 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 - **read** also ends a request, or a WebSocket send, whose data the peer has stopped taking. The wait for an answer starts once the peer's system has taken all of the upload, on Linux and macOS; elsewhere navi cannot see that, and it starts with the last write. What the peer's own system has taken but its application has not read yet is visible to nobody, and it announces room in steps (up to about 1 MB), so keep `read` longer than the slowest peer you accept needs to work through one step and to answer.
 - **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime. Nothing is lost by that, and the WebSocket stays open: the next `receive` goes on where this one stopped. (Over h2 the bound is the connection's, which ends.)
 - Every timeout is cut to about 24 days, so a very large number means "practically never".
-- **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by `timeouts.h2KeepAlive` instead.
+- **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by **total** or **attempt**.
 - Over HTTP/3, **connect** bounds the QUIC handshake. Without it the handshake may take half of what **attempt** and **total** leave, so that a request on a network that drops UDP can still fall back to h2/h1 in time, and 30 seconds if neither is set. **read** does not bound a handshake, on TCP or QUIC.
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
 - On `navi/js` only **total** and **attempt** apply (via `AbortSignal.timeout` — `fetch` hides the connect/read phases).
@@ -814,8 +816,8 @@ import navi/mw
 
 let api = newNavi()
 api.config.middleware = @[
-  mw.rateLimit(perSec = 10),        # token-bucket throttle
-  mw.cache()]                       # RFC 9111 response cache (in-memory)
+  mw.cache(),                       # RFC 9111 response cache (in-memory)
+  mw.rateLimit(perSec = 10)]        # token-bucket throttle
 ```
 
 - **`cache(store = newCacheStore())`** — serves fresh GET/HEAD responses from an
@@ -832,7 +834,7 @@ api.config.middleware = @[
 
 Because middleware wraps `request()` only (not `stream()`/`sse()`), the cache
 serves and stores buffered responses; streamed responses are not cached. Order
-matters (outermost first): put `rateLimit` before `cache` so cache hits are not
+matters (outermost first): put `cache` before `rateLimit` so cache hits are not
 counted against the budget.
 
 ### Decompression
@@ -870,7 +872,7 @@ A value out of bounds raises `ValueError` with the next request. A change applie
 
 ### Streaming
 
-Download exmaple:
+Download example:
 ```nim
 let api = newNavi()
 

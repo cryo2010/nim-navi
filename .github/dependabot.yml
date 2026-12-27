@@ -1,5 +1,5 @@
 # Dependabot moves the pins it understands: at most one pull request a month for each of
-# the five groups. The rest (the Nim build and packages, the HTTP/3 toolchain, ...) is
+# the six groups. The rest (the Nim build and packages, the HTTP/3 toolchain, ...) is
 # reported by .github/workflows/pins.yml and moved with tests/packaging/pins.py.
 #
 # It cannot merge anything: its pull requests run CI with a read-only token and no
@@ -78,6 +78,19 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: ci
+
+  # The documentation site. package-lock.json is what it builds from.
+  - package-ecosystem: npm
+    directory: /docs
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      docs:
+        patterns: ["*"]
+    commit-message:
+      prefix: docs
 
   # requirements.in is what we ask for; requirements.txt is locked by version and hash.
   - package-ecosystem: pip

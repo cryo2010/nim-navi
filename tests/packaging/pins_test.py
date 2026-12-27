@@ -30,7 +30,8 @@ class CopyOfTheRepo(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         self.addCleanup(setattr, pins, "ROOT", REPO)
         paths = set(pins.dockerfiles() + pins.compose_files() + pins.workflow_files()
-                    + pins.files(r".*\.sh", r".*\.py", r"requirements.*\.txt", r"Cargo\..*", r"go\.mod")
+                    + pins.files(r".*\.sh", r".*\.py", r"requirements.*\.txt", r"Cargo\..*", r"go\.mod",
+                                 r"package-lock\.json")
                     + [pins.DEPENDABOT])
         for path in paths:
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -170,7 +171,7 @@ class Check(CopyOfTheRepo):
         "echo ' # '; curl https://x.test", "python3 -c 'import urllib'", "python3 - ", "perl -e 1", "xargs curl",
         "pip3 install h2", "pip3 install -r requirements.txt h2", "pip3 install -r requirements.txt && pip3 install h2",
         "pip3 --no-cache-dir install h2", "pip3.12 install h2", "python3 -m pip install h2",
-        "pip3 install -r requirements.txt --index-url https://x.test", "npm install -g x", "npx x", "cargo install x",
+        "pip3 install -r requirements.txt --index-url https://x.test", "npm install -g x", "npm ci", "npx x", "cargo install x",
         "cargo build --release", "go install x@latest", "gem install x", "git clone --depth 1 https://x.test/y",
         "git -c a=b clone https://x.test/y", "git fetch --depth 1 https://github.com/a/b main",
         "git fetch --depth 1 https://github.com/a/b \"$BRANCH\"", "git fetch --depth 1 https://x.test/b \"$OPENSSL_COMMIT\"",
@@ -245,6 +246,7 @@ class Check(CopyOfTheRepo):
     def test_lock_files(self):
         self.refuses(pins.DEPENDABOT, r"^    directory: /tests/bench/clients/rust_client", ["    directory: /x"],
                      "cargo does not list")
+        self.refuses(pins.DEPENDABOT, r"^    directory: /docs", ["    directory: /x"], "npm does not list")
         self.refuses("tests/bench/server/go.mod", r"\Z", ["\nrequire a.test/b v1.0.0\n"], "needs a go.sum")
         (self.root / "tests/bench/clients/rust_client/Cargo.lock").unlink()
         self.fails("has no Cargo.lock")

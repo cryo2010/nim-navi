@@ -11,7 +11,7 @@
     python3 tests/packaging/pins.py bump --all        ... or everything `outdated` lists
 
 Dependabot (.github/dependabot.yml) moves what it understands: actions, base images,
-Python packages and Rust crates. This moves the rest: the Nim build, the Nim packages,
+Python and npm packages and Rust crates. This moves the rest: the Nim build, the Nim packages,
 Node, the HTTP/3 toolchain, actionlint and MSYS2's OpenSSL. `check` and `verify` need
 PyYAML; the lookups need git and an authenticated `gh`. None installs or runs anything
 they look up: review the diff the report links to, then let the PR's CI judge the bump.
@@ -156,6 +156,7 @@ def repeated_pins():
 # Workflows get no more than this. Every job not listed here has its workflow's top level.
 READ_ONLY = ({}, {"contents": "read"})
 JOB_PERMISSIONS = {
+    (".github/workflows/docs.yml", "deploy"): {"pages": "write", "id-token": "write"},
     (".github/workflows/pins.yml", "report"): {"contents": "read", "issues": "write"},
     (".github/workflows/pins.yml", "verify"): {"contents": "read", "issues": "write"},
     (".github/workflows/skip-ci.yml", "scope"): {"pull-requests": "read"},
@@ -571,6 +572,7 @@ class Checker:
             "docker-compose": [f for f in self.composes if any("image" in m for m in mappings(self.tree(f)))],
             "pip": files(r"requirements.*\.txt"),
             "cargo": files(r"Cargo\.lock"),
+            "npm": files(r"package-lock\.json"),
         }.items():
             for folder in sorted({"/" + os.path.dirname(f) for f in paths} - listed.get(ecosystem, set())):
                 self.problem(DEPENDABOT, 0, f"{ecosystem} does not list {folder}")

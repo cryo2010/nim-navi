@@ -591,15 +591,16 @@ is downloaded from nim-lang.org.
 | GitHub Actions | commit | `.github/workflows/`, `.github/actions/` | Dependabot |
 | Base images | digest | every `Dockerfile` and `docker-compose.yml` | Dependabot |
 | Rust crates (benchmark client) | version and checksum | `Cargo.lock`, built with `--locked` | Dependabot |
+| npm packages (documentation site) | version and hash | `docs/package-lock.json`, installed with `npm ci` | Dependabot |
 | Python packages | version and hash | `requirements.txt`, locked from `requirements.in` | Dependabot |
 | Nim | build and SHA-256; digest for the `nimlang/nim` image | `setup-nim`, `distro_smoke.sh`, the Dockerfiles | `pins.py bump nim`, `nim-image` |
 | Nim packages | commit | `tests/packaging/nimble_deps.sh`, and nowhere else | `pins.py bump <package>` |
 | OpenSSL, nghttp3, ngtcp2 | commit | the three HTTP/3 Dockerfiles | `pins.py bump <library>` |
 | actionlint; MSYS2's OpenSSL | digest; version | `ci.yml`; `setup-navi-windows` | `pins.py bump actionlint`, `msys2-openssl` |
-| Node | version (`setup-node` gets it from GitHub's `node-versions`, without a hash of ours) | `ci.yml`, `windows.yml` | `pins.py bump node`, in the 22 line |
+| Node | version (`setup-node` gets it from GitHub's `node-versions`, without a hash of ours) | `ci.yml`, `windows.yml`, `docs.yml` | `pins.py bump node`, in the 22 line |
 
 **Who bumps, and when.** Once a month, Dependabot opens at most one pull request per group
-(actions, images, compose images, Python, Rust), for releases at least a week old, and the
+(actions, images, compose images, Python, Rust, npm), for releases at least a week old, and the
 `pins` workflow lists everything else that has a newer release in one issue. To act on it:
 
 ```sh
