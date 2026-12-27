@@ -258,6 +258,9 @@ proc awaitRead(s: SseStream, readFut: Future[string]): Future[bool] {.async.} =
   for _ in 1 .. 3:
     if readFut.finished: return true
     await sleepAsync(msOf(1))
+  if not readFut.finished and s.handle != nil and s.handle.phase == spDrained:
+    # The server has said its last word. Only the end of our side is still under way.
+    await readFut.sharedWait()
   return readFut.finished
 
 proc giveUp(s: SseStream, e: ref CatchableError) {.async.} =
