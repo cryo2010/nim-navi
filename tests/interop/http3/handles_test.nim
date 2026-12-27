@@ -403,12 +403,27 @@ proc testReadTimeout() =
   now api.close()
   echo "a server that did nothing was given up"
 
+proc udpSockets(): int =
+  ## How many this process has open.
+  var mine: seq[string]
+  for kind, path in walkDir("/proc/self/fd"):
+    try:
+      let to = expandSymlink(path)
+      if to.startsWith("socket:["): mine.add to[8 .. ^2]
+    except OSError: discard                       # (the one that lists them)
+  for table in ["/proc/net/udp", "/proc/net/udp6"]:
+    if not fileExists(table): continue
+    for line in lines(table):
+      let f = line.splitWhitespace
+      if f.len > 9 and f[9] in mine: inc result
+
 proc testDeadConnection() =
   ## A connection on which not even an acknowledgement came before `timeouts.read` gets no
   ## more requests.
   var pid = 0
   for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
     if line.startsWith("pid "): pid = parseInt(line[4 .. ^1])
+  let before = udpSockets()
   let api = client(read = 400)
   api.served("/0/ok")
   let connections = seen("joined")
@@ -422,8 +437,9 @@ proc testDeadConnection() =
   api.served("/0/ok")
   doAssert seen("joined") == connections + 1, "the dead connection was used again"
   now api.close()
-  # The origin takes the time it was stopped for a slow network, and lingers accordingly.
-  doAssert waitUntil(seen("left") == seen("joined"), 20_000), "a connection stays"
+  # (The origin is no judge of that: it takes the time it was stopped for a slow network,
+  # and lingers accordingly.)
+  doAssert waitUntil(udpSockets() == before), "a connection stays"
   echo "a dead connection was replaced"
 
 proc testNotProcessed() =
