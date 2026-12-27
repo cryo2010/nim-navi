@@ -64,15 +64,14 @@ suite "the end of a WebSocket, " & backendName:
       var th: Thread[WsSrv]
       var port: int
       startWsEcho(th, port)
-      proc run() {.async.} =
+      proc run(): Future[seq[string]] {.async.} =
         let ws = await open(port, read, keepAlive)
         let first = ws.outcome()
         let second = ws.outcome()
         await pause(50)
         await ws.close()
-        doAssert "closed WebSocket" in await first.within(500)
-        doAssert "closed WebSocket" in await second.within(500)
-      waitFor run()
+        for parked in [first, second]: result.add await parked.within(500)
+      for how in waitFor run(): check "closed WebSocket" in how
       joinThread(th)
 
   test "a long limit should not leave a timer behind for every message":
