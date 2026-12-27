@@ -239,6 +239,12 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A streamed WebSocket message no longer ends at a frame that carries nothing.** A server
   may send such a frame at any place in a message. `each` and `readChunk` took it for the
   end, so the message looked complete and the rest of it was lost.
+- **sync: `timeouts.read` bounds a `receive` on a WebSocket with a longer `keepAlive`**,
+  which made it ineffective.
+- **sync: the `keepAlive` of a WebSocket no longer waits for good.** Anything that made the
+  socket readable passed for data: over h2 a PING or another frame of the connection, over
+  `wss` a part of a TLS record. The read that followed had no limit. A server that still
+  answers for the connection while its WebSocket is dead is now noticed.
 - **`navi/js`: a message over `maxMessageBytes` raises `WsMessageTooLarge`.** The runtime
   refused the close code 1009, and its error was raised instead. `ws.send` on a closed
   WebSocket now raises an `IOError`, as elsewhere, instead of dropping the message.

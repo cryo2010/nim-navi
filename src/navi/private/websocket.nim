@@ -24,6 +24,7 @@ type
                     ## bounded by the stream receive window, which `h2Recv` acks only
                     ## as the application consumes (the stream is in sink mode)
     eof: bool       ## the peer half-closed the tunnel (its stream ended or was reset)
+    heard: int      ## how often the socket has brought something, tunnel bytes or not
     stalled: ref CatchableError   ## a write that timed out, which ends the connection
   WsTransport = object
     ## The duplex byte channel under a sync WebSocket: an h1 Upgrade connection, an
@@ -60,12 +61,12 @@ type
                               ## by every later receive
   WebSocket* = ref WebSocketObj
 
-proc pumpH2(w: WsH2) =
-  ## Read one socket chunk and advance the h2 connection: `feed` answers PING /
+proc advance(w: WsH2, chunk: string) =
+  ## Take in what the socket brought ("" at its end): `feed` answers PING /
   ## SETTINGS, replenishes flow-control windows, and releases any window-blocked
   ## outbound DATA (returned as bytes to write). Buffer inbound tunnel bytes and
-  ## note a half-close. One blocking read per call, so callers stay in control.
-  let chunk = w.sock.recvSome()
+  ## note a half-close.
+  inc w.heard
   if chunk.len == 0:
     w.eof = true
     return
@@ -81,6 +82,9 @@ proc pumpH2(w: WsH2) =
   if w.h2.connError.len > 0 or w.h2.streamEnded(w.sid) or w.h2.streamReset(w.sid):
     w.eof = true
 
+proc pumpH2(w: WsH2) = w.advance(w.sock.recvSome())
+  ## One blocking read, so callers stay in control.
+
 proc h2Send(w: WsH2, data: string) =
   ## Emit `data` as tunnel DATA, pumping the socket for a WINDOW_UPDATE whenever the
   ## send window is exhausted, so a frame larger than the peer's window cannot
@@ -91,13 +95,11 @@ proc h2Send(w: WsH2, data: string) =
     if w.eof: raise newException(IOError, "navi: websocket h2 tunnel closed by peer")
     w.pumpH2()
 
-proc h2Recv(w: WsH2): string =
-  ## The next inbound tunnel chunk, or "" once the peer half-closes with nothing
-  ## buffered (the transport-EOF signal the frame reader expects). The tunnel stream
-  ## is in sink mode, so its receive window is held until the bytes leave `inbuf`
-  ## here: acking on consumption is what paces the peer (#407).
-  while w.inbuf.len == 0 and not w.eof:
-    w.pumpH2()
+proc takeInbuf(w: WsH2): string =
+  ## What has arrived in the tunnel, "" for its end (the transport-EOF signal the frame
+  ## reader expects). The tunnel stream is in sink mode, so its receive window is held
+  ## until the bytes leave `inbuf` here: acking on consumption is what paces the peer
+  ## (#407).
   let consumed = w.inbuf.len
   result = move(w.inbuf)
   w.inbuf = ""
@@ -109,10 +111,21 @@ proc h2Recv(w: WsH2): string =
       try: w.sock.sendAll(upd)
       except CatchableError: w.eof = true
 
-proc h2DataWaiting(w: WsH2, ms: int): bool =
-  ## Whether a `recv` would return promptly: buffered bytes, a known EOF, or the
-  ## socket is readable within ~`ms`.
-  w.inbuf.len > 0 or w.eof or w.sock.dataWaiting(ms)
+proc h2Recv(w: WsH2): string =
+  ## The next inbound tunnel chunk, or "" once the peer half-closes.
+  while w.inbuf.len == 0 and not w.eof:
+    w.pumpH2()
+  w.takeInbuf()
+
+proc h2RecvWithin(w: WsH2, ms: int): tuple[timedOut: bool, data: string] =
+  ## `h2Recv` for `ms` at most. Other frames than the tunnel's DATA are taken in on the
+  ## way (a PING, a SETTINGS): they tell nothing of the WebSocket.
+  let ends = deadlineAfter(ms)
+  while w.inbuf.len == 0 and not w.eof:
+    let (timedOut, chunk) = w.sock.recvWithin(remainingMs(ends))
+    if timedOut: return (true, "")
+    w.advance(chunk)
+  (false, w.takeInbuf())
 
 proc h2Close(w: WsH2) =
   ## Half-close the tunnel (END_STREAM) best-effort, then close the socket. A
@@ -137,9 +150,11 @@ proc h3Send(ws: WebSocket, data: string, control: bool) =
 proc h3Recv(ws: WebSocket): string =
   when wsH3Available: wsRecv(ws.tr.pump)
   else: raise newException(ValueError, wsH3Unavailable)
-proc h3DataWaiting(ws: WebSocket, ms: int): bool =
-  when wsH3Available: wsDataWaiting(ws.tr.pump, ms)
-  else: false
+proc h3RecvWithin(ws: WebSocket, ms: int): tuple[timedOut: bool, data: string] =
+  ## (The pump queues what arrives in the tunnel and nothing else.)
+  when wsH3Available:
+    if wsDataWaiting(ws.tr.pump, ms): (false, wsRecv(ws.tr.pump)) else: (true, "")
+  else: raise newException(ValueError, wsH3Unavailable)
 proc h3Goodbye(tr: WsTransport) =
   when wsH3Available: wsGoodbye(tr.pump, 1000)
 proc h3Close(tr: WsTransport) =
@@ -212,12 +227,13 @@ proc recvRaw(ws: WebSocket): string =
   of wkH2: h2Recv(ws.tr.h2c)
   of wkH3: h3Recv(ws)
 
-proc dataWaitingRaw(ws: WebSocket, ms: int): bool =
-  ## Whether an inbound chunk is available within ~`ms` (for keepalive).
+proc recvWithinRaw(ws: WebSocket, ms: int): tuple[timedOut: bool, data: string] =
+  ## `recvRaw` for `ms` at most. That the socket is readable is not enough: what there is
+  ## to read may be a part of a TLS record or an h2 frame without data.
   case ws.tr.kind
-  of wkH1: ws.tr.conn.dataWaiting(ms)
-  of wkH2: h2DataWaiting(ws.tr.h2c, ms)
-  of wkH3: h3DataWaiting(ws, ms)
+  of wkH1: ws.tr.conn.recvWithin(ms)
+  of wkH2: h2RecvWithin(ws.tr.h2c, ms)
+  of wkH3: h3RecvWithin(ws, ms)
 
 proc closeRaw(ws: WebSocket) =
   ## Tear down the transport exactly once (h3: stop + join the pump thread, then free
@@ -461,16 +477,37 @@ proc peerBusy(ws: WebSocket, last: var int): bool =
     else: false
 
 proc kaRecv(ws: WebSocket): string =
-  ## One read chunk. With keepalive off, a plain (blocking) read. With it on, poll
-  ## for data within the interval; on an idle interval send a ping, and on a second
-  ## idle interval with a ping already outstanding, declare the peer dead.
+  ## One read chunk. With keepalive off, a plain (blocking) read. With it on, wait for
+  ## data in steps: on an idle interval send a ping, and on a second idle interval with a
+  ## ping already outstanding, declare the peer dead. `timeouts.read` runs meanwhile.
   if ws.keepAlive <= 0: return ws.recvRaw()
+  let onSocket = ws.tr.kind != wkH3
+  template sock(): Conn = (if ws.tr.kind == wkH1: ws.tr.conn else: ws.tr.h2c.sock)
+  template heard(): int = (if ws.tr.kind == wkH2: ws.tr.h2c.heard else: 0)
+  var limit: ReadLimit
+  var ends: MonoTime                       # h3
+  template restart() =
+    if onSocket: limit = sock.readLimit else: ends = deadlineAfter(ws.readMs)
+  template limitMs(): int =
+    if onSocket: limit.waitMs else: max(remainingMs(ends), 1)
+  template expired(): bool =
+    if onSocket: sock.readExpired(limit) else: remainingMs(ends) <= 0
+  if ws.readMs > 0: restart()
   var taken = low(int)
   discard ws.peerBusy(taken)
+  var ping = deadlineAfter(ws.keepAlive)
   while true:
-    if ws.dataWaitingRaw(ws.keepAlive):
+    let before = heard
+    let (timedOut, chunk) = ws.recvWithinRaw(
+      min(max(remainingMs(ping), 1), if ws.readMs > 0: limitMs() else: high(int32).int))
+    if not timedOut:
       ws.pingOutstanding = false          # any inbound byte proves liveness
-      return ws.recvRaw()
+      return chunk
+    if ws.readMs > 0:
+      if heard != before: restart()       # without a keepalive any h2 frame renews it too
+      elif expired(): raise newException(TimeoutError, readTimeoutMsg(ws.readMs))
+    if remainingMs(ping) > 0: continue
+    ping = deadlineAfter(ws.keepAlive)
     if ws.peerBusy(taken):                 # the ping, or its answer, has to wait
       ws.pingOutstanding = false
       continue

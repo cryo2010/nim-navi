@@ -472,6 +472,17 @@ proc serveWsEmpty(ctx: WsSrv) {.thread.} =
             if not flood: sleep(50)
       except CatchableError: discard
 
+proc serveWsTorn(ctx: WsSrv) {.thread.} =
+  ## Over TLS: handshake and one message, then no more than the first bytes of a record.
+  wsAcceptOne(ctx, server, c):
+    if wsHandshake(c):
+      try:
+        c.send(encodeFrame(opText, "one", masked = false), flags = {})
+        var torn = "\x17\x03\x03\x00\x40abc"
+        discard c.getFd.send(addr torn[0], torn.len.cint, 0'i32)
+        while c.recv(4096, timeout = 8000).len > 0: discard
+      except CatchableError: discard
+
 proc startWs(th: var Thread[WsSrv], run: proc(ctx: WsSrv) {.thread.}, port: var int,
              rcvBuf = 0, cert = "", key = "") =
   ## Launch a WS server on an ephemeral port, write it to `port` (a mutable `var`),
@@ -492,6 +503,8 @@ proc startWsSlow*(th: var Thread[WsSrv], port: var int) =
   # The small buffer because what the server's system has taken counts as taken.
   startWs(th, serveWsSlow, port, rcvBuf = 8192)
 proc startWsEmpty*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsEmpty, port)
+proc startWsTorn*(th: var Thread[WsSrv], port: var int, cert, key: string) =
+  startWs(th, serveWsTorn, port, cert = cert, key = key)
 proc startWsPingCounter*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsPingCounter, port)
 proc startWsStreamEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStreamEcho, port)
 proc startWsLastWords*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLastWords, port)
