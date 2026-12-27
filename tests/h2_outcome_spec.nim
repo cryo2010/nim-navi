@@ -1,13 +1,14 @@
 ## Shared spec: what the h2 mux says became of a request, and the order in which bytes go
 ## out. Instantiated by test_h2_outcome.nim (asyncdispatch) and test_h2_outcome_chronos.nim,
-## which import their backend as `be` and its mux, and define `backendName` and `pause(ms)`.
+## which import their backend as `be` and its mux, and define `backendName`, `pause(ms)` and `socket(conn)`.
 ## The peer (support_h2blocked) stops reading, so that the client's write is stuck.
 
 const bigBody = 24 shl 20            # more than the peer's first window
 
-proc connectMux(port: int): Future[H2Mux] {.async.} =
+proc connectMux(port: int, keepAliveMs = 0): Future[H2Mux] {.async.} =
   let conn = await be.connect("127.0.0.1", port, false, TlsConfig(), ProxyTarget())
-  return await newH2Mux(conn)
+  smallSendBuffer(conn.socket)
+  return await newH2Mux(conn, keepAliveMs = keepAliveMs)
 
 proc hdrs(verb: string): seq[(string, string)] =
   @[(":method", verb), (":scheme", "http"), (":authority", "127.0.0.1"), (":path", "/")]
@@ -19,14 +20,6 @@ template outcome(asked: untyped): string =
     try: res = asked
     except CatchableError as e: res = $e.name
     res
-
-template untilStuck() =
-  ## Until the write is stuck: the kernel takes some of it even if the peer does not read.
-  for _ in 1 .. 1000:
-    if blocked.load: break
-    await pause(5)
-  doAssert blocked.load
-  await pause(300)
 
 suite "h2 outcome of a request, " & backendName:
   test "a response that comes before the body is out should be returned":
@@ -49,7 +42,7 @@ suite "h2 outcome of a request, " & backendName:
                                     bodyStream = producer)
           return $r.status & " " & r.body
         let asking = ask()
-        untilStuck()
+        untilStuck mux
         result[1] = asking.finished          # it does not wait for the stuck write
         resume()
         result[0] = outcome(await asking)
@@ -66,12 +59,92 @@ suite "h2 outcome of a request, " & backendName:
       proc ask(): Future[string] {.async.} =
         return $(await mux.request(hdrs("POST"), newString(bigBody))).status
       let asking = ask()
-      untilStuck()
+      untilStuck mux
       resume()
       result = outcome(await asking)
       await mux.close()
     check (waitFor run()) == "KeepAliveRaceError"   # not `UnprocessedError`
     joinThread(th)
+
+  test "the keepalive should leave an upload alone while the peer takes it":
+    # The PING, and then its answer, come behind what the kernel has buffered. The interval
+    # is longer than the peer's kernel takes nothing for: macOS does it in large steps.
+    var th: Thread[BlockedPeer]
+    let port = startBlocked(th, beSlow)
+    proc run(): Future[string] {.async.} =
+      let mux = await connectMux(port, keepAliveMs = 700)
+      proc ask(): Future[string] {.async.} =
+        return $(await mux.request(hdrs("POST"), newString(4_000_000))).status
+      result = outcome(await ask())
+      await mux.close()
+    check (waitFor run()) == "200"
+    joinThread(th)
+
+  test "the keepalive should give a peer that has just taken something its time again":
+    # One quiet interval gets a PING and a second one ends it, but not two with progress
+    # between them.
+    var th: Thread[BlockedPeer]
+    let port = startBlocked(th, beLumpy)
+    proc run(): Future[string] {.async.} =
+      let mux = await connectMux(port, keepAliveMs = 400)
+      proc ask(): Future[string] {.async.} =
+        return $(await mux.request(hdrs("POST"), newString(3_000_000))).status
+      result = outcome(await ask())
+      await mux.close()
+    check (waitFor run()) == "200"
+    joinThread(th)
+
+  test "the keepalive should notice a peer that says nothing, in the middle of an upload":
+    for reads in [false, true]:              # (if it still reads, only the PING is left)
+      checkpoint "reads: " & $reads
+      var th: Thread[BlockedPeer]
+      let port = startBlocked(th, if reads: beSilent else: beReset)
+      proc run(): Future[(string, bool)] {.async.} =
+        let mux = await connectMux(port, keepAliveMs = 300)
+        proc ask(): Future[string] {.async.} =
+          return $(await mux.request(hdrs("POST"), newString(bigBody))).status
+        let asking = ask()
+        if reads: resume()
+        let t0 = getMonoTime()
+        let got = outcome(await asking)
+        result = (got, (getMonoTime() - t0).inMilliseconds < 8000)
+        resume()
+        await mux.close()
+      check (waitFor run()) == ("KeepAliveRaceError", true)
+      joinThread(th)
+
+  test "a request should count as sent once it is written, not before":
+    # The last piece of the body is framed, but the kernel cannot take all of it. How much
+    # it takes depends on the system, so the size grows by less than one piece at a time
+    # until that is so.
+    for how in [beServe, beReset, beLate]:
+      checkpoint $how
+      var hit = false
+      for size in countup(100_000, 3_000_000, 150_000):
+        var th: Thread[BlockedPeer]
+        let port = startBlocked(th, how)
+        proc run(): Future[array[3, bool]] {.async.} =
+          let mux = await connectMux(port)
+          discard await mux.request(hdrs("GET"), "")        # the window is there by then
+          let st = mux.openRequest(hdrs("POST"), newString(size))
+          let written = mux.requestWritten(st)
+          untilStuck mux
+          result[0] = mux.requestFramed(st)
+          result[1] = written.finished
+          resume()
+          if how == beLate and not result[1]:
+            await mux.awaitHeaders(st)
+            result[1] = written.finished       # nor does the end of the stream tell
+          result[2] = await written
+          await mux.close()
+        let (framed, early, whole) = (let r = waitFor run(); (r[0], r[1], r[2]))
+        joinThread(th)
+        checkpoint $size & ": " & $(framed, early, whole)
+        if framed and not early:
+          hit = true
+          check whole == (how == beServe)
+          break
+      check hit
 
   test "an error of the producer should keep its type":
     var th: Thread[BlockedPeer]
@@ -91,6 +164,7 @@ suite "h2 outcome of a request, " & backendName:
 
 proc connectTunnel(port: int): Future[H2Mux] {.async.} =
   let conn = await be.connect("127.0.0.1", port, false, TlsConfig(), ProxyTarget())
+  smallSendBuffer(conn.socket)
   return await newH2TunnelMux(conn)
 
 suite "h2 tunnel sends, " & backendName:
@@ -101,7 +175,7 @@ suite "h2 tunnel sends, " & backendName:
       let mux = await connectTunnel(port)
       let tunnel = await mux.openConnect(hdrs("CONNECT"))
       let first = mux.tunnelSend(tunnel, repeat('a', bigBody))
-      untilStuck()
+      untilStuck mux
       let second = mux.tunnelSend(tunnel, repeat('b', 1000))
       let third = mux.tunnelSend(tunnel, repeat('c', 1000))
       await pause(50)
@@ -118,6 +192,26 @@ suite "h2 tunnel sends, " & backendName:
     check runs.load == 123
     check tunnelBytes.load == bigBody + 2000
 
+  test "what waits should hear that the connection was closed, not the client":
+    var th: Thread[BlockedPeer]
+    let port = startBlocked(th, tunnel = true)
+    proc run(): Future[array[2, string]] {.async.} =
+      let mux = await connectTunnel(port)
+      let tunnel = await mux.openConnect(hdrs("CONNECT"))
+      proc said(work: Future[void]): Future[string] {.async.} =
+        try: await work
+        except CatchableError as e: return e.msg.splitLines[0]
+      proc receive() {.async.} = discard await mux.tunnelRecv(tunnel)
+      let sending = said(mux.tunnelSend(tunnel, repeat('a', bigBody)))
+      let receiving = said(receive())
+      untilStuck mux
+      await mux.close()
+      result = [await sending, await receiving]
+      resume()
+    let got = waitFor run()
+    joinThread(th)
+    check got == ["navi: connection closed", "navi: connection closed"]
+
   test "a send that did not go out should say so":
     var th: Thread[BlockedPeer]
     let port = startBlocked(th, beReset, tunnel = true)
@@ -128,7 +222,7 @@ suite "h2 tunnel sends, " & backendName:
         await mux.tunnelSend(tunnel, data)
         return "sent"
       let first = send(repeat('a', bigBody))
-      untilStuck()
+      untilStuck mux
       let second = send("b")
       await pause(50)
       resume()

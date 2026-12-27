@@ -397,6 +397,21 @@ suite "h1 parse":
     except ValueError as e: msg = e.msg
     check "Transfer-Encoding" in msg
 
+  test "the h1 parser should reject a CR, LF or NUL inside a header or trailer":
+    for bad in ["x: a\rb", "x: a\nb", "x: a\0b", "x\nset-cookie: a=b"]:
+      checkpoint escape(bad)
+      var p = initH1Parser()
+      expect ValueError: p.feed("HTTP/1.1 200 OK\r\n" & bad & "\r\nContent-Length: 0\r\n\r\n")
+      p = initH1Parser()
+      expect ValueError:
+        p.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" & bad & "\r\n\r\n")
+
+  test "the h1 parser should reject a status that is not three digits":
+    for bad in ["+20", "2_0", "20", "2000", "-20"]:
+      checkpoint bad
+      var p = initH1Parser()
+      expect ValueError: p.feed("HTTP/1.1 " & bad & " OK\r\n\r\n")
+
   test "the h1 parser should reject conflicting Content-Length values (#271)":
     var p = initH1Parser()
     var msg = ""

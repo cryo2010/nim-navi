@@ -414,6 +414,7 @@ template run(client, req, sink: typed; asyncStream: typed = nil;
       var resp = await transport(client, rq, sink, asyncStream)
     else:
       var resp = await transport(client, rq, sink)
+    throwIfCancelled(rq.abort)         # reported as timed out or cancelled already
     storeCookies(client.jar, rq.url, resp)
     resp
 

@@ -30,6 +30,8 @@ type
     idleDeadline: Future[void]  ## the stream's ONE re-armed idle bound (see `awaitRead`)
     lastByteAt: MonoTime  ## when the last chunk (any byte) landed; the bound slides off it
     handle: StreamResponse
+    reading: Future[string]     ## the read that is under way on `handle`; see `next`
+    failed: ref CatchableError  ## what ended the stream, if it was an error
     parser: SseParser
     started: bool
     closed: bool
@@ -151,7 +153,7 @@ proc sse*(client: Navi, target: string, verb = GET,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
-    idleTimeoutMs: idleTimeoutMs, parser: initSseParser(lastEventId))
+    idleTimeoutMs: min(idleTimeoutMs, maxBudgetMs), parser: initSseParser(lastEventId))
   await s.openConn()
   s.started = true
   return s
@@ -244,47 +246,64 @@ proc awaitRead(s: SseStream, readFut: Future[string]): Future[bool] {.async.} =
     # window that began at an earlier chunk): re-arm for what is left and keep waiting
     # on the same read. Only a full window with no byte at all returns false above.
 
+proc giveUp(s: SseStream, e: ref CatchableError) {.async.} =
+  ## The stream is over with an error, which every later `next` raises as well: "none"
+  ## would tell of a stream that ended.
+  s.failed = e
+  s.closed = true
+  if s.handle != nil:
+    try: await s.handle.close()
+    except CatchableError: discard
+    s.handle = nil
+
 proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## The next event, or none once the stream ends. Reconnects transparently on a
   ## drop when enabled, resending Last-Event-ID.
   ##
-  ## Once the stream's `cancel` token is tripped this raises `RequestCancelledError`, and
-  ## the stream is over.
+  ## An error ends the stream, and every later `next` raises it again: a drop or an idle
+  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, and
+  ## `RequestCancelledError` once the stream's `cancel` token is tripped.
+  ##
+  ## On chronos a `next` that is cancelled takes no event with it: the one after it goes on
+  ## where it was. Have only one `next` pending at a time.
   while true:
+    if s.failed != nil: raise s.failed
     if s.closed: return none(SseEvent)   # also catches a close during a parked read
+    # A server that floods events lets the read complete synchronously every time,
+    # so this loop can run the whole soak without the underlying read ever parking.
+    # Two things then go wrong -- both only under such a flood; a normally-paced
+    # stream parks in the read below long before 128 events and trips neither:
+    #   1. On asyncdispatch the loop never re-enters `poll()`, starving its timers
+    #      (e.g. a caller's reporter) and other tasks -- so yield cooperatively. Before
+    #      the event is taken, or a cancellation at this point would lose it.
+    #   2. The per-read future/closure chain is cyclic, and both backends rely on
+    #      ORC's cycle collector (whose trigger scales with the live heap) to
+    #      reclaim it, so a flooded stream floats into the GiBs before auto-
+    #      collection fires. Force a collection on a spaced cadence (~1M events):
+    #      spacing is what makes it cheap -- a collect only frees futures that have
+    #      already died, so a sparse one reclaims a whole batch and amortizes to
+    #      well under 1% of runtime, where a frequent one frees little yet still
+    #      pays the O(heap) cost. chronos reclaims the plain refcounted chain
+    #      eagerly, but a future abandoned mid-await and a Future/cancel-callback-env
+    #      pair are cyclic there too, so it gets the same valve (a flooded chronos
+    #      h3 SSE soak floated ~14 MiB per two minutes without it). The yield in 1.
+    #      is kept on both: chronos re-enters poll() on its own, and a yield it does
+    #      not need is only a queue hop.
+    if s.yieldCtr >= 128:
+      s.yieldCtr = 0
+      await sleepAsync(msOf(0))
+      when not defined(js):
+        inc s.collectCtr
+        if s.collectCtr >= 8192:
+          s.collectCtr = 0
+          GC_fullCollect()
+      continue
     let ev = s.parser.next()
     if ev.isSome:
       if s.parser.retryMs() >= 0:
         s.baseRetryMs = sseRetryDelay(s.parser.retryMs(), s.minRetryMs, s.maxRetryMs)
       s.sawEvent = true                  # this connect earned a base-delay reset
-      # A server that floods events lets the read complete synchronously every time,
-      # so this loop can run the whole soak without the underlying read ever parking.
-      # Two things then go wrong -- both only under such a flood; a normally-paced
-      # stream parks in the read below long before 128 events and trips neither:
-      #   1. On asyncdispatch the loop never re-enters `poll()`, starving its timers
-      #      (e.g. a caller's reporter) and other tasks -- so yield cooperatively.
-      #   2. The per-read future/closure chain is cyclic, and both backends rely on
-      #      ORC's cycle collector (whose trigger scales with the live heap) to
-      #      reclaim it, so a flooded stream floats into the GiBs before auto-
-      #      collection fires. Force a collection on a spaced cadence (~1M events):
-      #      spacing is what makes it cheap -- a collect only frees futures that have
-      #      already died, so a sparse one reclaims a whole batch and amortizes to
-      #      well under 1% of runtime, where a frequent one frees little yet still
-      #      pays the O(heap) cost. chronos reclaims the plain refcounted chain
-      #      eagerly, but a future abandoned mid-await and a Future/cancel-callback-env
-      #      pair are cyclic there too, so it gets the same valve (a flooded chronos
-      #      h3 SSE soak floated ~14 MiB per two minutes without it). The yield in 1.
-      #      is kept on both: chronos re-enters poll() on its own, and a yield it does
-      #      not need is only a queue hop.
       inc s.yieldCtr
-      if s.yieldCtr >= 128:
-        s.yieldCtr = 0
-        await sleepAsync(msOf(0))
-        when not defined(js):
-          inc s.collectCtr
-          if s.collectCtr >= 8192:
-            s.collectCtr = 0
-            GC_fullCollect()
       return ev
     if s.handle == nil:
       if not s.reconnect: return none(SseEvent)
@@ -292,72 +311,76 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       if s.closed: return none(SseEvent)    # closed during the backoff: do not reconnect
       try:
         await s.openConn()
-      except RequestCancelledError:
-        s.closed = true
-        raise
+      except RequestCancelledError as e:
+        await s.giveUp(e)
+        raise e
       except CatchableError as e:
         raiseCancellation(e)
         if e of ClientClosedError: s.closed = true   # it can never connect again
         if s.closed: return none(SseEvent)
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
         continue
-    var chunk = ""
-    try:
-      let readFut = s.handle.readChunk()
-      # Bound the read so a wedged mux (a parked read that never returns or raises)
-      # is caught here and driven back through reconnect+backoff, instead of hanging
-      # forever. Any byte, incl. a keep-alive comment, completes readFut and resets
-      # the bound (`lastByteAt`), so a live-but-quiet stream is untouched.
-      #
-      # A read that completed synchronously needs no bound at all -- under a server that
-      # floods events that is most of them -- and one that parks is bounded by the
-      # stream's single sliding deadline rather than a timer of its own (`awaitRead`).
-      if s.idleTimeoutMs > 0 and not readFut.finished and
-         not await s.awaitRead(readFut):
-        # Idle bound elapsed with the read still parked. Dispose the handle so its h2
-        # stream is RST and its concurrency slot freed -- abandoning it with just
-        # `s.handle = nil` left the sid in the mux's sinkStreams, the orphaned read
-        # acking to nobody, and a stream window + slot leaking per reconnect (#267).
-        # Closing wakes the parked read; drain it so the future does not dangle.
-        try: await s.handle.close()
-        except CatchableError: discard
-        try: discard await readFut
-        except CatchableError: discard
-        s.dropConn()
-        if not s.reconnect: return none(SseEvent)
-        continue
-      chunk = await readFut
-      s.lastByteAt = getMonoTime()      # a byte landed: the idle window starts over
-    except RequestCancelledError:
-      s.handle = nil                    # the read has disposed of it
-      s.closed = true
-      raise
-    except CatchableError as e:
-      raiseCancellation(e)
+    # The read outlives this `next` if that is cancelled (`reading`), since what a
+    # cancelled read had taken from the connection would be missing from the stream.
+    #
+    # Bound it so a wedged mux (a parked read that never returns or raises)
+    # is caught here and driven back through reconnect+backoff, instead of hanging
+    # forever. Any byte, incl. a keep-alive comment, completes it and resets
+    # the bound (`lastByteAt`), so a live-but-quiet stream is untouched.
+    #
+    # A read that completed synchronously needs no bound at all -- under a server that
+    # floods events that is most of them -- and one that parks is bounded by the
+    # stream's single sliding deadline rather than a timer of its own (`awaitRead`).
+    if s.reading == nil: s.reading = s.handle.readChunk()
+    let readFut = s.reading
+    var inTime = true
+    if not readFut.finished:
+      if s.idleTimeoutMs > 0: inTime = await s.awaitRead(readFut)
+      else: await readFut.sharedWait()
+    if not inTime:
+      # Idle bound elapsed with the read still parked. Dispose the handle so its h2
+      # stream is RST and its concurrency slot freed -- abandoning it with just
+      # `s.handle = nil` left the sid in the mux's sinkStreams, the orphaned read
+      # acking to nobody, and a stream window + slot leaking per reconnect (#267).
+      # Closing wakes the parked read; drain it so the future does not dangle.
+      try: await s.handle.close()
+      except CatchableError: discard
+      try: discard await readFut
+      except CatchableError: discard
+      s.reading = nil
+      if not s.reconnect:
+        let e = newException(TimeoutError, "navi: SSE read timed out after " &
+                                           $s.idleTimeoutMs & " ms")
+        await s.giveUp(e)
+        raise e
       s.dropConn()
-      if not s.reconnect: raise
       continue
-    if chunk.len == 0:
+    if s.reading != readFut: continue   # another `next` has taken it, against the rules
+    s.reading = nil                     # (from here on without a wait, up to the parser)
+    var chunk = ""
+    var failure: ref CatchableError
+    try:
+      chunk = readFut.read()
+      s.lastByteAt = getMonoTime()      # a byte landed: the idle window starts over
+      if chunk.len > 0:
+        # A maxSseEventBytes breach leaves a parse state that is of no use, so it ends the
+        # stream, and the handle must not leak a socket (on h2, a mux slot).
+        try: s.parser.feed(chunk)
+        except CatchableError as e:
+          await s.giveUp(e)
+          raise e
+    except CatchableError as e:
+      if s.failed != nil: raise e
+      failure = e
+    if failure != nil:
+      if s.closed: continue             # by `close`, under the read
+      if not s.reconnect or failure of RequestCancelledError:
+        await s.giveUp(failure)
+        raise failure
+      s.dropConn()
+    elif chunk.len == 0:
       s.dropConn()
       if not s.reconnect: return none(SseEvent)
-      continue
-    # A maxSseEventBytes breach raises straight out of `next`. Dispose the handle
-    # first: the parse state is unusable and the caller is left holding a stream it
-    # cannot resume, so leaving the connection open leaks a socket (and, on h2, a
-    # mux slot). The error is carried out of the `except` rather than awaited inside
-    # it, since `await` in an exception handler is not portable across the two async
-    # backends.
-    var feedErr: ref CatchableError = nil
-    try:
-      s.parser.feed(chunk)
-    except CatchableError as e:
-      feedErr = e
-    if feedErr != nil:
-      if s.handle != nil:
-        try: await s.handle.close()
-        except CatchableError: discard
-        s.handle = nil
-      raise feedErr
 
 template each*(s: SseStream; ev, body: untyped): untyped =
   ## Consume events until the stream ends, binding `ev` to each `SseEvent`. A real

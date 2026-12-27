@@ -342,6 +342,10 @@ proc takeLine(p: var H1Parser, line: var string): bool =
   p.scanned = p.pos                  # nothing past the consumed line is scanned yet
   p.lineSectionCap(line.len + 2)     # also catches one huge line inside a single feed
   p.lineBytes += line.len + 2
+  # A bare CR, LF or NUL in a field would start a new one wherever it is passed on as text
+  # (RFC 9110 5.5).
+  if hasCtlChars(line):
+    raise newException(ValueError, "h1: control character in a header or chunk line")
   true
 
 proc scanHeadEnd*(buf: string, scanned: var int): int =
@@ -369,12 +373,11 @@ proc parseStatusLine(p: var H1Parser, line: string) =
   p.version = line[0 ..< sp1]
   let rest = line[sp1 + 1 .. ^1]
   let sp2 = rest.find(' ')
-  if sp2 < 0:
-    p.status = parseInt(rest.strip())
-    p.reason = ""
-  else:
-    p.status = parseInt(rest[0 ..< sp2])
-    p.reason = rest[sp2 + 1 .. ^1]
+  let code = if sp2 < 0: rest.strip() else: rest[0 ..< sp2]
+  if code.len != 3 or not code.allCharsInSet(Digits):
+    raise newException(ValueError, "malformed status line: " & line)
+  p.status = parseInt(code)
+  p.reason = if sp2 < 0: "" else: rest[sp2 + 1 .. ^1]
   p.state = stHeaders
 
 proc finishHeaders(p: var H1Parser) =

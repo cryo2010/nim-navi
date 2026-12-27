@@ -236,7 +236,8 @@ value), so wipe that yourself; the same `cleanse` is exported for any other secr
 string you hold. And it is refused with a `ValueError` while HTTP/3 is enabled on
 a `-d:naviHttp3` build, because the h3 driver rebuilds its TLS context from these
 fields per connection: drop `H3` from `config.http` if you want the wipe, or keep
-the material in memory. Whichever you choose, the plaintext navi reads out of
+the material in memory until the client is closed, after which the wipe always works.
+Whichever you choose, the plaintext navi reads out of
 `certFile`/`keyFile`/`pkcs12File` is now zeroed before its buffer is freed.
 
 One thing no wipe can do is reach a secret that was compiled in. A string built

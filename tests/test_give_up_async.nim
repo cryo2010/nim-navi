@@ -1,8 +1,9 @@
 ## Slow peers and abandoned requests, on asyncdispatch; see give_up_spec.nim.
 import unittest
-import std/[monotimes, net, options, os, strutils]
+import std/[importutils, monotimes, net, options, os, strutils]
 from std/times import inMilliseconds
 import navi/asyncdispatch
+from navi/asyncdispatch {.all.} import newUpload, nextChunk, stop, StreamSource
 import navi/backend/api             # ProxyTarget
 import navi/backend/asyncdispatch as be
 import navi/core/[cancel, request]
@@ -13,4 +14,5 @@ const backendName = "asyncdispatch"
 proc pause(ms: int) = waitFor sleepAsync(ms)
 proc within[T](fut: Future[T], ms: int): bool = waitFor withinMs(fut, ms)
 
+privateAccess(StreamSource)
 include ./give_up_spec

@@ -71,14 +71,14 @@ type
     decoding: bool
     changed: Future[void]    ## whoever waits for the response is parked here
     pulled: Future[void]     ## and here the upload that waits for its producer
-    allSent: bool            ## `over` only: the whole request had been framed by then
+    allFramed: bool          ## `over` only: the whole request had been framed by then
   LateTrailers* = proc(): seq[(string, string)] {.closure, gcsafe,
                                                  raises: [CatchableError].}
     ## The request trailers, asked for once the body producer has ended.
   SendWait = object
     ## Someone who waits for request DATA to be written (see `written`).
     stream: H2Stream
-    goal: int                ## in terms of `H2Conn.bodySent`
+    goal: int                ## in terms of `H2Conn.bodySent`, or `wholeRequest`
     done: Future[bool]       ## false if the stream ended first
   H2Mux* = ref object
     transport: be.Conn
@@ -187,9 +187,17 @@ proc parked(st: H2Stream): Future[void] =
   result = newFuture[void]("h2mux.stream")
   st.changed = result
 
-proc noteSent(mux: H2Mux, st: H2Stream) =
+const wholeRequest = high(int)
+  ## The goal of someone who waits for the end of the request. A stream that ends does not
+  ## end that wait if everything had been framed, since the write may be under way.
+
+proc framed(mux: H2Mux, st: H2Stream, goal: int): bool {.inline.} =
+  if goal == wholeRequest: st.allFramed or mux.h2.sendComplete(st.id)
+  else: st.id != 0 and mux.h2.bodySent(st.id) >= goal
+
+proc noteFramed(mux: H2Mux, st: H2Stream) =
   ## Before the stream is dropped, which forgets it.
-  if mux.h2.sendComplete(st.id): st.allSent = true
+  if mux.h2.sendComplete(st.id): st.allFramed = true
 
 proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
             discardBody = false) =
@@ -199,7 +207,7 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
   if st.over: return
   st.over = true
   st.error = error
-  mux.noteSent(st)
+  mux.noteFramed(st)
   if st.id != 0: mux.streams.del st.id
   else:                                   # still in line
     st.head.setLen(0)
@@ -214,8 +222,10 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
   st.wake()
   finish st.pulled
   mux.sends.keepItIf:
-    if it.stream == st: finish(it.done, false)
-    it.stream != st
+    let stays = it.stream != st or
+                (it.goal == wholeRequest and st.allFramed and not mux.writeFailed)
+    if not stays: finish(it.done, false)
+    stays
   mux.hangUpIfIdle()
 
 # --- the pump -----------------------------------------------------------
@@ -272,9 +282,6 @@ proc nextWrite(mux: H2Mux): string =
     else: mux.open(st, result)
   if result.len < writeBatch: mux.h2.release(result, writeBatch - result.len)
 
-proc framed(mux: H2Mux, st: H2Stream, goal: int): bool {.inline.} =
-  st.id != 0 and mux.h2.bodySent(st.id) >= goal
-
 proc pump(mux: H2Mux) {.async.} =
   try:
     while true:
@@ -296,6 +303,9 @@ proc pump(mux: H2Mux) {.async.} =
       mux.stalled = e.msg                # `sendAll` has shut the connection down
     finish mux.wrote
     mux.refuseWaiting()
+    mux.sends.keepItIf:                    # (a stream that is not over sees to its own)
+      if it.stream.over: finish(it.done, false)
+      not it.stream.over
     if not await settles(mux.readerDone, lastWordsMs):
       be.shutdownConn(mux.transport)
 
@@ -311,7 +321,8 @@ proc written(mux: H2Mux, st: H2Stream, goal: int): Future[bool] {.async.} =
   ## Wait until the first `goal` bytes of the request body (0: its header block) are
   ## written. False if the stream ended first.
   mux.kick()
-  if st.over: return false
+  if st.over and (goal != wholeRequest or not st.allFramed or mux.writeFailed):
+    return false
   if not mux.pumping and mux.framed(st, goal): return true
   let done = newFuture[bool]("h2mux.written")
   mux.sends.add SendWait(stream: st, goal: goal, done: done)
@@ -351,7 +362,7 @@ proc connDeathError(mux: H2Mux, st: H2Stream): ref CatchableError {.gcsafe, rais
   const msg = "navi: http/2 connection closed"
   if mux.deliberateClose:
     if mux.clientClosed: return closedError()
-    return newException(IOError, "navi: client closed")
+    return newException(IOError, "navi: connection closed")
   if st.id == 0: return mux.notSent()
   if mux.h2.connError.len > 0:
     return newException(IOError, "navi: http/2 " & mux.h2.connError)
@@ -367,8 +378,10 @@ proc giveUp(mux: H2Mux, st: H2Stream, error: ref CatchableError) {.gcsafe, raise
   ## every other stream down.
   try:
     if not st.over and st.id != 0 and mux.alive:
-      mux.noteSent(st)
+      mux.noteFramed(st)
       mux.control.add mux.h2.resetStream(st.id)
+    # A body that is not read to its end has not ended well, even if all of it had come.
+    if st.over and st.sink and st.error.isNil: st.error = error
     mux.settle(st, error, discardBody = true)
     mux.kick()
   except Exception: discard                # completing a future can raise on asyncdispatch
@@ -395,7 +408,7 @@ proc advance(mux: H2Mux, st: H2Stream) =
   let h2 = mux.h2
   if h2.streamReset(st.id):
     let error = mux.resetError(st)
-    mux.noteSent(st)
+    mux.noteFramed(st)
     discard h2.takeResponse(st.id)
     mux.settle(st, error, discardBody = true)
     return
@@ -411,7 +424,7 @@ proc advance(mux: H2Mux, st: H2Stream) =
       news = true
   if h2.streamEnded(st.id):
     let short = h2.streamLengthMismatch(st.id)   # body != declared Content-Length
-    mux.noteSent(st)
+    mux.noteFramed(st)
     st.resp = h2.takeResponse(st.id)
     # (An `if` expression would be a nil `ref IOError` converted to its parent type, which
     # is undefined behaviour in the C that Nim makes of it.)
@@ -508,7 +521,9 @@ proc keepAlive(mux: H2Mux) {.async.} =
   ## whole interval with no inbound frame, PING it; if the next interval is still
   ## silent, treat the connection as dead and tear it down so its streams fail over.
   ## Any inbound frame -- not only a PING ACK -- counts as liveness (the reader sets
-  ## `sawFrameSinceTick`), so this tracks a live transport, not a responsive app.
+  ## `sawFrameSinceTick`), so this tracks a live transport, not a responsive app. So does a
+  ## peer that is taking an upload: the PING is queued behind that.
+  var taken = mux.transport.takenBytes
   try:
     while mux.alive:
       let interval = mux.keepAliveMs   # read live: config may change it between ticks (#360)
@@ -517,6 +532,7 @@ proc keepAlive(mux: H2Mux) {.async.} =
       if interval <= 0: break
       await firstOf(interval, mux.readerDone)
       if not mux.alive or mux.readerDone.finished: break
+      let busy = mux.transport.peerBusy(taken)
       if mux.sawFrameSinceTick:
         mux.sawFrameSinceTick = false
         mux.pingOutstanding = false          # a frame arrived this interval: alive
@@ -526,6 +542,7 @@ proc keepAlive(mux: H2Mux) {.async.} =
         # (openConnect parks on settingsSeen with zero active streams), so keep probing
         # while settingsSeen is unfinished: a peer that completes ALPN=h2 then goes dark
         # before its SETTINGS would otherwise never be torn down (issue #265).
+      elif busy: mux.pingOutstanding = false  # its answer is due only behind that upload
       elif mux.pingOutstanding:               # pinged last interval, still silent: dead
         mux.alive = false
         be.shutdownConn(mux.transport)        # wake the reader; it fails streams + closes
@@ -604,6 +621,8 @@ proc retire*(mux: H2Mux) =
 
 proc takenBytes*(mux: H2Mux): int = mux.transport.takenBytes
   ## What the peer has taken of everything sent on the connection.
+
+proc peerBusy*(mux: H2Mux, last: var int): bool = mux.transport.peerBusy(last)
 
 # --- requests -----------------------------------------------------------
 
@@ -751,9 +770,13 @@ proc uploadBody*(mux: H2Mux, st: H2Stream, source: be.AsyncBodyProducer,
   ## whose `dropStream` tells the peer that the request was cut short.
   mux.upload(st, nil, source, trailers)
 
-proc requestSent*(mux: H2Mux, st: H2Stream): bool =
-  ## Whether the whole request, with its end, went to the transport.
-  if st.over: st.allSent else: mux.h2.sendComplete(st.id)
+proc requestFramed*(mux: H2Mux, st: H2Stream): bool = mux.framed(st, wholeRequest)
+  ## Whether the whole request, with its end, is written or about to be.
+
+proc requestWritten*(mux: H2Mux, st: H2Stream): Future[bool] =
+  ## Wait until the whole request, with its end, has been written. False if the stream or
+  ## the connection ended before that.
+  mux.written(st, wholeRequest)
 
 proc uploading*(st: H2Stream): bool = not st.over
   ## Whether more of the request body is wanted.

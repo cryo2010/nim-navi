@@ -1,0 +1,82 @@
+## Shared spec: h2 responses that are malformed or contradict themselves, on every native
+## client. Instantiated by test_h2_answer.nim, test_h2_answer_async.nim and
+## test_h2_answer_chronos.nim, which import their client and define `answerBackend` and the
+## shim `scenario`.
+let answers = startAnswers()
+
+proc newApi(): Navi =
+  var cfg = initNaviConfig()
+  cfg.tls.insecureSkipVerify = true
+  cfg.http = {H2}
+  cfg.timeouts.total = 10_000
+  newNavi(cfg)
+
+template outcome(api: Navi, path: string, streamed: bool): string =
+  ## Status and body of a POST, or the name of its error.
+  block:
+    var got = ""
+    try:
+      if streamed:
+        let sr = await api.stream(POST, answers & path, body = "x")
+        got = $sr.status & " "
+        try:
+          while true:
+            let c = await sr.readChunk()
+            if c.len == 0: break
+            got.add c
+        except CatchableError as e: got = "body: " & $e.name
+        await sr.close()
+      else:
+        let r = await api.post(answers & path, "x")
+        got = $r.status & " " & r.body
+    except CatchableError as e: got = $e.name
+    got
+
+suite "h2 answers (" & answerBackend & ")":
+  test "a malformed response is an error, and the request is not sent again":
+    scenario:
+      for path in ["/data-first", "/data-1xx", "/two-lengths", "/two-status", "/newline"]:
+        for streamed in [false, true]:
+          checkpoint path & ", streamed: " & $streamed
+          requests.store(0)
+          let api = newApi()
+          check api.outcome(path, streamed) == "IOError"
+          check requests.load == 1
+          check api.outcome("/ok", streamed) == "200 fine"    # only the stream is gone
+          await api.close()
+
+  test "a request whose answer had begun is not sent again, whatever the server says":
+    scenario:
+      for path in ["/refused-103", "/refused-200", "/goaway-200", "/short"]:
+        for streamed in [false, true]:
+          checkpoint path & ", streamed: " & $streamed
+          let api = newApi()
+          check api.outcome("/ok", streamed) == "200 fine"    # on a connection in use a
+          requests.store(0)                                  # retry needs no permission
+          let got = api.outcome(path, streamed)
+          check got in (if streamed and path != "/refused-103": @["IOError", "body: IOError"]
+                        else: @["IOError"])
+          check requests.load == 1
+          await api.close()
+
+  test "one that was refused before that is":
+    scenario:
+      for streamed in [false, true]:
+        let api = newApi()
+        check api.outcome("/ok", streamed) == "200 fine"
+        requests.store(0)
+        check api.outcome("/refused-once", streamed) == "200 fine"
+        check requests.load == 2
+        await api.close()
+
+  test "a complete response is returned, whatever comes after it in the same read":
+    scenario:
+      for path in ["/then-error", "/then-goaway", "/late-headers"]:
+        for streamed in [false, true]:
+          checkpoint path & ", streamed: " & $streamed
+          requests.store(0)
+          let api = newApi()
+          check api.outcome(path, streamed) == "200 fine"
+          check api.outcome("/ok", streamed) == "200 fine"
+          check requests.load == 2
+          await api.close()

@@ -100,3 +100,18 @@ echo "bench: ", iters, " x navi_h3_new+close in ", formatFloat(ms, ffDecimal, 2)
      (if p12.len > 0: "yes" else: "no"), ", cache=", cacheOn
 
 echo "NAVI HTTP/3 CTX CACHE OK"
+
+# A credential cannot be wiped while h3 may need it again (#438). A closed client does not.
+block:
+  var cfg = initNaviConfig()
+  cfg.http = {H1, H2, H3}
+  cfg.tls.password = "hunter2"
+  let api = newNavi(cfg)
+  var refused = false
+  try: api.clearTlsSecrets()
+  except ValueError: refused = true
+  doAssert refused, "the credential of an open h3 client was wiped"
+  api.close()
+  api.clearTlsSecrets()
+  doAssert api.config.tls.password.len == 0
+  echo "ok: a closed client's credential can be wiped"

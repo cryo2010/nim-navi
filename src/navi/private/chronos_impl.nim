@@ -13,7 +13,10 @@ import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[chronos, h2mux_chronos]
-from navi/backend/timing import deadlineAfter
+from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
+  maxBudgetMs
+from navi/backend/lifetime import isClosed
+from navi/backend/unsent import ReadLimit, waitMs
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
 from std/monotimes import getMonoTime, MonoTime, `+`, `-`, `<`  # stream whole-exchange
 from std/times import Duration, initDuration, inMilliseconds  # deadline (sync parity)
@@ -117,33 +120,9 @@ proc runSoon(work: proc() {.gcsafe, raises: [].}) {.gcsafe, raises: [].} =
 template dropTask(fut: Future[void]) =
   if not fut.finished: fut.cancelSoon()
 
-include navi/private/impl_common
+proc arrives(reading: Future[string]; ms: int): Future[bool] {.async.} =
+  ## Whether the read a WebSocket keeps brings something within `ms`. `join`, since
+  ## cancelling the read could lose the bytes it has already taken.
+  return await withTimeout(reading.join(), ms.milliseconds)
 
-# kaRecv: per-backend (forward-declared in the shared body). chronos can't cancel a
-# read without losing its buffered bytes, so the in-flight read is raced against a
-# timer (cancelled on the read's completion) rather than withTimeout'd.
-proc kaRecv(ws: WebSocket): Future[string] {.async.} =
-  ## One read chunk. With keepalive off, a plain read. With it on, a single
-  ## outstanding read is kept in `pendingRecv` (raced against a timer, so a timed-out
-  ## read is never cancelled and cannot lose bytes): on an idle interval send a ping,
-  ## and on a second idle interval with a ping still unanswered, declare the peer dead.
-  if ws.keepAlive <= 0: return await ws.recvRaw()
-  while true:
-    if ws.pendingRecv == nil: ws.pendingRecv = ws.recvRaw()
-    let timer = sleepAsync(ws.keepAlive.milliseconds)
-    discard await race(ws.pendingRecv, timer)
-    if ws.pendingRecv.finished:
-      await timer.cancelAndWait()
-      let chunk = ws.pendingRecv.read()     # completed (re-raises a read error)
-      ws.pendingRecv = nil
-      ws.pingOutstanding = false            # any inbound byte proves liveness
-      return chunk
-    if ws.pingOutstanding:                   # pinged last interval, still nothing back
-      ws.open = false
-      # Drop the parked read with the transport it was reading from: kept, it would
-      # be awaited again by the next receive() and never complete.
-      ws.pendingRecv = nil
-      try: await ws.closeRaw() except CatchableError: discard
-      raise newException(TimeoutError, "navi: websocket keepalive timed out")
-    await ws.sendControl(opPing, "")
-    ws.pingOutstanding = true
+include navi/private/impl_common

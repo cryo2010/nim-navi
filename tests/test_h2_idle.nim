@@ -6,7 +6,7 @@ import unittest
 import std/[atomics, os, strutils, times]
 import navi
 import ./support_h2idle
-from ./support_idle import startOrigin
+from ./support_idle import startOrigin, proxied, proxyIdle
 
 let
   origin = startH2Origin()
@@ -30,6 +30,8 @@ proc settle() =
   ## Until the origin has sent all that follows its answers, and it has arrived.
   var naps = 0
   while not settled() and naps < 2000: (sleep(5); inc naps)
+  proxyIdle.store(0)               # the proxy holds things back for a while
+  while proxied.load > 0 and proxyIdle.load < 5 and naps < 2000: (sleep(5); inc naps)
   sleep(50)
 
 proc fresh(route: string): string =
@@ -72,6 +74,7 @@ for viaProxy in [false, true]:
         proc spent(): string =
           result = api.get(p).body.conn
           settle()
+          if p == "/pings": sleep(200)     # until they have filled the buffers
         # noReplay is on: a request that meets the dead connection fails.
         var last = spent()
         check api.post("/ok", body = "x").body.conn != last
@@ -163,7 +166,7 @@ suite "parallel() over h2 (sync)":
 
   test "timeouts.total covers the origins of a batch together":
     let api = newApi(noReplay = false)
-    api.config.timeouts.total = 500
+    api.config.timeouts.total = 1000
     discard api.batch("/slow")
     expect TimeoutError: discard api.parallel([origin & "/slow", startH2Origin() & "/slow"])
     api.close()

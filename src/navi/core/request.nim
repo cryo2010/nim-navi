@@ -7,6 +7,7 @@ import std/[options, json, jsonutils, base64, tables, strutils]
 from std/uri import encodeQuery
 import ./headers, ./url, ./response, ./multipart, ./version, ./cancel
 import ../backend/api
+from ../backend/timing import maxBudgetMs
 export options, multipart
 
 type
@@ -235,7 +236,7 @@ proc idlePerHost*(opts: NaviConfigBase): int =
   if opts.maxIdleConnsPerHost > 0: opts.maxIdleConnsPerHost else: 8
 proc idleGlobal*(opts: NaviConfigBase): int = opts.maxIdleConns
   ## Global idle-connection cap; 0 = unlimited.
-proc idleTimeoutMs*(opts: NaviConfigBase): int = opts.idleConnTimeout
+proc idleTimeoutMs*(opts: NaviConfigBase): int = min(opts.idleConnTimeout, maxBudgetMs)
   ## Idle-connection lifetime in ms; 0 = no timeout.
 
 proc checkH2Windows*(opts: NaviConfigBase) =
@@ -250,13 +251,16 @@ proc checkH2Windows*(opts: NaviConfigBase) =
   check(opts.h2StreamWindow, 16_384, "h2StreamWindow")
   check(opts.h2ConnWindow, 65_535, "h2ConnWindow")
 
-proc connectMs*(opts: NaviConfigBase): int = opts.timeouts.connect
+# The timeouts are read through these, which cut them to `maxBudgetMs` (24 days): one near
+# `high(int)` would overflow the clock arithmetic, here or in chronos, which is a Defect.
+
+proc connectMs*(opts: NaviConfigBase): int = min(opts.timeouts.connect, maxBudgetMs)
   ## Deadline for TCP connect + TLS handshake, in ms; 0 disables.
-proc readMs*(opts: NaviConfigBase): int = opts.timeouts.read
+proc readMs*(opts: NaviConfigBase): int = min(opts.timeouts.read, maxBudgetMs)
   ## Per-read stall deadline while waiting for a response chunk, in ms; 0 disables.
-proc totalMs*(opts: NaviConfigBase): int = opts.timeouts.total
+proc totalMs*(opts: NaviConfigBase): int = min(opts.timeouts.total, maxBudgetMs)
   ## Overall request deadline in ms, including retries/redirects; 0 disables.
-proc attemptMs*(opts: NaviConfigBase): int = opts.timeouts.attempt
+proc attemptMs*(opts: NaviConfigBase): int = min(opts.timeouts.attempt, maxBudgetMs)
   ## Per-attempt wall-clock deadline in ms (see `Timeouts.attempt`); 0 disables.
 proc totalMsFor*(opts: NaviConfigBase, req: Request): int =
   ## The total/connect budget to use for this attempt: the request's per-attempt
@@ -264,11 +268,11 @@ proc totalMsFor*(opts: NaviConfigBase, req: Request): int =
   ## the sync/batch retry loop, issue #359), else the config's `total`. Only the
   ## sync backend acts on this at connect; the async backends bound the whole
   ## request with their outer `guard` instead.
-  if req.deadlineMs > 0: req.deadlineMs else: opts.timeouts.total
-proc expectContinueMs*(opts: NaviConfigBase): int = opts.expectContinueMs
+  if req.deadlineMs > 0: req.deadlineMs else: opts.totalMs
+proc expectContinueMs*(opts: NaviConfigBase): int = min(opts.expectContinueMs, maxBudgetMs)
   ## How long to wait for an interim `100 Continue` before sending an HTTP/1.1
   ## request body, in ms; 0 (the default) disables the `Expect: 100-continue` gate.
-proc h2KeepAliveMs*(opts: NaviConfigBase): int = opts.timeouts.h2KeepAlive
+proc h2KeepAliveMs*(opts: NaviConfigBase): int = min(opts.timeouts.h2KeepAlive, maxBudgetMs)
   ## HTTP/2 PING keepalive interval in ms for a connection with active streams; 0
   ## disables. Detects a dead/wedged connection (no PONG) so its streams fail over.
 
@@ -503,7 +507,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   let resolved = resolveBody(body, form)
   result.body = resolved.content
   result.bodyStream = resolved.stream
-  result.expectContinueMs = opts.expectContinueMs
+  result.expectContinueMs = min(opts.expectContinueMs, maxBudgetMs)
   result.noReplay = opts.retry.noReplay
   if resolved.stream != nil:
     result.hasStreamedBody = true   # a sync producer is non-replayable (see isReplayable)

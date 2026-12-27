@@ -2,6 +2,7 @@
 ## client. The async twin is give_up_spec.nim.
 import unittest
 import std/[monotimes, os, times]
+when defined(posix): from std/posix import fcntl, F_GETFD
 import navi
 import navi/core/cancel
 import ./support_late
@@ -63,6 +64,46 @@ suite "handles that nobody closes, sync":
     check (getMonoTime() - start).inMilliseconds in 900 .. 1300
     api.close()
     peer.stop()
+
+  when defined(posix):
+    test "a stream whose connection fails before the headers should leave no descriptor":
+      proc openFds(): int =
+        for fd in 0 ..< 1024:
+          if fcntl(fd.cint, F_GETFD) != -1: inc result
+      let peer = startLate()
+      let api = newNavi(config())
+      proc fails(n: int) =
+        for _ in 1 .. n:
+          expect IOError: discard api.stream(GET, peer.url("/0/hangup"))
+          check waitUntil(not peer.connected)
+      fails(2)
+      let before = openFds()
+      fails(20)
+      check openFds() <= before + 1              # (the peer's own come and go)
+      api.close()
+      peer.stop()
+
+    test "an upload the server did not want should keep nothing of its handle alive":
+      proc openFds(): int =
+        for fd in 0 ..< 1024:
+          if fcntl(fd.cint, F_GETFD) != -1: inc result
+      let peer = startLate()
+      proc openAndDrop() =
+        let api = newNavi(config())
+        api.config.expectContinueMs = 3_000
+        var held: StreamResponse               # the producer refers to its own handle
+        proc body(): string =
+          doAssert held.isNil
+          "x"
+        held = api.stream(POST, peer.url("/0/part"), body = body)
+        doAssert held.status == 200
+      openAndDrop()
+      let before = openFds()
+      for _ in 1 .. 5:
+        openAndDrop()
+        check waitUntil(not peer.connected)    # with no cycle to collect first
+      check openFds() <= before + 1
+      peer.stop()
 
   test "one that is dropped should hang up":
     let peer = startLate()

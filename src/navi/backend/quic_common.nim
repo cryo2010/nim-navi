@@ -446,6 +446,14 @@ proc tunnelWritten*(qc: QuicConn, sid: int64): int64 =
   if qc.c != nil: discard navi_h3_tunnel_progress(qc.c, sid, addr queued, addr written)
   written.int64
 
+proc tunnelBusy*(qc: QuicConn, sid: int64, last: var int): bool =
+  ## Whether the peer has made room for some of the tunnel since the look that left `last`,
+  ## with more still waiting for it.
+  var queued, written: uint64
+  if qc.c != nil: discard navi_h3_tunnel_progress(qc.c, sid, addr queued, addr written)
+  result = written.int > last and written < queued
+  last = written.int
+
 proc tunnelSend*(qc: QuicConn, sid: int64, data: string,
                  control = false): Future[void] {.async.} =
   ## Send `data` as tunnel DATA on `sid` (never END_STREAM) and wait until it is written,

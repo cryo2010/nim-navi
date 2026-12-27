@@ -1,13 +1,14 @@
 ## Shared spec: a stream whose request was given up is reset and gives back its slot.
 ## Instantiated by test_h2_give_up.nim (asyncdispatch) and test_h2_give_up_chronos.nim,
 ## which import their backend as `be` and its mux with `{.all.}`, and define
-## `backendName`, `byCancel` (how a request is given up) and `pause(ms)`. The peer never answers a request.
+## `backendName`, `byCancel` (how a request is given up), `pause(ms)` and `socket(conn)`. The peer never answers a request.
 
 proc hdrs(): seq[(string, string)] =
   @[(":method", "GET"), (":scheme", "http"), (":authority", "127.0.0.1"), (":path", "/")]
 
 proc connectMux(port: int): Future[H2Mux] {.async.} =
   let conn = await be.connect("127.0.0.1", port, false, TlsConfig(), ProxyTarget())
+  smallSendBuffer(conn.socket)
   return await newH2Mux(conn)
 
 template giveUp(fut, abort: untyped) =
@@ -83,15 +84,6 @@ template eventually(cond: untyped) =
     if cond: break
     await pause(5)
   doAssert cond
-
-template untilStuck(mux: H2Mux) =
-  ## Until the first request's write is stuck: the kernel takes some of it even while the
-  ## peer does not read, and until then another request can still go out.
-  eventually blocked.load
-  var framed = -1
-  while framed != mux.h2.bodySent(1):
-    framed = mux.h2.bodySent(1)
-    await pause(100)
 
 suite "h2 requests in line behind a write that is stuck, " & backendName:
   test "one that is given up should send nothing, not even what the window lets go":

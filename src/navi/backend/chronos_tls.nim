@@ -423,6 +423,9 @@ when defined(ssl):
   proc takenBytes*(t: ChronosTls): int =
     look(t.waits, SocketHandle(t.transport.fd)).taken
 
+  proc peerBusy*(t: ChronosTls, last: var int): bool =
+    busyPeer(last, t.waits, SocketHandle(t.transport.fd), t.waits.queued > 0)
+
   proc isOpen*(t: ChronosTls): bool =
     not t.sslp.isNil and not t.transport.isNil and not t.transport.closed
 

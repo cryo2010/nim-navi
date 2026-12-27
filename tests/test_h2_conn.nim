@@ -1,7 +1,7 @@
 ## Sans-io HTTP/2 client connection tests, driven by simulated server frames.
 
 import unittest
-import std/strutils
+import std/[strutils, times]
 import navi/proto/h2/[conn, frame, hpack]
 
 proc serverResponse(streamId: uint32, status: string, headers: seq[HeaderPair],
@@ -1131,6 +1131,102 @@ suite "h2 graceful GOAWAY does not truncate in-flight streams (#240)":
         check c.streamDone(b)
         check not c.streamUnprocessed(b)
         check c.responseBegan(b)
+
+  test "DATA before the final HEADERS should be a malformed response":
+    # It would be put in front of the body, or make a response of status 0.
+    for (interim, ended) in [(false, false), (false, true), (true, false), (true, true)]:
+      checkpoint $(interim, ended)
+      let c = newServerConn()
+      let id = c.openStream()
+      if interim:
+        discard c.feed(encodeHeaders(id, HpackEncoder().encode(@[(":status", "103")]),
+                                     endStream = false, endHeaders = true))
+      let sent = c.feed(encodeData(id, "early", endStream = ended))
+      check sent.contains(encodeRstStream(id, errProtocolError))
+      check c.streamReset(id) and not c.streamUnprocessed(id)
+      check c.connError.len == 0
+      c.respond(id)                               # too late
+      check c.takeResponse(id).status == 0
+      check c.connError.len == 0
+
+  test "HEADERS after END_STREAM should not change the response":
+    let c = newServerConn()
+    let id = c.openStream()
+    discard c.feed(serverResponse(id, "200", @[], "all"))
+    let sent = c.feed(encodeHeaders(id, HpackEncoder().encode(@[("x-late", "1")]),
+                                    endStream = true, endHeaders = true))
+    check sent.contains(encodeRstStream(id, errStreamClosed))
+    check not c.streamReset(id)
+    let resp = c.takeResponse(id)
+    check resp.body == "all"
+    check resp.trailers.len == 0
+
+  test "malformed response fields should fail the stream, and only that":
+    for (what, fields) in [
+        ("lengths differ", @[(":status", "200"), ("content-length", "1"), ("content-length", "2")]),
+        ("list of lengths", @[(":status", "200"), ("content-length", "1, 2")]),
+        ("signed length", @[(":status", "200"), ("content-length", "+1")]),
+        ("no number", @[(":status", "200"), ("content-length", "one")]),
+        ("empty length", @[(":status", "200"), ("content-length", "")]),
+        ("huge length", @[(":status", "200"), ("content-length", "99999999999999999999")]),
+        ("two status", @[(":status", "200"), (":status", "204")]),
+        ("signed status", @[(":status", "+20")]),
+        ("CR", @[(":status", "200"), ("x", "a\rb")]),
+        ("LF", @[(":status", "200"), ("x", "a\nset-cookie: b=c")]),
+        ("NUL", @[(":status", "200"), ("x", "a\0b")]),
+        ("LF in a name", @[(":status", "200"), ("x\ny", "a")]),
+        ("request field", @[(":status", "200"), (":path", "/")]),
+        ("unknown pseudo-header", @[(":status", "200"), (":x", "y")])]:
+      checkpoint what
+      let c = newServerConn()
+      let id = c.openStream()
+      let sent = c.feed(encodeHeaders(id, HpackEncoder().encode(fields),
+                                      endStream = false, endHeaders = true))
+      check sent.contains(encodeRstStream(id, errProtocolError))
+      check c.streamReset(id)
+      check c.connError.len == 0
+
+  test "the same Content-Length several times over should count once":
+    for value in ["3, 3", "3"]:
+      let c = newServerConn()
+      let id = c.openStream()
+      discard c.feed(encodeHeaders(id, HpackEncoder().encode(@[(":status", "200"),
+        ("content-length", value), ("content-length", "3")]), endStream = false,
+        endHeaders = true) & encodeData(id, "all", endStream = true))
+      check c.streamDone(id) and not c.streamReset(id) and not c.streamLengthMismatch(id)
+      let d = newServerConn()
+      let other = d.openStream()
+      discard d.feed(encodeHeaders(other, HpackEncoder().encode(@[(":status", "200"),
+        ("content-length", value)]), endStream = false,
+        endHeaders = true) & encodeData(other, "four", endStream = true))
+      check d.streamLengthMismatch(other)
+
+  test "thousands of uploads that wait for the window should cost next to nothing":
+    # Each of these looked at all of them: minutes.
+    const n = 20_000
+    let c = newServerConn()
+    var line: seq[uint32]
+    for _ in 0 ..< n:
+      line.add c.openStream()
+      c.stage(line[^1], "0123456789")
+    let t0 = cpuTime()
+    var wire = ""
+    c.release(wire)                             # the connection's first 65535 bytes
+    let first = wire.len
+    for round in 1 .. 2000:
+      check c.sendable == false
+      c.release(wire)
+      c.stageEnd(line[^round])                  # still blocked, so no end either
+    check wire.len == first
+    var ended = 0
+    for i in 0 ..< n:                           # one more upload's worth at a time
+      wire.setLen(0)
+      discard c.receive(encodeWindowUpdate(0, 10))
+      c.release(wire)
+      if wire.len > 0: inc ended
+    check ended == n - 6553
+    check not c.sendable
+    check cpuTime() - t0 < 5
 
   test "a stream that was answered keeps its response whatever a GOAWAY says":
     let c = newServerConn()

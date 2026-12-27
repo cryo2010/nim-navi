@@ -1,8 +1,9 @@
 ## Slow peers and abandoned requests, on chronos; see give_up_spec.nim.
 import unittest
-import std/[monotimes, net, options, os, strutils]
+import std/[importutils, monotimes, net, options, os, strutils]
 from std/times import inMilliseconds
-import navi/chronos {.all.}         # guard
+import navi/chronos
+from navi/chronos {.all.} import guard, newUpload, nextChunk, stop, StreamSource
 import navi/backend/api             # ProxyTarget
 import navi/backend/chronos as be
 import navi/core/[cancel, request]
@@ -15,6 +16,7 @@ proc within[T](fut: Future[T], ms: int): bool =
   discard waitFor race(FutureBase(fut), FutureBase(sleepAsync(ms.milliseconds)))
   fut.finished
 
+privateAccess(StreamSource)
 include ./give_up_spec
 
 suite "giving up a future, chronos":

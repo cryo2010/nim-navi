@@ -5,14 +5,24 @@
 import std/[atomics, net, os, sets]
 import ./support_port
 import navi/proto/h2/frame
+from std/nativesockets import setSockOptInt
 when defined(posix): import std/posix
-else: import std/winlean
+else:
+  import std/winlean
+  const
+    SO_SNDBUF = 0x1001               # winlean lacks these
+    SO_RCVBUF = 0x1002
 
 type
   BlockedEnd* = enum
     beServe         ## reads on after `resume`, and answers what is complete
     beReset         ## resets the connection after `resume`
     beEarly         ## answers in full when it stops reading, then as `beReset`
+    beLate          ## answers in full after `resume`, still reading nothing, and resets
+                    ## the connection 300 ms later
+    beSlow          ## never stops, but reads slowly, at most 2 MB/s, and answers no PING
+    beLumpy         ## never stops, but takes 600 ms off after every 400 KB, and answers no PING
+    beSilent        ## reads on after `resume`, and answers nothing any more
   BlockedPeer* = object
     streams: int                     ## MAX_CONCURRENT_STREAMS
     how: BlockedEnd
@@ -21,7 +31,7 @@ type
 var
   runs*, tunnelBytes*: Atomic[int]   ## which bytes came through a tunnel: a digit from 1
                                      ## for each run of 'a', 'b' .. 'i', and how many bytes
-  opened*, resetSeen*, violations*: Atomic[int]    ## what the current peer has received
+  opened*, resetSeen*, violations*, pings*: Atomic[int]  ## what the current peer has received
   blocked*: Atomic[bool]             ## it has stopped reading
   hungUp*: Atomic[bool]              ## the client has closed the connection
   widen, resumed: Atomic[bool]
@@ -34,6 +44,30 @@ const
 proc widenWindow*() = widen.store(true)
   ## Have the peer grant the rest of the connection's window while it is still not reading.
 proc resume*() = resumed.store(true)
+
+proc smallSendBuffer*(fd: SocketHandle) =
+  ## Fix the client's send buffer at a size far below what is framed at a time, so that the
+  ## kernel cannot take much from it while the peer does not read.
+  setSockOptInt(fd, SOL_SOCKET.int, SO_SNDBUF.int, 16 * 1024)
+
+template untilStuck*(mux: untyped) =
+  ## Until a write of `mux` is stuck, which takes a moment after the peer has stopped
+  ## reading. On a busy machine one look without progress means little, so it takes some.
+  bind blocked, load
+  mixin pause                          # (std/posix has one as well)
+  for _ in 1 .. 2000:
+    if blocked.load: break
+    await pause(5)
+  doAssert blocked.load
+  var taken = -1
+  var same = 0
+  while same < 5:
+    await pause(50)
+    let now = mux.takenBytes
+    if now == taken: inc same
+    else:
+      taken = now
+      same = 0
 
 proc resetOnClose(c: Socket) =
   when defined(posix):
@@ -48,15 +82,24 @@ proc serve(arg: BlockedPeer) {.thread.} =
   var c: Socket
   try:
     listener.accept(c)
+    # Again here: macOS lets the buffer of an accepted socket grow all the same. With it
+    # and `smallSendBuffer` the kernel holds far less than the client frames at a time, so
+    # the client is stuck in the middle of its first piece.
+    setSockOptInt(c.getFd, SOL_SOCKET.int, SO_RCVBUF.int, 8192)
     c.send(encodeSettings([(settingsInitialWindowSize, uint32(bigWindow)),
                            (settingsEnableConnectProtocol, 1'u32),
                            (settingsMaxConcurrentStreams, uint32(arg.streams))]) &
            encodeWindowUpdate(0, uint32(firstWindow)), flags = {})
+    var lump = 0
     proc need(n: int): string =
       while result.len < n:
-        let part = c.recv(min(n - result.len, 1 shl 16))
+        let part = c.recv(min(n - result.len, 4096))
         if part.len == 0: raise newException(IOError, "eof")
         result.add part
+        if arg.how == beSlow and opened.load > 0: sleep(1 + part.len div 2000)
+        if arg.how == beLumpy and opened.load > 0:
+          lump += part.len
+          if lump >= 400_000: (lump = 0; sleep(600))
     discard need(preface.len)
     var last = '\0'
     var known: HashSet[uint32]
@@ -69,6 +112,10 @@ proc serve(arg: BlockedPeer) {.thread.} =
       let payload = need(length)
       if kind == uint8(ftSettings) and (flags and 1) == 0:
         c.send(encodeSettingsAck(), flags = {})
+      elif kind == uint8(ftPing) and (flags and 1) == 0:
+        discard pings.fetchAdd(1)
+        if not (arg.how in {beSlow, beLumpy} or arg.how == beSilent and blocked.load):
+          c.send(encodePing(payload, ack = true), flags = {})
       elif kind == uint8(ftHeaders):
         known.incl sid
         discard opened.fetchAdd(1)
@@ -83,9 +130,10 @@ proc serve(arg: BlockedPeer) {.thread.} =
           if ch != last:
             last = ch
             runs.store(runs.load * 10 + ord(ch) - ord('a') + 1)
+      if arg.how == beSilent and blocked.load: continue
       if kind in {uint8(ftHeaders), uint8(ftData)} and (flags and flagEndStream) != 0:
         c.send(encodeHeaders(sid, "\x88", endStream = true, endHeaders = true), flags = {})
-      elif kind == uint8(ftData) and not blocked.load:
+      elif kind == uint8(ftData) and arg.how notin {beSlow, beLumpy} and not blocked.load:
         if arg.how == beEarly:
           c.send(encodeHeaders(sid, "\x88", endStream = false, endHeaders = true) &
                  encodeData(sid, "early", endStream = true), flags = {})
@@ -97,7 +145,10 @@ proc serve(arg: BlockedPeer) {.thread.} =
             c.send(encodeWindowUpdate(0, uint32(bigWindow)), flags = {})
           if resumed.load: break
           sleep(5)
-        if arg.how != beServe:
+        if arg.how == beLate:
+          c.send(encodeHeaders(sid, "\x88", endStream = true, endHeaders = true), flags = {})
+          sleep(300)
+        if arg.how notin {beServe, beSilent}:
           c.resetOnClose()
           break
   except CatchableError: discard
@@ -107,7 +158,7 @@ proc serve(arg: BlockedPeer) {.thread.} =
 
 proc startBlocked*(t: var Thread[BlockedPeer], how = beServe, streams = 100,
                    tunnel = false): int =
-  for n in [addr opened, addr resetSeen, addr violations, addr runs, addr tunnelBytes]:
+  for n in [addr opened, addr resetSeen, addr violations, addr pings, addr runs, addr tunnelBytes]:
     n[].store(0)
   for b in [addr blocked, addr hungUp, addr widen, addr resumed]: b[].store(false)
   createThread(t, serve, BlockedPeer(streams: streams, how: how, tunnel: tunnel))

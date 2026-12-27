@@ -60,6 +60,7 @@ proc nextChunk(up: UploadBody): string =
     result = up.body.substr(up.off, up.off + uploadSliceSize - 1)   # (a slice copies
                                                                      # byte by byte)
     up.off += result.len
+  throwIfCancelled(up.cancel)          # not the end of the body, if the producer did it
 
 proc lastTrailers(up: UploadBody): Headers =
   ## The trailers to send, now that the body has ended.
@@ -67,7 +68,14 @@ proc lastTrailers(up: UploadBody): Headers =
   if up.trailersAtEnd == nil: return
   let late = up.trailersAtEnd()
   validateTrailers(late)               # CR/LF injection: `validateRequest` ran long ago
+  throwIfCancelled(up.cancel)
   for (k, v) in late.pairs: result.add(k, v)
+
+proc release(up: UploadBody) =
+  ## Nothing more is asked of the caller's closures: let go of them. One that refers to the
+  ## handle of the response would keep it alive, connection and all.
+  up.bodyStream = nil
+  up.trailersAtEnd = nil
 
 proc broken(d: Duplex): bool = d.sendErr != nil
 
@@ -105,16 +113,20 @@ proc queueNext(d: Duplex) =
         d.up.ahead = move more
         break
       chunk.add more
+  let trailers = if last: d.up.lastTrailers() else: Headers()
+  if last:
+    d.conn.checkDeadline()             # the producer may have run past it
+    d.up.release()
   if d.h2 != nil:
     if chunk.len > 0: d.wire.add d.h2.queueSend(d.sid, chunk)
     if last:
-      d.wire.add d.h2.finishSend(d.sid, h2TrailerList(d.up.lastTrailers()))
+      d.wire.add d.h2.finishSend(d.sid, h2TrailerList(trailers))
       d.up.staged = true
       d.noteReleased()
   else:
     d.wire.addChunk(chunk)
     if last:
-      d.wire.add finalChunk(d.up.lastTrailers())
+      d.wire.add finalChunk(trailers)
       d.up.ended = true
 
 proc flushSome(d: Duplex): bool =
@@ -157,22 +169,26 @@ proc sendAll(d: Duplex, data: string) =
 
 proc recvSome(d: Duplex): string =
   ## The next bytes of the response, sending the request body meanwhile.
+  var limit = d.conn.startStall()
   while d.pending or d.uploading:
     d.conn.checkDeadline()
     throwIfCancelled(d.up.cancel)
     if not d.pending and (d.h2 == nil or d.h2.sendDrained(d.sid)):
+      let produced = d.up.bodyStream != nil
       d.queueNext()
-      if d.up.bodyStream != nil:
+      if produced:
         # The server may have answered while the producer was at work. Read that before
         # writing again: if it has closed too, the write draws a reset, and a reset can
         # take an answer that nobody has read (on Windows it does).
         let got = d.conn.tryRecv()
         if not got.blocked: return got.data
+      limit = d.conn.startStall()        # the producer's time is not the server's
     let moved = d.flushSome()
+    if moved: limit = d.conn.startStall()
     if not (d.pending or d.uploading): break     # it is all out: only the answer is left
     let got = d.conn.tryRecv()
     if not got.blocked: return got.data
-    if not moved and not d.broken: d.conn.waitEither(write = d.pending)
+    if not moved and not d.broken: d.conn.waitEither(limit, write = d.pending)
   d.conn.recvSome()
 
 proc closedCleanly(d: Duplex): bool = d.conn.closedCleanly()
@@ -181,6 +197,7 @@ proc finish(d: Duplex): bool =
   ## The response has ended: end the upload with it. True when the connection has nothing
   ## of this exchange left to write, so it may carry another request.
   d.up.stopped = true
+  d.up.release()
   if d.h2 != nil or d.up.ended:        # else this connection is done for in any case
     while d.flushSome(): discard
   not d.pending and not d.broken
@@ -214,6 +231,7 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: UploadBody, streaming: bool,
     # 417 is an ordinary response, not a reason to send the request again without the
     # field: `expectContinueMs = 0` is for a server that rejects it.
     up.stopped = parser.headersReady or parser.finished
+    if up.stopped: up.release()
     # Otherwise the 100 came, or nothing did in time, and then a client SHOULD send the
     # body all the same (RFC 9110 10.1.1). A late 100 is just an interim to the parser.
   while not parser.headersReady and not parser.finished:
@@ -244,20 +262,25 @@ when defined(naviHttp3):
               deadline: MonoTime, bounded: bool): H3Turn =
     ## One step of an h3 exchange before each wait for the network: the next body chunk
     ## while there is room for it, and the bounds the driver does not know about.
-    proc turn(): int =
-      throwIfCancelled(cancel)
+    proc left(): int =
       result = -1
       if bounded:
         result = int((deadline - getMonoTime()).inMilliseconds)
         if result <= 0:
           raise newException(response.TimeoutError, "navi: request timed out")
+    proc turn(): int =
+      throwIfCancelled(cancel)
+      result = left()
       if up == nil or up.ended or up.stopped: return
       let queued = qc.uploadPending(sid)
       if queued < 0 or queued >= h3UploadWindow: return
       let chunk = up.nextChunk()
       if chunk.len > 0: qc.uploadSend(sid, chunk)
       else:
-        qc.uploadFinish(sid, h2TrailerList(up.lastTrailers()))
+        let trailers = up.lastTrailers()
+        discard left()                 # the producer may have run past the deadline
+        qc.uploadFinish(sid, h2TrailerList(trailers))
+        up.release()
         up.ended = true
       return 0
     turn

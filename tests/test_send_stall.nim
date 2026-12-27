@@ -28,6 +28,31 @@ proc serveDeaf(ctx: Deaf) {.thread.} =
   client.close()
   server.close()
 
+when defined(ssl):
+  proc serveDribble(ctx: Deaf) {.thread.} =
+    ## Take one TLS connection, read nothing from it, and send a record that never ends, a
+    ## byte at a time, until `done`.
+    let server = newSocket()
+    server.bindAddr(Port(0), "127.0.0.1")
+    server.listen()
+    ctx.port[] = server.getLocalAddr()[1].int
+    ctx.ready[].store(true)
+    var client: Socket
+    server.accept(client)
+    let dir = currentSourcePath.parentDir / "fixtures" / "tls"
+    let tls = newContext(verifyMode = CVerifyNone, certFile = dir / "localhost.cert.pem",
+                         keyFile = dir / "localhost.key.pem")
+    let raw = newSocket(client.getFd, buffered = false)
+    try:
+      tls.wrapConnectedSocket(client, handshakeAsServer)
+      raw.send("\x17\x03\x03\x40\x00", flags = {})
+      while not ctx.done[].load:
+        raw.send("x", flags = {})
+        sleep(50)
+    except CatchableError: discard
+    raw.close()
+    server.close()
+
 proc config(read, total: int): NaviConfig =
   result = initNaviConfig()
   result.timeouts = default(typeof(result.timeouts))
@@ -57,6 +82,27 @@ suite "sends to a peer that stops reading (sync)":
       api.close()
       done.store(true)
       joinThread(th)
+
+  when defined(ssl):
+    test "a TLS record that comes byte by byte should not renew the read timeout":
+      for size in [0, 32 shl 20]:              # while it waits, and while it sends
+        checkpoint "body of " & $size
+        var th: Thread[Deaf]
+        var port: int
+        var ready, done: Atomic[bool]
+        createThread(th, serveDribble,
+                     Deaf(port: addr port, ready: addr ready, done: addr done))
+        while not ready.load: sleep(1)
+        var cfg = config(500, 8000)            # (so that it fails rather than hangs)
+        cfg.http = {H1}
+        cfg.tls.insecureSkipVerify = true
+        let api = newNavi(cfg)
+        let ms = timedOutAfter:
+          discard api.post("https://127.0.0.1:" & $port & "/", body = repeat('x', size))
+        check ms in 450 .. 4_000
+        api.close()
+        done.store(true)
+        joinThread(th)
 
   test "a WebSocket send should end likewise and close the WebSocket":
     for (read, total) in [(300, 0), (0, 500)]:

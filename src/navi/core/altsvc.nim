@@ -11,6 +11,9 @@ import std/[tables, options, strutils, monotimes, times]
 import ./url
 
 const defaultMaxAge = 86_400   ## RFC 7838: `ma` defaults to 24h when absent.
+const maxCachedAge = 315_360_000
+  ## Ten years. The server picks `ma`, and one near `high(int)` would overflow the clock
+  ## arithmetic, which is a Defect.
 
 const
   brokenBackoffSecs* = 60      ## First backoff after an h3 endpoint fails to connect.
@@ -115,7 +118,7 @@ proc record*(c: AltSvcCache, scheme, host: string, port: int, header: string) =
   let same = prior.endpoint == ep
   c.entries[key] = CacheEntry(
     endpoint: ep,
-    expires: getMonoTime() + initDuration(seconds = a.maxAge),
+    expires: getMonoTime() + initDuration(seconds = min(a.maxAge, maxCachedAge)),
     brokenUntil: (if same: prior.brokenUntil else: default(MonoTime)),
     failures: (if same: prior.failures else: 0))
 

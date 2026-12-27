@@ -21,7 +21,7 @@ import ../core/socks
 const shutdownGraceMs = 1000
   ## upper bound on the FIN handshake `gracefulShutdown` waits for before `close`
   ## falls through to `closesocket` anyway
-from ./happyeyeballs import heAttemptDelayMs, keepFailure
+from ./happyeyeballs import heAttemptDelayMs, heMaxAddresses, keepFailure
 when defined(ssl):
   import ./openssl_ctx, ./chronos_tls
 
@@ -153,7 +153,7 @@ proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.
 
 proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
   ## RFC 8305 §4 family interleaving over resolved transport addresses, leading
-  ## with the family the resolver put first.
+  ## with the family the resolver put first, up to `heMaxAddresses`.
   var v6, v4: seq[TransportAddress]
   for a in addrs:
     if a.family == AddressFamily.IPv6: v6.add a else: v4.add a
@@ -164,6 +164,7 @@ proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
     if i < x.len: result.add x[i]
     if i < y.len: result.add y[i]
     inc i
+  if result.len > heMaxAddresses: result.setLen(heMaxAddresses)
 
 proc discardLoser(f: Future[StreamTransport]) {.async.} =
   ## Cancel a losing Happy Eyeballs attempt; if it had already connected, close the
@@ -599,6 +600,22 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
   result = await readFut
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
 
+proc recvKept*(c: Conn): Future[string] {.async.} =
+  ## `recvSome` without its limit, for a caller that keeps the read over several waits and
+  ## puts the limit on those (`readLimit`, `readExpired`).
+  yieldSlice()
+  let readFut = c.startRead()
+  let parks = not readFut.finished
+  result = await readFut
+  if parks: sliceRestart()
+
+proc readLimit*(c: Conn): ReadLimit = unsent.startRead(c.waits, SocketHandle(c.transport.fd), c.readMs)
+
+proc readExpired*(c: Conn, limit: var ReadLimit): bool =
+  limit.expired(c.waits, SocketHandle(c.transport.fd))
+
+proc readMs*(c: Conn): int = c.readMs
+
 proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] {.async.} =
   ## A bounded read that leaves the connection usable when it expires: waits at most
   ## `ms` for a chunk, otherwise reports `timedOut` with the read PARKED rather than
@@ -672,6 +689,12 @@ proc takenBytes*(c: Conn): int =
   when defined(ssl):
     if not c.tls.isNil: return c.tls.takenBytes
   look(c.waits, SocketHandle(c.transport.fd)).taken
+
+proc peerBusy*(c: Conn, last: var int): bool =
+  ## See `busyPeer`. `last` starts as `takenBytes`.
+  when defined(ssl):
+    if not c.tls.isNil: return c.tls.peerBusy(last)
+  busyPeer(last, c.waits, SocketHandle(c.transport.fd), c.waits.queued > 0)
 
 proc shutdownConn*(c: Conn) =
   ## Initiate transport close without awaiting, to unblock a reader parked on a

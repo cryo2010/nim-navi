@@ -77,6 +77,12 @@ template failureOf(body: untyped): string =
     except CatchableError as e: got = $e.name & ": " & e.msg
     got
 
+proc firstLine(s: string): string = s.split('\n')[0]     # without an async traceback
+template readError(sr: StreamResponse): string =
+  firstLine(failureOf(block: discard await sr.readChunk()))
+template drainError(sr: StreamResponse): string =
+  firstLine(failureOf(block: discard drained(sr)))
+
 proc openFds(): int =
   when defined(posix):
     for fd in 0 ..< 1024:              # (listing /dev/fd misses some now and then)
@@ -119,6 +125,175 @@ proc duplexSpec(leg: Leg) =
         check sr.bodySent
         checkpoint "outcome: " & api.outcome(id, "complete")
         check api.outcome(id, "complete").startsWith("1 complete " & $wanted(40).len & " ")
+        await api.close()
+
+    test "after an error every read raises it, and none tells of an end of the body":
+      scenario:
+        let other = newApi(leg)
+        for how in ["cut short", "timeout", "token", "sink"]:
+          checkpoint how
+          let api = newApi(leg, totalMs = if how == "timeout": 500 else: 0)
+          let token = if how == "token": newCancelToken() else: nil
+          let id = fresh()
+          let route = if how == "cut short": "/half/" else: "/stall/"
+          let sr = await api.stream(GET, route & id, cancel = token)
+          var want = "TimeoutError"
+          if how == "sink":
+            want = "KeyError: no"
+            let why = failureOf:
+              sr.each(c): raise newException(KeyError, "no")
+            check want in why
+          else:
+            check (await sr.readChunk()) in ["hi", "no"]
+            if how == "token":
+              want = "RequestCancelledError"
+              token.cancel()
+            elif how == "cut short": want = "Error: "
+          let first = readError(sr)
+          check want in first
+          for _ in 1 .. 2:
+            check readError(sr) == first
+          check drainError(sr) == first
+          check sr.trailers.len == 0
+          await sr.close()
+          check readError(sr) == first
+          discard await other.get("/release/" & id)
+          await api.close()
+        await other.close()
+
+    when not syncClient:
+      test "a sink that is busy does not outlast the timeout or the token":
+        scenario:
+          let other = newApi(leg)
+          for how in ["timeout", "token"]:
+            checkpoint how
+            let api = newApi(leg, totalMs = if how == "timeout": 600 else: 0)
+            let token = if how == "token": newCancelToken() else: nil
+            let id = fresh()
+            let sr = await api.stream(GET, "/stall/" & id, cancel = token)
+            var fed = 0
+            proc trip() {.async.} =
+              await nap(300)
+              if token != nil: token.cancel()
+            let tripping = trip()
+            let t0 = epochTime()
+            let why = failureOf:
+              sr.each(c):
+                inc fed
+                await nap(3000)
+            check (if how == "timeout": "TimeoutError" else: "RequestCancelledError") in why
+            check epochTime() - t0 < 1.5
+            check fed == 1
+            await tripping
+            discard await other.get("/release/" & id)
+            await sr.close()
+            await api.close()
+          await other.close()
+
+    when not syncClient:
+      test "a request that is given up while nobody reads is not carried out":
+        scenario:
+          let other = newApi(leg)
+          for how in ["token", "timeout"]:
+            for kind in ["buffered", "produced"]:
+              checkpoint how & ", " & kind
+              let api = newApi(leg, totalMs = if how == "timeout": 500 else: 0)
+              let token = if how == "token": newCancelToken() else: nil
+              let id = fresh()
+              let sr =
+                if kind == "buffered":
+                  await api.stream(POST, "/stall/" & id, cancel = token,
+                                   body = repeat('x', 6_000_000))
+                else:
+                  await api.stream(POST, "/stall/" & id, cancel = token,
+                                   body = blobs(60, repeat('x', 100_000)))
+              await nap(200)                         # it waits for the server
+              if token != nil: token.cancel()
+              await nap(400)
+              discard await other.get("/release/" & id)
+              check other.cutShort(id)
+              check not sr.bodySent
+              let want = if how == "token": "RequestCancelledError" else: "TimeoutError"
+              for _ in 1 .. 2: check want in readError(sr)
+              await sr.close()
+              await api.close()
+          await other.close()
+
+    when not syncClient:
+      test "an upload that is cancelled at any moment never looks complete":
+        scenario:
+          let api = newApi(leg)
+          var ids: seq[string]
+          for turns in 0 ..< 240:
+            let id = fresh()
+            let token = newCancelToken()
+            proc trip() {.async.} =
+              for _ in 0 ..< turns div 2: await nap(0)
+              token.cancel()
+            proc open(): Future[string] {.async.} =
+              return failureOf:
+                let sr = await api.stream(POST, "/echo/" & id, cancel = token,
+                                          body = chunks(100_000_000, await nap(0)))
+                discard readAll(sr)
+            let opening = open()
+            await trip()
+            check "RequestCancelledError" in await opening
+            ids.add id
+          await nap(200)
+          for id in ids:
+            let got = (await api.get("/outcome/" & id)).body
+            checkpoint got
+            check "complete" notin got
+          await api.close()
+
+    test "a producer that answers a give-up with the end of the body does not end it":
+      # To the server a part of the body would be the whole of it.
+      scenario:
+        let other = newApi(leg)
+        for how in ["token", "timeout"]:
+          checkpoint how
+          let api = newApi(leg, totalMs = if how == "timeout": 500 else: 0)
+          let token = newCancelToken()
+          let id = fresh()
+          var pulls = 0
+          when syncClient:
+            let body: BodyProducer = proc(): string {.closure, raises: [CatchableError].} =
+              inc pulls
+              if pulls == 1: return "a part"
+              {.cast(gcsafe).}:
+                if how == "token": token.cancel()
+                else: nap(700)
+          else:
+            let body = proc(): Future[string] {.async.} =
+              inc pulls
+              if pulls == 1: return "a part"
+              try: await nap(900)
+              except CatchableError: discard
+              return ""
+            proc trip() {.async.} =
+              await nap(300)
+              if how == "token": token.cancel()
+            let tripping = trip()
+          let why = failureOf:
+            let sr = await api.stream(POST, "/echo/" & id, cancel = token, body = body)
+            when not syncClient: await nap(1200)      # nobody reads meanwhile
+            check not sr.bodySent
+            discard readAll(sr)
+          check (if how == "timeout": "TimeoutError" else: "RequestCancelledError") in why
+          when not syncClient: await tripping
+          check other.cutShort(id)
+          await api.close()
+        await other.close()
+
+    test "a handle that was closed has nothing more to read":
+      scenario:
+        let api = newApi(leg)
+        let id = fresh()
+        let sr = await api.stream(GET, "/stall/" & id)
+        await sr.close()
+        check (await sr.readChunk()) == ""
+        check "already drained or closed" in drainError(sr)
+        discard await api.get("/release/" & id)
         await api.close()
 
     test "every kind of body goes through, and the connection is reused":
@@ -652,6 +827,85 @@ proc duplexSpec(leg: Leg) =
           await api.close()
           for f in all: await f
 
+      if duplexBackend == "chronos":
+        test "a cancelled read leaves no hole in the body":
+          scenario:
+            when duplexBackend == "chronos":
+              let api = newApi(leg)
+              let other = newApi(leg)
+              let id = fresh()
+              let sr = await api.stream(GET, "/stall/" & id)
+              check (await sr.readChunk()) == "hi"
+              let pending = sr.readChunk()
+              await nap(20)
+              await pending.cancelAndWait()
+              for _ in 1 .. 2:             # not "", which is the end of a whole body
+                check "a read was cancelled" in readError(sr)
+              discard await other.get("/release/" & id)
+              check other.outcome(id, "1 ").startsWith("1 ")
+              await other.close()
+              await api.close()
+
+      if leg.version != "HTTP/3":        # (which delivers to the sink at the end only)
+        test "request() feeds its sink while the body is still being produced":
+          scenario:
+            let api = newApi(leg)
+            var got = ""
+            let body = chunks(5):          # each chunk waits for the echo of the last
+              for _ in 0 ..< 400:
+                if got.count(';') >= i: break
+                await nap(5)
+              if got.count(';') < i: raise newException(IOError, "no echo yet")
+            let why = failureOf:
+              discard await api.request(POST, "/echo/" & fresh(), initHeaders(), body,
+                BodySink(proc(c: string): Future[void] {.async.} = got.add c))
+            check why == ""
+            check got == wanted(5)
+            await api.close()
+
+      test "a producer that will not be stopped holds nothing up":
+        scenario:
+          let api = newApi(leg)
+          api.config.throwHttpErrors = false
+          let other = newApi(leg)
+          let release = newFuture[string]()
+          proc stubborn(): auto =          # one chunk, then nothing, cancelled or not
+            var next = 0
+            proc(): Future[string] {.async.} =
+              inc next
+              if next == 1: return "chunk"
+              while not release.finished:
+                try: await nap(20)
+                except CatchableError: discard
+              return ""
+          template timed(what: string, body: untyped) =
+            let t0 = epochTime()
+            body
+            checkpoint what & " took " & $(epochTime() - t0)
+            check epochTime() - t0 < 1.5
+          let sr = await api.stream(POST, "/stall/" & fresh(), body = stubborn())
+          check (await sr.readChunk()) == "hi"
+          timed("close"): await sr.close()
+          if leg.version != "HTTP/3":       # (which collects the body first)
+            timed("early answer"):
+              let r = await api.request(POST, "/refuse/" & fresh(), body = stubborn())
+              check r.status == 413 and r.body == "no"
+            timed("a timeout"):
+              let short = newApi(leg, totalMs = 300)
+              let why = failureOf:
+                discard await short.request(POST, "/hold/" & fresh(), body = stubborn())
+              check "TimeoutError" in why
+              await short.close()
+          timed("early answer to a stream"):
+            let early = await api.stream(POST, "/refuse/" & fresh(), body = stubborn())
+            check readAll(early) == "no"
+          let open = await api.stream(POST, "/stall/" & fresh(), body = stubborn())
+          check (await open.readChunk()) == "hi"
+          timed("the client's close"): await api.close()
+          release.complete("")
+          await nap(50)
+          await other.close()
+
       test "the producer is not asked for more than the server takes":
         scenario:
           let api = newApi(leg)
@@ -742,6 +996,28 @@ proc duplexSpec(leg: Leg) =
           await nap(60)
           check made[] <= stoppedAt + 1
           await api.close()
+
+      if leg.version == "HTTP/1.1":          # (async twin of the one in test_give_up)
+        test "an upload that never began keeps nothing of a dropped handle alive":
+          scenario:
+            let api = newApi(leg)
+            api.config.expectContinueMs = 3_000
+            proc openAndDrop() {.async.} =
+              var held: StreamResponse           # the producer refers to its own handle
+              proc body(): Future[string] {.async.} =
+                doAssert held.isNil
+                return "x"
+              held = await api.stream(POST, "/expect/" & fresh(), body = body)
+              doAssert held.status == 417
+            for _ in 1 .. 2: await openAndDrop()
+            GC_fullCollect()
+            await nap(50)
+            let before = openFds()
+            for _ in 1 .. 12: await openAndDrop()
+            GC_fullCollect()
+            await nap(50)
+            check openFds() <= before + 4        # (it takes a moment)
+            await api.close()
 
       test "handles dropped in the middle of a write are not a crash":
         scenario:

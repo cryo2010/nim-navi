@@ -558,6 +558,8 @@ config.tls.clearTlsSecrets()   # and yours: newNavi copied the config by value
 
 Notes:
 
+- With HTTP/3 enabled it raises a `ValueError`, since h3 needs the material for every new
+  connection (see HARDENING.md). A client that is closed can always be wiped.
 - It clears navi's copy only. `newNavi` takes the config **by value**, so the `NaviConfig` you
   built is beyond navi's reach; `cfg.tls.clearTlsSecrets()` is the same wipe for your own copy
   (and `cleanse(mySecret)` for any other secret string you hold).
@@ -665,7 +667,8 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 
 - **connect** and **read** are enforced on the native clients (sync, asyncdispatch, chronos).
 - **read** also ends a request, or a WebSocket send, whose data the peer has stopped taking. The wait for an answer starts once the peer's system has taken all of the upload, on Linux and macOS; elsewhere navi cannot see that, and it starts with the last write. What the peer's own system has taken but its application has not read yet is visible to nobody, and it announces room in steps (up to about 1 MB), so keep `read` longer than the slowest peer you accept needs to work through one step and to answer.
-- **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime.
+- **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime. Nothing is lost by that, and the WebSocket stays open: the next `receive` goes on where this one stopped. (Over h2 the bound is the connection's, which ends.)
+- Every timeout is cut to about 24 days, so a very large number means "practically never".
 - **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by `timeouts.h2KeepAlive` instead.
 - Over HTTP/3, **connect** bounds the QUIC handshake. Without it the handshake may take half of what **attempt** and **total** leave, so that a request on a network that drops UDP can still fall back to h2/h1 in time, and 30 seconds if neither is set. **read** does not bound a handshake, on TCP or QUIC.
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
@@ -1098,8 +1101,10 @@ front. `trailersAtEnd` is called once, after the producer has reported end of bo
 - **A response that ends first ends the exchange.** You get all of it, the rest of the
   upload is cancelled, and `bodySent` stays `false`. A complete response alone does not
   tell you that the server took the whole body.
+- **An error is not an end.** Once a read has raised, every later one raises that error too;
+  `""` only ever means that the body is complete (or that you closed the handle).
 - **`close`, the `CancelToken` and `timeouts.total` stop the upload** as well as the
-  download. On chronos the producer's pending chunk is cancelled; asyncdispatch cannot
+  download, whether or not you are reading at that moment. On chronos the producer's pending chunk is cancelled; asyncdispatch cannot
   cancel, so there it is dropped when it arrives. Do `close` a handle you give up on: a
   producer written in the proc that holds the handle shares its environment and keeps it
   alive.
@@ -1231,12 +1236,10 @@ does not leak across that sharing: a streamed h3 read is capped from the config 
 client that *issued* it, not from the connection, so the stream reads unbounded while
 your own `stream()` and `get()` on that connection still stop at your cap.
 
-Everything else is the client's live configuration, with these exceptions:
+Everything else is the client's live configuration, with one exception:
 `tls`, `http`, `proxy` and `decompress` are bound when a connection is opened (as for
 any navi request), so a stream that reuses one of the caller's connections gets what
-that connection was opened with; and the **sync** client's streamed HTTP/3 leg has no
-read bound at all (its body read drives the QUIC pump until a chunk lands), so neither
-`idleTimeoutMs` nor `timeouts.read` bounds it. A sync `SseStream` also shares mutable
+that connection was opened with. A sync `SseStream` also shares mutable
 state with its client (the pool, the cookie jar, the h3 connection table), so the two
 are one thread-affine unit.
 
@@ -1323,7 +1326,15 @@ capped nor content-decoded).
 Pass `keepAlive` (ms) to detect a dead peer: while a `receive` is in progress, navi
 sends a ping after that long with no data and, if another interval passes with still
 nothing back, closes the connection and raises `TimeoutError`. It is `0` (off) by
-default, and is a no-op on `navi/js` (the runtime manages its own keepalive).
+default, and is a no-op on `navi/js` (the runtime manages its own keepalive). A peer that
+is still taking a large send is not dead: its answer to the ping is waiting behind that
+data, and each time it takes some it gets both intervals again. navi sees that in steps only
+(on macOS some 400 KB each), so choose an interval longer than half of what the slowest peer
+you accept needs for one step. The same goes for `timeouts.h2KeepAlive`.
+
+Once a WebSocket has failed, every later `receive` raises that error again. A close by the
+peer is reported once, as `wmClose`; a `receive` after that, or after your own `close`,
+raises an `IOError`.
 
 ```nim
 let ws = api.websocket("wss://example.com/socket",
@@ -1536,7 +1547,7 @@ let results = api.parallel(@[
 
 ### Happy Eyeballs
 
-When a host resolves to several addresses (typical of dual-stack IPv4/IPv6 hosts and CDN pools), navi follows [RFC 8305](https://www.rfc-editor.org/rfc/rfc8305): it interleaves the address families and **races** the connection attempts, staggered by ~250ms, using whichever completes first. A slow or blackholed address no longer stalls the whole connect for the full timeout before the next is tried. If the TLS handshake then fails on the winning address, the remaining addresses are re-raced (handshake-aware fallback). Over HTTP/3 the whole QUIC handshake, certificate check included, is what is raced, because a UDP connect on its own says nothing about whether the address answers; at most 16 addresses are tried.
+When a host resolves to several addresses (typical of dual-stack IPv4/IPv6 hosts and CDN pools), navi follows [RFC 8305](https://www.rfc-editor.org/rfc/rfc8305): it interleaves the address families and **races** the connection attempts, staggered by ~250ms, using whichever completes first. At most 16 addresses are tried. A slow or blackholed address no longer stalls the whole connect for the full timeout before the next is tried. If the TLS handshake then fails on the winning address, the remaining addresses are re-raced (handshake-aware fallback). Over HTTP/3 the whole QUIC handshake, certificate check included, is what is raced, because a UDP connect on its own says nothing about whether the address answers.
 
 > [!NOTE]
 > `navi/js` delegates connection setup to the host runtime's `fetch`.

@@ -19,8 +19,9 @@ type
     decompress: bool
     cap: int
     cancel: CancelToken
-    phase: StreamPhase         ## spOpen -> spDrained (body fully read) or spClosed
-                               ## (disposed without draining); see StreamPhase
+    phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
+                               ## spClosed (disposed without draining); see StreamPhase
+    failed: ref CatchableError ## the error that ended the exchange; see `fail`
     guard: StreamGuard         ## closes the connection if the handle is dropped
                                ## before drain/close (see navi/private/streamguard)
     capped: CappedDecoder      ## decode + size-cap state carried across readChunk
@@ -355,33 +356,47 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   streamResolved(client, verb, target, headers, params, cancel, toBody(body), trailers,
                  trailersAtEnd)
 
+proc unreadable(sr: StreamResponse): ref CatchableError =
+  ## Why there is nothing more to read.
+  if sr.failed != nil: sr.failed
+  else: newException(IOError, "navi: stream already drained or closed")
+
+proc fail(sr: StreamResponse, e: ref CatchableError) =
+  ## End the exchange with an error, which every later read raises as well: the body is
+  ## incomplete, and "" would say the opposite.
+  if sr.phase == spOpen:
+    sr.noteSent()
+    sr.phase = spDrained
+  if sr.phase != spClosed: sr.failed = e
+  closeNow(sr.guard)
+
 proc readChunk*(sr: StreamResponse): string =
   ## Pull the next decoded body chunk, or "" once the body is fully read. At end the
   ## connection is returned to the pool (or closed) and the guard disarmed, exactly
-  ## as `drain` does; a size-cap breach or an h2 reset closes the connection and
-  ## reraises. Call it until it returns "". This is the break-friendly pull form
+  ## as `drain` does. Call it until it returns "". This is the break-friendly pull form
   ## (a `while (let c = sr.readChunk(); c.len > 0)` loop) that the SSE reader builds
   ## on; `drain`/`each` remain the push form.
-  if sr.phase != spOpen: return ""
-  case sr.kind
-  of skH2:
-    try:
+  ##
+  ## An error ends the exchange and closes the connection: a cap breach, a reset, a
+  ## timeout, a cancellation. So "" is only ever the real end of the body: a read after an
+  ## error raises that error again. A handle that the caller has closed gives "".
+  if sr.phase != spOpen:
+    if sr.failed != nil: raise sr.failed
+    return ""
+  try:
+    throwIfCancelled(sr.cancel)
+    case sr.kind
+    of skH2:
       result =
         h2ReadChunk(sr.duplex, sr.h2pc.h2, sr.sid, sr.capped, sr.resp.trailers)
       if result.len == 0:                       # end of stream
         let idle = sr.duplex.finish()
         sr.noteSent()
         sr.phase = spDrained
-        if idle and sr.h2pc.h2.canReuse and pushIdle(sr.client.pool, sr.key, sr.h2pc): disarm(sr.guard)
+        if idle and sr.h2pc.h2.canReuse and pushIdle(sr.client.pool, sr.key, sr.h2pc):
+          disarm(sr.guard)
         else: closeNow(sr.guard)
-    except CatchableError:
-      if sr.phase == spOpen:
-        sr.noteSent()
-        sr.phase = spDrained                      # consumed; the guard must not re-close
-      closeNow(sr.guard)
-      raise
-  of skH1:
-    try:
+    of skH1:
       result =
         h1ReadChunk(sr.duplex, sr.parser, sr.capped)
       if result.len == 0:                       # end of body
@@ -389,21 +404,14 @@ proc readChunk*(sr: StreamResponse): string =
         discard sr.duplex.finish()
         sr.noteSent()
         sr.phase = spDrained
-        if sr.sentAll and sr.parser.keepAliveAfter() and pushIdle(sr.client.pool, sr.key, sr.pc):
-          disarm(sr.guard)
+        if sr.sentAll and sr.parser.keepAliveAfter() and
+           pushIdle(sr.client.pool, sr.key, sr.pc): disarm(sr.guard)
         else: closeNow(sr.guard)
-    except CatchableError:
-      if sr.phase == spOpen:
-        sr.noteSent()
-        sr.phase = spDrained                      # consumed; the guard must not re-close
-      closeNow(sr.guard)
-      raise
-  of skH3:
-    when defined(naviHttp3):
-      # h3 body arrives raw; apply the same streamed decode + size-cap as h1, then
-      # close the per-stream connection at EOF (a reset surfaces as an error). The
-      # guard does freeStream + close, so closeNow both frees and tears down.
-      try:
+    of skH3:
+      when defined(naviHttp3):
+        # h3 body arrives raw; apply the same streamed decode + size-cap as h1, then
+        # close the per-stream connection at EOF (a reset surfaces as an error). The
+        # guard does freeStream + close, so closeNow both frees and tears down.
         while true:
           let raw = sr.qc.readStreamBody(sr.h3sid, sr.turn)
           if raw.len == 0:                       # EOF
@@ -427,13 +435,10 @@ proc readChunk*(sr: StreamResponse): string =
             if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
           if decoded.len == 0: continue          # decoder buffered input; pull more
           return decoded
-      except CatchableError:
-        if sr.phase == spOpen:
-          sr.noteSent()
-          sr.phase = spDrained
-        closeNow(sr.guard)
-        raise
-    else: discard
+      else: discard
+  except CatchableError as e:
+    sr.fail(e)
+    raise
 
 proc drain*(sr: StreamResponse, sink: BodySink) =
   ## Deliver the response body to `sink` as it arrives (decoded and size-capped),
@@ -444,25 +449,16 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
   ## `readChunk` owns the per-transport decode, size-cap, EOF teardown (pool-return
   ## or close), and error handling for h1/h2/h3 alike, so drain is one loop over it
   ## for every transport (as the h3 arm always was) rather than a per-protocol ladder.
-  if sr.phase != spOpen:
-    raise newException(IOError, "navi: stream already drained or closed")
-  if sr.cancel.cancelled:
-    sr.close()
-    throwIfCancelled(sr.cancel)
-  try:
-    while true:
-      let c = sr.readChunk()
-      if c.len == 0: break
-      sink(c)
-  except CatchableError:
-    # readChunk already tears down (phase -> spDrained + closeNow) on its own
-    # errors; a sink error escapes it with the connection still open (phase still
-    # spOpen), so close it here. Guarding on spOpen avoids a double closeNow.
-    if sr.phase == spOpen:
-      sr.noteSent()
-      sr.phase = spDrained
-      closeNow(sr.guard)
-    raise
+  if sr.phase != spOpen: raise sr.unreadable
+  while true:
+    let c = sr.readChunk()
+    if c.len == 0:
+      if sr.phase == spClosed: raise sr.unreadable      # by the sink
+      break
+    try: sink(c)
+    except CatchableError as e:
+      sr.fail(e)
+      raise
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each decoded chunk with `chunk`

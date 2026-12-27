@@ -275,6 +275,11 @@ jobs:
       - name: navi/js SSE reconnect delay runtime test
         run: bash tests/interop/js_sse_retry.sh
 
+      # How a streamed body and an event stream end under Node: an error is raised by
+      # every later read, so that it cannot be taken for the end of the body.
+      - name: navi/js end-of-stream runtime test
+        run: bash tests/interop/js_end.sh
+
       # Keep-alive race replay under Node: a socket dropped before any response is
       # replayed for a GET or a keyed POST, not for an unkeyed POST, and every fetch
       # and body-read error carries undici's `err.cause`.
