@@ -42,9 +42,10 @@ const
   chatter = 16 * 1024
     ## What a peer may be about to acknowledge at any moment (pings, small requests).
     ## Only more than this says that it is still busy with an upload.
-  quickWaitMs = when defined(windows): 50 else: 0
+  quickWaitMs {.intdefine: "naviQuickWaitMs".} = when defined(windows): 50 else: 0
     ## Overlapped writes wait for their completion packet even if there was room. One
-    ## that is over sooner than this says nothing about the peer.
+    ## that is over sooner than this says nothing about the peer. 0: a write only waits
+    ## when there is no room. (The define is for the tests.)
 
 proc sendLen*(left: int): int {.inline.} =
   ## How much of `left` bytes to give to one write call.
@@ -167,7 +168,8 @@ proc stalled*(s: var SendLimit, waits: ref SendWaits, fd: SocketHandle): bool
 type SendWait* = object
   ## One wait of a writer for room.
   since: MonoTime
-  size: int          ## of a write too small to say anything by itself, else 0
+  small: bool        ## too small to say anything by itself, so not in `waiting`
+  size: int          ## of a small one
 
 proc beginWait*(waits: ref SendWaits, size = high(int)): SendWait {.raises: [].} =
   ## `size` is that of the whole write. It matters only where a write waits even if
@@ -176,6 +178,7 @@ proc beginWait*(waits: ref SendWaits, size = high(int)): SendWait {.raises: [].}
   when quickWaitMs > 0:
     result.since = getMonoTime()
     if waits.small + min(size, chatter + 1) <= chatter:
+      result.small = true
       result.size = size
       return
   inc waits.waiting
@@ -183,7 +186,7 @@ proc beginWait*(waits: ref SendWaits, size = high(int)): SendWait {.raises: [].}
 proc endWait*(waits: ref SendWaits, w: SendWait) {.raises: [].} =
   when quickWaitMs > 0:
     let quick = (getMonoTime() - w.since).inMilliseconds < quickWaitMs
-    if w.size > 0:
+    if w.small:
       if not quick: waits.small += w.size    # many of them are an upload after all
       return
     dec waits.waiting
