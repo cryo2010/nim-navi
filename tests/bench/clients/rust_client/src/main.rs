@@ -319,6 +319,11 @@ async fn requests_one(
     0
 }
 
+/// The digest in lowercase hex, as the servers send it.
+fn hex(hasher: Sha1) -> String {
+    hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
 /// Streamed download of STREAM_BYTES; sha1-verified against x-sha1 header.
 /// Never buffers the whole body. Returns bytes received.
 async fn stream_download(
@@ -344,11 +349,11 @@ async fn stream_download(
         hasher.update(&c);
         got += c.len() as u64;
     }
-    let hex = format!("{:x}", hasher.finalize());
+    let got_hex = hex(hasher);
     match want_sha1 {
-        Some(w) if w == hex => {}
+        Some(w) if w == got_hex => {}
         other => {
-            eprintln!("[rust] streamDownload sha1 mismatch: got {} want {:?}", hex, other);
+            eprintln!("[rust] streamDownload sha1 mismatch: got {} want {:?}", got_hex, other);
             std::process::exit(1);
         }
     }
@@ -374,7 +379,7 @@ async fn stream_upload(
         hasher.update(&block[..n]);
         left -= n as u64;
     }
-    let want_hex = format!("{:x}", hasher.finalize());
+    let want_hex = hex(hasher);
 
     // Build a constant-memory body stream yielding copies of the reused block.
     // Each yielded chunk is a Vec<u8> (impl Into<Bytes>); only one 1 MiB copy
