@@ -95,9 +95,11 @@ for b in "${backends[@]}"; do
   [ "$b" = asyncdispatch ] && define="-d:useAsync"
   [ "$b" = chronos ] && define="-d:useChronos"
   mkdir -p "bin/$b"
-  nim c --hints:off -d:ssl "$define" --path:"$root/src" --nimcache:"$cache/$b" \
-    -o:"$work/bin/$b/client" "$root/tests/interop/tls_conformance.nim" \
-    >"build-$b.log" 2>&1 </dev/null &
+  # Each in its own directory: on Windows, Nim passes the linker its arguments in a file
+  # there that is named after the project, which is the same one for all of them.
+  (cd "bin/$b" && exec nim c --hints:off -d:ssl "$define" --path:"$root/src" \
+    --nimcache:"$cache/$b" -o:"$work/bin/$b/client" \
+    "$root/tests/interop/tls_conformance.nim") >"build-$b.log" 2>&1 </dev/null &
   pids+=($!)
 done
 built=1
