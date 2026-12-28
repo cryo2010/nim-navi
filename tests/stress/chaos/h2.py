@@ -60,7 +60,7 @@ with _unshadowed_path():
     from hpack import Encoder
 
 import modes
-from modes import qint, rst_close
+from modes import qint, rst_close, hold
 
 
 # --- frame types / flags (RFC 9113 6) ---------------------------------------
@@ -241,7 +241,7 @@ async def _drip_data(writer, stream_id, length, rate, gap=3.0):
     while off < length:
         n = min(chunk, length - off)
         writer.write(frame(FRAME_DATA, 0, stream_id, b"\x00" * n))
-        await _drain(writer)
+        await writer.drain()     # not `_drain`: stop once the client has gone
         off += n
         await asyncio.sleep(gap)
 
@@ -253,10 +253,7 @@ async def m_stall(writer, ib, params):
     no close. The client's read/attempt/total timeouts must fire -> strict
     TimeoutError. Same semantics as h1's stall, just no bytes after the
     handshake."""
-    try:
-        await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        pass
+    await hold(writer)
 
 
 async def m_slowbody(writer, ib, params):
@@ -536,10 +533,7 @@ async def m_zerowindow(writer, ib, params):
     _write_ok_headers(writer, enc, ib.stream_id, max(length, 1))
     await _drain(writer)
     # Drain-and-discard forever; never grant window, never send DATA.
-    try:
-        await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        pass
+    await hold(writer)
 
 
 # Registered under h2. The schedule filters by proto so only applicable ones are
@@ -625,10 +619,7 @@ async def handle_stall_on_accept(reader, writer, log):
     (TimeoutError)."""
     peer = writer.get_extra_info("peername")
     log("h2 stall-on-accept %s: holding open" % (peer,))
-    try:
-        await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        pass
+    await hold(writer)
 
 
 # --- server startup ---------------------------------------------------------
