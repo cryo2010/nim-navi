@@ -87,7 +87,7 @@ for backend in "${backends[@]}"; do
     # Every awaited std/asyncdispatch or chronos future that fails loses its Nim
     # exception, message and stack trace, with no navi involved (50 rounds of a bare
     # `try: await failing() except` lose 50, with Nim 2.2.10 and chronos 4.6, orc and
-    # arc). Those are all that is lost here as well, so on those backends only a
+    # arc): nim-lang/Nim#23615, fixed in 2.2.12. Those are all that is lost here as well, so on those backends only a
     # record that OpenSSL allocated counts as a leak. Invalid accesses and
     # descriptors count everywhere.
     kinds=none

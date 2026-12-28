@@ -252,6 +252,7 @@ end-to-end suites drive).
 | `test_stream_decompress.nim` | Streaming-response decompression: the incremental decoder fed across chunk boundaries, the `stream()` path decoding a body, and stacked `Content-Encoding` |
 | `test_tls_session.nim` | TLS session cache: which `CRYPTO_EX_INDEX` class the `ex_data` slot is allocated from across OpenSSL/LibreSSL versions (#439), and the insert policy driven with real `SSL_SESSION` objects -- a closed cache declining a late ticket and never reopening (#441), and a peer rejected after the handshake having its session evicted and later ones refused (#440). Also that the hop to an `https://` proxy shares neither context nor session with a target |
 | `test_async_waits.nim` | How the asyncdispatch backend waits for a socket, against a peer that acts step by step: the end of a wait on a closed connection leaves the socket that got its number alone, a parked write takes nothing from the read beside it, closing ends both, a parked write survives the end of what the peer sends, and waiting neither spins nor leaks memory or handles. With std's plain `addRead` and `addWrite` the first two fail on Windows, and the parked write is lost on Linux |
+| `test_tls_records_async.nim` | What one read of the asyncdispatch TLS transport takes: several of the records that are already there, not one per turn of the event loop, but no more than `maxRecordsPerRead`, and an end behind them (a close_notify, a cut, a protocol error) is kept for the next read and reported by every later one |
 | `test_close_connect{,_async,_chronos}.nim` | Closing a client: it opens no connection afterwards and retries nothing, an SSE stream ends, and a request that outlives it does not leave its connection in the pool. On the async clients also a connect that is under way, waiting in the TLS handshake, for a proxy, or between two addresses: it fails at once with `ClientClosedError`, sends nothing more and leaves no TLS context behind |
 | `test_raise_leaks.nim` | That a read timeout, a truncated body, an invalid Huffman string and a refused WebSocket header free what they had built, by the size of the Nim heap |
 | `test_tls_exdata.nim` | Allocating the session cache's `ex_data` index (#439) against the library the suite links: the index is valid, two allocations differ, and where `SSL_get_ex_new_index` is a real export (LibreSSL, OpenSSL 1.0.x) navi's index comes from the same SSL-class counter as a direct call's |
@@ -504,7 +505,7 @@ Where each is exercised:
   chronos those calls complete in place (4.4's `fastRead`, `fastWrite`) and each
   test fails with the yield removed from its entry point or with
   `-d:naviFairSliceUs=2000000000`. asyncdispatch's plaintext `recv`/`send` always park
-  and its in-place path is TLS, which the unit suite cannot reach, so there they
+  and its in-place path is TLS, which these tests do not use, so there they
   pass either way: its transport wiring is covered only by the mixed stress cell.
   The exception is Windows, where a plaintext WSASend completes in place and the
   upload test is a real control for asyncdispatch too (one tick in 300 ms while

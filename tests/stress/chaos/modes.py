@@ -95,6 +95,19 @@ def rst_close(writer):
         pass
 
 
+async def hold(writer):
+    """Stay silent until the peer gives up and closes. Used by the stall modes. Not a
+    long sleep: that would keep every abandoned connection, its TLS buffers included
+    (~0.5 MB), for the rest of the soak, and a sidecar that grows by gigabytes per
+    hour drags the whole Docker VM into the OOM killer. Only for a peer that has sent
+    little: asyncio stops reading at 128 KiB of unread input, and then does not notice
+    that the peer has left."""
+    try:
+        await writer.wait_closed()
+    except OSError:
+        pass            # the peer reset the connection: gone all the same
+
+
 async def drip(writer, data, rate, gap=3.0):
     """Write `data` in ~`rate`-byte chunks, pausing `gap` seconds between chunks
     (flushing after each). Used by slowbody and the slow prefix of vanish.

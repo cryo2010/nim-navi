@@ -107,6 +107,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
+  A read took one TLS record, and next to uploads or downloads each read costs a turn of
+  the event loop. A server that flushes every SSE event by itself was therefore read at one
+  event per turn. A read now takes up to 8 records that have already arrived. In the
+  mixed h1 stress cell that is about 11,000 events/s instead of 1,500 to 2,000, while the
+  uploads beside them get about 8% less.
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends

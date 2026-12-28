@@ -22,7 +22,7 @@ import asyncio
 import ssl
 
 import modes
-from modes import qint, rst_close, drip
+from modes import qint, rst_close, drip, hold
 
 
 # --- TLS --------------------------------------------------------------------
@@ -102,10 +102,7 @@ async def m_stall(writer, params):
     """Read the request (already done), then silence forever. The client's
     read/attempt/total timeouts must fire -> strict TimeoutError. We simply never
     write and never close until the client gives up and drops the connection."""
-    try:
-        await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        pass
+    await hold(writer)
 
 
 async def m_slowbody(writer, params):
@@ -303,10 +300,7 @@ async def handle_stall_on_accept(reader, writer, log):
     the client's connect/total timeout fires (TimeoutError)."""
     peer = writer.get_extra_info("peername")
     log("h1 stall-on-accept %s: holding open" % (peer,))
-    try:
-        await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        pass
+    await hold(writer)
 
 
 # --- server startup ---------------------------------------------------------

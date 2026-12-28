@@ -376,7 +376,7 @@ universal invariants:
 | `badframes` | h2 h3 | h2 (`?case=`): frame over the client's `SETTINGS_MAX_FRAME_SIZE`; `INITIAL_WINDOW_SIZE=2^31` (FLOW_CONTROL_ERROR); zero-increment WINDOW_UPDATE; HEADERS on stream 0. h3: control-stream garbage, second SETTINGS | tolerant; violation detected, connection closed, no hang |
 | `zerowindow` | h2 | `INITIAL_WINDOW_SIZE=0` in handshake SETTINGS, never a WINDOW_UPDATE; a POST with a 64 KiB body that can never flush | strict: `TimeoutError`, stream RST by client, FD reclaimed |
 | `headerbomb` | h1 h2 h3 | h1: thousands of 8 KiB header lines; h2: giant HPACK over HEADERS+CONTINUATION + a never-ending CONTINUATION (capped ~64 MiB); h3: one giant QPACK block | tolerant; bounded memory (the heap assertion is the teeth) |
-| `redirectloop` | h1 h2 h3 | valid `302` self-loop (`?n` increments) | strict: bounded 3xx once `maxRedirects` (default 20) is spent |
+| `redirectloop` | h1 h2 h3 | valid `302` self-loop (`?n` increments) | strict: a 3xx after exactly `maxRedirects` hops (5 on the chaos client, so that a chain fits `timeouts.attempt` on a slow host) |
 | *(port-selected)* `vanish-on-accept` / `stall-on-accept` | h1 h2 h3 | RST / never-progress right after accept | tolerant / timeout |
 
 **Established protocol deviations.** `zerowindow` is **h2-only**: aioquic grants
@@ -475,6 +475,10 @@ comparing digests (attempt tallies can wobble slightly with timing).
 | `CHAOS_HEAP_SLACK_MB` | `32` | Nim heap leak bound |
 | `CHAOS_RSS_SLACK_MB` | `128` | RSS leak bound |
 | `CHAOS_SELFTEST` | *(unset)* | `fd` \| `mem` \| `hang`: plant a deliberate leak/hang to prove the assertions fire (expects FAILURES) |
+
+The image pins Nim 2.2.10, which leaks 1 to 3 KB for every failed async request
+(nim-lang/Nim#23615, fixed in 2.2.12). A mixed cell under chaos collects 14 to 19 MB of
+that in an hour, so raise `CHAOS_HEAP_SLACK_MB` by about 20 for every hour past the first.
 
 ```
 NAVI_CHAOS=all NAVI_PROTO=h1 NAVI_CLIENT=all nimble stressRequests

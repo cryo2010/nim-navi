@@ -4,7 +4,9 @@ description: "Install navi and the system libraries it uses on Linux, macOS and 
 
 # Installation
 
-navi needs Nim 2.2.10 or later.
+navi needs Nim 2.2.10 or later. Prefer 2.2.12 or later for a long-running program that uses
+the asyncdispatch or chronos client: with 2.2.10 each failed request
+[leaks 1 to 3 KB](https://github.com/nim-lang/Nim/issues/23615), because of a compiler bug.
 
 ```sh
 nimble add navi

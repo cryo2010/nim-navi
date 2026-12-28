@@ -32,6 +32,13 @@ const chaosYieldMs = 25   ## per-interaction cooperative pause for the async cha
   ## healthy on asyncdispatch, brisk enough for hundreds of chaos ops/s across the
   ## pool. The chaos catalog is coverage-driven, not throughput-driven.
 
+const chaosMaxRedirects = 5
+  ## `maxRedirects` of the chaos client. `timeouts.attempt` bounds a whole redirect
+  ## chain, and every h1 hop costs a TLS handshake (~75 ms in a mixed cell), so the
+  ## default 20 left a 21-request chain about 2.5x headroom: a host that ran slow for
+  ## 10 s failed redirectloop with a TimeoutError. The hop count is asserted instead
+  ## (see `checkHopCount`), which the length of the chain adds nothing to.
+
 # --- xoshiro256** PRNG (explicit state, not std/random) ---------------------
 
 type ChaosRng = object
@@ -276,6 +283,7 @@ proc mkChaosClient(cfg: Config): Navi =
   # interaction opens fresh and reflects the mode it drew. (maxIdleConnsPerHost has
   # no "disable" value -- 0 means default 8 -- so the idle timeout is the lever.)
   c.idleConnTimeout = 1
+  c.maxRedirects = chaosMaxRedirects
   newNavi(c)
 
 proc chaosFail(cfg: Config, kind, msg: string) =
@@ -287,6 +295,21 @@ proc chaosFail(cfg: Config, kind, msg: string) =
 # A request either returns a Response or raises a typed navi error. We map that
 # onto the entry's expected Outcome, hard-failing CHAOS-FAIL(mode) on a strict
 # miss and CHAOS-FAIL(pin) on a version-pin violation of any Response.
+
+proc checkHopCount(cfg: Config, res: Response) =
+  ## The redirectloop server numbers its hops: request `n` (from 0) is answered with a
+  ## Location of `n + 1`. The response that ends the loop therefore tells how many
+  ## redirects navi followed, which must be exactly `maxRedirects`. On h3 an Alt-Svc
+  ## discovery leg spends one without counting it: the first, and another if QUIC
+  ## failed in the middle of the chain.
+  let location = res.headers.get("location")
+  let at = location.find("n=")
+  let followed = if at < 0: -1
+                 else: (try: parseInt(location[at + 2 .. ^1]) - 1 except ValueError: -1)
+  let least = if cfg.proto == "h3": chaosMaxRedirects - 2 else: chaosMaxRedirects
+  if followed notin least .. chaosMaxRedirects:
+    cfg.chaosFail("mode", "redirectloop: expected " & $chaosMaxRedirects &
+      " redirects to be followed, got location '" & location & "'")
 
 proc classifyResponse(plan: var ChaosPlan, e: ChaosEntry, res: Response) =
   ## A Response came back. First the pin (any chaos Response must pass the cell's
@@ -301,6 +324,7 @@ proc classifyResponse(plan: var ChaosPlan, e: ChaosEntry, res: Response) =
     if res.status < 300 or res.status >= 400:
       plan.cfg.chaosFail("mode", e.mode & ": expected a bounded 3xx Response, got " &
         $res.status)
+    plan.cfg.checkHopCount(res)
     plan.counter.tallyOk(e.mode)
   of ocTimeout:
     # A strict-timeout mode must NOT produce a successful Response.

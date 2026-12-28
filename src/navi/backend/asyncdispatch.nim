@@ -200,6 +200,22 @@ type
     ## a single slot is the whole bookkeeping.
     fut: Future[string]
 
+  TlsReadStep = enum
+    ## What one SSL_read came to.
+    tsData
+    tsWantRead
+    tsWantWrite
+    tsEnd           ## close_notify: the peer ended the stream
+    tsUncleanEnd    ## the transport ended without one (a RST, a bare FIN, a dead peer)
+    tsFailed        ## a decrypt or protocol error
+
+  TlsReadEnd = object
+    ## How the TLS stream ended, for all the value copies of a Conn.
+    unclean: bool       ## a read has reported `tsUncleanEnd`
+    met: TlsReadStep    ## the end, once `sslRead` has met it, which can be behind data that
+                        ## it returns first; `tsData` until then. Every later read reports
+                        ## it from here: OpenSSL tells a fatal error only once
+
   SendGate = object
     ## Whose turn it is to write (see `Conn.gate`).
     busy: bool
@@ -240,12 +256,10 @@ type
                         ## owns it (`newClientSslOver`); nil without one. An http
                         ## target has no session of its own: `ssl` is the proxy's then
       hopSlot: SessionSlot  ## `slot`, for the proxy's session
-      uncleanEof: ref bool
-                        ## set when the transport ended without a TLS close_notify (a
-                        ## RST, a bare FIN, a dead peer). Shared across value copies
-                        ## like `state`, because the read that sees the unclean close
-                        ## and the engine that has to reject a read-until-close body
-                        ## hold different copies of the Conn
+      readEnd: ref TlsReadEnd
+                        ## shared across value copies like `state`, because the read
+                        ## that sees an unclean close and the engine that has to reject a
+                        ## read-until-close body hold different copies of the Conn
 
 var openedConnections* {.threadvar.}: int
   ## diagnostic: TCP connections opened by this backend, counted per thread (one navi
@@ -597,13 +611,61 @@ when defined(ssl):
           else: await parked        # nothing to bound: spare the extra future
         else: raise newException(IOError, "navi: SSL_write failed")
 
-  proc markUncleanEof(c: Conn) {.inline.} =
-    ## Remember that the TLS stream ended without a close_notify. Writes through the
-    ## shared cell, so the flag survives the Conn being passed by value.
-    if not c.uncleanEof.isNil: c.uncleanEof[] = true
+  proc readRecord(c: Conn, buf: pointer, len: int, n: var int): TlsReadStep =
+    ## One SSL_read, without waiting: at most one TLS record.
+    # OpenSSL's error queue is per THREAD, not per SSL, and `SSL_get_error` is
+    # documented to be reliable only when that queue was empty before the I/O
+    # call: a stale entry left by ANY earlier OpenSSL call makes it report
+    # SSL_ERROR_SSL for what is really a would-block. One event loop drives every
+    # connection here, and a teardown leaves entries behind -- the decrypt error
+    # on the truncated final record after `shutdownConn`'s SHUT_RDWR (swallowed as
+    # teardown noise in `sslRead`), and `SSL_shutdown` in `freeConn`. Without this
+    # clear, closing ONE connection made the next read on every other live connection
+    # raise "TLS read failed": a WebSocket soak lost 7 of 8 healthy h2 muxes the
+    # moment the first socket closed. Clear the queue before every SSL_* call.
+    ErrClearError()
+    n = SSL_read(c.ssl, buf, len.cint).int
+    if n > 0: return tsData
+    when defined(posix): (let e = errno)       # before another call can change it
+    let err = SSL_get_error(c.ssl, n.cint)
+    if err != SSL_ERROR_ZERO_RETURN and hopEnded(c.hop): return tsUncleanEnd
+    case err
+    of SSL_ERROR_WANT_READ: tsWantRead
+    of SSL_ERROR_WANT_WRITE: tsWantWrite
+    of SSL_ERROR_ZERO_RETURN: tsEnd
+    of SSL_ERROR_SYSCALL:
+      # OpenSSL read the fd directly (SSL_set_fd), so a non-blocking socket that
+      # would block surfaces here as SSL_ERROR_SYSCALL with errno EAGAIN/EWOULDBLOCK
+      # -- NOT a close. This races under load: the readable event that woke
+      # waitRead can be drained by another connection's callback before this
+      # SSL_read runs. Treating it as EOF truncates a mid-body response (the
+      # `response truncated` failure the chaos soak surfaced). It is recoverable:
+      # wait for readability and retry, exactly like WANT_READ. Only a genuine
+      # transport EOF (n == 0, or any other errno) is a real close. Chronos never
+      # hits this because it drives OpenSSL over memory BIOs (no fd for OpenSSL to
+      # EAGAIN on), which is why only the asyncdispatch backend was affected.
+      when defined(posix):
+        if n < 0 and (e == EAGAIN or e == EWOULDBLOCK): tsWantRead
+        else: tsUncleanEnd
+      else: tsUncleanEnd
+    of SSL_ERROR_SSL: tsFailed
+    else: tsUncleanEnd          # any other code -> treat as EOF, unauthenticated
+
+  const maxRecordsPerRead* = 8
+    ## Small enough that many busy connections, each resumed in the same turn of the event
+    ## loop, do not add up: the fairness slice cannot bound that, because every resumed
+    ## reader starts a fresh one. With 32 connections flooded with 13-byte records the p99
+    ## of a turn is 7 ms (3 ms with 1 record, 30 ms with 32), and more records per read
+    ## bring no more throughput. Four full-size records fill the buffer first.
 
   proc sslRead(c: Conn): Future[string] {.async.} =
     ## One chunk of up to `naviReadBufSize` bytes; "" means the peer closed.
+    ##
+    ## It takes the records that are already there, up to `maxRecordsPerRead`. SSL_read returns
+    ## one record at a time, and a server that flushes small messages (SSE events, say)
+    ## puts each in a record of its own. Next to busy transfers each read costs its
+    ## reader a turn of the event loop, so with one record per read such a stream got
+    ## one message per turn, however many were waiting.
     result = newStringUninit(naviReadBufSize)   # overwritten by SSL_read then setLen: no zero-fill
     while true:
       # If `close` ran while we were parked on waitRead, the SSL is already freed.
@@ -613,55 +675,36 @@ when defined(ssl):
       # treats this as a drop.
       if not c.state.isNil and c.state[] == csClosed:
         raise newException(IOError, "navi: connection closed")
-      # OpenSSL's error queue is per THREAD, not per SSL, and `SSL_get_error` is
-      # documented to be reliable only when that queue was empty before the I/O
-      # call: a stale entry left by ANY earlier OpenSSL call makes it report
-      # SSL_ERROR_SSL for what is really a would-block. One event loop drives every
-      # connection here, and a teardown leaves entries behind -- the decrypt error
-      # on the truncated final record after `shutdownConn`'s SHUT_RDWR (swallowed as
-      # teardown noise below), and `SSL_shutdown` in `freeConn`. Without this clear,
-      # closing ONE connection made the next read on every other live connection
-      # raise "TLS read failed": a WebSocket soak lost 7 of 8 healthy h2 muxes the
-      # moment the first socket closed. Clear the queue before every SSL_* call.
-      ErrClearError()
-      let n = SSL_read(c.ssl, addr result[0], result.len.cint).int
-      if n > 0:
-        result.setLen(n); return
-      let err = SSL_get_error(c.ssl, n.cint)
-      if err != SSL_ERROR_ZERO_RETURN and hopEnded(c.hop):
-        c.markUncleanEof()
-        result.setLen(0); return
-      case err
-      of SSL_ERROR_WANT_READ: await waitRead(c.fd)
-      of SSL_ERROR_WANT_WRITE: await waitWrite(c.fd)
-      of SSL_ERROR_ZERO_RETURN:
+      var got, n, taken = 0
+      var step = c.readEnd.met
+      while step == tsData and got < result.len and taken < maxRecordsPerRead and
+            (taken == 0 or not sliceSpent()):
+        step = c.readRecord(addr result[got], result.len - got, n)
+        if step == tsData:
+          got += n
+          inc taken
+      if step notin {tsWantRead, tsWantWrite}: c.readEnd.met = step
+      if got > 0:
+        result.setLen(got)             # the data first; an end behind it is for the next read
+        return
+      case step
+      of tsData: discard               # not without data
+      of tsWantRead:
+        await waitRead(c.fd)
+        sliceRestart()                 # the loop just ran
+      of tsWantWrite:
+        await waitWrite(c.fd)
+        sliceRestart()
+      of tsEnd:
         result.setLen(0); return       # peer sent close_notify: clean EOF
-      of SSL_ERROR_SYSCALL:
-        # OpenSSL read the fd directly (SSL_set_fd), so a non-blocking socket that
-        # would block surfaces here as SSL_ERROR_SYSCALL with errno EAGAIN/EWOULDBLOCK
-        # -- NOT a close. This races under load: the readable event that woke
-        # waitRead can be drained by another connection's callback before this
-        # SSL_read runs. Treating it as EOF truncates a mid-body response (the
-        # `response truncated` failure the chaos soak surfaced). It is recoverable:
-        # wait for readability and retry, exactly like WANT_READ. Only a genuine
-        # transport EOF (n == 0, or any other errno) is a real close. Chronos never
-        # hits this because it drives OpenSSL over memory BIOs (no fd for OpenSSL to
-        # EAGAIN on), which is why only the asyncdispatch backend was affected.
-        #
-        # A genuine EOF here carries no close_notify, so it is recorded before it is
-        # reported: the engine still gets "" (an EOF before any response must keep
-        # being classified as a keep-alive race and replayed), but it can now refuse
-        # a read-until-close body that ends on it (issue #426).
-        when defined(posix):
-          if n < 0 and (errno == EAGAIN or errno == EWOULDBLOCK):
-            await waitRead(c.fd)
-          else:
-            c.markUncleanEof()
-            result.setLen(0); return
-        else:
-          c.markUncleanEof()
-          result.setLen(0); return
-      of SSL_ERROR_SSL:
+      of tsUncleanEnd:
+        # No close_notify, so it is recorded before it is reported: the engine still
+        # gets "" (an EOF before any response must keep being classified as a
+        # keep-alive race and replayed), but it can now refuse a read-until-close body
+        # that ends on it (issue #426).
+        c.readEnd.unclean = true
+        result.setLen(0); return
+      of tsFailed:
         # A decrypt/protocol error. When WE initiated teardown (shutdownConn flipped
         # the state past csOpen and SHUT_RDWR the socket under this parked read), the
         # next SSL_read decrypts the truncated final record and reports SSL_ERROR_SSL:
@@ -673,9 +716,6 @@ when defined(ssl):
         if not c.state.isNil and c.state[] != csOpen:
           result.setLen(0); return
         raise newException(IOError, "navi: TLS read failed")
-      else:
-        c.markUncleanEof()
-        result.setLen(0); return   # any other code -> treat as EOF, unauthenticated
 
 # Byte-I/O primitives the shared tunnel drivers (backend/tunnel) mix in.
 # `c` is the half-built connection: an fd, plus the session with an https:// proxy.
@@ -857,7 +897,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   conn.state = new(ConnectionState)   # csOpen; shared teardown state (see Conn.state)
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`
   when defined(ssl):
-    if tls or proxy.tls: conn.uncleanEof = new(bool)   # see closedCleanly
+    if tls or proxy.tls: conn.readEnd = new(TlsReadEnd)   # see closedCleanly
   # Set by the path below that gives up on `establish`, for a connectMs that is up, a
   # client that was closed or a request that was given up, and raises. asyncdispatch
   # cannot cancel, so this cell is the
@@ -896,6 +936,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       freeFailedSsl(conn.ssl, conn.hop)
       conn.ssl = nil
       conn.hop = nil
+      if not conn.readEnd.isNil: conn.readEnd[] = TlsReadEnd()   # the next one's is its own
       if conn.ownsCtx and not conn.ctx.isNil: conn.ctx.destroyContext()
       conn.ctx = nil
       conn.ownsCtx = false
@@ -1222,7 +1263,7 @@ proc closedCleanly*(c: Conn): bool =
   ## which has no close_notify to look for. The engine consults it before accepting
   ## a body that is delimited by the close itself (issue #426).
   when defined(ssl):
-    if not c.uncleanEof.isNil: return not c.uncleanEof[]
+    if not c.readEnd.isNil: return not c.readEnd.unclean
   true
 
 proc startRead(c: Conn): Future[string] =
@@ -1314,6 +1355,7 @@ proc quiet*(c: Conn): bool {.raises: [].} =
   if not c.parked.isNil and not c.parked.fut.isNil: return false
   let waiting = readableNow(c.fd.SocketHandle)
   when defined(ssl):
+    if not c.readEnd.isNil and c.readEnd.met != tsData: return false
     if not c.ssl.isNil: return tlsQuiet(c.ssl, c.hop, waiting)
   not waiting
 
