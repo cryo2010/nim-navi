@@ -5,7 +5,8 @@ description: >-
   prompt (string): stress run details. Understood hints:
   workload = websockets|requests|sse|stream upload|stream download|mixed;
   protocol = h1|h2|h3|all; client = sync|asyncdispatch|chronos|js|all;
-  duration = e.g. "8 hours", "30m", "90s"; plus optional clients/concurrency/servers/recycle.
+  duration = e.g. "8 hours", "30m", "90s"; plus optional clients/concurrency/servers/recycle,
+  server = hypercorn|vortex, chaos = all|none|fault modes.
   Example: "/navi-stress Stress websockets for 8 hours for all protocols using the chronos client".
 disable-model-invocation: true
 arguments: prompt
@@ -68,7 +69,21 @@ soak that finds cross-workload interactions.)
   "http/3"/"h3"→`h3`, "http/1"/"h1"→`h1`. Default (unset) is `h2`.
 - `NAVI_CLIENT` = `sync` | `asyncdispatch` | `chronos` | `js` | `all` — from "chronos client"→
   `chronos`, "asyncdispatch"→`asyncdispatch`, "sync"→`sync`, "js"/"node"→`js`, "all clients"→
-  `all`. Default (unset) is `all`.
+  `all`. Default (unset) is `all`. js runs once, as h1, because it cannot pin a protocol: when
+  fanning out, give js a single `NAVI_PROTO=h1` cell (js pinned to h2 or h3 is `NO CELLS RAN`).
+- `NAVI_SERVER` = `hypercorn` | `vortex`: the origin under test, from "vortex"/"against vortex"→
+  `vortex`. Default (unset) is `hypercorn`, the interop evidence; keep it unless the prompt asks
+  for vortex. `vortex` serves h1, h2 and h3 from one native Nim process per instance, which suits
+  questions about navi's own throughput, h3 behaviour or fairness. Always say which server
+  produced a number, and never compare rates across the two. `NAVI_RECYCLE` does much less under
+  vortex (nothing at all on h3), so a recycle soak belongs on hypercorn.
+- `NAVI_CHAOS` = `all` | `none` | CSV of `stall,slowbody,truncate,garbage,vanish,badframes`,
+  `zerowindow,headerbomb,redirectloop,vanish-on-accept,stall-on-accept` (no spaces): a
+  misbehaving-server sidecar that separate navi clients attack while the normal verified soak keeps
+  running. **Default (unset) is `none`: chaos is opt-in here, unlike vortex's soak.** From "with
+  chaos"/"hostile servers"/"misbehaving servers"→`all`; a prompt naming specific faults→the
+  matching CSV. `badframes` is h2/h3 only, `zerowindow` is h2 only, sync skips the two `stall`
+  modes, and js is excluded (its cell runs without chaos, so do not report it as chaos coverage).
 - `NAVI_SECONDS` = duration in seconds. Parse natural language: "8 hours"→`28800`,
   "90 minutes"/"90m"→`5400`, "30m"→`1800`, "90s"/"90 seconds"→`90`. Default `60`.
 - `NAVI_REPORT_SECONDS` = **derived, always set it**: `clamp(round(NAVI_SECONDS / 32), 60, 900)`.
@@ -76,7 +91,10 @@ soak that finds cross-workload interactions.)
 - Optional pass-throughs, only if the prompt names them: `NAVI_CLIENT_COUNT`, `NAVI_CONCURRENCY`,
   `NAVI_SERVER_COUNT`, `NAVI_REQ_COMPRESSION`, `NAVI_RESP_COMPRESSION`, `NAVI_CONTENT_TYPES`,
   `NAVI_STREAM_BYTES`, `NAVI_RECYCLE`, `NAVI_KEEPALIVE_MAX`, `NAVI_KEEPALIVE_TIMEOUT`,
-  `NAVI_LOG_ERRORS`.
+  `NAVI_LOG_ERRORS`; for vortex, `NAVI_VORTEX_RUNTIME` (`sync`|`async`|`chronos`, default `sync`)
+  and `NAVI_VORTEX_REF` (a full 40-character nim-vortex sha; the default is pinned); for chaos,
+  `NAVI_CHAOS_CONC` (workers, default 8) and `NAVI_CHAOS_SEED` (default 1; the same seed replays
+  the same schedule, so keep it when reproducing a chaos failure).
 
 Reference (don't re-derive): tasks + the `runStress` env passthrough live in `navi.nimble`;
 the full knob table with defaults and the pass/fail banner semantics are in
@@ -94,15 +112,17 @@ Only include the env vars you actually set. Keep the invariant `<env> nimble str
 
 - Set `NAVI_RUN_ID=<workload>-<proto>-<client>` (e.g. `ws-h3-chronos`) on every cell you fan
   out: it isolates the cell's docker image tag and container name from the sibling cells, so
-  concurrent builds cannot re-tag one another's image and every container has a name.
-- Image: `NAVI_PROTO` of `h3` or `all` → image `navi-stress-h3:<NAVI_RUN_ID>` (heavier build);
-  otherwise `navi-stress:<NAVI_RUN_ID>`. The nimble task builds the image then does
-  `docker run --rm --name navi-stress-<workload>-<NAVI_RUN_ID> … <image>`.
+  concurrent builds cannot re-tag one another's image and every container has a name. If the
+  matrix spans both servers, append the server to the id (e.g. `ws-h3-chronos-vortex`).
+- Image: `NAVI_PROTO` of `h3` or `all`, or `NAVI_SERVER=vortex` on any protocol → repo
+  `navi-stress-h3` (heavier build); otherwise repo `navi-stress`. The nimble task builds
+  `<repo>:<NAVI_RUN_ID>` then does
+  `docker run --rm --name <repo>-<workload>-<NAVI_RUN_ID> … <image>`.
 - Run the built command with **Bash `run_in_background`**, redirecting to
   `<scratchpad>/<workload>.log` (2>&1). The first `docker build` can take a while (minutes for
   the h3 image) — that's expected.
 - Once `docker run` has started, find the container id:
-  `docker ps --filter name=navi-stress-<workload>-<NAVI_RUN_ID> --format '{{.ID}}'` (retry
+  `docker ps --filter name=<repo>-<workload>-<NAVI_RUN_ID> --format '{{.ID}}'` (retry
   until non-empty; the build must finish first).
 
 ## 3. Monitor via `docker logs`, not the piped file
@@ -116,7 +136,12 @@ terminal state**, so the harness wakes this skill exactly at the decision point:
 
 - **PASS**: line matching `== <workload>: all cells passed ==`
 - **FAIL**: any of `== <workload>: FAILURES ==`, `== <workload>: NO CELLS RAN ==`, `mismatch`, `checksum`, `Traceback`,
-  `err[1-9]`, `panic`, `assert`, `Killed`
+  `err[1-9]`, `panic`, `assert`, `Killed`, `CHAOS-FAIL(`
+
+With chaos on, each cell also prints `[<workload> <proto> <client> chaos]` lines tallying each mode
+as `ok/expected/other`; those errors are intended, not failures. Violations print
+`CHAOS-FAIL(hang|pin|mode|fd|mem)`. A clean cell ends with `chaos leak-check ok`. A cell still
+running at `NAVI_SECONDS` + 180 s is killed and fails.
 
 Have the loop print which terminal signature it hit and exit. Also set a `ScheduleWakeup`
 (~1200s) as a fallback heartbeat in case the container hangs and emits nothing. On each wake,
@@ -138,9 +163,12 @@ Go to section 6.
    already exists this session, stay on it.
 4. **Dispatch an opus Agent** (`subagent_type: claude`, `model: opus`) per failure with the
    failing cell, the log tail, and the preserved server logs. Tell the agent to:
-   - Root-cause and fix the issue in the navi source.
+   - Root-cause and fix the issue in the navi source. If the cell ran under `NAVI_SERVER=vortex`,
+     rerun it with `NAVI_SERVER=hypercorn` first: if it passes there, suspect vortex. Confirm with
+     a non-navi client before changing navi, and if it is a vortex bug, report it as such.
    - **Validate with a short, focused run** before committing: same workload, pinned to the
-     failing `NAVI_PROTO` and `NAVI_CLIENT`, `NAVI_SECONDS=120`. Do **not** edit `.nim` while a
+     failing `NAVI_PROTO` and `NAVI_CLIENT`, with the same `NAVI_SERVER`, `NAVI_CHAOS` and
+     `NAVI_CHAOS_SEED`, `NAVI_SECONDS=120`. Do **not** edit `.nim` while a
      stress build is copying the worktree (`stress-builds-from-worktree` memory) — only build
      when no run is active.
    - Commit on the session branch: **one commit per fix**, semantic message, **no AI
