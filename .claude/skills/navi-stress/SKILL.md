@@ -3,7 +3,7 @@ name: navi-stress
 description: >-
   Start and monitor a navi Dockerized stress soak from a plain-English prompt.
   prompt (string): stress run details. Understood hints:
-  workload = websockets|requests|sse|stream upload|stream download;
+  workload = websockets|requests|sse|stream upload|stream download|mixed;
   protocol = h1|h2|h3|all; client = sync|asyncdispatch|chronos|js|all;
   duration = e.g. "8 hours", "30m", "90s"; plus optional clients/concurrency/servers/recycle.
   Example: "/navi-stress Stress websockets for 8 hours for all protocols using the chronos client".
@@ -28,6 +28,7 @@ actually names. Rely on harness defaults for everything unnamed (do not invent v
 
 | Prompt says… | Task |
 | --- | --- |
+| mixed, all workloads at once, interaction, cross-workload | `stressMixed` |
 | websocket, websockets, ws | `stressWs` |
 | request(s), http, verbs, GET/POST/… | `stressRequests` |
 | sse, server-sent, events | `stressSse` |
@@ -36,7 +37,30 @@ actually names. Rely on harness defaults for everything unnamed (do not invent v
 | (unspecified) | `stress` |
 
 Follow the described **workload**, not any task name the user happens to type. "Stress
-websockets" → `stressWs` even if the user wrote `stressRequests`.
+websockets" → `stressWs` even if the user wrote `stressRequests`. (`nimble stress` runs a short
+smoke of all six, `mixed` included, one after another; use it only if the prompt clearly asks for
+an all-workloads smoke. `stressMixed` is different: it drives all five workloads at the same time,
+against one server set and through the same `Navi` instances, for the full duration, which is the
+soak that finds cross-workload interactions.)
+
+**`mixed` specifics:**
+
+- **Clients:** `asyncdispatch`, `chronos` and `js` only. There is no sync mixed client, so leave
+  `sync` out of the matrix when expanding "all clients": a cell pinned to it runs nothing and
+  exits with `NO CELLS RAN`. (`js` with `stressStreamUpload` is the same case.) The js cell mixes
+  four of the five workloads, because js cannot stream a request body.
+- **Worker split:** fixed at requests 40% / ws 20% / sse 20% / upload 10% / download 10% of
+  `NAVI_CLIENT_COUNT` x `NAVI_CONCURRENCY`, and printed at cell start. There is no knob to reshape
+  it or drop a workload; if the prompt asks for that, say so in the report.
+- **Stream size:** leave `NAVI_STREAM_BYTES` unset unless the prompt names a size. `stressMixed`
+  defaults it to 256 MiB, not the 1 GiB of the dedicated stream tasks.
+- **h3:** under the default hypercorn origin the ws workload dials its own QUIC origin, so it does
+  not share a connection with the other four. `NAVI_SERVER=vortex` puts all five on one.
+- **Reading it:** each workload has its own counters and its own zero-work check, so one stalled
+  workload fails the cell. Compare rates to other mixed runs, never to the single-workload cells.
+  If one workload collapses, read `lag avg Xms max Yms` on the final line first: a large lag means
+  the client event loop is starved, not that the origin is slow. A cell can overrun
+  `NAVI_SECONDS` by about one transfer; while report lines keep printing, that is not a hang.
 
 **Env knobs** (set only when named in the prompt):
 
@@ -54,7 +78,7 @@ websockets" → `stressWs` even if the user wrote `stressRequests`.
   `NAVI_STREAM_BYTES`, `NAVI_RECYCLE`, `NAVI_KEEPALIVE_MAX`, `NAVI_KEEPALIVE_TIMEOUT`,
   `NAVI_LOG_ERRORS`.
 
-Reference (don't re-derive): tasks + the `runStress` env passthrough live in `navi.nimble:76-116`;
+Reference (don't re-derive): tasks + the `runStress` env passthrough live in `navi.nimble`;
 the full knob table with defaults and the pass/fail banner semantics are in
 `tests/stress/README.md`.
 
@@ -91,7 +115,7 @@ Start a **Bash `run_in_background`** until-loop over `docker logs -f <id>` that 
 terminal state**, so the harness wakes this skill exactly at the decision point:
 
 - **PASS**: line matching `== <workload>: all cells passed ==`
-- **FAIL**: any of `== <workload>: FAILURES ==`, `mismatch`, `checksum`, `Traceback`,
+- **FAIL**: any of `== <workload>: FAILURES ==`, `== <workload>: NO CELLS RAN ==`, `mismatch`, `checksum`, `Traceback`,
   `err[1-9]`, `panic`, `assert`, `Killed`
 
 Have the loop print which terminal signature it hit and exit. Also set a `ScheduleWakeup`
