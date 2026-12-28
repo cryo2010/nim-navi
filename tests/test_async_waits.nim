@@ -3,7 +3,7 @@
 ## so a TLS write lost the read its notifications, and the end of a wait whose connection
 ## was closed took the registration of whatever socket had the number by then.
 import unittest
-import std/[atomics, importutils, nativesockets, net, os]
+import std/[atomics, heapqueue, importutils, nativesockets, net, os]
 from std/openssl import SSL_shutdown
 import navi/backend/asyncdispatch as be
 import navi/backend/openssl_ctx
@@ -128,11 +128,14 @@ proc reuse(number: AsyncFD): seq[AsyncFD] =
 proc registered(fd: AsyncFD): bool = getGlobalDispatcher().contains(fd)
 
 proc turnsWhile(ms: int): int =
-  ## How often the event loop turns in `ms`.
+  ## How often the event loop turns in `ms`, not counting the turns for timers that an
+  ## earlier `within` left behind: std cannot cancel them, so with `--loop-in-process`
+  ## those of one round of this file end in the middle of the next.
   let over = sleepAsync(ms)
   while not over.finished:
+    let timers = getGlobalDispatcher().timers.len
     poll()
-    inc result
+    if getGlobalDispatcher().timers.len >= timers: inc result
 
 proc handles(): int =
   when defined(windows):
