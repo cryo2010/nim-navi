@@ -108,7 +108,7 @@ class WsH3Protocol(QuicConnectionProtocol):
             # SETTINGS_ENABLE_CONNECT_PROTOCOL=1, which aioquic always advertises;
             # NoConnectProtocolH3 is the opposite, for the gate test.
             cls = H3Connection if ENABLE_CONNECT else NoConnectProtocolH3
-            self._http = cls(self._quic, enable_webtransport=ENABLE_CONNECT)
+            self._http = cls(self._quic)
         if self._http is not None:
             for e in self._http.handle_event(event):
                 self._h3_event(e)
@@ -125,6 +125,8 @@ class WsH3Protocol(QuicConnectionProtocol):
         def feed():
             for name in limits:
                 setattr(quic, name, grant[name])
+            if sid in quic._streams:         # or its window is not looked at
+                quic._queue_stream(quic._streams[sid])
             self.transmit()
 
         def trickle():
@@ -217,9 +219,6 @@ async def main():
     host = os.environ.get("WS_HOST", "127.0.0.1")
     port = int(os.environ.get("WS_PORT", "4433"))
     cfg = QuicConfiguration(is_client=False, alpn_protocols=["h3"])
-    # enable_webtransport (which makes H3Connection advertise
-    # SETTINGS_ENABLE_CONNECT_PROTOCOL=1) requires a datagram frame size.
-    cfg.max_datagram_frame_size = 65536
     cfg.idle_timeout = float(os.environ.get("WS_IDLE_TIMEOUT", "60"))
     if "WS_WINDOW" in os.environ:
         cfg.max_stream_data = int(os.environ["WS_WINDOW"])

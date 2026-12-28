@@ -47,7 +47,7 @@ class Origin(QuicConnectionProtocol):
 
     def quic_event_received(self, event):
         if isinstance(event, ProtocolNegotiated):
-            self.h3 = H3Connection(self._quic, enable_webtransport=True)
+            self.h3 = H3Connection(self._quic)
         elif isinstance(event, (StreamReset, StopSendingReceived)):
             self.gone(event.stream_id)
         elif isinstance(event, ConnectionTerminated):

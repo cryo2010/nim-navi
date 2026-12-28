@@ -448,13 +448,15 @@ proc testAbandoned() =
   when not isSync:                              # which closes the connection
     let api = client(via = careless)
     let headers = initHeaders({"x-pad": repeat('p', 60_000)})
+    let before = seen("open /never")
     for round in 1 .. 24:
       if round == 20: doAssert seen("joined") == 1
       var requests: seq[Future[Response]]
       let token = newCancelToken()
       for _ in 1 .. 50:
         requests.add api.request(GET, origin & "/never", headers = headers, cancel = token)
-      pause(5)
+      # aioquic itself ends those that it had not read to the end.
+      doAssert waitUntil(seen("open /never") == before + round * requests.len)
       token.cancel()
       for request in requests: doAssert request.failure of RequestCancelledError
       api.served("/ok")
