@@ -49,11 +49,21 @@ from aioquic.quic.events import (
     QuicEvent,
     StreamDataReceived,
 )
-from cryptography.hazmat.primitives.serialization import Encoding
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding, load_pem_private_key
 
 conn_ids = itertools.count(1)
 
 SLOW_S = 0.4   # past the 250 ms after which navi starts on the host's next address
+
+
+def load_credential(config, chain, key):
+    """`config.load_cert_chain`, which refuses the key of another certificate: the case
+    "badsig" has one."""
+    with open(chain, "rb") as pem:
+        config.certificate, *config.certificate_chain = x509.load_pem_x509_certificates(pem.read())
+    with open(key, "rb") as pem:
+        config.private_key = load_pem_private_key(pem.read(), password=None)
 
 
 def hold_back(server):
@@ -162,7 +172,7 @@ async def main(logfile, specs):
             case, address, port, chain, key = spec.split("=")
             case, *quirks = case.split("+")
             config = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN)
-            config.load_cert_chain(chain, key)
+            load_credential(config, chain, key)
             leaf = config.certificate.public_bytes(Encoding.DER)
             if "nocert" in quirks:
                 nocert.append(leaf)
