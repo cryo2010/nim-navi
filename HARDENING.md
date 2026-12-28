@@ -448,9 +448,14 @@ pin or the verify callback refuses, is marked broken for a doubling backoff wind
 one per request. A refused pin or callback is still an error for the request that met it,
 never a silent fallback; later requests go over TCP, where the pins are checked again.
 
-On the async clients a failed h3 connect leaks its exception, about 1 KB or less: chronos
-4.6 does not free one that crosses an async proc, and std/asyncdispatch (Nim 2.2.10) one
-that an async proc catches, as the fallback does. The backoff keeps that rare.
+### Failed requests and the Nim version
+
+Build a long-running service that uses an async client with Nim 2.2.12 or later. Up to
+2.2.10 the compiler does not free an exception that an async proc catches by type
+([nim-lang/Nim#23615](https://github.com/nim-lang/Nim/issues/23615)), whatever library
+the proc is from. On the asyncdispatch and chronos clients every failed attempt then
+leaks 1 to 3 KB: a refused connection, a timeout, a cut response, a failed h3 connect.
+Requests that succeed leak nothing, and neither does the sync client.
 
 ### Proxy
 

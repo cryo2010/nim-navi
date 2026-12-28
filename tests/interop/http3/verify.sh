@@ -216,8 +216,8 @@ for PROBE in $PROBES; do
   # caFile replaces the default store rather than adding to it.
   SSL_CERT_FILE="$WORK/root.pem" probe otherroot store valid 20
   probe root addresses
-  # std/asyncdispatch never frees an exception that an async proc catches after an await
-  # (Nim 2.2.10), as falling back to h2 and `close` do: no leak detection for these.
+  # Nim 2.2.10 never frees an exception that an async proc catches after an await
+  # (nim-lang/Nim#23615, fixed in 2.2.12), as falling back to h2 and `close` do: no leak detection for these.
   leaks=
   if [ "$PROBE" = async ]; then leaks=:detect_leaks=0; fi
   ASAN_OPTIONS="${ASAN_OPTIONS:-}$leaks" probe root fallback \

@@ -476,6 +476,10 @@ comparing digests (attempt tallies can wobble slightly with timing).
 | `CHAOS_RSS_SLACK_MB` | `128` | RSS leak bound |
 | `CHAOS_SELFTEST` | *(unset)* | `fd` \| `mem` \| `hang`: plant a deliberate leak/hang to prove the assertions fire (expects FAILURES) |
 
+The image pins Nim 2.2.10, which leaks 1 to 3 KB for every failed async request
+(nim-lang/Nim#23615, fixed in 2.2.12). A mixed cell under chaos collects 14 to 19 MB of
+that in an hour, so raise `CHAOS_HEAP_SLACK_MB` by about 20 for every hour past the first.
+
 ```
 NAVI_CHAOS=all NAVI_PROTO=h1 NAVI_CLIENT=all nimble stressRequests
 ```

@@ -107,7 +107,7 @@ nimble add navi
 
 ### System Requirements
 
-- Nim >= 2.2.10
+- Nim >= 2.2.10 (>= 2.2.12 for long-running programs on the async clients: older compilers leak 1 to 3 KB per failed request, [nim-lang/Nim#23615](https://github.com/nim-lang/Nim/issues/23615))
 - OpenSSL, for https. Compile your program with `-d:ssl`:
   ```
   nim c -r -d:ssl yourapp.nim
