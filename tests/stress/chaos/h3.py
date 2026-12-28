@@ -384,7 +384,7 @@ async def m_redirectloop(proto, stream_id, params, target):
     H3Connection. Because the chaos client shares ONE h3 connection per worker
     across ALL modes, each hop arrives as a fresh request stream on this same
     connection -- handle_request already routes each stream here independently, so
-    all ~20 hops stay fast (no per-hop handshake) and finish inside the client's
+    all hops stay fast (no per-hop handshake) and finish inside the client's
     10s total timeout even under a heavy streaming workload."""
     n = qint(params, "n", 0)
     proto._http.send_headers(stream_id, [

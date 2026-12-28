@@ -424,7 +424,7 @@ async def m_redirectloop(reader, writer, ib):
     violation modes -- serve it through H2Connection across MANY streams on ONE
     connection: send a valid 302 for each request the client makes and keep the
     connection alive for the next hop. Reusing a single h2 connection (rather than a
-    fresh TLS handshake per redirect) is what keeps all ~20 hops fast enough to
+    fresh TLS handshake per redirect) is what keeps every hop fast enough to
     finish inside the client's 10s total timeout even when a heavy streaming workload
     is starving the shared event loop -- closing per hop instead makes redirectloop
     time out / keep-alive-race under load, a strict-mode failure that is really load,
