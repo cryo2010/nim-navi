@@ -247,6 +247,7 @@ end-to-end suites drive).
 | Test | Verifies |
 |------|----------|
 | `test_cookies.nim` | Cookie jar expiry (Max-Age and Expires) and domain/path matching (RFC 6265) |
+| `test_httpdate.nim` | The HTTP date parser (RFC 9110 and RFC 6265 forms, calendar arithmetic against std/times), and that 10 000 mutated headers and bodies (fixed seed) bring no Defect out of any response parser |
 | `test_digest.nim` | Digest auth: the pure computation (RFC 2617 vector) and the 401-challenge/retry flow end to end |
 | `test_duplex.nim`, `test_duplex_async.nim`, `test_duplex_chronos.nim` | `stream()` with a request body, one spec (`duplex_spec.nim`) on every native client over http/1.1, http/1.1 over TLS and h2, against an origin that answers while the body arrives, before it, or not at all, and records what became of each upload (`support_duplex.nim`): full duplex, backpressure, trailers both ways, early responses, failing producers, `close`/cancel/deadline/drop, no replay, no descriptor left behind. `http3/run.sh` runs the same programs over h3. `request()` with an early answer is covered as well, and so are uploads that are given up while nobody reads the response |
 | `test_stream_decompress.nim` | Streaming-response decompression: the incremental decoder fed across chunk boundaries, the `stream()` path decoding a body, and stacked `Content-Encoding` |

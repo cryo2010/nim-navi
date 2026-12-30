@@ -9,7 +9,7 @@
 ## intentionally not implemented here.
 
 import std/[strutils, sequtils, algorithm, times, options]
-import ./headers, ./url, ./request, ./response
+import ./headers, ./url, ./request, ./response, ./httpdate
 
 type
   Cookie = object
@@ -66,24 +66,9 @@ proc `$`*(jar: CookieJar): string =
     if c.expires.isSome: result.add "; Expires=" & $c.expires.get
     else: result.add "; session"
 
-const dateFormats = [
-  "ddd, dd MMM yyyy HH:mm:ss 'GMT'",   # RFC 1123 (the common form)
-  "ddd, dd-MMM-yyyy HH:mm:ss 'GMT'",   # RFC 1123 with dashes
-  "dddd, dd-MMM-yy HH:mm:ss 'GMT'",    # RFC 850
-  "ddd MMM d HH:mm:ss yyyy",           # asctime
-]
-
 const maxCookieAge = 315_360_000
   ## Ten years. The server picks `Max-Age`, and one near `high(int)` would overflow the
   ## clock arithmetic, which is a Defect.
-
-proc parseHttpDate(s: string): Option[Time] =
-  ## Parse an Expires value, trying the formats seen in Set-Cookie in practice.
-  let t = s.strip.replace("  ", " ")   # asctime pads single-digit days with two
-  for fmt in dateFormats:
-    try: return some(parse(t, fmt, utc()).toTime)
-    except CatchableError: discard
-  none(Time)
 
 proc domainMatches(host, domain: string): bool =
   ## RFC 6265 5.1.3: host equals domain, or is a subdomain of it.

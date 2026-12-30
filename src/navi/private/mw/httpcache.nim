@@ -11,7 +11,7 @@
 ## of scope.
 
 import std/[times, tables, strutils]
-import ../../core/[request, response, headers, url]
+import ../../core/[request, response, headers, url, httpdate]
 
 type
   CacheEntry = object
@@ -68,19 +68,6 @@ proc parseCacheControl(h: Headers): CacheControl =
       of "max-age":
         try: result.maxAge = parseInt(val)
         except ValueError: discard
-
-const httpDateFormats = [
-  "ddd, dd MMM yyyy HH:mm:ss 'GMT'",
-  "ddd, dd-MMM-yyyy HH:mm:ss 'GMT'",
-  "dddd, dd-MMM-yy HH:mm:ss 'GMT'",
-]
-
-proc parseHttpDate(s: string): Option[Time] =
-  let t = s.strip
-  if t.len == 0: return
-  for fmt in httpDateFormats:
-    try: return some(parse(t, fmt, utc()).toTime)
-    except CatchableError: discard
 
 # --- keying / vary ------------------------------------------------------------
 

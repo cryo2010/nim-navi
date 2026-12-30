@@ -1,6 +1,7 @@
 ## Retry backoff unit tests, focused on Retry-After parsing (RFC 9110).
 import unittest
 import navi/core/[headers, response, retry, request]
+import navi/backend/timing
 
 proc respWith(retryAfter: string): Response =
   var h = initHeaders()
@@ -23,6 +24,24 @@ suite "retry backoff (Retry-After)":
 
   test "a past HTTP-date Retry-After clamps to 0":
     check backoffMs(1, respWith("Wed, 09 Jun 2021 10:18:14 GMT"), policy) == 0
+
+  test "a malformed HTTP-date Retry-After falls back to exponential backoff (#530)":
+    # Each of these raised a Defect in `times.parse`, which ends the program.
+    for raw in ["Sun, 06 Nov 2094 08:49:37 GM", "Sun, 06 Nov 2094 08:49:61 GMT",
+                "Sun, 06 Nov 2094 08:60:00 GMT"]:
+      check backoffMs(1, respWith(raw), policy) in [100, 5000]
+
+  test "all three date forms of RFC 9110 are honored":
+    for raw in ["Sun, 06 Nov 2094 08:49:37 GMT", "Sunday, 06-Nov-44 08:49:37 GMT",
+                "Sun Nov  6 08:49:37 2094"]:
+      check backoffMs(1, respWith(raw), policy) == 5000
+
+  test "without a maxDelay the wait is still one that a timer can take (#530)":
+    # The timers add it to the clock, and that sum overflowed.
+    for delay in [0, high(int)]:
+      let unbounded = RetryPolicy(limit: 3, maxDelay: delay)
+      check backoffMs(1, respWith("9999999999999"), unbounded) == maxBudgetMs
+      check backoffMs(1, respWith("Sun, 06 Nov 2094 08:49:37 GMT"), unbounded) == maxBudgetMs
 
   test "a negative Retry-After falls back to exponential backoff":
     check backoffMs(1, respWith("-5"), policy) == 100        # attempt 1: 100 * 2^0

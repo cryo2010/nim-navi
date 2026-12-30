@@ -98,6 +98,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   otherwise by what had been handed to the connection.
 - **A server can no longer crash the client with a huge lifetime.** `Max-Age` of a cookie or
   `ma=` of an `Alt-Svc` near 2^63 raised an `OverflowDefect`. Both are cut to ten years.
+- **A malformed date in a response can no longer end the program.** A cut-off zone, a minute
+  of 60 or a second of 61 in the `Expires` of a cookie, in `Retry-After`, or, with
+  `mw.cache()`, in `Expires` or `Date`, raised a Defect that no handler catches. navi now
+  reads dates with a parser of its own that cannot raise, and takes all three forms of
+  RFC 9110. A long `Retry-After` with `retry.maxDelay = 0` overflowed the timer in the same
+  way; the wait is cut to about 24 days. An `Alt-Svc` port over 65535 is ignored (#530).
 - **sync: nothing is written to a WebSocket's connection after `close`.** A `receive` after
   your own `close` still worked through what had arrived before, and answered a ping among
   it. The pong went to the closed descriptor, which may have been another socket of the

@@ -1,7 +1,8 @@
 ## Retry policy: which requests may be retried, and how long to wait.
 
 import std/[strutils, times, monotimes]
-import ./headers, ./request, ./response
+import ./headers, ./request, ./response, ./httpdate
+from ../backend/timing import maxBudgetMs
 
 proc isRetryableVerb*(verb: HttpVerb, policy: RetryPolicy): bool =
   ## Whether `verb` is eligible for retry under `policy` (idempotent by default).
@@ -120,11 +121,9 @@ proc retryAfterMs(resp: Response): int =
     # backoffMs then clamps the (still large) result to the policy's maxDelay.
     return min(secs, high(int) div 1000) * 1000
   except ValueError: discard
-  try:
-    let at = parse(raw, "ddd, dd MMM yyyy HH:mm:ss 'GMT'", utc())
-    return max(0, int((at.toTime - getTime()).inMilliseconds))
-  except TimeParseError, ValueError:
-    return -1
+  let at = parseHttpDate(raw)
+  if at.isNone: return -1
+  int(clamp((at.get - getTime()).inMilliseconds, 0, maxBudgetMs.int64))
 
 type RetryDeadline* = object
   ## An absolute deadline for the *whole* request (all attempts, redirects, and
@@ -201,8 +200,9 @@ proc backoffWithinDeadline*(d: RetryDeadline, backoff: int): int =
 proc backoffMs*(attempt: int, resp: Response, policy: RetryPolicy): int =
   ## Wait before retry `attempt`: a `Retry-After` value takes precedence,
   ## otherwise capped exponential backoff. Either way it is bounded by
-  ## `policy.maxDelay` so a hostile `Retry-After` cannot stall the client.
+  ## `policy.maxDelay` so a hostile `Retry-After` cannot stall the client, and by what
+  ## a timer can take: past that the clock arithmetic overflows, which is a Defect.
   let ra = retryAfterMs(resp)
-  let cap = if policy.maxDelay > 0: policy.maxDelay else: high(int)
+  let cap = if policy.maxDelay > 0: min(policy.maxDelay, maxBudgetMs) else: maxBudgetMs
   if ra >= 0: return min(cap, ra)
   min(cap, 100 * (1 shl min(attempt - 1, 6)))
