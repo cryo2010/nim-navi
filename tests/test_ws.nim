@@ -1,7 +1,7 @@
 ## Sans-io WebSocket core: RFC 6455 handshake + frame codec vectors.
 
 import unittest
-import std/[base64, strutils]
+import std/[base64, sequtils, strutils]
 import navi/proto/ws
 import navi/private/sha1js       # the pure-Nim SHA-1 the js target hashes accepts with
 import checksums/sha1            # ... cross-checked against the native implementation
@@ -460,18 +460,36 @@ suite "websocket frame codec":
         check all == payload[0 ..< size]
 
   test "nextPiece should go on with a frame that next has begun (#575)":
-    let payload = "0123456789".repeat(20_000)
+    let payload = "0123456789".repeat(200_000)
     let wire = encodeFrame(opText, payload, masked = false)
-    var d: WsDecoder
-    var f: Frame
-    d.feed(wire[0 .. 150_000])
-    check not d.next(f)
-    var got = ""
-    while d.nextPiece(f): got.add f.payload
-    d.feed(wire[150_001 .. ^1])
-    while d.nextPiece(f): got.add f.payload
-    check f.fin
-    check got == payload
+    for (cut, more) in [(1_500_000, 0), (1_500_000, 7), (50_000, 100), (12, 0)]:
+      checkpoint $(cut, more)
+      var d: WsDecoder
+      var f: Frame
+      var pieces: seq[Frame]
+      d.feed(wire[0 ..< cut])
+      check not d.next(f)
+      d.feed(wire[cut ..< cut + more])
+      while d.nextPiece(f): pieces.add f
+      check pieces.mapIt(it.payload.len).foldl(a + b, 0) == cut + more - 10
+      d.feed(wire[cut + more .. ^1])
+      while d.nextPiece(f): pieces.add f
+      check pieces.allIt(it.payload.len in 1 .. maxPieceBytes)
+      check pieces.mapIt(it.opcode) ==
+        @[opText] & newSeqWith(pieces.high, opContinuation)
+      check pieces.mapIt(it.fin) == newSeqWith(pieces.high, false) & @[true]
+      check pieces.mapIt(it.payload).join == payload
+
+  test "memory should be taken as a payload arrives, not as its header says (#566)":
+    const header = "\x82\x7f\x00\x00\x00\x00\x03\xc0\x00\x00"       # 60 MiB
+    for streamed in [false, true]:
+      var d: WsDecoder
+      var f: Frame
+      let before = getOccupiedMem()
+      d.feed(header & "a")
+      if streamed: check d.nextPiece(f)
+      else: check not d.next(f)
+      check getOccupiedMem() - before < 1_000_000
 
   test "a large frame should be buffered once, and not before it arrives (#566)":
     var payload = newString(5_000_000)

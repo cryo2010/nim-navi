@@ -229,6 +229,9 @@ proc encodeFrame*(opcode: Opcode, payload: string, masked = true,
 
 const wsCompactMin = 8 * 1024
   ## Smallest consumed prefix worth shifting the retained bytes for (see `compact`).
+const wsKeptMax = 1024 * 1024
+  ## Largest buffer to keep for the next read. No read brings that much: it is what `next`
+  ## had gathered of a frame that is then read with `nextPiece`.
 
 proc compact(d: var WsDecoder) =
   ## Reclaim the consumed prefix of the frame buffer. A read whose frames are all
@@ -239,7 +242,7 @@ proc compact(d: var WsDecoder) =
   ## re-copying a large remainder on every feed to drop a few consumed bytes.
   if d.pos == 0: return
   if d.pos >= d.buf.len:
-    d.buf.setLen(0)
+    if d.buf.len > wsKeptMax: d.buf = "" else: d.buf.setLen(0)
   elif d.pos >= wsCompactMin and d.pos >= d.buf.len - d.pos:
     let keep = d.buf.len - d.pos
     when defined(js):                     # no moveMem (and no pointers) on js
@@ -394,17 +397,20 @@ proc nextPiece*(d: var WsDecoder, f: var Frame): bool =
   ## can be final.
   if not d.readHeader(rejectMasked = true): return false
   if uint64(d.head.payload.len) + d.left <= uint64(maxPieceBytes): return d.takeFrame(f)
-  if d.head.payload.len == 0:                    # (else `next` has begun with the frame)
-    let n = int(min(d.left, uint64(min(d.buf.len - d.pos, maxPieceBytes))))
-    if n == 0: return false
-    d.head.payload = newStringOfCap(n)
-    d.room = n
-    d.take(n)
-  let rest = Frame(opcode: opContinuation, fin: d.head.fin)
-  f = move(d.head)
-  f.fin = f.fin and d.left == 0
+  if d.head.payload.len > 0:                     # `next` has begun with the frame: undo it
+    d.left += uint64(d.head.payload.len)
+    d.head.payload.add d.buf[d.pos .. ^1]
+    d.buf = move(d.head.payload)
+    d.pos = 0
+  let n = int(min(d.left, uint64(min(d.buf.len - d.pos, maxPieceBytes))))
+  if n == 0: return false
+  d.head.payload = newStringOfCap(n)
+  d.room = n
+  d.take(n)
+  f = Frame(fin: d.head.fin and d.left == 0, opcode: d.head.opcode,
+            payload: move(d.head.payload))
+  d.head.opcode = opContinuation
   d.inFrame = d.left > 0
-  d.head = rest
   d.room = 0
   true
 
