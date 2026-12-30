@@ -581,14 +581,16 @@ when not isSync:
         os.sleep(60)
         await sleepAsync(when defined(useChronos): chronos.milliseconds(1) else: 1)
     let hogging = hog()
-    for i in 0 ..< 10:
-      let api = client(idle = 20)
-      let (a, b) = (api.get(origin & "/ok"), api.get(origin & "/ok"))
-      doAssert ((now a).httpVersion, (now b).httpVersion) == ("HTTP/3", "HTTP/3")
+    for i in 0 ..< 40:
+      let api = client(idle = 1)
+      # In use, so that the task which looks for idle connections runs all along.
+      let busy = now api.stream(GET, twoWay & "/drip")
+      doAssert (now api.get(origin & "/ok")).httpVersion == "HTTP/3", $i
+      now busy.close()
       now api.close()
     done = true
     now hogging
-    doAssert seen("joined") == 11
+    doAssert seen("joined") == 81
     echo "new connections saw their first request"
 
 let all = commandLineParams()
