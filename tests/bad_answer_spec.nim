@@ -46,6 +46,20 @@ proc badAnswerSpec(name, base: string) =
             check (await api.get("/ok")).status == 200
             await api.close()
 
+    test "a body that only the close ends should not end with a reset (#522)":
+      for streamed in [false, true]:
+        scenario:
+          let api = newApi()
+          var got = ""
+          template read(path: string) =
+            if streamed:
+              let sr = await api.stream(GET, path)
+              while (got = await sr.readChunk(); got.len > 0): check got == "some"
+            else: check (await api.get(path)).body == "some"
+          read("/close")
+          expect IOError: read("/reset")
+          await api.close()
+
     test "a malformed answer to an Expect should raise its error (#521)":
       # The async clients went on reading after it, without end.
       scenario:

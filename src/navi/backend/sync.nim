@@ -120,6 +120,13 @@ type
     readMs: int         ## per-read stall timeout in ms; 0 blocks indefinitely
     deadline: MonoTime  ## absolute overall deadline; enforced when `bounded`
     bounded: bool       ## whether `deadline` is active (total timeout set)
+    uncleanEof: ref bool
+                        ## set when the transport ended without a TLS close_notify (a
+                        ## RST, a bare FIN, a dead peer), or in cleartext with an error.
+                        ## A `ref` so every value copy
+                        ## of the Conn observes it, like the async backends' `state`:
+                        ## the reader that sees the unclean close and the engine that
+                        ## has to reject a read-until-close body are different copies
     when defined(ssl):
       ssl: SslPtr       ## the TLS connection; nil for plain http
       ctx: SslContext   ## the (usually shared) SSL_CTX this connection used
@@ -129,12 +136,6 @@ type
                         ## owns it (`newClientSslOver`); nil without one. An http
                         ## target has no session of its own: `ssl` is the proxy's then
       hopSlot: SessionSlot  ## `slot`, for the proxy's session
-      uncleanEof: ref bool
-                        ## set when the transport ended without a TLS close_notify (a
-                        ## RST, a bare FIN, a dead peer). A `ref` so every value copy
-                        ## of the Conn observes it, like the async backends' `state`:
-                        ## the reader that sees the unclean close and the engine that
-                        ## has to reject a read-until-close body are different copies
 
 template await*(x: untyped): untyped = x
 
@@ -627,10 +628,8 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # `result.slot` is set by every TLS branch above, so a rejection here also
       # evicts this peer's cached session and blocks a late ticket (issue #440).
       postHandshakeVerify(result.ssl, host, cfg, result.slot)
-    if not result.ssl.isNil:   # an http target too, when the proxy is spoken to over TLS
-      # One cell per TLS connection, allocated here (never on a read path): the
-      # close_notify verdict `closedCleanly` reports (issue #426).
-      result.uncleanEof = new(bool)
+  # One cell per connection, allocated here (never on a read path), for `closedCleanly`.
+  result.uncleanEof = new(bool)
   # From here on the socket never blocks: every read and write waits in a poll, which
   # is what lets a deadline cover it.
   result.fd.setBlocking(false)
@@ -669,13 +668,11 @@ proc waitReadable(c: Conn, ms: int): bool =
   pollWait(addr pfd, 1, ms) > 0
 
 proc closedCleanly*(c: Conn): bool =
-  ## Whether the end of this connection was authenticated. True until a TLS read
-  ## sees the transport die without a close_notify, and always true for plain http,
-  ## which has no close_notify to look for. The engine consults it before accepting
-  ## a body that is delimited by the close itself (issue #426).
-  when defined(ssl):
-    if not c.uncleanEof.isNil: return not c.uncleanEof[]
-  true
+  ## Whether this connection was ended on purpose. True until a TLS read sees the
+  ## transport die without a close_notify (issue #426), or one in cleartext fails, on a
+  ## reset for example (issue #522): a bare FIN is all that plain http has. The engine
+  ## consults it before accepting a body that is delimited by the close itself.
+  c.uncleanEof.isNil or not c.uncleanEof[]
 
 proc readBudgetMs(c: Conn): int =
   ## The wait budget for one read: the per-read stall limit capped by the time left
@@ -769,12 +766,12 @@ proc sendAll*(c: Conn, data: string) =
     elif n < 0 and interrupted(): discard
     else: raise newException(IOError, "navi: socket write failed")
 
-when defined(ssl):
-  proc markUncleanEof(c: Conn) {.inline.} =
-    ## Remember that the TLS stream ended without a close_notify. Writes through the
-    ## shared cell, so the flag survives the Conn being passed by value.
-    if not c.uncleanEof.isNil: c.uncleanEof[] = true
+proc markUncleanEof(c: Conn) {.inline.} =
+  ## Remember for `closedCleanly` how the stream ended. Writes through the shared cell,
+  ## so the flag survives the Conn being passed by value.
+  if not c.uncleanEof.isNil: c.uncleanEof[] = true
 
+when defined(ssl):
   const
     sslWantsRead = -1
     sslWantsWrite = -2
@@ -851,7 +848,8 @@ proc recvSome*(c: Conn): string =
     if wouldBlock():
       c.awaitData(limit)
     elif not interrupted():
-      n = 0                         # a reset reads as the end, like a close
+      c.markUncleanEof()            # a reset reads as the end, but not as a close
+      n = 0
       break
   buf.setLen(n)
   buf
@@ -899,7 +897,9 @@ proc tryRecv*(c: Conn): tuple[blocked: bool, data: string] =
       buf.setLen(max(n, 0))
       return (n < 0, buf)
   n = sysRecv(c.fd, addr buf[0], buf.len)
-  if n < 0 and (wouldBlock() or interrupted()): return (true, "")
+  if n < 0:
+    if wouldBlock() or interrupted(): return (true, "")
+    c.markUncleanEof()              # as in `recvSome`
   buf.setLen(max(n, 0))
   (false, buf)
 

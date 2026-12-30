@@ -209,10 +209,10 @@ type
     tsUncleanEnd    ## the transport ended without one (a RST, a bare FIN, a dead peer)
     tsFailed        ## a decrypt or protocol error
 
-  TlsReadEnd = object
-    ## How the TLS stream ended, for all the value copies of a Conn.
-    unclean: bool       ## a read has reported `tsUncleanEnd`
-    met: TlsReadStep    ## the end, once `sslRead` has met it, which can be behind data that
+  ReadEnd = object
+    ## How the stream ended, for all the value copies of a Conn.
+    unclean: bool       ## a read has reported `tsUncleanEnd`, or failed in cleartext
+    met: TlsReadStep    ## over TLS: the end, once `sslRead` has met it, which can be behind data that
                         ## it returns first; `tsData` until then. Every later read reports
                         ## it from here: OpenSSL tells a fatal error only once
 
@@ -247,6 +247,10 @@ type
                         ## read yields EOF instead of dereferencing the freed SSL (a
                         ## UAF crash). A `ref` so all copies of the Conn value observe
                         ## the same transition.
+    readEnd: ref ReadEnd
+                        ## shared across value copies like `state`, because the read
+                        ## that sees an unclean close and the engine that has to reject a
+                        ## read-until-close body hold different copies of the Conn
     when defined(ssl):
       ssl: SslPtr       ## the TLS connection; nil for plain http
       ctx: SslContext   ## the (usually shared) SSL_CTX this connection used
@@ -256,10 +260,6 @@ type
                         ## owns it (`newClientSslOver`); nil without one. An http
                         ## target has no session of its own: `ssl` is the proxy's then
       hopSlot: SessionSlot  ## `slot`, for the proxy's session
-      readEnd: ref TlsReadEnd
-                        ## shared across value copies like `state`, because the read
-                        ## that sees an unclean close and the engine that has to reject a
-                        ## read-until-close body hold different copies of the Conn
 
 var openedConnections* {.threadvar.}: int
   ## diagnostic: TCP connections opened by this backend, counted per thread (one navi
@@ -896,8 +896,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   conn.gate = (ref SendGate)(waits: new(SendWaits))
   conn.state = new(ConnectionState)   # csOpen; shared teardown state (see Conn.state)
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`
-  when defined(ssl):
-    if tls or proxy.tls: conn.readEnd = new(TlsReadEnd)   # see closedCleanly
+  conn.readEnd = new(ReadEnd)         # see closedCleanly
   # Set by the path below that gives up on `establish`, for a connectMs that is up, a
   # client that was closed or a request that was given up, and raises. asyncdispatch
   # cannot cancel, so this cell is the
@@ -936,7 +935,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       freeFailedSsl(conn.ssl, conn.hop)
       conn.ssl = nil
       conn.hop = nil
-      if not conn.readEnd.isNil: conn.readEnd[] = TlsReadEnd()   # the next one's is its own
+      conn.readEnd[] = ReadEnd()      # the next one's is its own
       if conn.ownsCtx and not conn.ctx.isNil: conn.ctx.destroyContext()
       conn.ctx = nil
       conn.ownsCtx = false
@@ -1258,13 +1257,14 @@ proc rearm*(c: var Conn, readMs = 0, totalMs = 0) =
   c.readMs = readMs
 
 proc closedCleanly*(c: Conn): bool =
-  ## Whether the end of this connection was authenticated. True until a TLS read
-  ## sees the transport die without a close_notify, and always true for plain http,
-  ## which has no close_notify to look for. The engine consults it before accepting
-  ## a body that is delimited by the close itself (issue #426).
-  when defined(ssl):
-    if not c.readEnd.isNil: return not c.readEnd.unclean
-  true
+  ## Whether this connection was ended on purpose. True until a TLS read sees the
+  ## transport die without a close_notify (issue #426), or one in cleartext fails, on a
+  ## reset for example (issue #522): a bare FIN is all that plain http has. The engine
+  ## consults it before accepting a body that is delimited by the close itself.
+  c.readEnd.isNil or not c.readEnd.unclean
+
+proc isPlain(c: Conn): bool {.inline.} =
+  when defined(ssl): c.ssl.isNil else: true
 
 proc startRead(c: Conn): Future[string] =
   ## Begin one read, resuming the one a previous `recvWithin` parked rather than
@@ -1275,7 +1275,17 @@ proc startRead(c: Conn): Future[string] =
     return
   when defined(ssl):
     if not c.ssl.isNil: return sslRead(c)
-  wakeable(c.fd, recv(c.fd, naviReadBufSize))
+  # Without the default SafeDisconn, which makes a reset look like a close (see `outcome`).
+  wakeable(c.fd, recv(c.fd, naviReadBufSize, {}))
+
+template outcome(c: Conn, begun: Future[string]): string =
+  ## Await a read of `startRead`. A cleartext connection that failed has ended too, but not
+  ## in a way that can end a body (`readEnd`). (No proc, which would copy every chunk.)
+  yield begun
+  if begun.failed and c.isPlain and begun.error of OSError:
+    c.readEnd.unclean = true
+    ""
+  else: begun.read
 
 proc takenBytes*(c: Conn): int =
   ## What the peer has taken of everything sent so far.
@@ -1306,7 +1316,7 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
       if limit.expired(waits, c.fd.SocketHandle):
         retireFailure(readFut)
         raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
-  result = await readFut
+  result = c.outcome(readFut)
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
 
 proc recvKept*(c: Conn): Future[string] {.async.} =
@@ -1315,7 +1325,7 @@ proc recvKept*(c: Conn): Future[string] {.async.} =
   yieldSlice()
   let readFut = c.startRead()
   let parks = not readFut.finished
-  result = await readFut
+  result = c.outcome(readFut)
   if parks: sliceRestart()
 
 proc readLimit*(c: Conn): ReadLimit = unsent.startRead(c.gate.waits, c.fd.SocketHandle, c.readMs)
@@ -1346,7 +1356,7 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
     else:
       c.parked.fut = readFut
     return (true, "")
-  return (false, await readFut)
+  return (false, c.outcome(readFut))
 
 proc quiet*(c: Conn): bool {.raises: [].} =
   ## Whether an idle connection is open with nothing waiting to be read, so that the

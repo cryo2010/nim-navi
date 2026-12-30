@@ -554,6 +554,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   sync client's HTTP/2 connections (#561).
 - **asyncdispatch, chronos: a malformed answer to `Expect: 100-continue` raises its error.** The
   request hung for good, or until a timeout that hid the reason (#521).
+- **A cleartext response cut short by a reset is an error.** Without a `Content-Length` or
+  chunked framing it came back as a complete 200 with whatever had arrived. A plain close
+  still ends such a body, as HTTP/1.1 has it (#522).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

@@ -24,7 +24,7 @@ const h1TruncatedErr* =
 const h2TruncatedErr* =
   "navi: http/2 response truncated (connection closed before the stream completed)"
 const uncleanEofErr* =
-  "navi: TLS connection closed without close_notify; response may be truncated"
+  "navi: connection reset, or closed without the close_notify of TLS; response may be truncated"
   # bodyLengthErr is defined in proto/h2/conn (shared with the h2 muxes).
 
 proc raiseHttpError(req: Request, resp: Response) =
@@ -113,9 +113,8 @@ template h1RequireCleanEof*(transport, parser: typed) =
   ## Guard a body that ended because the connection did. A read-until-close body has
   ## no end marker of its own, so the only proof that the peer meant to stop there is
   ## TLS's close_notify: without it an injected RST (or a bare FIN) truncates the body
-  ## and the response still looks complete. `closedCleanly` is false exactly when the
-  ## TLS transport died before OpenSSL saw a close_notify, and is always true for a
-  ## plaintext connection, which has nothing to authenticate the close with.
+  ## and the response still looks complete. In cleartext a FIN has to do, but a reset is
+  ## no end either. `closedCleanly` tells.
   ## Length- and chunk-delimited bodies carry their own framing and are already
   ## checked by the parser, so they keep their behaviour and never reach this.
   mixin closedCleanly

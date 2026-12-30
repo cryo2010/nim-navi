@@ -20,6 +20,8 @@
 ##   /garbage  nothing, but the second request of a connection gets a head that is no HTTP
 ##   /half     the end of the connection, in the middle of the answer
 ##   /endless  is a body without a length and without an end
+##   /reset    is a body without a length, cut by a reset
+##   /close    is the same body, ended as it should be
 ##   /huge     nothing, but the answer has a Content-Length of 1 TB and no body
 ##   /ticket   over TLS a new session ticket, 50 ms later
 ##
@@ -31,8 +33,11 @@ when defined(ssl):
   proc SSL_new_session_ticket(ssl: SslPtr): cint
     {.cdecl, dynlib: DLLSSLName, importc.}         # OpenSSL 3.0
   proc SSL_do_handshake(ssl: SslPtr): cint {.cdecl, dynlib: DLLSSLName, importc.}
-when defined(posix): from std/posix import signal, SIGPIPE, SIG_IGN
-else: from std/winlean import accept
+when defined(posix):
+  from std/posix import signal, SIGPIPE, SIG_IGN, SOL_SOCKET, SO_LINGER, setsockopt, SockLen
+else:
+  from std/winlean import accept, SOL_SOCKET, setsockopt, SockLen
+  const SO_LINGER = 0x80.cint
 
 type
   Conn = tuple[fd: SocketHandle, tls: bool, number: int]
@@ -44,6 +49,7 @@ var
   proxied*: Atomic[int]            ## connections through the proxy that are still open
   proxyIdle*: Atomic[int]          ## looks in a row at which the proxy had nothing to do
   inAnswer {.threadvar.}: bool
+  resets {.threadvar.}: bool
 
 proc answers(on: bool) =
   if on != inAnswer: discard answering.fetchAdd(if on: 1 else: -1)
@@ -51,6 +57,11 @@ proc answers(on: bool) =
 
 proc response(body: string): string =
   "HTTP/1.1 200 OK\r\ncontent-length: " & $body.len & "\r\n\r\n" & body
+
+proc reset(fd: SocketHandle) =
+  var now = when defined(windows): [1.cushort, 0.cushort] else: [1.cint, 0.cint]
+  doAssert setsockopt(fd, SOL_SOCKET, SO_LINGER, addr now, sizeof(now).SockLen) == 0
+  fd.close()
 
 proc serve(c: Socket, arg: Conn) =
   # `{}`: with the default SafeDisconn, a send to a client that left is tried forever.
@@ -72,6 +83,15 @@ proc serve(c: Socket, arg: Conn) =
     if path == "/huge":
       c.send("HTTP/1.1 200 OK\r\ncontent-length: 1000000000000\r\n\r\n", {})
       discard c.recv(1)            # until the client has left
+      return
+    if path in ["/reset", "/close"]:
+      c.send("HTTP/1.1 200 OK\r\n\r\nsome", {})
+      if path == "/reset":
+        sleep(50)                  # some systems drop what has not been read yet
+        resets = true
+      else:
+        when defined(ssl):
+          if arg.tls: discard SSL_shutdown(c.sslHandle)
       return
     if path == "/endless":
       c.send("HTTP/1.1 200 OK\r\n\r\n", {})
@@ -131,7 +151,8 @@ proc connection(arg: Conn) {.thread.} =
           ctx.wrapConnectedSocket(c, handshakeAsServer)
       serve(c, arg)
     except CatchableError: discard
-    arg.fd.hangUp()              # not `c.close`, which would say goodbye on /cut
+    if resets: arg.fd.reset()
+    else: arg.fd.hangUp()        # not `c.close`, which would say goodbye on /cut
     answers false
 
 when defined(ssl):
