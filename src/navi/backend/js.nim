@@ -94,6 +94,10 @@ proc causeMsg(e: JsObject): cstring {.importjs:
   "((e) => { const c = e && e.cause; return c ? String(c.message !== undefined ? c.message : c) : ''; })(#)".}
   ## `err.cause.message`, e.g. "other side closed"; "" if there is no cause.
 
+proc isTimeout(e: JsObject): bool {.importjs:
+  "((e) => !!e && e.name === 'TimeoutError')(#)".}
+  ## Whether it is the expiry of `abortAfter`.
+
 const raceCauseCodes = ["ECONNRESET", "EPIPE", "ECONNABORTED",
                         "UND_ERR_SOCKET", "UND_ERR_CLOSED"]
   ## Socket-level causes of a `fetch` rejection: the connection died after it was
@@ -101,11 +105,13 @@ const raceCauseCodes = ["ECONNRESET", "EPIPE", "ECONNABORTED",
   ## had begun, since `fetch` resolves once the headers arrive. Connect-phase codes
   ## (ECONNREFUSED, ENOTFOUND, UND_ERR_CONNECT_TIMEOUT) are deliberately absent.
 
-proc describeCaught(prefix: string): (string, string) =
+proc describeUnlessTimeout(prefix: string): (string, string) =
   ## `prefix & message (code: cause message)` for the error being handled, and the
-  ## cause code. undici's `fetch` rejects with a bare TypeError("fetch failed") and
-  ## puts the real reason in `err.cause`; dropping it made a failure undiagnosable.
+  ## cause code. undici's `fetch` rejects with a bare TypeError("fetch failed") and puts
+  ## the real reason in `err.cause`; dropping it made a failure undiagnosable. Raises a
+  ## `TimeoutError` instead if the error is the expiry of `abortAfter`.
   let e = caughtJsError()
+  if isTimeout(e): raise newException(TimeoutError, "navi: request timed out")
   let code = $causeCode(e)
   let cmsg = $causeMsg(e)
   var msg = prefix & getCurrentExceptionMsg()
@@ -121,7 +127,7 @@ proc fetchRejected(): ref IOError =
   ## dropped pooled connection, so the retry layer replays it only when that is safe
   ## (an idempotent method, or an Idempotency-Key; RFC 9110 9.2.2). Anything else
   ## (DNS, refused, TLS, a browser's causeless "Failed to fetch") stays a plain IOError.
-  let (msg, code) = describeCaught("navi: fetch failed: ")
+  let (msg, code) = describeUnlessTimeout("navi: fetch failed: ")
   if code in raceCauseCodes: newException(KeepAliveRaceError, msg)
   else: newException(IOError, msg)
 
@@ -131,7 +137,7 @@ proc jsText(res: JsObject): Future[cstring] {.async.} =
     result = await jsTextRaw(res)
   except:  # noqa: bare - a body-read rejection is a native JS error (no Nim m_type)
     if getCurrentException() != nil: raise
-    raise newException(IOError, describeCaught("navi: body read failed: ")[0])
+    raise newException(IOError, describeUnlessTimeout("navi: body read failed: ")[0])
 
 proc readChunkJs(reader: JsObject): Future[JsObject] {.importjs: "#.read()".}
 
@@ -144,7 +150,7 @@ proc readChunk(reader: JsObject): Future[JsObject] {.async.} =
     result = await readChunkJs(reader)
   except:  # noqa: bare - a body-read rejection is a native JS error (no Nim m_type)
     if getCurrentException() != nil: raise
-    raise newException(IOError, describeCaught("navi: body read failed: ")[0])
+    raise newException(IOError, describeUnlessTimeout("navi: body read failed: ")[0])
 
 proc buildInit(req: Request, signal: JsObject, hasSignal: bool): JsObject =
   result = newJsObject()

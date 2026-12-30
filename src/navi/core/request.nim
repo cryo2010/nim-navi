@@ -8,7 +8,7 @@ from std/uri import encodeQuery
 import ./headers, ./url, ./response, ./multipart, ./version, ./cancel,
        ./exchange
 import ../backend/api
-from ../backend/timing import maxBudgetMs
+from ../backend/timing import budgetMs
 export options, multipart
 
 type
@@ -60,14 +60,15 @@ type
     methods*: set[HttpVerb]         ## verbs eligible for retry (idempotent by default)
     statuses*: seq[int]             ## response statuses that trigger a retry
     maxDelay*: int                  ## upper bound on the wait between attempts, ms
-    noReplay*: bool                 ## never re-send a request because its connection
-                                    ## broke before an answer. By default an idempotent
-                                    ## or keyed request that meets a stale pooled
-                                    ## connection goes out once more on a fresh one,
-                                    ## outside `limit` and unseen by the caller. With
-                                    ## `limit = 0` and this set, a request is sent at
-                                    ## most once and the error is raised (redirects and
-                                    ## a digest challenge are still answered)
+    noReplay*: bool                 ## never re-send a request that failed without an
+                                    ## answer: the error of the first try is raised,
+                                    ## whatever `limit` is. That covers the retries
+                                    ## after an error or `timeouts.attempt`, and the one
+                                    ## re-send outside `limit` that an idempotent or
+                                    ## keyed request gets when it meets a stale pooled
+                                    ## connection. A status in `statuses` is an answer
+                                    ## and still retried up to `limit` times, and
+                                    ## redirects and a digest challenge are answered
 
   Timeouts* = object
     ## Per-phase deadlines in milliseconds; 0 (default) disables that phase's
@@ -85,7 +86,8 @@ type
                     ## total)`. Unlike a `total` expiry (terminal), an `attempt`
                     ## expiry is retryable under the normal policy, so a slow attempt
                     ## can be abandoned and re-tried against a healthier connection
-                    ## while `total` still caps the whole request. 0 disables.
+                    ## while `total` still caps the whole request. A `stream()` is
+                    ## one attempt, to the end of its body. 0 disables.
     h2KeepAlive*: int  ## HTTP/2 PING keepalive interval (ms) for a connection with
                        ## active streams: after this long idle, PING the peer; if a
                        ## second interval passes with no inbound frame at all, treat the
@@ -192,9 +194,8 @@ type
                                 ## means "use config.timeouts.total". The sync and batch
                                 ## retry loops set this to the REMAINING whole-request
                                 ## budget before each attempt so a retried attempt does
-                                ## not get a fresh `totalMs` (issue #359), and on sync and
-                                ## js `next` sets it to what the middleware left of
-                                ## `total`. The native async backends ignore it (their outer `guard` bounds the
+                                ## not get a fresh `totalMs` (issue #359). The async
+                                ## backends ignore it (their outer `guard` bounds the
                                 ## whole request); their connect already `discard`s the
                                 ## total deadline.
     abort*: CancelToken         ## asyncdispatch only, nil elsewhere: tripped when nobody
@@ -257,7 +258,7 @@ proc idlePerHost*(opts: NaviConfigBase): int =
   if opts.maxIdleConnsPerHost > 0: opts.maxIdleConnsPerHost else: 8
 proc idleGlobal*(opts: NaviConfigBase): int = opts.maxIdleConns
   ## Global idle-connection cap; 0 = unlimited.
-proc idleTimeoutMs*(opts: NaviConfigBase): int = min(opts.idleConnTimeout, maxBudgetMs)
+proc idleTimeoutMs*(opts: NaviConfigBase): int = budgetMs(opts.idleConnTimeout)
   ## Idle-connection lifetime in ms; 0 = no timeout.
 
 proc checkH2Windows*(opts: NaviConfigBase) =
@@ -272,28 +273,29 @@ proc checkH2Windows*(opts: NaviConfigBase) =
   check(opts.h2StreamWindow, 16_384, "h2StreamWindow")
   check(opts.h2ConnWindow, 65_535, "h2ConnWindow")
 
-# The timeouts are read through these, which cut them to `maxBudgetMs` (24 days): one near
-# `high(int)` would overflow the clock arithmetic, here or in chronos, which is a Defect.
+# The timeouts are read through these, which cut them to 0 .. `maxBudgetMs` (24 days): one
+# near either end of `int` would overflow the clock arithmetic, here or in chronos, which
+# is a Defect.
 
-proc connectMs*(opts: NaviConfigBase): int = min(opts.timeouts.connect, maxBudgetMs)
+proc connectMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.connect)
   ## Deadline for TCP connect + TLS handshake, in ms; 0 disables.
-proc readMs*(opts: NaviConfigBase): int = min(opts.timeouts.read, maxBudgetMs)
+proc readMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.read)
   ## Per-read stall deadline while waiting for a response chunk, in ms; 0 disables.
-proc totalMs*(opts: NaviConfigBase): int = min(opts.timeouts.total, maxBudgetMs)
+proc totalMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.total)
   ## Overall request deadline in ms, including retries/redirects; 0 disables.
-proc attemptMs*(opts: NaviConfigBase): int = min(opts.timeouts.attempt, maxBudgetMs)
+proc attemptMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.attempt)
   ## Per-attempt wall-clock deadline in ms (see `Timeouts.attempt`); 0 disables.
 proc totalMsFor*(opts: NaviConfigBase, req: Request): int =
   ## The total/connect budget to use for this attempt: the request's per-attempt
   ## `deadlineMs` override when set (the remaining whole-request budget threaded by
-  ## `next` and the sync/batch retry loop, issue #359), else the config's `total`. The
-  ## sync backend acts on this at connect and js for a `fetch`; the native async
-  ## backends bound the whole request with their outer `guard` instead.
+  ## the sync/batch retry loop, issue #359), else the config's `total`. Only the
+  ## sync backend acts on this at connect; the async backends bound the whole
+  ## request with their outer `guard` instead.
   if req.deadlineMs > 0: req.deadlineMs else: opts.totalMs
-proc expectContinueMs*(opts: NaviConfigBase): int = min(opts.expectContinueMs, maxBudgetMs)
+proc expectContinueMs*(opts: NaviConfigBase): int = budgetMs(opts.expectContinueMs)
   ## How long to wait for an interim `100 Continue` before sending an HTTP/1.1
   ## request body, in ms; 0 (the default) disables the `Expect: 100-continue` gate.
-proc h2KeepAliveMs*(opts: NaviConfigBase): int = min(opts.timeouts.h2KeepAlive, maxBudgetMs)
+proc h2KeepAliveMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.h2KeepAlive)
   ## HTTP/2 PING keepalive interval in ms for a connection with active streams; 0
   ## disables. Detects a dead/wedged connection (no PONG) so its streams fail over.
 
@@ -528,7 +530,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   let resolved = resolveBody(body, form)
   result.body = resolved.content
   result.bodyStream = resolved.stream
-  result.expectContinueMs = min(opts.expectContinueMs, maxBudgetMs)
+  result.expectContinueMs = budgetMs(opts.expectContinueMs)
   result.noReplay = opts.retry.noReplay
   if resolved.stream != nil:
     result.hasStreamedBody = true   # a sync producer is non-replayable (see isReplayable)

@@ -58,6 +58,7 @@ type
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call)
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
     exchange: Exchange       ## for navi's own middleware
+    deadline: RetryDeadline  ## `timeouts.total`, for all that the chain does together
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.closure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -152,12 +153,13 @@ proc deliverWhole(resp: Response, sink: BodySink): Future[Response] {.async.} =
   return resp
 
 proc runCore(client: Navi, req0: Request, cancel: CancelToken,
-             userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
+             userSink: BodySink, gate: SinkGate,
+             deadline: RetryDeadline): Future[Response] {.async.} =
   ## The innermost `next`: buffered request with the policy navi owns here (cookie
   ## jar, retries with backoff, size cap, throw-on-non-2xx). Redirects and decoding
   ## are the runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
-  ## the caller's gated sink.
-  var req = req0
+  ## the caller's gated sink. `deadline` is that of the whole call, whichever `next`
+  ## this is.
   var resp: Response
   var attempt = 0
   var replayed = false   # this attempt's one transport-level replay is spent
@@ -166,22 +168,23 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
     # js uploads are buffered (fetch cannot stream), so a js request body is always
     # replayable; redirects/digest are the runtime's, so those mirrors stay inert.
     gate.retryReplayable = true
-    gate.retryVerb = req.verb
+    gate.retryVerb = req0.verb
     gate.policy = policy
     gate.wantsThrow = client.config.wantsThrow
     gate.http = client.config.http
   while true:
     throwIfCancelled(cancel)
     if gate != nil: gate.attempt = attempt
+    if deadline.isSpent: raiseTotalTimeout(client.config)
     var failed = false
+    var req = req0            # a new one each time, for the cookies the jar has by now
     if not client.jar.isNil: applyCookies(client.jar, req)
     try:
-      # `fetch` can only bound a whole try via `AbortSignal.timeout`, so both
-      # `total` and the per-attempt cap (#375) apply per fetch here (the runtime
-      # owns the cross-retry timing); use the smaller of the two. A fetch abort is
-      # caught below and retried under the normal policy, matching the native
-      # backends' retryable per-attempt timeout.
-      let fetchMs = effectiveAttemptMs(totalMsFor(client.config, req), client.config.attemptMs)
+      # `fetch` can only bound a whole try, via `AbortSignal.timeout`: by what is left of
+      # `total`, or by the per-attempt cap (#375) if that is smaller. An abort is caught
+      # below and retried under the normal policy while `total` allows it, matching the
+      # native backends' retryable per-attempt timeout.
+      let fetchMs = effectiveAttemptMs(deadline.attemptBudgetMs, client.config.attemptMs)
       resp = await fetchExchange(req, nil, fetchMs, cancel,
                                  client.config.maxResponseBytes, userSink, gate)
     except CatchableError as e:
@@ -213,10 +216,15 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
       break
     inc attempt
     replayed = false
-    await sleep(backoffMs(attempt, resp, policy))
+    # When the budget does not reach for another try: the last response if there is one.
+    let backoff = backoffWithinDeadline(deadline, backoffMs(attempt, resp, policy))
+    if backoff < 0:
+      if not failed: break
+      raiseTotalTimeout(client.config)
+    await sleep(backoff)
   enforceMaxResponse(resp, client.config.maxResponseBytes)
   if client.config.wantsThrow and not resp.ok:
-    raiseHttpError(req, resp)      # HttpError carries the buffered body
+    raiseHttpError(req0, resp)     # HttpError carries the buffered body
   # Delivery-rule fallback: deliver a surfaced final body that was buffered (a gate
   # miss, e.g. a retry-budget-exhausted final with throwHttpErrors off) to the sink in
   # one call, then clear it. Mirrors the native engine fallback. The buffered body came
@@ -244,9 +252,8 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
     ctx.req.attach ctx.exchange
-    # `timeouts.total` counts from the start of the call, the middleware included.
-    ctx.req.deadlineMs = ctx.exchange.remainingMs(ctx.clientv.config.totalMs)
-    ctx.res = await runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate)
+    ctx.res = await runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate,
+                            ctx.deadline)
   else:
     let m = mws[ctx.idx]
     inc ctx.idx
@@ -324,10 +331,11 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
   let resolved = await bufferBody(body, asyncStream)
   let req = buildRequest(client.config, verb, target, headers, resolved,
                          form, params)
+  let deadline = initRetryDeadline(client.config.totalMs)
   if client.config.middleware.len == 0:
-    return await runCore(client, req, cancel, userSink, gate)
+    return await runCore(client, req, cancel, userSink, gate, deadline)
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
-                        userSink: userSink, gate: gate,
+                        userSink: userSink, gate: gate, deadline: deadline,
                         exchange: newExchange(cancel, not userSink.isNil))
   return await runChain(ctx)
 
@@ -455,7 +463,8 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   throwIfCancelled(cancel)             # a producer may have taken its time
   var rq = buildRequest(client.config, verb, target, headers, resolved, params = params)
   if not client.jar.isNil: applyCookies(client.jar, rq)
-  let (res, controller) = await fetchOpen(rq, client.config.totalMs, cancel)
+  let budgetMs = client.config.streamMs
+  let (res, controller) = await fetchOpen(rq, budgetMs, cancel)
   let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
   let handle = StreamResponse(resp: headerSnapshot(res), client: client, res: res,
     controller: controller, cancel: cancel, hook: hook, cap: client.config.maxResponseBytes)

@@ -10,7 +10,7 @@
 # error to raise once the core has settled. See asyncdispatch_impl / chronos_impl.
 
 import navi/core/cancel
-import navi/core/exchange  # timedOut
+import navi/core/retry     # raiseTimeout
 
 template armCancelHook*(cancel: CancelToken; cancelFut: untyped): int =
   ## Register the wakeup that completes `cancelFut` when the token trips; the id is for
@@ -29,4 +29,4 @@ proc raiseGuardExpiry*(totalMs: int; cancel: CancelToken) =
   ## across backends (same errors, same messages).
   if cancel != nil and cancel.cancelled:
     raise newException(RequestCancelledError, "navi: request cancelled")
-  raise timedOut(totalMs)
+  raiseTimeout(totalMs)

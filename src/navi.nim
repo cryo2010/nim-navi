@@ -63,6 +63,7 @@ type
                              ## forwarded to the request core once the chain is spent
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
     exchange: Exchange       ## for navi's own middleware
+    deadline: RetryDeadline  ## `timeouts.total`, for all that the chain does together
   NaviMiddleware* = proc(ctx: NaviContext) {.closure.}
     ## A middleware step: read/modify `ctx.req`, call `ctx.next()` to proceed --
     ## or skip it to short-circuit -- then read/modify `ctx.res`. Run in order;
@@ -489,14 +490,15 @@ proc transport(client: Navi, req: Request, sink: BodySink,
       client.altSvc.recordFrom(req.url, alt)
 
 proc runCore(client: Navi, req0: Request, cancel: CancelToken,
-             userSink: BodySink = nil, gate: SinkGate = nil): Response =
+             userSink: BodySink, gate: SinkGate,
+             deadline: RetryDeadline): Response =
   ## The innermost `next`: the full policy layer for one buffered request. `userSink`
   ## / `gate` (when set) stream the final response body to the caller's gated sink.
+  ## `deadline` is that of the whole call, whichever `next` this is.
   var req = req0
   # It may be a middleware's own by now.
-  req.bodyStream = req.bodyStream.within(
-    initGiveUp(totalMsFor(client.config, req), cancel))
-  performRequest(client, req, cancel, nil, userSink, gate)
+  req.bodyStream = req.bodyStream.within(initGiveUp(deadline.attemptBudgetMs, cancel))
+  performRequest(client, req, cancel, nil, userSink, gate, deadline)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -515,9 +517,8 @@ proc next*(ctx: NaviContext) =
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
     ctx.req.attach ctx.exchange
-    # `timeouts.total` counts from the start of the call, the middleware included.
-    ctx.req.deadlineMs = ctx.exchange.remainingMs(ctx.clientv.config.totalMs)
-    ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate)
+    ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate,
+                      ctx.deadline)
   else:
     let m = mws[ctx.idx]
     inc ctx.idx
@@ -551,12 +552,13 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      userSink: BodySink = nil, gate: SinkGate = nil): Response =
   var req = buildRequest(client.config, verb, target, headers, body,
                          form, params, trailers)
+  let deadline = initRetryDeadline(client.config.totalMs)
   if client.config.middleware.len == 0:
-    return runCore(client, req, cancel, userSink, gate)
+    return runCore(client, req, cancel, userSink, gate, deadline)
   # Here, and not only in `runCore`: a middleware may read the body itself.
   req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
-                        userSink: userSink, gate: gate,
+                        userSink: userSink, gate: gate, deadline: deadline,
                         exchange: newExchange(cancel, not userSink.isNil))
   ctx.next()
   deliverRest(ctx)

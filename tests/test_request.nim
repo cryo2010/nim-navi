@@ -31,6 +31,30 @@ suite "default identity headers":
     check not built(decompress = false).headers.contains("accept-encoding")
     check "zstd" in built(decompress = true).headers.get("accept-encoding")
 
+suite "a relative target joins the prefixUrl":
+  proc joined(prefix, target: string, params: seq[(string, string)] = @[]): string =
+    var cfg = NaviConfigBase(prefixUrl: prefix)
+    $buildRequest(cfg, GET, target, initHeaders(), params = params).url
+
+  test "it is appended to the path":
+    for (prefix, target) in {"https://h/v1": "users", "https://h/v1/": "/users",
+                             "https://h/v1/": "users"}:
+      check joined(prefix, target) == "https://h/v1/users"
+    check joined("https://h", "users?q=1") == "https://h/users?q=1"
+
+  test "a query of the prefix stays a query (#542)":
+    check joined("https://h/v1?k=1", "users") == "https://h/v1/users?k=1"
+    check joined("https://h/v1/?k=1", "/users") == "https://h/v1/users?k=1"
+    check joined("https://h/v1?k=1", "users?q=a/b") == "https://h/v1/users?k=1&q=a/b"
+    check joined("https://h/v1?k=/", "?q=1") == "https://h/v1/?k=/&q=1"
+    check joined("https://h?k=1", "users", @{"q": "2"}) == "https://h/users?k=1&q=2"
+    check joined("https://h/v1?k=1", "") == "https://h/v1?k=1"
+    check joined("https://h/v1?k=1", "https://x/y") == "https://x/y"
+
+  test "a fragment of the prefix is dropped (#542)":
+    check joined("https://h/v1#top", "users") == "https://h/v1/users"
+    check joined("https://h/v1?k=1#a?b/", "users#c") == "https://h/v1/users?k=1#c"
+
 # --- toBody arm selection ---------------------------------------------------
 
 type Point = object

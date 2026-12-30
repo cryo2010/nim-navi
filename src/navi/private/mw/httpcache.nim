@@ -15,7 +15,7 @@
 ## entries, and drops what was not used for the longest time.
 
 import std/[times, tables, strutils, hashes, lists, sets]
-import ../../core/[request, response, headers, url, cookies, digest, exchange]
+import ../../core/[request, response, headers, url, cookies, digest, exchange, httpdate]
 
 type
   CacheEntry = ref object
@@ -172,19 +172,6 @@ proc requestControl(h: Headers): CacheControl =
   result = parseCacheControl(h)
   if not h.contains("cache-control") and "no-cache" in h.get("pragma").toLowerAscii:
     result.noCache = true
-
-const httpDateFormats = [
-  "ddd, dd MMM yyyy HH:mm:ss 'GMT'",
-  "ddd, dd-MMM-yyyy HH:mm:ss 'GMT'",
-  "dddd, dd-MMM-yy HH:mm:ss 'GMT'",
-]
-
-proc parseHttpDate(s: string): Option[Time] =
-  let t = s.strip
-  if t.len == 0: return
-  for fmt in httpDateFormats:
-    try: return some(parse(t, fmt, utc()).toTime)
-    except CatchableError: discard
 
 # --- keying / vary ------------------------------------------------------------
 

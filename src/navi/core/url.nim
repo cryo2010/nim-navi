@@ -23,6 +23,12 @@ proc hostLiteral*(u: Url): string =
   let h = u.host
   if ':' in h and not h.startsWith("["): "[" & h & "]" else: h
 
+proc parsePort*(s: string): int =
+  ## 1 .. 65535, or 0 for anything else.
+  if s.len notin 1 .. 5 or not s.allCharsInSet(Digits): return 0
+  result = parseInt(s)
+  if result > 65535: result = 0
+
 proc port*(u: Url): int =
   ## Explicit port, or the scheme default (443 for https, else 80). A malformed or
   ## out-of-range port (e.g. from a crafted redirect Location) raises a clear
@@ -102,8 +108,10 @@ proc path*(u: Url): string =
   if u.raw.path.len == 0: "/" else: u.raw.path
 
 proc requestTarget*(u: Url): string =
-  ## The origin-form target sent on the request line: path plus query.
-  result = if u.raw.path.len == 0: "/" else: u.raw.path
+  ## The origin-form target sent on the request line: path plus query. It always starts
+  ## with a slash, since `absoluteTarget` puts it right after the host.
+  result = u.raw.path
+  if not result.startsWith('/'): result.insert("/", 0)
   if u.raw.query.len > 0:
     result.add('?')
     result.add(u.raw.query)
@@ -123,20 +131,63 @@ proc absoluteTarget*(u: Url): string =
 
 proc join*(prefix: string, target: string): Url =
   ## Resolve `target` against `prefix` (ky's prefixUrl semantics). An absolute
-  ## `target` (has a scheme) wins outright; otherwise it is appended to prefix.
+  ## `target` (has a scheme) wins outright; otherwise it is appended to the path of
+  ## the prefix. A query of the prefix goes in front of the target's; its fragment, which
+  ## is never sent, is dropped.
   if target.len == 0:
     return parseUrl(prefix)
   let t = parseUri(target)
   if t.scheme.len > 0 or prefix.len == 0:
     return parseUrl(target)
-  var base = prefix
+  let pathEnd = prefix.find({'?', '#'})
+  var base = if pathEnd < 0: prefix else: prefix[0 ..< pathEnd]
   if not base.endsWith('/'): base.add('/')
-  return parseUrl(base & target.strip(leading = true, trailing = false, chars = {'/'}))
+  result = parseUrl(base & target.strip(leading = true, trailing = false, chars = {'/'}))
+  if pathEnd >= 0:
+    let query = parseUri(prefix).query
+    if query.len > 0:
+      result.raw.query = if result.raw.query.len == 0: query
+                         else: query & "&" & result.raw.query
+
+proc removeDotSegments(path: string): string =
+  ## RFC 3986 5.2.4: `path` with its `.` and `..` segments worked in. `..` stops at the
+  ## root, and an absolute path stays one.
+  let absolute = path.startsWith('/')
+  let segments = path.split('/')
+  var kept: seq[string]
+  for i in ord(absolute) .. segments.high:
+    let segment = segments[i]
+    if segment == ".." and kept.len > 0: discard kept.pop()
+    if segment notin [".", ".."]: kept.add segment
+    elif i == segments.high: kept.add ""      # "/a/b/.." is the directory "/a/"
+  (if absolute: "/" else: "") & kept.join("/")
 
 proc resolve*(base: Url, location: string): Url =
   ## Resolve a redirect target (absolute or relative) against `base`, per
   ## RFC 3986. An absolute `location` replaces the base outright.
-  Url(raw: combine(base.raw, parseUri(location)))
+  ##
+  ## Not `uri.combine`: that one turns `/a/../../b` into `b`, without the slash. Sent to a
+  ## proxy as `http://a.test` & `b`, it names another host (#531).
+  let target = parseUri(location)
+  let sameScheme = target.scheme.len == 0 or
+                   cmpIgnoreCase(target.scheme, base.raw.scheme) == 0
+  if not sameScheme or target.hostname.len > 0:
+    result.raw = target
+    if target.scheme.len == 0: result.raw.scheme = base.raw.scheme
+    result.raw.path = removeDotSegments(target.path)
+    return
+  # No authority: that of the base, also for `https:///y` against https.
+  result = base
+  result.raw.anchor = target.anchor
+  if target.path.len == 0:
+    if target.query.len > 0: result.raw.query = target.query
+    return
+  result.raw.query = target.query
+  var path = target.path
+  if not path.startsWith('/'):               # relative to the directory of the base
+    path = base.raw.path[0 .. base.raw.path.rfind('/')] & path
+    if not path.startsWith('/'): path.insert("/", 0)
+  result.raw.path = removeDotSegments(path)
 
 proc withQuery*(u: Url, params: openArray[(string, string)]): Url =
   ## Return a copy of `u` with `params` appended to the query string.

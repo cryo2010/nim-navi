@@ -471,6 +471,11 @@ task jsEnd, "navi/js end-of-stream runtime test (Node)":
   # tripped token ends both.
   exec "bash tests/interop/js_end.sh"
 
+task jsPolicy, "navi/js deadline and retry policy runtime test (Node)":
+  # `timeouts.total` spans the retries and the middleware of a call, `timeouts.attempt`
+  # bounds a stream, `retry.noReplay` sends once, and a retry sends the current cookies.
+  exec "bash tests/interop/js_policy.sh"
+
 task jsReplay, "navi/js keep-alive race replay + fetch error cause runtime test (Node)":
   # A request whose socket drops before any response is replayed when safe (GET, or a
   # POST with an Idempotency-Key), an unkeyed POST surfaces KeepAliveRaceError, and

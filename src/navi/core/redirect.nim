@@ -1,5 +1,6 @@
 ## Redirect handling: deciding whether to follow and rewriting the request.
 
+import std/strutils
 import ./headers, ./url, ./request
 
 proc isRedirect*(status: int): bool =
@@ -39,21 +40,31 @@ proc preservesBody*(status: int, verb: HttpVerb): bool =
   of 301, 302: verb in {GET, HEAD}
   else: true            # 307/308: method and body preserved verbatim
 
-proc redirectRequest*(req: Request, status: int, location: string): Request =
+proc redirectRequest*(req: Request, status: int, location: string;
+                      digestAnswered = false): Request =
   ## Build the follow-up request for a redirect response, applying the usual
-  ## method rewrites and stripping Authorization when the origin changes.
+  ## method rewrites and stripping Authorization when the origin changes. Other header
+  ## fields go along, credentials like `X-Api-Key` included: navi cannot tell which are.
   ## Raises `ValueError` when the Location resolves to a dialable scheme with no
   ## host, the same rejection `buildRequest` applies to a caller's target (#435).
   result = req
   let previousOrigin = req.url.originKey
   result.url = resolve(req.url, location)
   result.headers.del("cookie") # recomputed from the jar for the new target
+  if cmpIgnoreCase(result.url.host, req.url.host) != 0 or result.url.port != req.url.port:
+    # A Host set by the caller names the server it was set for. Another one would route by
+    # it, or be told an internal name; it gets the Host of its own URL, as with curl.
+    result.headers.del("host")
   if result.url.originKey != previousOrigin:
     # Credentials are origin-scoped: never carry them to a different origin.
     # Proxy-Authorization is stripped too -- a redirect can point at a host the
     # proxy reaches directly, so its credentials must not leak downstream.
     result.headers.del("authorization")
     result.headers.del("proxy-authorization")
+  if digestAnswered:
+    # The Authorization is navi's answer to a digest challenge. It is made of the path, so
+    # the next one needs its own, and is challenged for it only if there is none.
+    result.headers.del("authorization")
   case status
   of 303:
     # 303 See Other always continues with GET and no body.

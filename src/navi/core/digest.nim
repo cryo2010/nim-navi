@@ -9,7 +9,7 @@
 ## values `auth` and the legacy no-qop form are supported; `auth-int` (which
 ## hashes the request body) is not.
 
-import std/[strutils, random, times, tables, options]
+import std/[strutils, random, times, options]
 import checksums/md5, checksums/sha2
 export options
 
@@ -24,42 +24,58 @@ type
   DigestChallenge* = object
     realm*, nonce*, opaque*, algorithm*, qop*: string
 
+proc parseChallenges(header: string): seq[DigestChallenge] {.raises: [].} =
+  ## The Digest challenges of a `WWW-Authenticate` value that carry a realm and a nonce
+  ## (what we need to answer). A value may hold several challenges, of any scheme.
+  const ws = {' ', '\t'}
+  var ch: DigestChallenge
+  var digest, realm, nonce = false       # of the challenge being read
+  var i = 0
+  template finish() =
+    if digest and realm and nonce: result.add ch
+  while true:
+    while i < header.len and header[i] in ws + {','}: inc i
+    if i >= header.len: break
+    let start = i
+    while i < header.len and header[i] notin ws + {',', '='}: inc i
+    let name = header[start ..< i].toLowerAscii
+    while i < header.len and header[i] in ws: inc i
+    if i >= header.len or header[i] != '=':      # no parameter: a new scheme
+      finish()
+      ch = DigestChallenge()
+      digest = name == "digest"
+      realm = false
+      nonce = false
+      continue
+    inc i
+    while i < header.len and header[i] in ws: inc i
+    var value = ""
+    if i < header.len and header[i] == '"':      # quoted string (may contain commas)
+      inc i
+      while i < header.len and header[i] != '"':
+        if header[i] == '\\' and i + 1 < header.len: inc i     # quoted-pair
+        value.add header[i]
+        inc i
+      inc i                                      # past closing quote
+    else:
+      let start = i
+      while i < header.len and header[i] != ',': inc i
+      value = header[start ..< i].strip()
+    case name
+    of "realm": ch.realm = value; realm = true
+    of "nonce": ch.nonce = value; nonce = true
+    of "opaque": ch.opaque = value
+    of "algorithm": ch.algorithm = value
+    of "qop": ch.qop = value
+    else: discard
+  finish()
+
 proc parseChallenge*(header: string): Option[DigestChallenge]
   {.raises: [].} =
-  ## Parse a `WWW-Authenticate` header value. Returns none unless it is a Digest
-  ## challenge carrying at least a realm and nonce (what we need to answer).
-  let h = header.strip()
-  if not h.toLowerAscii.startsWith("digest"):
-    return none(DigestChallenge)
-  var params = initTable[string, string]()
-  var i = "digest".len            # past the scheme name
-  while i < h.len:
-    while i < h.len and (h[i] in {' ', ',', '\t'}): inc i
-    let eq = h.find('=', i)
-    if eq < 0: break
-    let key = h[i ..< eq].strip().toLowerAscii
-    var j = eq + 1
-    var value: string
-    if j < h.len and h[j] == '"':          # quoted string (may contain commas)
-      inc j
-      let start = j
-      while j < h.len and h[j] != '"': inc j
-      value = h[start ..< j]
-      inc j                                # past closing quote
-    else:
-      let start = j
-      while j < h.len and h[j] != ',': inc j
-      value = h[start ..< j].strip()
-    params[key] = value
-    i = j
-  if "realm" notin params or "nonce" notin params:
-    return none(DigestChallenge)
-  some(DigestChallenge(
-    realm: params.getOrDefault("realm"),
-    nonce: params.getOrDefault("nonce"),
-    opaque: params.getOrDefault("opaque"),
-    algorithm: params.getOrDefault("algorithm"),
-    qop: params.getOrDefault("qop")))
+  ## The first Digest challenge of a `WWW-Authenticate` value; none if there is none that
+  ## carries a realm and a nonce.
+  let all = parseChallenges(header)
+  if all.len > 0: some(all[0]) else: none(DigestChallenge)
 
 proc algorithmBase(algorithm: string): string =
   ## The hash family of a Digest `algorithm`, lowercased and without the `-sess`
@@ -83,10 +99,10 @@ proc bestChallenge*(wwwAuthenticate: openArray[string]): Option[DigestChallenge]
   var best: DigestChallenge
   var bestRank = 0
   for value in wwwAuthenticate:
-    let ch = parseChallenge(value)
-    if ch.isSome and algorithmRank(ch.get) > bestRank:
-      bestRank = algorithmRank(ch.get)
-      best = ch.get
+    for ch in parseChallenges(value):
+      if algorithmRank(ch) > bestRank:
+        bestRank = algorithmRank(ch)
+        best = ch
   if bestRank > 0: some(best) else: none(DigestChallenge)
 
 proc md5hex(s: string): string =
@@ -113,7 +129,7 @@ proc quoteEscape(s: string): string =
   ## Escape a value for a Digest quoted-string parameter (RFC 7616 quoted-pair):
   ## backslash-escape `\` and `"`, and drop CR/LF/NUL so a crafted username cannot
   ## inject header content or terminate the quoted string. The digest hash (ha1) is
-  ## computed over the raw credentials; only the echoed `username="..."` is escaped.
+  ## computed over the raw values; only what the header echoes is escaped.
   result = newStringOfCap(s.len)
   for c in s:
     case c
@@ -174,15 +190,16 @@ proc digestAuthHeader*(user, pass, httpMethod, uri: string,
       result.add value
 
   param("username", quoteEscape(user), true)
-  param("realm", ch.realm, true)
-  param("nonce", ch.nonce, true)
-  param("uri", uri, true)
+  param("realm", quoteEscape(ch.realm), true)
+  param("nonce", quoteEscape(ch.nonce), true)
+  param("uri", quoteEscape(uri), true)
   param("response", response, true)
   if qop.len > 0:
     param("qop", qop, false)
     param("nc", nc, false)
+  if qop.len > 0 or sessAlg:             # a session key is made with it
     param("cnonce", cnonce, true)
   if ch.opaque.len > 0:
-    param("opaque", ch.opaque, true)
+    param("opaque", quoteEscape(ch.opaque), true)
   if ch.algorithm.len > 0:
     param("algorithm", ch.algorithm, false)

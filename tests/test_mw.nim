@@ -384,7 +384,26 @@ suite "rateLimit (sync)":
       check (getMonoTime() - start).inMilliseconds in 900 .. 1500      # and not 1700
     silent.close()
 
-suite "parallel with mw.cache (sync)":
+suite "parallel with middleware (sync)":
+  test "a retry's answer is stored, and an error does not raise":
+    let s = startScript(answer(503), answer(200, [fresh60], "one"), answer(404, [fresh60], "no"))
+    let api = newNavi()
+    api.config.middleware = @[cache()]
+    api.config.retry.maxDelay = 10
+    for _ in 0 ..< 2:
+      let all = api.parallel([s.url("/1"), s.url("/2")])
+      check (all[0].body, all[1].status) == ("one", 404)
+    check s.stop().len == 3
+
+  test "rateLimit waits for no longer than the whole batch may take":
+    let api = withMw(rateLimit(perSec = 1, burst = 1), NaviMiddleware(proc(ctx: NaviContext) =
+      ctx.res = initResponse(200, "OK", "HTTP/1.1", initHeaders(), "ok")))
+    api.config.timeouts.total = 1500
+    let start = getMonoTime()
+    expect TimeoutError:        # the third would be sent after two seconds
+      discard api.parallel(["http://mw.test/1", "http://mw.test/2", "http://mw.test/3"])
+    check (getMonoTime() - start).inMilliseconds in 900 .. 1450      # it does not wait
+
   test "each request goes through the cache":
     let s = startScript(answer(200, [fresh60], "one"), answer(200, [fresh60], "two"))
     let api = withMw(cache())

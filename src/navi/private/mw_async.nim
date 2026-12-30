@@ -9,7 +9,7 @@
 # as part of each navi/<backend>/mw.nim.
 
 import std/[importutils, lists]
-import navi/core/[cancel, exchange]
+import navi/core/[cancel, exchange, retry]
 import navi/private/mw/ratelimit
 when defined(js):
   import std/jsffi
@@ -74,9 +74,8 @@ when defined(js):
     ## cancelled or `timeouts.total` is spent: `fetch` is not running yet, so nothing
     ## else would end this.
     let ex = ctx.exchange
-    let totalMs = ctx.client.config.totalMs
     throwIfCancelled(ex.cancel)
-    let left = ex.remainingMs(totalMs)
+    let left = ctx.deadline.attemptBudgetMs
     let limit = if ms > 0 and left > 0: min(ms, left) else: max(ms, left)
     var timer: JsObject
     var hook = 0
@@ -90,7 +89,7 @@ when defined(js):
     if limit > 0: clearTimer(timer)
     ex.cancel.disarmHook(hook)
     throwIfCancelled(ex.cancel)
-    discard ex.remainingMs(totalMs)
+    if ctx.deadline.isSpent: raiseTotalTimeout(ctx.client.config)
 
   template awaitTurn(ctx: NaviContext, w: Waiter) =
     while not w.admitted: await pause(ctx, w)
@@ -132,18 +131,17 @@ proc rateLimit*(perSec: float, burst = 0): NaviMiddleware =
   let bucket = newTokenBucket(perSec, burst)
   let gate = newGate(1)       # only the first in the queue looks at the bucket
   mkMw(ctx):
-    let totalMs = ctx.client.config.totalMs
     let me = gate.join()
     try:
       var waited = not me.value.admitted
       awaitTurn(ctx, me.value)
       while true:
         throwIfCancelled(ctx.exchange.cancel)      # before it takes a token
-        let left = ctx.exchange.remainingMs(totalMs)
+        if ctx.deadline.isSpent: raiseTotalTimeout(ctx.client.config)
         let ms = bucket.take(waited)
         if ms == 0: break
         # Not to wait in vain: the next in the queue has more time left.
-        if left > 0 and ms >= left: raise timedOut(totalMs)
+        if ms >= ctx.deadline.remainingMs: raiseTotalTimeout(ctx.client.config)
         waited = true
         paceSleep(ctx, me.value, min(ms, maxPauseMs))
     finally: gate.quit(me)

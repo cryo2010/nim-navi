@@ -36,6 +36,8 @@ type
                              ## middleware's to replace
     givenUp: GiveUp          ## when the request counts as given up
     exchange: Exchange       ## for navi's own middleware
+    deadline: RetryDeadline  ## `timeouts.total`, for a middleware that waits; the guard
+                             ## around the request enforces it
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.naviMwClosure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -1124,7 +1126,8 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                        cancel, abort)
   let ctx = NaviContext(req: req, clientv: client, asyncStream: asyncStream,
                         userSink: userSink, gate: gate, abort: abort, givenUp: givenUp,
-                        exchange: newExchange(abort, not userSink.isNil))
+                        exchange: newExchange(abort, not userSink.isNil),
+                        deadline: initRetryDeadline(client.config.totalMs))
   return await guard(client.config.totalMs, runChain(ctx), cancel, abort)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

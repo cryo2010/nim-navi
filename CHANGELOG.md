@@ -98,6 +98,36 @@ onward (pre-1.0, minor versions may include breaking changes).
   otherwise by what had been handed to the connection.
 - **A server can no longer crash the client with a huge lifetime.** `Max-Age` of a cookie or
   `ma=` of an `Alt-Svc` near 2^63 raised an `OverflowDefect`. Both are cut to ten years.
+- **A malformed date in a response can no longer end the program.** A cut-off zone, a minute
+  of 60 or a second of 61 in the `Expires` of a cookie, in `Retry-After`, or, with
+  `mw.cache()`, in `Expires` or `Date`, raised a Defect that no handler catches. navi now
+  reads dates with a parser of its own that cannot raise, and takes all three forms of
+  RFC 9110. A long `Retry-After` with `retry.maxDelay = 0` overflowed the timer in the same
+  way; the wait is cut to about 24 days. An `Alt-Svc` port over 65535 is ignored (#530).
+- **A cookie can no longer be set for a whole top-level domain or for parts of an IP
+  address.** `Domain=com` was accepted, and so was `Domain=0.0.1` from 127.0.0.1, whose
+  cookie then went to 10.0.0.1. Such a cookie is refused, unless the attribute names the
+  host itself: then it is sent to that host only. navi has no public suffix list, so a
+  `Domain=co.uk` is still taken (#535).
+- **A server can no longer fill the cookie jar without end.** The jar kept every cookie,
+  and storing one compared it with all the others: a server that set 4,000 per response
+  held the client up for seconds after a few requests, on the async clients the whole
+  event loop. The jar now holds 180 cookies per domain and 3,000 in total, of at most
+  4,096 bytes each (name and value). Expired ones make room first, then those of the site
+  with the most, so that no site can push out the cookies of the others. The `Cookie` line
+  of a request has at most 8,190 bytes (#532).
+- **A plain http response can no longer replace a `Secure` cookie.** Anyone on the network
+  can forge one, and so could put a session of their own in place of yours. Without TLS a
+  server can now neither replace, delete nor shadow a `Secure` cookie, nor set one, as
+  RFC 6265bis 5.7 demands (#537).
+- **A redirect with `..` segments can no longer send credentials to another host through an
+  http proxy.** `Location: /a/../../.evil.test/` lost its leading slash, so that navi asked
+  the proxy for `http://a.test.evil.test/`, `Authorization` and cookies included. Without a
+  proxy the request line was invalid. A `Location` is now resolved exactly as RFC 3986
+  says (#531).
+- **A `Host` header you set stays with the server it was meant for.** A redirect to another
+  host or port took it along, which told an internal name to a stranger, or made the
+  target answer for the wrong site. The target now gets the host of its own URL (#539).
 - **sync: nothing is written to a WebSocket's connection after `close`.** A `receive` after
   your own `close` still worked through what had arrived before, and answered a ping among
   it. The pong went to the closed descriptor, which may have been another socket of the
@@ -120,6 +150,52 @@ onward (pre-1.0, minor versions may include breaking changes).
   liked. The answer to a redirected request is not stored at all now (#544).
 
 ### Fixed
+- **A logout deletes its cookie whatever form the date has.** navi only knew four exact
+  formats, so `Expires=Thu, 01-Jan-70 00:00:01 GMT`, a day without a leading zero, `UTC`
+  or a missing zone was ignored: the cookie stayed, as a session cookie, and was sent
+  on. Dates in cookies are now read as RFC 6265 5.1.1 says. A `Max-Age` too far below
+  zero for an integer also deletes the cookie (#536).
+- **A `prefixUrl` with a query works.** The target was put behind the query:
+  `https://h/v1?k=1` and `users` made `https://h/v1?k=1/users`. The query now goes with
+  every request, in front of the target's own: `https://h/v1/users?k=1` (#542).
+- **sync: `timeouts.total` and `timeouts.attempt` cover all redirect hops together.** They
+  began again with every hop, so a server that redirects slowly could hold a call for 21
+  times the limit. The answer to a digest challenge, the redirect rounds of `parallel()`,
+  each `next()` of a middleware, and the requests of a `parallel()` with middleware got a
+  new budget in the same way. Now there is one deadline per call and one per attempt, as on
+  the async clients (#533).
+- **`timeouts.attempt` bounds a `stream()`.** It was ignored there, so a server that did not
+  answer could hold the call for ever. A stream is one attempt: the smaller of `attempt`
+  and `total` now bounds it, from the connect to the end of the body. If you set `attempt`
+  on a client that also streams long downloads, give those a client of their own. An SSE
+  stream ignores `attempt`, as it does `total` (#534).
+- **js: `timeouts.total` bounds the whole call, and an expired timeout is a `TimeoutError`.**
+  `total` began again with each retry and each `next()` of a middleware, and an expiry was
+  an `IOError`, so `except TimeoutError` did not catch it.
+- **js: a retry sends the cookies of the answer before it.** It repeated the `Cookie` header
+  of the first try, so a cookie set along with a 503 was missing.
+- **Digest: more challenges are answered.** One behind another on the same line
+  (`Basic realm="x", Digest ...`), one with escaped quotes or with spaces around `=`, and
+  one for a `-sess` algorithm without `qop`, for which the client nonce was never sent (#541).
+- **A timeout of `low(int)`, and an SSE `retry:` near `high(int)`, end nothing.** The first
+  was an `OverflowDefect` on the sync client. A negative timeout now means 0, no limit, and
+  a reconnect delay is cut to about 24 days, so that a server's `retry:` with a
+  `maxRetryMs` as large cannot overflow the timer (#540).
+- **Digest: a redirect on the same origin is answered as well.** The next request repeated
+  the answer for the path before it, which no server accepts, and the new challenge was not
+  answered, so the call ended with a 401. It gets an answer of its own now, for `request()`
+  and `stream()`; none goes to another origin.
+- **chronos: a timeout or cancellation is no longer lost while a connection closes.** One
+  that expired as a plain http `stream()` closed the connection of a redirect hop did
+  nothing: the call went on through the remaining hops, past its limit.
+- **Digest: a cookie that the challenge sets goes with the answer.** `stream()` sent the
+  cookies of the first try again, so a server that keeps its nonce in a session refused it.
+- **sync: a retry in `parallel()` sends the cookies of the answer before it.** It repeated
+  the `Cookie` header of the first try.
+- **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
+  request whose connection broke before an answer was still sent up to three times. Now
+  no error leads to another try, neither a broken connection nor an expired
+  `timeouts.attempt`. Statuses are retried up to `retry.limit` as before (#538).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one
@@ -527,8 +603,7 @@ onward (pre-1.0, minor versions may include breaking changes).
   (#547). Under a `timeouts.total` shorter than the queue, nearly every later request timed
   out too. They now wait in order of arrival, and only a request that is sent takes a
   token. The first in the queue raises `TimeoutError` at once if its token comes too late.
-  On the sync client and `navi/js` the wait, like any other time spent in
-  middleware, counts against `timeouts.total`, which it used to ignore.
+  On the sync client and `navi/js` the wait counts against `timeouts.total`, too.
   `mw.concurrencyLimit` could run more requests than its limit when one was given up, or
   one that came at the right moment overtook the queue.
 - **`mw.cache` no longer returns outdated responses** (#546). A PUT, POST, PATCH or DELETE

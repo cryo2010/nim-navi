@@ -242,14 +242,17 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   var rreq = buildRequest(client.config, verb, target, headers, body, params = params,
                           trailers = trailers)
   if trailersAtEnd != nil: rreq.hasStreamedBody = true   # asked for only once
-  let bounded = client.config.totalMs > 0
-  let deadline = deadlineAfter(client.config.totalMs)
+  let budgetMs = client.config.streamMs
+  let bounded = budgetMs > 0
+  let deadline = deadlineAfter(budgetMs)
   let digestOrigin = originKey(rreq.url)   # digest creds only for this origin
+  var answered = false          # this hop's Authorization answers a digest challenge
   var hops = 0
   let limit = client.config.redirectLimit
   while true:
     throwIfCancelled(cancel)
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
+    let ownCookie = rreq.headers.contains("cookie")    # not the jar's
     applyCookies(client.jar, rreq)
     let handle = openStream(client, rreq, trailersAtEnd, cancel, deadline, bounded)
     handle.cancel = cancel
@@ -305,6 +308,8 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
         if auth.len > 0:
           handle.close()
           rreq.headers["authorization"] = auth
+          answered = true
+          if not ownCookie: rreq.headers.del("cookie")   # the 401 may have set one
           continue
     let location = handle.headers.get("location")
     let keepsBody = preservesBody(handle.status, rreq.verb)
@@ -312,7 +317,8 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
        (mayResend or not keepsBody):
       handle.close()
       if not keepsBody: trailersAtEnd = nil
-      rreq = redirectRequest(rreq, handle.status, location)
+      rreq = redirectRequest(rreq, handle.status, location, answered)
+      answered = false
       inc hops
     else:
       return handle
@@ -342,12 +348,16 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   ##   and `bodySent` stays false.
   ## * A failing producer fails the exchange: its error is raised from here or from the
   ##   read it ran in, and the server sees an aborted request, never a complete one.
-  ## * `close`, dropping the handle, `cancel` and `timeouts.total` stop the upload too.
+  ## * `close`, dropping the handle, `cancel` and the timeouts stop the upload too.
   ## * A producer cannot rewind, so a request it has started is never sent twice: a
   ##   307/308 or a digest challenge is returned as is.
   ##
   ## `trailers` are sent after the body. `trailersAtEnd` is asked for more of them once
   ## the body has ended, for a caller that does not know them earlier.
+  ##
+  ## `timeouts.total` and `timeouts.attempt` (the smaller of the two: a stream is one
+  ## attempt) bound the exchange from the connect to the end of the body, all redirect
+  ## hops included.
   ##
   ## The verb-named sugar `api.stream.get(target)` (and the six other verbs) forwards
   ## here; this verb-as-argument form is the full-control layer, as `request` is to

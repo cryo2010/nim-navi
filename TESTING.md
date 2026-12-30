@@ -75,6 +75,7 @@ nimble jsMw               # navi/js included middleware (cache, rateLimit) under
 nimble jsWsCodec          # proto/ws frame codec under Node (32-bit `int` target)
 nimble jsSseRetry         # navi/js SSE reconnect delay floor + backoff under Node
 nimble jsEnd              # navi/js errors at the end of a stream under Node
+nimble jsPolicy           # navi/js deadlines, noReplay and cookies of a retry under Node
 nimble jsReplay           # navi/js keep-alive race replay + fetch error cause under Node
 nimble live               # real public servers/CDNs (network; nightly)
 
@@ -247,7 +248,8 @@ end-to-end suites drive).
 
 | Test | Verifies |
 |------|----------|
-| `test_cookies.nim` | Cookie jar expiry (Max-Age and Expires) and domain/path matching (RFC 6265) |
+| `test_cookies.nim` | Cookie jar expiry (Max-Age and Expires), domain/path matching (RFC 6265), and the limits of the jar |
+| `test_httpdate.nim` | The HTTP date parser (RFC 9110 and RFC 6265 forms, calendar arithmetic against std/times), and that 10 000 mutated headers and bodies (fixed seed) bring no Defect out of any response parser |
 | `test_digest.nim` | Digest auth: the pure computation (RFC 2617 vector) and the 401-challenge/retry flow end to end |
 | `test_duplex.nim`, `test_duplex_async.nim`, `test_duplex_chronos.nim` | `stream()` with a request body, one spec (`duplex_spec.nim`) on every native client over http/1.1, http/1.1 over TLS and h2, against an origin that answers while the body arrives, before it, or not at all, and records what became of each upload (`support_duplex.nim`): full duplex, backpressure, trailers both ways, early responses, failing producers, `close`/cancel/deadline/drop, no replay, no descriptor left behind. `http3/run.sh` runs the same programs over h3. `request()` with an early answer is covered as well, and so are uploads that are given up while nobody reads the response |
 | `test_stream_decompress.nim` | Streaming-response decompression: the incremental decoder fed across chunk boundaries, the `stream()` path decoding a body, and stacked `Content-Encoding` |
@@ -270,13 +272,14 @@ end-to-end suites drive).
 | `test_send_stall.nim` | The sync client against a peer that stops reading: an upload and a WebSocket send end within `timeouts.read` / `.total`, and `total` does not limit how long a WebSocket lives. Plain sockets and threads only, so it runs on every platform. A TLS record that comes byte by byte does not renew the read timeout |
 | `test_chronos_cancel_write.nim` | Cancelling on chronos: `timeouts.total` and a `CancelToken` end an idempotent request on a pooled connection instead of having it replayed, and a cancelled write still goes out whole, from memory that has not been freed |
 | `test_give_up_async.nim`, `test_give_up_chronos.nim` | Requests that are given up, by a timeout or a token (`give_up_spec.nim`): an upload, a streaming upload, a stream, an SSE or a WebSocket open hangs up and sends nothing more, a body read and an event stream end, `ws.close` does not wait for a stuck send, and requests that share a connect do not fail with the one that was cancelled. Also a silent WebSocket peer that is still being sent to, a reset connection, a connect that leaves a reference cycle behind (`--mm:arc` never frees one), and (Linux) a peer that is slow to take an upload. An answer that comes together with the timeout (`support_late`) leaves neither a closed connection in the pool nor an open one behind, and a handle that is dropped, also in a reference cycle, hangs up, and no cookie. An upload that was stopped never reports the end of its body |
+| `test_hops.nim`, `test_hops_async.nim`, `test_hops_chronos.nim` | `timeouts.total` and `timeouts.attempt` are one deadline each for all requests of a call: redirect hops, the answer to a digest challenge, retries, a middleware that asks again, `parallel()`; with `stream()` through to the end of the body. `retry.noReplay` sends a request once, and a redirect gets a digest answer of its own (`hops_spec.nim`) |
 | `test_give_up.nim` | The same for the sync client's dropped streams, WebSockets and clients, and `drain` on a cancelled token. An open that fails on a new connection leaves no descriptor behind |
 | `test_h2_outcome.nim`, `test_h2_outcome_chronos.nim` | What an h2 request or tunnel send comes to (`h2_outcome_spec.nim`): an answer that comes before the body is out is returned, also when the connection is lost afterwards; an error of the body producer keeps its type; tunnel bytes stay in order under a small window; a send that never went out raises; a request counts as sent once it is written; the keepalive spares a peer that takes an upload and notices one that hangs |
 | `test_h2_give_up.nim`, `test_h2_give_up_chronos.nim` | An h2 stream whose request is given up is reset at once and gives back its slot; one that has not been written yet never is (`h2_give_up_spec.nim`). Behind a write that the peer does not take (`support_h2blocked`), a request that is given up sends nothing at all, and one that is not is reported as never sent when the connection dies |
 | `test_h2_answer.nim`, `test_h2_answer_async.nim`, `test_h2_answer_chronos.nim` | Bad h2 answers end to end (`h2_answer_spec.nim`): malformed ones are errors, a POST whose answer has begun is sent once whatever follows, and a complete answer survives a connection error behind it |
 | `test_sse_end.nim`, `test_sse_end_async.nim`, `test_sse_end_chronos.nim` | The error that ended an event stream is raised by every later `next`, and a cancelled `next` loses no event |
 | `test_ws_end_async.nim`, `test_ws_end_chronos.nim` | The end of a WebSocket (`ws_end_spec.nim`): its error is raised by every later read, a timed-out or cancelled read loses nothing, reading goes on beside a stuck send, and the keepalive spares a peer that takes a long send |
-| `test_big_timeouts.nim`, `test_big_timeouts_async.nim`, `test_big_timeouts_chronos.nim` | Every timeout at `high(int)` works (`big_timeouts_spec.nim`) |
+| `test_big_timeouts.nim`, `test_big_timeouts_async.nim`, `test_big_timeouts_chronos.nim` | Every timeout at `high(int)`, `low(int)` or -1 works (`big_timeouts_spec.nim`) |
 | `test_unsent.nim` | The progress check behind `timeouts.read` (`backend/unsent`): a level backlog is not a stall if data was accepted, small sends do not extend a read, a backlog the peer works through does; and the length of one TLS write fits a C int |
 | `test_ws_async.nim` | Async WebSocket client (navi/asyncdispatch) against an in-process echo server built from the same sans-io core |
 | `test_ws_chronos.nim` | chronos WebSocket client (navi/chronos) against the same in-process echo server |
@@ -295,6 +298,7 @@ way its consumers will build it. These jobs are compile-only unless noted.
 | `tests/js_fallback_{async,chronos}.nim` | **yes** (`compile navi/js`) | A library written on navi/asyncdispatch or navi/chronos also builds under `nim js`, where the entry falls back to navi/js (portable middleware/config/params) |
 | `tests/interop/jsws.sh` | **yes** (`compile navi/js`) | navi/js WebSocket client runs under Node 22+ (global WebSocket) against a native echo server |
 | `tests/js_ws_codec.nim` | **yes** (`compile navi/js`) | The sans-io WebSocket codec compiles under `nim js` and its RFC 6455 vectors pass under Node. navi/js does not use `proto/ws` at runtime, but js is navi's only 32-bit-`int` target, so this is where the 64-bit frame-length guards (#285) meet an `int` that can actually truncate |
+| `tests/interop/js_policy.sh` | **yes** (`compile navi/js`) | navi/js: `timeouts.total` spans the retries and the middleware of a call and `timeouts.attempt` a stream, an expiry is a `TimeoutError`, `retry.noReplay` sends once, a retry sends the cookies the answer before it set |
 | `tests/interop/js_end.sh` | **yes** (`compile navi/js`) | navi/js: after an error every read of a streamed body or an event stream raises it again, and a cancel token ends both |
 | `tests/interop/js_cookiejar.sh` | **yes** (`compile navi/js`) | navi/js opt-in cookie jar replays a cookie across requests under Node (undici has no cookie store), and the default does not |
 | `tests/interop/js_mw.sh` | **yes** (`compile navi/js`) | navi/js `mw.cache` keeps credentials, cookies and redirects apart and `mw.rateLimit` takes nothing from requests that gave up, under Node |

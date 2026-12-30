@@ -116,12 +116,8 @@ proc rateLimitWorks() {.async.} =
     await ctx.next()
   let bounded = withMw(slow)
   bounded.config.timeouts.total = 1000
-  bounded.config.retry.limit = 0
   let start = nowMs()
-  try:
-    discard await bounded.request(GET, base & "/silent")
-    doAssert false, "an answer from /silent"
-  except CatchableError: discard
+  doAssert (await outcome(bounded.request(GET, base & "/silent"))) == "timeout"
   let took = nowMs() - start
   doAssert took >= 900 and took < 1500, "took " & $took      # and not 1700
   echo "OK: mw.rateLimit"

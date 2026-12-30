@@ -121,6 +121,22 @@ suite "cache middleware (" & mwBackendName & ", end to end)":
     check nobody.body(s.url, {"Authorization": "Bearer ALICE"}) == "alice"
     check s.stop().len == 4
 
+  test "the caller's digest credentials count, not the answer to a challenge (#543)":
+    let ask = answer(401, [("WWW-Authenticate", "Digest realm=\"r\", nonce=\"n\", qop=\"auth\"")])
+    let s = startScript(ask, answer(200, [fresh60], "u"), ask, answer(200, [fresh60], "v"),
+                        answer(302, [("Location", "/b")]), ask, answer(200, [fresh60], "b"),
+                        ask, answer(200, [fresh60], "b for u"))
+    let store = newCacheStore()
+    proc client(user: string): Navi =
+      result = withMw(cache(store))
+      result.config.auth = digestAuth(user, "p")
+    for _ in 0 ..< 2:
+      check client("u").body(s.url) == "u"
+      check client("v").body(s.url) == "v"
+    check client("u").body(s.url("/a")) == "b"        # redirected, so it is not stored
+    for _ in 0 ..< 2: check client("u").body(s.url("/b")) == "b for u"
+    check s.stop().len == 9
+
   test "credentials that an inner middleware sets are not lost on the cache (#543)":
     let s = startScript(answer(200, [fresh60], "alice"), answer(200, [fresh60], "bob"))
     let store = newCacheStore()

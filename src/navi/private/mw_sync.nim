@@ -7,7 +7,7 @@
 # Not a standalone module -- compiled as part of navi/mw.nim.
 
 import std/[importutils, os]
-import navi/core/exchange
+import navi/core/[exchange, retry]
 import navi/private/mw/ratelimit
 
 template mkMw(ctx, body: untyped) =
@@ -29,14 +29,13 @@ proc rateLimit*(perSec: float, burst = 0): NaviMiddleware =
   ## than that raises `TimeoutError` at once, and uses up nothing of the budget.
   let bucket = newTokenBucket(perSec, burst)
   mkMw(ctx):
-    let totalMs = ctx.client.config.totalMs
     var waited = false
     while true:
       throwIfCancelled(ctx.exchange.cancel)
-      let left = ctx.exchange.remainingMs(totalMs)
+      if ctx.deadline.isSpent: raiseTotalTimeout(ctx.client.config)
       let ms = bucket.take(waited)
       if ms == 0: break
-      if left > 0 and ms >= left: raise timedOut(totalMs)
+      if ms >= ctx.deadline.remainingMs: raiseTotalTimeout(ctx.client.config)
       sleep(min(ms, maxPauseMs))
       waited = true
     ctx.next()
