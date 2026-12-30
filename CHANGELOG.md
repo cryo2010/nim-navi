@@ -683,7 +683,7 @@ onward (pre-1.0, minor versions may include breaking changes).
   `mw.concurrencyLimit` could run more requests than its limit when one was given up, or
   one that came at the right moment overtook the queue.
 - **`mw.cache` no longer returns outdated responses** (#546). A PUT, POST, PATCH or DELETE
-  that succeeds, or fails with no answer, drops what is stored for its URL and for those
+  that succeeds, or that ends with no answer or before one is taken (a timeout, a cancel), drops what is stored for its URL and for those
   it was redirected to. An `HttpError` from a request that a middleware makes on its own
   is no longer taken for the answer, and stored. `Age` and `Date` count toward the age.
   `Cache-Control` on a request is honored: `no-cache`, `max-age`, `min-fresh`, `max-stale`

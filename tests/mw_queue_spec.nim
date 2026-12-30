@@ -121,6 +121,37 @@ suite "waiting middleware (" & mwBackendName & ")":
     check waitFor(run(left)) == @["cancelled", "left 1", "ok"]
     check left[] == 2
 
+  test "a PUT that the caller gives up drops the entry at once (#546)":
+    # The PUT succeeds, but a middleware is still at work when the caller stops waiting.
+    proc run(url: string, byToken: bool): Future[seq[string]] {.async.} =
+      let store = newCacheStore()
+      let reached = newFuture[void]("reached")
+      let gate = newFuture[void]("gate")
+      let audit = NaviMiddleware(proc(ctx: NaviContext): Future[void] {.async.} =
+        await ctx.next()
+        if ctx.req.verb == PUT:
+          reached.complete()
+          await gate)
+      let reader = withMw(cache(store))
+      let writer = withMw(cache(store), audit)
+      if not byToken: writer.config.timeouts.total = 1000
+      var all: seq[string]
+      all.add (await reader.get(url)).body
+      all.add (await reader.get(url)).body
+      let token = newCancelToken()
+      let put = outcome(writer.put(url, "x", cancel = token))
+      await reached
+      if byToken: token.cancel()
+      all.add await put
+      all.add (await reader.get(url)).body
+      if not gate.finished: gate.complete()
+      return all
+    for (byToken, how) in [(true, "cancelled"), (false, "timeout")]:
+      let s = startScript(answer(200, [fresh60], "v1"), answer(204),
+                          answer(200, [fresh60], "v2"))
+      check waitFor(run(s.url, byToken)) == @["v1", "v1", how, "v2"]
+      check s.stop().len == 3
+
   test "a waiter that gives up does not keep a place in concurrencyLimit (#547)":
     let running = new int
     let peak = new int

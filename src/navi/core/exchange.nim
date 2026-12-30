@@ -3,8 +3,9 @@
 ## A middleware sees the request it hands on, and the response. That is too little for
 ## `mw.cache`, which has to know the request as it was sent (the jar's cookies included)
 ## and whether a redirect was followed, and for the waits of `mw.rateLimit` and
-## `mw.concurrencyLimit`, which have to end when the request is given up. One `Exchange` belongs to each `NaviContext`, and `next` puts it on the
-## `Request`. Without middleware there is none.
+## `mw.concurrencyLimit`, which have to end when the request is given up. One `Exchange`
+## belongs to each `NaviContext`, and `next` puts it on the `Request`. Without middleware
+## there is none.
 
 import ./headers, ./url, ./response, ./cancel
 
@@ -12,8 +13,8 @@ type
   Exchange* = ref object
     toSink*: bool               ## the response body goes to the caller's sink
     cancel*: CancelToken        ## trips when nobody waits for the request any more; may
-                                ## be nil. On chronos the code is cancelled
-                                ## instead, and on js the call has a scope
+                                ## be nil. On chronos the code is cancelled instead, and
+                                ## on js the call has a scope
     answered*: bool             ## a response came from the network, and not from a
                                 ## middleware
     redirected*: bool           ## a redirect was followed on the way to it
