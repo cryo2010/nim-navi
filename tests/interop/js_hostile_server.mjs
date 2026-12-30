@@ -6,12 +6,10 @@ import { createHash } from 'node:crypto';
 const HOST = '127.0.0.1', PORT = 9540;
 const hits = {};                      // requests by path
 
-const answer = (status, headers = {}, body = '') => Buffer.concat([
-  Buffer.from(`HTTP/1.1 ${status} X\r\n` +
-    Object.entries({'content-length': Buffer.byteLength(body), ...headers})
-      .flatMap(([k, v]) => [].concat(v).map((one) => `${k}: ${one}\r\n`)).join('') + '\r\n',
-    'latin1'),
-  Buffer.from(body)]);
+const answer = (status, headers = {}, body = '') => Buffer.from(`HTTP/1.1 ${status} X\r\n` +
+  Object.entries({'content-length': body.length, ...headers})
+    .flatMap(([k, v]) => [].concat(v).map((one) => `${k}: ${one}\r\n`)).join('') +
+  '\r\n' + body, 'latin1');                               // one character for each byte
 
 const paths = {
   '/nobody': (c, r) => c.write(`HTTP/1.1 ${r.query} X\r\n\r\n`),
@@ -29,6 +27,9 @@ const paths = {
     c.write(Buffer.concat([Buffer.from([0x81, r.query.length]), Buffer.from(r.query, 'latin1')]));
   },
   '/status': (c, r) => c.write(answer(r.query)),
+  '/bytes': (c, r) => c.write(answer(200, {'x-latin': 'caf\xe9 \xff', 'set-cookie': 'a=\xe9'},
+    Buffer.from(r.query, 'hex').toString('latin1'))),
+  '/header': (c, r) => c.write(answer(200, {}, r.headers['x-bytes'])),
   '/ok': (c, r) => c.write(answer(200, {}, r.query)),
 };
 
@@ -50,7 +51,7 @@ net.createServer((c) => {
       const [method, target] = line.split(' ');
       const [path, query] = target.split(/\?(.*)/s);
       hits[path] = (hits[path] ?? 0) + 1;
-      paths[path](c, {method, target, path, query: decodeURIComponent(query ?? ''), headers, body});
+      paths[path](c, {method, target, path, query: Buffer.from(decodeURIComponent(query ?? '')).toString('latin1'), headers, body});
     }
   });
 }).listen(PORT, HOST, () => console.log('ready'));

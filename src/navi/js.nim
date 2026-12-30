@@ -215,9 +215,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   client.maybeThrow(req, resp)      # HttpError carries the buffered body
   # Delivery-rule fallback: deliver a surfaced final body that was buffered (a gate
   # miss, e.g. a retry-budget-exhausted final with throwHttpErrors off) to the sink in
-  # one call, then clear it. Mirrors the native engine fallback. The buffered body came
-  # from `.text()`, so this shares that path's text lossiness (the streamed sink path
-  # above stays binary-clean); a gate miss on js is the rare exception, not the norm.
+  # one call, then clear it. Mirrors the native engine fallback.
   if not userSink.isNil and resp.body.len > 0 and not resp.bodyTruncated:
     let bytes = bytesOfBody(resp.body)   # one array copy, not a char at a time
     try:
@@ -403,7 +401,7 @@ type
     failed: ref CatchableError ## the error that ended the body; see `failWith`
     reader: JsObject           ## body ReadableStream reader (lazy, for readChunk)
     readerReady: bool
-    seen: int
+    seen: float                ## bytes; an `int` has 32 bits
   StreamResponse* = ref StreamResponseObj
 
 # No `=destroy` on the js backend: Nim's JavaScript backend does not run Nim
@@ -521,8 +519,8 @@ proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
       if sr.phase == spOpen: sr.phase = spDrained
       sr.cancel.disarmHook(sr.hook)
       return bytes
-    sr.seen += bytes.len
-    if sr.cap > 0 and sr.seen > sr.cap:
+    sr.seen += bytes.len.float
+    if sr.cap > 0 and sr.seen > sr.cap.float:
       fail(ResponseTooLargeError,
         "navi: response exceeded maxResponseBytes")
     return bytes
@@ -559,9 +557,7 @@ type
   SseStreamObj = object
     ## A first-class SSE stream over fetch. Pulls parsed events via `next`/`each`,
     ## reconnecting transparently (Last-Event-ID + the server's retry:) unless
-    ## `reconnect` is off. Uses fetch directly (not the byte `StreamResponse`), so
-    ## chunks are decoded as UTF-8 text, and supports any verb/headers unlike the
-    ## platform EventSource.
+    ## `reconnect` is off. Supports any verb/headers unlike the platform EventSource.
     client: Navi
     req: Request
     reconnect: bool
@@ -573,7 +569,6 @@ type
     res: JsObject             ## current fetch Response
     controller: JsObject      ## AbortController for the current body
     reader: JsObject          ## its ReadableStream reader
-    decoder: JsObject         ## a streaming TextDecoder
     haveConn: bool
     parser: SseParser
     started: bool
@@ -602,7 +597,6 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   s.res = res
   s.controller = controller
   s.reader = bodyReader(res)
-  s.decoder = newTextDecoder()
   s.haveConn = true
 
 proc sse*(client: Navi, target: string, verb = GET,
@@ -711,12 +705,12 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
         if s.closed: return none(SseEvent)
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
         continue
-    var chunk = ""
+    var chunk: seq[byte]
     let controller = s.controller
     let hook = s.cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
     try:
       throwIfCancelled(s.cancel)
-      chunk = await readTextChunk(s.reader, s.decoder)
+      chunk = await readOne(s.reader)
     except CatchableError as e:
       if s.closed: continue                  # by `close`, under the read
       var why = e
@@ -735,7 +729,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       if not s.reconnect: return none(SseEvent)
       continue
     try:
-      s.parser.feed(chunk)
+      s.parser.feed(asString(chunk))
     except CatchableError as e:
       # A maxSseEventBytes breach leaves a parse state that is of no use, so it ends the
       # stream, and with it the runtime's connection.

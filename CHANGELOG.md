@@ -223,6 +223,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   themselves `CatchableError` (`e.name`), whatever they were. And one that was raised before
   the program had come to its `try`, as when several requests run at once and are awaited
   one by one, arrived as a plain JavaScript error that no typed `except` catches (#583).
+- **js: bodies and header values are byte exact.** `res.body` held three other bytes for each
+  one that is no valid UTF-8, so images, archives and Latin-1 text were destroyed, and a byte
+  order mark was dropped. Header values were converted from and to UTF-8. All large bodies
+  are read faster, those of `stream()` about eight times. `ws.send` raises a `ValueError` for
+  text that is not UTF-8 instead of sending something else (#579).
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now

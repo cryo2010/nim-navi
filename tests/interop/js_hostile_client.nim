@@ -61,6 +61,23 @@ proc foreignErrors() {.async.} =             # #578
   discard failure(ValueError):
     discard await api.get(Base & "/ok", headers = initHeaders({"a": "x\r\nb: y"}))
 
+proc byteExact() {.async.} =                 # #579
+  let api = newNavi()
+  for body in ["\x89PNG\xFF\x00\x80\xE9", "\xEF\xBB\xBFtext", "\xFF\xFEa\x00", ""]:
+    let res = await api.get(Base & "/bytes?" & body.toHex)
+    doAssert res.body == body, res.body.toHex
+    doAssert res.headers.get("x-latin") == "caf\xE9 \xFF"
+    doAssert res.headers.get("set-cookie") == "a=\xE9"
+    doAssert api.cookies[0].value == "\xE9"
+  let sent = "caf\xE9 \xC3\xA9 \xFF"
+  doAssert (await api.get(Base & "/header", headers = initHeaders({"x-bytes": sent}))).body == sent
+  let ws = await api.websocket("ws://" & Host & "/ws?hello")
+  let why = failure(ValueError): await ws.send("\xFF")
+  doAssert "UTF-8" in why, why
+  await ws.send("\xFF", binary = true)
+  await ws.send("\xEF\xBB\xBFok")
+  await ws.close()
+
 proc errorTypes() {.async.} =                # #583
   let api = newNavi()
   block:                                     # every read has the type, the first one and
@@ -125,6 +142,7 @@ template check(name: string, body: untyped) =
 
 proc main() {.async.} =
   check("error types", errorTypes())
+  check("bytes", byteExact())
   check("errors of the runtime", foreignErrors())
   echo "js hostile: all checks passed"
 

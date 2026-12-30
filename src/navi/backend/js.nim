@@ -50,7 +50,11 @@ proc fetch(url: cstring, init: JsObject): Future[JsObject] {.importjs: "fetch(#,
 proc checkUrl(url: cstring) {.importjs: "new URL(#)".}
 proc newHeaders(): JsObject {.importjs: "new Headers()".}
 proc append(h: JsObject, name, value: cstring) {.importjs: "#.append(#, #)".}
-proc jsTextRaw(res: JsObject): Future[cstring] {.importjs: "#.text()".}
+proc fromLatin1(s: JsObject): string {.importjs: "Array.from(#, (c) => c.charCodeAt(0))".}
+proc toLatin1(s: string): cstring {.importjs:
+  "Array.from(#, (b) => String.fromCharCode(b)).join('')".}
+  ## A header value: the runtime has one UTF-16 unit for each byte of it, up to U+00FF,
+  ## where `$` and `cstring` would convert from and to UTF-8.
 proc headerEntries(res: JsObject): JsObject {.importjs: "Array.from(#.headers.entries())".}
 proc setCookieList(res: JsObject): JsObject {.importjs: "(#.headers.getSetCookie?.() ?? [])".}
 proc jsLen(arr: JsObject): int {.importjs: "#.length".}
@@ -61,37 +65,43 @@ proc bodyToU8(s: string): JsObject {.importjs: "new Uint8Array(#)".}
   ## the `cstring` conversion decodes the bytes as UTF-8 into a JS (UTF-16) string
   ## and `fetch` re-encodes them, which is only the identity for a body that is
   ## already valid UTF-8 -- any other byte >= 0x80 went on the wire as U+FFFD (#417).
-proc u8ToBytes(arr: JsObject): seq[byte] {.importjs: "Array.prototype.slice.call(#)".}
-  ## Bulk-copy a JS `Uint8Array` into a Nim `seq[byte]` in ONE call, instead of a
-  ## jsffi property read plus a `.to(int)` conversion per byte (#412: a 50 MB body
-  ## cost 50 million of each, and blocked the event loop for the whole chunk).
-  ## Exact for arbitrary binary: nim's js backend represents `seq[byte]` as a plain
-  ## JS array of byte values, which is precisely what `Array.prototype.slice.call`
-  ## produces from a `Uint8Array` (element-wise, no numeric coercion, no arg-count
-  ## limit -- unlike `String.fromCharCode.apply`, which blows the stack on a big
-  ## chunk and would round-trip through a UTF-16 string anyway).
+proc joinBytes(chunks: JsObject): seq[byte] {.importjs: """((chunks) => {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const all = new Array(Math.min(total, 1 << 25));
+  let at = 0;
+  for (const c of chunks) for (let i = 0, n = c.length; i < n; i++) all[at++] = c[i];
+  return all;
+})(#)""".}
+  ## The bytes of the `Uint8Array`s in one Nim `seq[byte]`, which is a plain JS array of
+  ## byte values, as a `string` is. A loop inside the runtime, not one in Nim: a jsffi
+  ## property read plus a `.to(int)` conversion per byte blocked the event loop (#412),
+  ## and `Array.prototype.slice` takes five times as long from 1 MB on. V8 makes a much
+  ## larger array than 1 << 25 a hash table, so that it only grows into the rest.
+proc asString*(bytes: seq[byte]): string {.importjs: "(#)".}
+  ## The same array under its other type.
+proc jsArray(item: JsObject): JsObject {.importjs: "[#]".}
+proc jsArray(): JsObject {.importjs: "Array(@)".}
+proc push(arr, item: JsObject) {.importjs: "#.push(#)".}
 
 proc bytesOfBody*(s: string): seq[byte] {.importjs: "Array.prototype.slice.call(#)".}
   ## Bulk-copy a Nim js `string` to `seq[byte]` in one call: on the js backend both
   ## are plain JS arrays of byte values, so this is a native array copy rather than
-  ## a per-char loop. For the buffered-body fallback that hands a `.text()` body to
+  ## a per-char loop. For the buffered-body fallback that hands a buffered body to
   ## a `seq[byte]` sink.
-proc bodyReader*(res: JsObject): JsObject {.importjs:
-  "(#.body?.getReader() ?? {read: async () => ({done: true})})".}
-  ## A 204, 205 or 304 response, and one to a HEAD, has `null` for a body.
+proc bodyReader*(res: JsObject): JsObject {.importjs: """((res, done) =>
+  res.body ? res.body.getReader() : {read: async () => {
+    if (done) return {done};
+    done = true;
+    return {done: false, value: new Uint8Array(await res.arrayBuffer())};
+  }})(#, false)""".}
+  ## A 204, 205 or 304 response, and one to a HEAD, has `null` for a body, and so has every
+  ## response on a runtime that does not stream them.
 proc setTimeout(cb: proc (), ms: int) {.importjs: "setTimeout(#, #)".}
 proc abortAfter(ms: int): JsObject {.importjs: "AbortSignal.timeout(#)".}
 proc newAbortController(): JsObject {.importjs: "new AbortController()".}
 proc abort(c: JsObject) {.importjs: "#.abort()".}
 proc signalOf(c: JsObject): JsObject {.importjs: "#.signal".}
 proc anySignal(a, b: JsObject): JsObject {.importjs: "AbortSignal.any([#, #])".}
-
-proc jsText(res: JsObject): Future[cstring] {.async.} =
-  ## `res.text()`, with a native JS rejection mapped to an `IOError` (see `readChunk`).
-  try:
-    result = await jsTextRaw(res)
-  except:  # noqa: bare - a body-read rejection is a native JS error (no Nim m_type)
-    rethrow caught("navi: body read failed: ")
 
 proc readChunkJs(reader: JsObject): Future[JsObject] {.importjs: "#.read()".}
 
@@ -118,7 +128,7 @@ proc buildInit(req: Request, signal: JsObject, hasSignal: bool): JsObject =
   for (name, value) in req.headers.pairs:
     # Meant for a proxy, which `fetch` hides: the origin would receive it (#483).
     if cmpIgnoreCase(name, "proxy-authorization") == 0: continue
-    refuse("invalid header '" & name & "'"): append(h, cstring(name), cstring(value))
+    refuse("invalid header '" & name & "'"): append(h, cstring(name), toLatin1(value))
   result["headers"] = h
   if req.body.len > 0:
     result["body"] = bodyToU8(req.body)   # raw bytes, not a transcoded cstring
@@ -138,10 +148,21 @@ proc readHeaders(res: JsObject): Headers =
     # re-add each cookie individually from getSetCookie() below. In a browser
     # getSetCookie() returns [] (Set-Cookie is hidden), so this is a no-op there.
     if cmpIgnoreCase(name, "set-cookie") == 0: continue
-    result.add(name, $pair[1].to(cstring))
+    result.add(name, fromLatin1(pair[1]))
   let cookies = setCookieList(res)
   for i in 0 ..< jsLen(cookies):
-    result.add("set-cookie", $cookies[i].to(cstring))
+    result.add("set-cookie", fromLatin1(cookies[i]))
+
+proc readBody(res: JsObject): Future[string] {.async.} =
+  ## The whole body, byte for byte: `res.text()` would decode it as UTF-8, which loses
+  ## every byte that is not.
+  let reader = bodyReader(res)
+  let chunks = jsArray()
+  while true:
+    let chunk = await readChunk(reader)
+    if chunk["done"].to(bool): break
+    chunks.push(chunk["value"])
+  return joinBytes(chunks).asString
 
 proc toResponse(res: JsObject, body: string): Response =
   initResponse(res["status"].to(int), $res["statusText"].to(cstring),
@@ -150,36 +171,22 @@ proc toResponse(res: JsObject, body: string): Response =
 
 proc drainToSink*(res: JsObject, sink: BodySink, cap: int) {.async.} =
   ## Stream the response body to `sink`, copying each Uint8Array chunk to bytes
-  ## with a single bulk array copy (see `u8ToBytes`).
+  ## (see `joinBytes`).
   ## `await`ing the sink paces reads from the stream (backpressure). When `cap` is
   ## set, the cumulative bytes read are capped (the browser already decoded the
   ## body, so this counts decoded bytes) and `ResponseTooLargeError` is raised.
   let reader = bodyReader(res)
-  var seen = 0
+  var seen = 0.0                            # (an `int` has 32 bits)
   while true:
     let chunk = await readChunk(reader)
     if chunk["done"].to(bool): break
-    let bytes = u8ToBytes(chunk["value"])
-    seen += bytes.len
-    if cap > 0 and seen > cap:
+    if jsLen(chunk["value"]) == 0: continue
+    let bytes = joinBytes(jsArray(chunk["value"]))
+    seen += bytes.len.float
+    if cap > 0 and seen > cap.float:
       fail(ResponseTooLargeError,
         "navi: response exceeded maxResponseBytes")
     await sink(bytes)
-
-proc newTextDecoder*(): JsObject {.importjs: "new TextDecoder()".}
-proc decodeStream(dec: JsObject, arr: JsObject): cstring
-  {.importjs: "#.decode(#, {stream: true})".}
-
-proc readTextChunk*(reader: JsObject, dec: JsObject): Future[string] {.async.} =
-  ## Read one chunk from a fetch body reader and decode it as UTF-8 text (streaming,
-  ## so a multi-byte character split across chunk boundaries is handled correctly),
-  ## or "" at end of body. For the SSE reader, which needs text, not raw bytes.
-  while true:
-    let chunk = await readChunk(reader)
-    if chunk["done"].to(bool): return ""
-    let s = $decodeStream(dec, chunk["value"])
-    if s.len == 0: continue                 # only a partial char so far: read more
-    return s
 
 proc readOne*(reader: JsObject): Future[seq[byte]] {.async.} =
   ## Read one non-empty chunk from a fetch body reader as bytes, or @[] at end of
@@ -190,7 +197,7 @@ proc readOne*(reader: JsObject): Future[seq[byte]] {.async.} =
     if chunk["done"].to(bool): return newSeq[byte](0)
     let arr = chunk["value"]
     if jsLen(arr) == 0: continue            # empty chunk mid-stream: read more
-    return u8ToBytes(arr)
+    return joinBytes(jsArray(arr))
 
 proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
                     cancel: CancelToken = nil, cap = 0,
@@ -250,9 +257,9 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
       return toResponse(res, "")
     # Not surfaced: buffer for the policy layer (the runCore fallback delivers a
     # surfaced final body via the same userSink).
-    result = toResponse(res, $(await jsText(res)))
+    result = toResponse(res, await readBody(res))
   elif sink.isNil:
-    result = toResponse(res, $(await jsText(res)))
+    result = toResponse(res, await readBody(res))
   else:
     await drainToSink(res, sink, cap)
     result = toResponse(res, "")

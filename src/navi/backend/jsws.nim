@@ -65,6 +65,8 @@ proc jsAddError(s: JsObject, cb: proc()) {.importjs: "#.addEventListener('error'
 proc jsAddMessage(s: JsObject, cb: proc(ev: JsObject)) {.importjs: "#.addEventListener('message', #)".}
 proc jsAddClose(s: JsObject, cb: proc(ev: JsObject)) {.importjs: "#.addEventListener('close', #)".}
 proc jsSendText(s: JsObject, data: cstring) {.importjs: "#.send(#)".}
+proc utf8(bytes: JsObject): cstring {.importjs:
+  "new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(#)".}
 proc jsSendBin(s: JsObject, data: JsObject) {.importjs: "#.send(#)".}
 proc jsClose(s: JsObject, code: int, reason: cstring) {.importjs: "#.close(#, #)".}
 proc jsCloseCodeless(s: JsObject) {.importjs: "#.close()".}
@@ -140,7 +142,10 @@ proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} 
   if not ws.open or jsReadyState(ws.raw) != 1:
     fail(IOError, "navi: send on a closed WebSocket")
   if binary: ws.raw.jsSendBin(toU8(data))
-  else: ws.raw.jsSendText(cstring(data))
+  else:
+    var text: cstring
+    refuse("text message is not UTF-8"): text = utf8(toU8(data))
+    ws.raw.jsSendText(text)
 
 proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
   ## Await the next message. Ping/pong are handled by the runtime; a close
