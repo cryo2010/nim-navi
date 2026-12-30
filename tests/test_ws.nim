@@ -38,9 +38,9 @@ suite "websocket handshake":
 suite "websocket handshake response validation (RFC 6455 4.1)":
   const clientKey = "dGhlIHNhbXBsZSBub25jZQ=="
 
-  proc head101(fields: string): string =
+  proc head101(fields: string, status = "HTTP/1.1 101 Switching Protocols"): WsHandshake =
     ## A 101 head whose fields are exactly `fields` (each line CRLF-terminated).
-    "HTTP/1.1 101 Switching Protocols\r\n" & fields & "\r\n"
+    parseHandshake(status & "\r\n" & fields & "\r\n")
 
   test "validate101 should accept a 101 with the accept, Upgrade and Connection fields":
     check validate101(head101(
@@ -86,10 +86,14 @@ suite "websocket handshake response validation (RFC 6455 4.1)":
       "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n" &
       "sec-websocket-accept: " & acceptFor(clientKey) & "\r\n"), clientKey)
 
-  test "validate101 should reject a non-101 status":
-    check not validate101("HTTP/1.1 200 OK\r\nUpgrade: websocket\r\n" &
-      "Connection: Upgrade\r\nSec-WebSocket-Accept: " & acceptFor(clientKey) &
-      "\r\n\r\n", clientKey)
+  test "validate101 should take a 101 of HTTP/1.1 only":
+    let fields = "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
+                 "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n"
+    for (status, ok) in [("HTTP/1.1 101", true), ("HTTP/1.1 200 OK", false),
+                         ("HTTP/1.0 101 Switching Protocols", false),
+                         ("HTTP/1.1 1011 x", false), ("HTTP/1.1", false), ("", false)]:
+      checkpoint status
+      check validate101(head101(fields, status), clientKey) == ok
 
 suite "WebSocket target URL (parseWsUrl)":
   # The openers map the ws schemes onto http/https, which is what decides TLS

@@ -369,7 +369,7 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
     headEnd += 4
     let head = buf[start ..< headEnd]
     let answer = parseHandshake(head)
-    if not validate101(head, key):
+    if not validate101(answer, key):
       raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
         head.splitLines[0])
     checkNegotiated(headers, answer.status, answer.headers)

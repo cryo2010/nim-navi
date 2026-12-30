@@ -630,19 +630,12 @@ proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
   head.add("\r\n")
   head
 
-proc hasToken(value, token: string): bool =
-  ## True when the comma-separated list `value` carries `token` (case-insensitive,
-  ## surrounding whitespace ignored). RFC 9110 5.6.1 list syntax, as used by the
-  ## `Upgrade` and `Connection` fields of the opening handshake.
-  for part in value.split(','):
-    if cmpIgnoreCase(part.strip(), token) == 0: return true
-  false
-
 type
   WsHandshakeError* = object of IOError
     ## The server answered the opening handshake with something other than a
-    ## WebSocket: its status and headers, for a caller that has to tell a 401 from a
-    ## 404. The body, if any, is not read.
+    ## WebSocket, or selected a subprotocol or an extension that was not offered: its status
+    ## and headers, for a caller that has to tell a 401 from a 404. The body, if any, is not
+    ## read.
     status*: int
     headers*: Headers
 
@@ -673,50 +666,43 @@ proc checkNegotiated*(offered: Headers, status: int, answer: Headers) =
       raise rejected(status, answer,
         "websocket server selected an extension that was not offered: " & extension.escape)
 
-proc parseHandshake*(responseHead: string): tuple[status: int, headers: Headers] =
-  ## The status and the fields of an HTTP/1.1 handshake response; status 0 when the
-  ## status line is not one.
+type WsHandshake* = object
+  ## The head of an HTTP/1.1 handshake response; `status` is 0 when its first line is not a
+  ## status line.
+  version*: string
+  status*: int
+  headers*: Headers
+
+proc parseHandshake*(responseHead: string): WsHandshake =
   let lines = responseHead.splitLines
   if lines.len == 0: return
   let words = lines[0].split(' ', 2)
   if words.len >= 2:
+    result.version = words[0]
     try: result.status = parseInt(words[1])
     except ValueError: discard
   for line in lines[1 .. ^1]:
     let (name, value, ok) = parseHeaderLine(line)
     if ok: result.headers.add(name, value)
 
-proc validate101*(responseHead, key: string): bool =
-  ## True when `responseHead` (the status line + headers) completes the opening
-  ## handshake (RFC 6455 4.1): a 101 status, a Sec-WebSocket-Accept matching
-  ## `key` (exactly one such field), an `Upgrade` field carrying the `websocket`
-  ## token, and a `Connection` field carrying the `upgrade` token. All three
-  ## field checks are case-insensitive.
+proc validate101*(answer: WsHandshake, key: string): bool =
+  ## True when `answer` completes the opening handshake (RFC 6455 4.1): a 101 status, a
+  ## Sec-WebSocket-Accept matching `key` (exactly one such field), an `Upgrade` field
+  ## carrying the `websocket` token, and a `Connection` field carrying the `upgrade`
+  ## token. All three field checks are case-insensitive.
   ##
   ## The Upgrade/Connection tokens are not decoration: without them a proxy or
   ## origin that answers 101 for some other protocol (or replays a cached
   ## response) would hand the client a stream it then parses as WebSocket frames.
-  let lines = responseHead.splitLines
-  if lines.len == 0 or not lines[0].startsWith("HTTP/1.1 101"): return false
-  var accepts = 0
-  var acceptOk = false
-  var upgradeOk = false
-  var connectionOk = false
-  for line in lines[1 .. ^1]:
-    let (name, value, ok) = parseHeaderLine(line)
-    if not ok: continue
-    if cmpIgnoreCase(name, "sec-websocket-accept") == 0:
-      # More than one accept field is a response-splitting tell: an intermediary
-      # (or a header-injecting origin) can prepend a matching copy to a response
-      # it did not compute. Fail the handshake even when one copy matches.
-      inc accepts
-      if accepts > 1: return false
-      acceptOk = value == acceptFor(key)
-    elif cmpIgnoreCase(name, "upgrade") == 0:
-      if value.hasToken("websocket"): upgradeOk = true
-    elif cmpIgnoreCase(name, "connection") == 0:
-      if value.hasToken("upgrade"): connectionOk = true
-  acceptOk and upgradeOk and connectionOk
+  ##
+  ## More than one accept field is a response-splitting tell: an intermediary (or a
+  ## header-injecting origin) can prepend a matching copy to a response it did not compute.
+  ## That fails the handshake even when one copy matches.
+  proc has(name, token: string): bool =
+    answer.headers.listItems(name).anyIt(cmpIgnoreCase(it, token) == 0)
+  answer.version == "HTTP/1.1" and answer.status == 101 and
+    answer.headers.getAll("sec-websocket-accept") == @[acceptFor(key)] and
+    has("upgrade", "websocket") and has("connection", "upgrade")
 
 const
   closeAbnormal* = 1006'u16
