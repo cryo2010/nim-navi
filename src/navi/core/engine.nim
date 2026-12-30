@@ -93,21 +93,26 @@ template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
       parser.feed(got.data)
     closed
 
-template deliverChunk*(cd, sink, rawBody, encoding: typed) =
-  ## Feed one raw body slice through the capped decoder `cd` and `await` any
-  ## decoded output into `sink`. Shared by the h1/h2 drain loops. `encoding` is
+template deliverChunk*(cd, sink, rawBody, encoding: typed, pause: untyped) =
+  ## Feed one raw body slice through the capped decoder `cd` and `await` the
+  ## decoded output into `sink`, piece by piece as it is decoded, with `pause` in
+  ## between: where a request is given up, or the event loop gets a turn. Shared by the
+  ## h1/h2 drain loops and the h3 leg. `encoding` is
   ## only consulted until the decoder resolves the content-encoding. The decoded
   ## buffer is navi's native body type (`string`), so its last use here moves it
   ## straight into the sink (into the async env on the async backends) with no
   ## copy; the raises cast discharges chronos's strict-raises obligation on the
   ## portable (annotation-free) sink type, as the middleware path does.
   mixin await
-  let decoded = cd.feed(rawBody, if cd.encodingResolved: "" else: encoding)
-  if decoded.len > 0:
-    # single-threaded client; the sink need not be gcsafe (see h1.emitBody).
-    {.cast(gcsafe).}:
-      {.cast(raises: [CatchableError]).}:
-        await sink(decoded)
+  cd.feed(rawBody, if cd.encodingResolved: "" else: encoding)
+  while cd.pending:
+    if cd.expanding: await pause
+    let decoded = cd.step()
+    if decoded.len > 0:
+      # single-threaded client; the sink need not be gcsafe (see h1.emitBody).
+      {.cast(gcsafe).}:
+        {.cast(raises: [CatchableError]).}:
+          await sink(decoded)
 
 template h1RequireCleanEof*(transport, parser: typed) =
   ## Guard a body that ended because the connection did. A read-until-close body has
@@ -155,13 +160,14 @@ template h1DrainBody*(transport, parser, sink, keep, decompress, cap: typed) =
   ## With a nil sink the body accumulates in the parser (buffered request). Sets
   ## `keep` to whether the connection may be reused. Body bytes buffered during the
   ## header read are delivered first.
-  mixin await, recvSome, closedCleanly, BodySink
+  mixin await, recvSome, decodePause, closedCleanly, BodySink
   block:
     let streaming = not sink.isNil
     var cd = initCappedDecoder(decompress, cap)   # lazy decoder + running size cap
     template deliver() =
       if streaming:
-        deliverChunk(cd, sink, parser.takeBody(), parser.contentEncoding())
+        deliverChunk(cd, sink, parser.takeBody(), parser.contentEncoding(),
+                     decodePause(transport))
     deliver()                               # body read alongside the headers
     while not parser.finished:
       let chunk = await recvSome(transport)
@@ -189,10 +195,15 @@ template h1ReadChunk*(transport, parser, capped: typed): string =
   ## more. The caller does the terminal pool/close once "" comes back
   ## (`keepAliveAfter` is valid then). The single read/decode/cap path `drain` loops
   ## over.
-  mixin await, recvSome, closedCleanly
+  mixin await, recvSome, decodePause, closedCleanly
   block:
     var res = ""
     while true:
+      if capped.pending:
+        if capped.expanding: await decodePause(transport)
+        res = capped.step()
+        if res.len > 0: break
+        continue                             # decoder buffered input; read more
       let raw = parser.takeBody()
       if raw.len == 0:
         if parser.finished:
@@ -210,11 +221,7 @@ template h1ReadChunk*(transport, parser, capped: typed): string =
           h1RequireCleanEof(transport, parser)
         else: parser.feed(chunk)
         continue
-      let decoded = capped.feed(raw,
-                                if capped.encodingResolved: "" else: parser.contentEncoding())
-      if decoded.len == 0: continue          # decoder buffered input; read more
-      res = decoded
-      break
+      capped.feed(raw, if capped.encodingResolved: "" else: parser.contentEncoding())
     res
 
 type H2Terminal* = object
@@ -296,17 +303,20 @@ template h2ReadChunk*(transport, h2, sid, capped, trailersOut: typed): string =
   ## unprocessed / connection error, like the old drain loop. Persistent decode +
   ## cap state lives in `capped` (a `var CappedDecoder` field on the handle). At a clean
   ## end the trailer fields go into `trailersOut` (a `var Headers`).
-  mixin await, sendAll, recvSome
+  mixin await, sendAll, recvSome, decodePause
   block:
     var res = ""
     while true:
+      if capped.pending:
+        if capped.expanding: await decodePause(transport)
+        res = capped.step()
+        if res.len > 0: break
+        continue
       let raw = h2.takeBody(sid)
       if raw.len > 0:
-        let decoded = capped.feed(raw,
+        capped.feed(raw,
           if capped.encodingResolved: "" else: h2.respHeader(sid, "content-encoding"))
-        if decoded.len == 0: continue
-        res = decoded
-        break
+        continue
       if h2.streamDone(sid):                  # no more body: terminal, drop the stream
         let terminal = h2Terminal(h2, sid, capped.streamComplete)
         let ended = h2.takeResponse(sid)
@@ -355,7 +365,7 @@ template h2Finish*(transport, h2, sid, sink, gate, decompress, cap: typed): Resp
   ##
   ## A gated stop (the sink returned false -> SinkStopSignal) RSTs the stream, and the
   ## connection is kept.
-  mixin await, sendAll, recvSome, BodySink
+  mixin await, sendAll, recvSome, decodePause, BodySink
   block:
     var r = toResponse(h2.respSnapshot(sid))
     let eff = if gate == nil: sink
@@ -364,7 +374,8 @@ template h2Finish*(transport, h2, sid, sink, gate, decompress, cap: typed): Resp
     template deliver() =
       if not eff.isNil:
         try:
-          deliverChunk(cd, eff, h2.takeBody(sid), h2.respHeader(sid, "content-encoding"))
+          deliverChunk(cd, eff, h2.takeBody(sid), h2.respHeader(sid, "content-encoding"),
+                       decodePause(transport))
         except SinkStopSignal:
           r.bodyTruncated = true
     deliver()                            # body queued during the header read
@@ -392,7 +403,7 @@ template h1GatedFinish*(transport, parser, sink, gate, keep,
   ## On a gated stop (the sink returned false -> SinkStopSignal) the body is left ""
   ## and `bodyTruncated` set, and the connection is not kept (keep = false), since a
   ## partially-read h1 response cannot be pooled.
-  mixin await, recvSome, closedCleanly, BodySink
+  mixin await, recvSome, decodePause, closedCleanly, BodySink
   block:
     let snap = parser.toResponse()      # headers-only snapshot for the gate
     let eff = effectiveSink(sink, gate, snap.httpVersion, snap.status, snap.headers)
@@ -474,6 +485,24 @@ template maybeDigest(client, rreq, resp, digestOrigin: typed;
         if gate != nil: gate.digestReady = false  # the replay's response is surfaced
         resp = run(client, rreq, BodySink(nil), nil, userSink, gate)
 
+template drainBuffered*(resp, sink, gate, decompress, cap: typed) =
+  ## Deliver a body that a transport has whole (h3) to the gated `sink`, if `gate` wants
+  ## this response delivered: in the pieces it decodes to, so that memory is bounded by
+  ## what the server sent and not by what that expands to.
+  mixin await, fairYield, BodySink
+  block:
+    let eff = effectiveSink(sink, gate, resp.httpVersion, resp.status, resp.headers)
+    if not eff.isNil:
+      var cd = initCappedDecoder(decompress, cap)
+      try:
+        deliverChunk(cd, eff, move resp.body, resp.headers.get("content-encoding"),
+                     fairYield())
+        if not cd.streamComplete: raise newException(IOError, truncatedBodyErr)
+      except SinkStopSignal:
+        resp.bodyTruncated = true
+        resp.trailers = initHeaders()
+      resp.body = ""
+
 template followRedirects*(client, startReq, resp: typed; asyncStream: typed = nil;
                          userSink: typed = nil; gate: typed = nil) =
   ## Issue `startReq`, following redirects into `resp`. Expands inline so its
@@ -487,7 +516,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
   ## gate's per-hop fields (hops, limit, whether this hop is replayable, its verb,
   ## and whether digest is still armed) before each `run`, so the drain site can tell
   ## whether the response is the surfaced one.
-  mixin BodySink
+  mixin BodySink, await, fairYield
   var rreq = startReq
   let digestOrigin = originKey(startReq.url)   # digest creds only for this origin
   var hops = 0
@@ -515,7 +544,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
     else:
       resp = run(client, rreq, BodySink(nil), asyncStream, userSink, gate)
     maybeDigest(client, rreq, resp, digestOrigin, userSink, gate)
-    decodeBody(resp, client.config)
+    decodeBody(resp, client.config): await fairYield()
     let location = resp.headers.get("location")
     if shouldFollowRedirect(resp.status, hops, limit, location):
       # A hop that carries the body forward (307/308 always; 301/302 when the method
@@ -558,7 +587,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
   ## the body was not already streamed to it (bodyTruncated) and a buffered body
   ## remains, the whole (already decoded) body is delivered in one sink call and the
   ## body cleared. So a gate miss (retry-budget-exhausted final, unsupported digest
-  ## algorithm, the h3 leg) still delivers the final body exactly once.
+  ## algorithm) still delivers the final body exactly once.
   mixin sleep, BodySink, guardedAttempt
   block:
     var req = req0

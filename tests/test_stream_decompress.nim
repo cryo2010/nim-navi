@@ -7,15 +7,19 @@ import navi
 import navi/core/[decompress, headers, request, response]
 import ./support
 
+proc decode(cd: var CappedDecoder, raw, encoding: string): string =
+  ## All that `raw` yields, whatever the number of steps.
+  cd.feed(raw, encoding)
+  while cd.pending: result.add cd.step()
+
 proc feedSliced(encoding, compressed: string, sliceLen: int): string =
-  ## Drive a StreamDecoder with `compressed` split into `sliceLen`-byte pieces,
+  ## Drive a CappedDecoder with `compressed` split into `sliceLen`-byte pieces,
   ## as if each arrived in its own TCP read. Concatenates the decoded output.
-  let dec = newStreamDecoder(encoding)
+  var cd = initCappedDecoder(decompress = true, cap = 0)
   var i = 0
   while i < compressed.len:
     let n = min(sliceLen, compressed.len - i)
-    let piece = compressed[i ..< i + n]
-    result.add dec.update(piece.toOpenArrayByte(0, piece.high))
+    result.add cd.decode(compressed[i ..< i + n], encoding)
     i += n
 
 suite "incremental decoder across chunk boundaries":
@@ -63,7 +67,7 @@ suite "incremental decoder across chunk boundaries":
 
   test "a deflate body of a single byte should count as cut short (#555)":
     var cd = initCappedDecoder(decompress = true, cap = 0)
-    check cd.feed("\x4b", "deflate") == ""
+    check cd.decode("\x4b", "deflate") == ""
     check not cd.streamComplete
 
   test "the incremental decoder should reject trailing garbage after the last member":
@@ -85,20 +89,20 @@ suite "CappedDecoder (the shared decode-and-cap helper)":
     var i = 0
     while i < gz.len:
       let n = min(4, gz.len - i)
-      got.add cd.feed(gz[i ..< i + n], "gzip")
+      got.add cd.decode(gz[i ..< i + n], "gzip")
       i += n
     check got == """{"ok":true}"""
 
   test "with decompress = false it passes bytes through unchanged":
     var cd = initCappedDecoder(decompress = false, cap = 0)
-    check cd.feed("raw bytes", "gzip") == "raw bytes"   # encoding ignored
-    check cd.feed("", "gzip") == ""                      # empty stays empty
+    check cd.decode("raw bytes", "gzip") == "raw bytes"   # encoding ignored
+    check cd.decode("", "gzip") == ""                      # empty stays empty
 
   test "it raises ResponseTooLargeError once the decoded total passes the cap":
     var cd = initCappedDecoder(decompress = false, cap = 5)
-    check cd.feed("abc", "") == "abc"                    # 3 <= 5
+    check cd.decode("abc", "") == "abc"                    # 3 <= 5
     expect ResponseTooLargeError:
-      discard cd.feed("def", "")                         # 3 + 3 = 6 > 5
+      discard cd.decode("def", "")                         # 3 + 3 = 6 > 5
 
 suite "stream() decompresses the response body":
   test "stream should deliver a gzip body to the sink decoded":
@@ -380,6 +384,21 @@ suite "output that fills the decode scratch buffer exactly (#405)":
       ("deflate/raw", "deflate", zdeflate(plain, "raw")),
       ("zstd", "zstd", zstdify(plain))]
 
+  test "a body should come out in steps, however little input it takes (#553)":
+    # Sizes around the step as well: what a step leaves in the codec is not lost.
+    for n in [decodeStepSize - 1, decodeStepSize, decodeStepSize + 1, 1_000_000]:
+      let plain = repeat('x', n)
+      for (label, encoding, body) in fixtures(plain):
+        checkpoint label & " n=" & $n
+        var cd = initCappedDecoder(true, 0)
+        cd.feed(body, encoding)
+        var got = ""
+        while cd.pending:
+          let piece = cd.step()
+          check piece.len <= decodeStepSize
+          got.add piece
+        check got == plain and cd.streamComplete
+
   test "the buffered path should decode such a body whole, not call it truncated":
     var failures: seq[string]
     for n in boundarySizes():
@@ -409,7 +428,7 @@ suite "output that fills the decode scratch buffer exactly (#405)":
           try:
             while i < body.len:
               let take = min(sliceLen, body.len - i)
-              got.add cd.feed(body[i ..< i + take], encoding)
+              got.add cd.decode(body[i ..< i + take], encoding)
               i += take
           except CatchableError as e:
             failures.add label & " n=" & $n & " slice=" & $sliceLen & ": " & e.msg

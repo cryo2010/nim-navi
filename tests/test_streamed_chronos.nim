@@ -1,0 +1,18 @@
+## Streamed responses on the chronos client: streamed_spec.nim.
+import unittest
+import navi/chronos
+import ./support_streamed
+
+const streamedBackend = "chronos"
+
+template scenario(body: untyped) =
+  proc run() {.async.} =
+    {.cast(gcsafe).}:                      # `check` is annotated for neither
+      {.cast(raises: [CatchableError]).}: body
+  waitFor run()
+proc sinkOf(f: proc(data: string): bool): auto =
+  proc(data: string): Future[bool] {.async.} =
+    {.cast(gcsafe).}:
+      {.cast(raises: [CatchableError]).}: return f(data)
+
+include ./streamed_spec

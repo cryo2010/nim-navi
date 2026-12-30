@@ -137,6 +137,7 @@ type
                         ## has to reject a read-until-close body are different copies
 
 template await*(x: untyped): untyped = x
+proc fairYield*() = discard     ## there is no event loop to give a turn to
 
 proc sleep*(ms: int) = os.sleep(ms)
 

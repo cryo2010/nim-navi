@@ -544,6 +544,11 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
         # h3 body arrives raw; apply the same streamed decode + size-cap as h1, then
         # free the stream at EOF (a reset surfaces as an error). The mux stays live.
         while true:
+          if sr.capped.pending:
+            if sr.capped.expanding: await fairYield()
+            let decoded = sr.capped.step()
+            if decoded.len > 0: return decoded
+            continue
           let raw = await sr.qc.readStreamBody(sr.h3sid)
           if raw.len == 0:                # EOF
             sr.phase = spDrained
@@ -564,10 +569,8 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
               raise newException(IOError, truncatedBodyErr)
             sr.resp.trailers = initHeaders(trailers)
             return ""
-          let decoded = sr.capped.feed(raw,
+          sr.capped.feed(raw,
             if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
-          if decoded.len == 0: continue   # decoder buffered input; pull more
-          return decoded
       else: discard
   except CatchableError as e:
     await sr.fail(e)

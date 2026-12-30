@@ -704,7 +704,7 @@ token.cancel()
 
 ### Response size limits
 
-`maxResponseBytes` caps the response body; a larger response raises `ResponseTooLargeError`. Streaming enforces the cap incrementally (per chunk); buffered requests enforce it on the assembled body. On the native clients the cap counts decompressed bytes, so it also guards against decompression bombs. It does not bound a WebSocket on any protocol (h1, h2 or h3), and none is exposed to that bomb: WebSocket tunnel bytes are never content-decoded, even if the server's handshake response names a `content-encoding`. Use `maxMessageBytes` on `websocket()` to bound a WebSocket.
+`maxResponseBytes` caps the response body; a larger response raises `ResponseTooLargeError`. Streaming enforces the cap incrementally (per chunk, and a compressed body is decoded in steps of 64 KiB, so a few bytes that expand to gigabytes never do so at once); buffered requests enforce it on the assembled body. On the native clients the cap counts decompressed bytes, so it also guards against decompression bombs. It does not bound a WebSocket on any protocol (h1, h2 or h3), and none is exposed to that bomb: WebSocket tunnel bytes are never content-decoded, even if the server's handshake response names a `content-encoding`. Use `maxMessageBytes` on `websocket()` to bound a WebSocket.
 
 ```nim
 let api = newNavi()
@@ -1006,8 +1006,9 @@ non-2xx the `HttpError.response.body` still carries the buffered body, and the s
 is not called. `HEAD`, `204`, and `304` responses have no body, so the sink is never
 called for them. A gzip/deflate/br/zstd body is decoded before it reaches the sink.
 
-On a `-d:naviHttp3` build the HTTP/3 leg buffers the final body internally and then
-hands it to the sink in one call (the h1/h2 legs stream it incrementally); the
+On a `-d:naviHttp3` build the HTTP/3 leg buffers the final body, as the server sent it,
+and then hands it to the sink (the h1/h2 legs stream it incrementally): in one call, or
+in pieces as it is decompressed. The
 delivery rule and early-stop semantics are the same either way.
 
 The request `body` is dispatched by type. A `string` is the raw body; a `JsonNode`

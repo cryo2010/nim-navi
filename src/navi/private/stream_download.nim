@@ -412,6 +412,11 @@ proc readChunk*(sr: StreamResponse): string =
         # close the per-stream connection at EOF (a reset surfaces as an error). The
         # guard does freeStream + close, so closeNow both frees and tears down.
         while true:
+          if sr.capped.pending:
+            if sr.capped.expanding: discard sr.turn()    # raises if it is given up
+            let decoded = sr.capped.step()
+            if decoded.len > 0: return decoded
+            continue
           let raw = sr.qc.readStreamBody(sr.h3sid, sr.turn)
           if raw.len == 0:                       # EOF
             sr.noteSent()
@@ -430,10 +435,8 @@ proc readChunk*(sr: StreamResponse): string =
               raise newException(IOError, truncatedBodyErr)
             sr.resp.trailers = initHeaders(trailers)
             return ""
-          let decoded = sr.capped.feed(raw,
+          sr.capped.feed(raw,
             if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
-          if decoded.len == 0: continue          # decoder buffered input; pull more
-          return decoded
       else: discard
   except CatchableError as e:
     sr.fail(e)

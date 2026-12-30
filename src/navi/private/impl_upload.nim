@@ -206,6 +206,9 @@ proc recvSome(h: H1Side): Future[string] =
   if h.up == nil or h.up.sent or h.up.stopped or h.readMs <= 0: recvSome(h.conn)
   else: recvBounded(h)
 
+proc decodePause(h: H1Side): Future[void] = fairYield()
+  ## Between two steps of decoding, which can go on for long without a read.
+
 proc closedCleanly(h: H1Side): bool = closedCleanly(h.conn)
 
 proc lastTrailers(up: StreamUpload): Headers {.gcsafe, raises: [CatchableError].} =

@@ -191,6 +191,11 @@ proc recvSome(d: Duplex): string =
     if not moved and not d.broken: d.conn.waitEither(limit, write = d.pending)
   d.conn.recvSome()
 
+proc decodePause(d: Duplex) =
+  ## Between two steps of decoding, which can go on for long without a read.
+  d.conn.checkDeadline()
+  throwIfCancelled(d.up.cancel)
+
 proc closedCleanly(d: Duplex): bool = d.conn.closedCleanly()
 
 proc finish(d: Duplex): bool =

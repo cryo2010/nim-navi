@@ -115,7 +115,7 @@ never does. A response that raises `HttpError` does not either: its body is in `
 without a body (`HEAD`, 204, 304) do not call the sink. Compressed bodies are decoded first.
 
 ::: info
-Over HTTP/3 the sink gets the whole body in one call. HTTP/1.1 and HTTP/2 deliver it as it arrives.
+Over HTTP/3 the sink gets the whole body in one call, or, if it is compressed, in the pieces it decodes to. HTTP/1.1 and HTTP/2 deliver it as it arrives.
 :::
 
 ## Backpressure

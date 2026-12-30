@@ -446,20 +446,23 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   ## `asyncStream` is accepted for signature parity with the async backends' wider
   ## `run` form but is always nil here (the sync backend has no event loop). `userSink`
   ## / `gate` (when set) stream the FINAL response body to the caller's gated sink; the
-  ## h3 leg stays buffered (the performRequest fallback delivers its final body).
+  ## h3 leg reads it whole first (`drainBuffered`).
   if asyncStream != nil: discard   # accepted for parity; never set on the sync path
   var fallbackMs = 0                 # what a failed h3 attempt left of the budget
   when defined(naviHttp3):
     # Any verb may use h3, whether its body is buffered or streamed (bodyStream is
-    # pulled over the h3 request stream, just like h2). The h3 body is buffered here;
-    # the gated sink is fed by the performRequest fallback, not this leg.
+    # pulled over the h3 request stream, just like h2). The h3 body is buffered here,
+    # and then handed to the gated sink.
     if client.config.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
        client.config.allowsH3(req.url):
       let ep = client.altSvc.h3Endpoint("https", req.url.host, req.url.port)
       if ep.isSome:
         let budgetMs = totalMsFor(client.config, req)
         let deadline = deadlineAfter(budgetMs)
-        try: return h3Transport(client, req, ep.get)
+        var answered = false
+        try:
+          result = h3Transport(client, req, ep.get)
+          answered = true
         except QuicError, UnprocessedError:
           let e = getCurrentException()
           # Same fall-back discipline as the h1/h2 fall-through (#378): a bare
@@ -473,6 +476,10 @@ proc transport(client: Navi, req: Request, sink: BodySink,
                                    e of UnprocessedError): raise
           # fall through to the h2/h1 transport below, with what is left of the budget
           if budgetMs > 0: fallbackMs = max(1, remainingMs(deadline))
+        if answered:
+          drainBuffered(result, userSink, gate, client.config.wantsDecompress,
+                        client.config.maxResponseBytes)
+          return
   result =
     if fallbackMs > 0:
       var rq = req                     # copied only here: the body may be large

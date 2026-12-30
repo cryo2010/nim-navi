@@ -69,6 +69,8 @@ type
                              ## -1 for the connection's default
     decoder: CappedDecoder   ## `sink` only, from the first chunk on (`decoding`)
     decoding: bool
+    unacked: int             ## `sink` only: bytes in the decoder, which are given back to
+                             ## the peer's window once all they decode to was taken
     changed: Future[void]    ## whoever waits for the response is parked here
     pulled: Future[void]     ## and here the upload that waits for its producer
     allFramed: bool          ## `over` only: the whole request had been framed by then
@@ -203,7 +205,9 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
             discardBody = false) =
   ## The outcome of `st`: the response in `st.resp`, or `error`. With `discardBody` the
   ## chunks that `readChunk` has not taken yet are not wanted either.
-  if discardBody: st.chunks.clear()
+  if discardBody:
+    st.chunks.clear()
+    st.decoder = CappedDecoder()
   if st.over: return
   st.over = true
   st.error = error
@@ -804,7 +808,20 @@ proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
   ## acked per chunk, so a slow puller backpressures the peer.
   try:
     while true:
-      if st.chunks.len > 0:
+      if st.decoder.pending:
+        if st.decoder.expanding:
+          await be.fairYield()
+          if not st.decoder.pending: continue          # given up meanwhile
+        # CappedDecoder enforces the decoded-size cap (and truncation) here, matching
+        # the sync single-connection h2 path -- a bare StreamDecoder let a compression
+        # bomb bypass maxResponseBytes on this (default async/chronos) path.
+        let decoded = st.decoder.step()
+        if not st.over and not st.decoder.pending:
+          # replenish the window: gated by the puller
+          mux.control.add mux.h2.ackRecv(st.id, st.unacked)
+          mux.kick()
+        if decoded.len > 0: return decoded
+      elif st.chunks.len > 0:
         if mux.drainSpent >= muxTurnBudget:
           # The pullers on this mux have taken a read's worth of body without once
           # waiting for the reader: give the event loop a turn before the next chunk,
@@ -822,15 +839,8 @@ proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
           st.decoding = true
           st.decoder = initCappedDecoder(mux.decompress,
                                          if st.cap >= 0: st.cap else: mux.cap)
-        # CappedDecoder enforces the decoded-size cap (and truncation) here, matching
-        # the sync single-connection h2 path -- a bare StreamDecoder let a compression
-        # bomb bypass maxResponseBytes on this (default async/chronos) path.
-        let decoded = st.decoder.feed(raw,
-          if st.decoder.encodingResolved: "" else: st.contentEncoding)
-        if not st.over:            # replenish the window: gated by the puller
-          mux.control.add mux.h2.ackRecv(st.id, raw.len)
-          mux.kick()
-        if decoded.len > 0: return decoded
+        st.unacked = raw.len
+        st.decoder.feed(raw, if st.decoder.encodingResolved: "" else: st.contentEncoding)
       elif st.over:
         if st.error != nil: raise st.error
         if st.decoding and not st.decoder.streamComplete:

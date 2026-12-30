@@ -912,8 +912,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   ## submitted only falls back when it is safe to re-send); `alt-svc` on h2/h1 responses is
   ## captured for later upgrades. `asyncStream` (when set) is an awaited upload
   ## producer streamed up in place of a buffered body. `userSink`/`gate` (when set)
-  ## stream the FINAL response body to the caller's gated sink; the h3 leg stays
-  ## buffered (the performRequest fallback delivers its final body).
+  ## stream the FINAL response body to the caller's gated sink; the h3 leg reads it whole
+  ## first (`drainBuffered`).
   var rq = req
   var producer = asyncStream
   when defined(naviHttp3):
@@ -945,7 +945,10 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           h3rq.hasStreamedBody = false
           producer = nil   # already drained: the fallback sends h3rq's buffered body
           rq = h3rq
-        try: return await h3Transport(client, h3rq, ep.get)
+        var answered = false
+        try:
+          result = await h3Transport(client, h3rq, ep.get)
+          answered = true
         except CatchableError as e:
           if not (e of QuicError or e of UnprocessedError): raise
           # A QUIC failure only falls back to h2/h1 under the same discipline the
@@ -959,6 +962,10 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           if not mayFallBackFromH3(rq, e of QuicSubmittedError,
                                    e of UnprocessedError): raise
           # fall through to h2/h1 below (rq is buffered by now)
+        if answered:
+          drainBuffered(result, userSink, gate, client.config.wantsDecompress,
+                        client.config.maxResponseBytes)
+          return
   # Here, ahead of the pooled, the shared and the fresh connection alike: a request on
   # a reused connection to an http proxy needs the absolute form just as much (#483).
   rq.applyProxy(resolveProxy(client.config, rq.url))
