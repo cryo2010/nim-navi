@@ -6,6 +6,7 @@ import std/[atomics, net, openssl, os, strutils]
 from std/nativesockets import SocketHandle
 import navi/proto/h2/[frame, hpack]
 import ./support       # acceptClient (Windows-safe accept), hexToBytes
+import ./support_exit
 
 type Answer = object
   status: int
@@ -178,7 +179,7 @@ proc accepting(arg: tuple[l: SocketHandle, h2: bool]) {.thread.} =
     let c =
       try: l.acceptClient()
       except CatchableError: return
-    createThread(create(Thread[(SocketHandle, bool)])[], serve, (c.getFd(), arg.h2))
+    startServing(serve, (c.getFd(), arg.h2))
 
 proc startStreamed*(): array[2, string] =
   ## Returns the base URLs, for h1 and for h2. It runs until the process ends.

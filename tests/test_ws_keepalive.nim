@@ -65,7 +65,7 @@ proc chattyPeer(everyMs: int) {.thread.} =
   var c: Socket
   listener.accept(c)
   try:
-    c.send(encodeSettings({settingsEnableConnectProtocol: 1'u32}))
+    c.send(encodeSettings({settingsEnableConnectProtocol: 1'u32}), flags = {})
     var got = ""                         # until the HEADERS of the tunnel are in
     var at = 24                          # the client's preface comes first
     while true:

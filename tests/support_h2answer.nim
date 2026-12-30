@@ -4,6 +4,7 @@
 import std/[atomics, net, openssl, os, strutils]
 from std/nativesockets import SocketHandle, accept, osInvalidSocket
 import navi/proto/h2/[frame, hpack]
+import ./support_exit
 
 var requests*, connections*: Atomic[int]   ## what arrived since they were last reset
 var open*: Atomic[int]                     ## connections that have not ended
@@ -116,7 +117,7 @@ proc accepting(l: SocketHandle) {.thread.} =
     if fd == osInvalidSocket: return
     connections.atomicInc
     open.atomicInc
-    createThread(create(Thread[SocketHandle])[], serve, fd)
+    startServing(serve, fd)
 
 proc startAnswers*(): string =
   ## Returns the base URL. It runs until the process ends.

@@ -41,7 +41,7 @@ proc runRstPeer*() {.thread.} =
   let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)
-  client.send(encodeSettings([]))
+  client.say(encodeSettings([]))
   var rest: string
   var prefaceDropped = false
   var opened = initHashSet[uint32]()
@@ -63,28 +63,28 @@ proc runRstPeer*() {.thread.} =
         let sid = readU31(rest, 5)
         rest = rest[9 + length .. ^1]
         if ftype == frameSettings and (flags and flagAck) == 0:
-          client.send(encodeSettingsAck())
+          client.say(encodeSettingsAck())
         elif ftype == frameHeaders:
           if sid <= maxSid:
             # A new stream id below one already used is a connection error.
             orderErrors.atomicInc
-            client.send(encodeGoAway(maxSid, errProtocol))
+            client.say(encodeGoAway(maxSid, errProtocol))
             break serve
           maxSid = sid
           opened.incl sid
           headersSeen.atomicInc
           if (flags and flagEndStream) != 0:
-            client.send(encodeHeaders(sid, status200, endStream = true, endHeaders = true))
+            client.say(encodeHeaders(sid, status200, endStream = true, endHeaders = true))
         elif ftype == frameData:
           dataSeen.atomicInc(length)
           if (flags and flagEndStream) != 0:
-            client.send(encodeHeaders(sid, status200, endStream = true, endHeaders = true))
+            client.say(encodeHeaders(sid, status200, endStream = true, endHeaders = true))
         elif ftype == frameRst:
           if sid in opened:
             rstSeen.atomicInc
           else:
             idleRstSeen.atomicInc
-            client.send(encodeGoAway(0, errProtocol))
+            client.say(encodeGoAway(0, errProtocol))
             break serve
   client.close()
   listener.close()

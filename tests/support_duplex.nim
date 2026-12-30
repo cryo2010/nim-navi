@@ -54,6 +54,7 @@ else:
   const SO_RCVBUF = 0x1002           # winlean lacks it
 import navi/proto/h2/frame
 import navi/proto/h2/hpack
+import ./support_exit
 
 type
   Upload = object
@@ -507,7 +508,7 @@ proc accepting(arg: Descriptor) {.thread.} =
     let (fd, _) = accept(arg.fd)
     if fd == osInvalidSocket: return
     accepted.atomicInc
-    createThread(create(Thread[Descriptor])[], connection, (fd, arg.tls))
+    startServing(connection, (fd, arg.tls))
 
 proc startOrigin*(tls: bool): Origin =
   ## Serve on a free port for the rest of the process.

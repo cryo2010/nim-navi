@@ -31,7 +31,7 @@
 ##
 ## A body whose request has an `Expect` is not read, and a HEAD is answered with the head and, wrongly and 50 ms later, the body.
 import std/[atomics, nativesockets, net, os, strutils]
-import ./support_port
+import ./[support_exit, support_port]
 when defined(ssl):
   import std/openssl
   proc SSL_new_session_ticket(ssl: SslPtr): cint
@@ -235,7 +235,7 @@ proc accepting(arg: Listener) {.thread.} =
     if fd == osInvalidSocket: return
     inc number
     let serve = if not arg.proxy: connection else: (when defined(ssl): relay else: connection)
-    createThread(create(Thread[Conn])[], serve, (fd, arg.tls, number))
+    startServing(serve, (fd, arg.tls, number))
 
 proc startOrigin*(tls: bool, proxy = false): string =
   ## Serve on a free port for the rest of the process. Returns the base URL. With `proxy`

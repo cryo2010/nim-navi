@@ -23,7 +23,7 @@
 ##   /two/ID      answered twice per connection; then a GOAWAY leaves out the rest
 import std/[atomics, nativesockets, net, openssl, os, strutils]
 import navi/proto/h2/[frame, hpack]
-import ./support_port
+import ./[support_exit, support_port]
 when defined(posix): from std/posix import signal, SIGPIPE, SIG_IGN
 else: from std/winlean import accept
 
@@ -163,7 +163,7 @@ proc accepting(listener: SocketHandle) {.thread.} =
   while true:
     let (fd, _) = accept(listener)
     if fd == osInvalidSocket: return
-    createThread(create(Thread[Conn])[], connection, (fd, number.fetchAdd(1) + 1))
+    startServing(connection, (fd, number.fetchAdd(1) + 1))
 
 proc startH2Origin*(): string =
   ## Serve on a free port for the rest of the process. Returns the base URL.

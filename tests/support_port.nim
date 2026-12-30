@@ -53,3 +53,9 @@ proc keep*(p: var Pace, n: int, perMs = 1500) =
   p.bytes += n
   let ahead = p.bytes div perMs - (getMonoTime() - p.start).inMilliseconds.int
   if ahead > 0: sleep(ahead)
+
+proc say*(client: Socket, data: string) =
+  ## Send all of `data` to a client that may have left: the next read tells. std's `send`
+  ## without flags never returns for one, as it ignores the failure and tries again.
+  try: client.send(data, flags = {})
+  except OSError: discard
