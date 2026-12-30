@@ -149,7 +149,8 @@ ws.stream(writer):
 
 **Reading.** `reader.kind` tells text from binary. If a close came instead of a message, it is `wmClose` and
 `reader.closeCode` has the code. You get one chunk per frame, or chunks of at most 64 KiB if the frame is larger. No size
-limit applies here, not even `maxMessageBytes`, so bound what you store. As with
+limit applies here, not even `maxMessageBytes`, so bound what you store. A message that a close or a lost connection
+cuts off raises `IOError`, and `reader.closeCode` tells why. As with
 [downloads](/guide/downloads#pull-with-a-handle), `break` cannot leave `each`. Raise to stop early, which closes the
 connection.
 

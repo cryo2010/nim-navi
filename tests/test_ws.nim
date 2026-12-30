@@ -1078,7 +1078,7 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     # handling), so this pins that the reader still reports 1002 like the rest.
     badCloseMidMessage("midclosemasked")
 
-  test "a valid close mid-message should still end the stream with its code":
+  test "a valid close mid-message should cut the stream off with its code":
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false
@@ -1089,7 +1089,7 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     ws.send("midcloseok")
     let r = ws.stream()
     check r.readChunk() == "aa"
-    check r.readChunk() == ""                  # the close truncates the message
+    expect IOError: discard r.readChunk()      # the message is not whole
     check r.closeCode == closeGoingAway
     joinThread(th)
     ws.close()

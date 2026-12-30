@@ -791,10 +791,17 @@ proc protocolFailed(r: WsReader) =
   r.done = true
   r.closeCode = closeProtocolError
 
+proc cutOff(r: WsReader, code: uint16) =
+  ## A close came before the end of the message, which must not pass for a whole one.
+  r.done = true
+  r.closeCode = code
+  r.failed = newException(IOError,
+    "navi: WebSocket closed in the middle of a message (code " & $code & ")")
+
 proc readChunk*(r: WsReader): string =
   ## The next chunk of the streamed message (one frame's payload, or up to 64 KiB of a
-  ## frame larger than that, as it arrives), or "" at its end, and
-  ## when a close cut it short: `closeCode` is set then. An error is raised by every
+  ## frame larger than that, as it arrives), or "" at its end. A message that a close cuts
+  ## off raises an `IOError`, and `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
   ## on.
   ##
@@ -818,10 +825,9 @@ proc readChunk*(r: WsReader): string =
         of opContinuation:
           r.done = f.fin
           chunk = move(f.payload)
-        of opClose:            # a close interrupted the message: truncate and drop
-          r.done = true
-          r.closeCode = r.ws.closeFromPeer(f, eof) # validated, 1005/1006 as in `receive`
-          return ""
+        of opClose:            # validated, 1005/1006 as in `receive`
+          r.cutOff(r.ws.closeFromPeer(f, eof))
+          raise r.failed
         else:
           let e = newException(IOError, "navi: expected a continuation frame mid-message")
           r.ws.failClose(e)         # tear down, don't just raise (#284)

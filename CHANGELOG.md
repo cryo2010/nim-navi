@@ -117,6 +117,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   not fit. A large frame also takes about its own size of memory, no longer four times that.
 
 ### Fixed
+- **A streamed WebSocket message that is cut off raises.** When the connection was lost or
+  closed between two fragments, `reader.each` ended as if the message were complete, so half a
+  file was stored without an error. `each` and `readChunk` now raise `IOError`, and
+  `reader.closeCode` still has the code.
 - **async: a WebSocket over h2 or h3 ends like one over http/1.1.** A connection that was lost
   or reset raised an `IOError` that named an h2 or QUIC detail, where `receive` now returns
   `wmClose` with code 1006. When `timeouts.read` had passed over h2 it raised an `IOError` as

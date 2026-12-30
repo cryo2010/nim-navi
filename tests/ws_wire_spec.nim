@@ -277,6 +277,36 @@ suite "the wire of a WebSocket, " & backendName:
             await ws.close()
         discard peer.ended
 
+  for h2 in [false, true]:
+    test "a message that is cut off should raise, h2: " & $h2:
+      for (say, code) in [(part(opClose, closePayload(closeGoingAway)), closeGoingAway),
+                          (part(opClose, ""), closeNoStatus),
+                          ("", closeAbnormal),
+                          (part(opContinuation, ".")[0 ..< 2], closeAbnormal)]:
+        for whole in [false, true]:
+          checkpoint $(code, whole)
+          let peer = startWsPeer(WsPeerPlan(h2: h2, ends: peHangUp,
+            parts: says(part(opBinary, "half", fin = false) & say)))
+          scenario:
+            let ws = await api(h2).websocket(peer.url)
+            let r = await ws.stream()
+            var got = ""
+            var why = ""
+            try:
+              if whole:
+                r.each(chunk): got.add chunk
+              else:
+                while true:
+                  let chunk = await r.readChunk()
+                  if chunk.len == 0: break
+                  got.add chunk
+            except IOError as e: why = e.msg
+            check got == "half"
+            check "in the middle of a message (code " & $code & ")" in why
+            check r.closeCode == code
+            check errorOf(await r.readChunk()) == "IOError"      # and it stays that way
+          discard peer.ended
+
   test "a tunnel that the answer to the handshake ends should read as 1006 (h2)":
     let peer = startWsPeer(WsPeerPlan(h2: true, ends: peNoTunnel))
     scenario:

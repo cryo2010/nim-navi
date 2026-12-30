@@ -1385,6 +1385,8 @@ chunk per frame, or chunks of at most 64 KiB as they arrive if the frame is larg
 each chunk, and the final frame is sent automatically on block exit (use `streamBinary`
 for a binary message). Neither `maxMessageBytes` nor the 64 MiB limit applies to the
 streaming read -- you bound your own sink.
+A message that a close or a lost connection cuts off raises `IOError` from `each` and
+`readChunk`, and `reader.closeCode` tells why.
 While a `ws.stream(writer)` block is open no other message can start: `send` and a second
 `stream(writer)` raise `IOError`, in the block and in any other task. Pings, pongs and
 `close` pass. (`navi/js` sends the message whole when the block ends, and refuses nothing.)

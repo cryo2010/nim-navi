@@ -504,7 +504,7 @@ suite "chronos websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     # handling), so this pins that the reader still reports 1002 like the rest.
     badCloseMidMessage("midclosemasked")
 
-  test "a valid close mid-message should still end the stream with its code":
+  test "a valid close mid-message should cut the stream off with its code":
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false                         # not asserted here: nothing failed
@@ -516,12 +516,13 @@ suite "chronos websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
       await ws.send("midcloseok")
       let r = await ws.stream()
       result = await r.readChunk()
-      result.add "|" & $(await r.readChunk()).len    # the close truncates the message
+      try: result.add "|" & $(await r.readChunk()).len
+      except IOError: result.add "|cut"              # the message is not whole
       result.add "|" & $r.closeCode
 
     let outcome = waitFor run()
     joinThread(th)
-    check outcome == "aa|0|" & $closeGoingAway
+    check outcome == "aa|cut|" & $closeGoingAway
 
 suite "chronos websocket streamed-write guards":
   # `write`/`finishWrite` used to poke a torn-down transport and fail with whatever
