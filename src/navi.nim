@@ -459,6 +459,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
       if ep.isSome:
         let budgetMs = totalMsFor(client.config, req)
         let deadline = deadlineAfter(budgetMs)
+        let limits = initGiveUp(budgetMs, req.abort)
         var answered = false
         try:
           result = h3Transport(client, req, ep.get)
@@ -478,7 +479,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           if budgetMs > 0: fallbackMs = max(1, remainingMs(deadline))
         if answered:
           drainBuffered(result, userSink, gate, client.config.wantsDecompress,
-                        client.config.maxResponseBytes)
+                        client.config.maxResponseBytes, limits.check())
           return
   result =
     if fallbackMs > 0:
@@ -498,6 +499,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   ## The innermost `next`: the full policy layer for one buffered request. `userSink`
   ## / `gate` (when set) stream the final response body to the caller's gated sink.
   var req = req0
+  req.abort = cancel
   # It may be a middleware's own by now. `performRequest` starts the total timeout anew.
   req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
   performRequest(client, req, cancel, nil, userSink, gate)

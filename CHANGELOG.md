@@ -128,8 +128,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   waits for two bytes (#555).
 - **A compressed body is decoded in steps of 64 KiB, as `stream()`, a sink or `sse()` takes
   it.** What one read brought in was expanded at once, so a few hundred bytes could take
-  gigabytes of memory and stop the event loop for seconds. Limits and cancellation now apply
-  between the steps, for a buffered body as well. A sink gets a compressed HTTP/3 body in
+  gigabytes of memory and stop the event loop for seconds. A step ends after 64 KiB of input
+  as well, for a body that decodes to nothing. Limits and cancellation now apply
+  between the steps, for a buffered body as well. On the sync client a `CancelToken` that a
+  sink trips now ends the request, too. A sink gets a compressed HTTP/3 body in
   pieces, too (#553).
 - **`stream()`, sinks and `sse()` undo every content coding of a response.** With a list, as
   in `Content-Encoding: gzip, br`, they delivered the encoded bytes, while a buffered call

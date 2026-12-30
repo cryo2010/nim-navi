@@ -44,7 +44,7 @@ raise for a status, whatever this setting says. Check `ok` or `status` on what t
 | `ClientClosedError` | The request needs a new connection and the client is closed. An `IOError`. |
 | `WsHandshakeError` | The server refused a [WebSocket](/guide/websockets) handshake. An `IOError`, with `status` and `headers`. |
 | `WsMessageTooLarge` | A WebSocket message is over `maxMessageBytes`. |
-| `ValueError` | The request or the configuration is invalid: a URL without a host, a line break in a header or in the content type of a multipart part, a bad proxy URL. |
+| `ValueError` | The request or the configuration is invalid: a URL without a host, a line break in a header or in the content type of a multipart part, a bad proxy URL. Also a compressed response that is malformed, that names more than five content codings, or that goes on for 16 MiB without decoding to anything. |
 | `JsonParsingError` | `res.data` on a body that is not JSON. |
 
 Other network failures surface as the error of the socket layer, such as `OSError` or `IOError`.

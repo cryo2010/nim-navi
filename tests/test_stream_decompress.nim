@@ -35,10 +35,6 @@ suite "incremental decoder across chunk boundaries":
     test "the incremental decoder should decode " & encoding & " when fed in 3-byte slices":
       check feedSliced(encoding, hexToBytes(hex), 3) == """{"ok":true}"""
 
-  test "the incremental decoder should yield no decoder when the encoding is unknown":
-    check newStreamDecoder("identity") == nil
-    check newStreamDecoder("") == nil
-
   test "the incremental decoder should decode a multi-member gzip body (#244)":
     # RFC 1952 permits several concatenated gzip members; each must be decoded, not
     # just the first. Fed one byte at a time so a member boundary lands with no
@@ -64,6 +60,17 @@ suite "incremental decoder across chunk boundaries":
       let body = hexToBytes(hex)
       for size in 1 .. body.len:
         check feedSliced("deflate", body, size) == """{"ok":true}"""
+
+  test "a deflate body may be gzip, or raw with an odd first byte (#555)":
+    let gzip = "1f8b0800000000000003ab56cacf56b22a292a4dad0500905fd4a70b000000"
+    check feedSliced("deflate", hexToBytes(gzip), 1) == """{"ok":true}"""
+    # Stored blocks whose padding has bits set, so that the first byte has the 8 of a zlib
+    # header: once with a wrong check sum, once with a window that zlib does not have.
+    let last = "\x01\x00\x00\xff\xff"
+    for (first, plain) in {"\x78": """{"ok":true}""", "\x88": repeat('x', 28)}:
+      let n = plain.len
+      let block1 = first & chr(n) & "\x00" & chr(255 - n) & "\xff" & plain
+      check feedSliced("deflate", block1 & last, 1) == plain
 
   test "a deflate body of a single byte should count as cut short (#555)":
     var cd = initCappedDecoder(decompress = true, cap = 0)
@@ -97,6 +104,14 @@ suite "CappedDecoder (the shared decode-and-cap helper)":
     var cd = initCappedDecoder(decompress = false, cap = 0)
     check cd.decode("raw bytes", "gzip") == "raw bytes"   # encoding ignored
     check cd.decode("", "gzip") == ""                      # empty stays empty
+
+  test "a body is cut short if any of its codings is (#554)":
+    let twice = hexToBytes("1f8b08000000000002ff93efe6600001a6ffabc34e9d0fdba4a5a9e5bb9" &
+                           "6956142fc95e5dc406100aa34a89a1f000000")
+    for cut in [0, 4]:                        # 4: the outer one only, after all of the text
+      var cd = initCappedDecoder(decompress = true, cap = 0)
+      check cd.decode(twice[0 ..< ^cut], "gzip, gzip") == """{"ok":true}"""
+      check cd.streamComplete == (cut == 0)
 
   test "it raises ResponseTooLargeError once the decoded total passes the cap":
     var cd = initCappedDecoder(decompress = false, cap = 5)
@@ -407,6 +422,21 @@ suite "output that fills the decode scratch buffer exactly (#405)":
           check piece.len <= decodeStepSize
           got.add piece
         check got == plain and cd.streamComplete
+
+  test "a step should end after a bounded amount of input, too (#553)":
+    # 16 MiB that decode to nothing, given in one piece: empty blocks and empty members.
+    let member = hexToBytes("1f8b080000000000000303000000000000000000")
+    let frame = hexToBytes("28b52ffd2000010000")
+    for (encoding, unit) in {"deflate": "\x00\x00\x00\xff\xff", "gzip": member,
+                             "zstd": frame}:
+      checkpoint encoding
+      var cd = initCappedDecoder(true, 0)
+      cd.feed(repeat(unit, 1 shl 20 div unit.len), encoding)
+      var steps = 0
+      while cd.pending:
+        check cd.step() == ""
+        inc steps
+      check steps == 16
 
   test "the buffered path should decode such a body whole, not call it truncated":
     var failures: seq[string]

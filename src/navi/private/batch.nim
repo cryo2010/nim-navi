@@ -215,6 +215,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   # the backoff sleeps between rounds), the same contract the single-request engine
   # honors via `RetryDeadline` (issue #359). Armed once, before the first round.
   var deadline = initRetryDeadline(client.config.totalMs)
+  let limits = initGiveUp(client.config.totalMs, nil)
   while pending.len > 0:
     for pi in 0 ..< pending.len:
       validateRequest(pending[pi].req)       # CR/LF injection, also by a redirect
@@ -253,7 +254,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
           retriers.add item
           continue
         var resp = move raw[k].resp
-        decodeBody(resp, client.config)
+        decodeBody(resp, client.config): limits.check()
         storeCookies(client.jar, item.req.url, resp)
         let location = resp.headers.get("location")
         # Same redirect gate and retry predicate the single-request engine uses

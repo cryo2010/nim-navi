@@ -195,7 +195,8 @@ type
                                 ## backends ignore it (their outer `guard` bounds the
                                 ## whole request); their connect already `discard`s the
                                 ## total deadline.
-    abort*: CancelToken         ## asyncdispatch only, nil elsewhere: tripped when nobody
+    abort*: CancelToken         ## The caller's token on the sync client and nil on
+                                ## chronos. On asyncdispatch it is tripped when nobody
                                 ## waits for this request any more (a timeout, or the
                                 ## caller's own token). asyncdispatch cannot cancel the
                                 ## code that carries the request out, so whatever it holds

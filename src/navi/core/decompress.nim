@@ -224,8 +224,14 @@ type
     of dkZstd: zds: ZstdDStream
   StreamDecoder* = ref StreamDecoderObj
 
+const decodeStepSize* = 64 * 1024
+  ## Most plaintext to decode before the caller gets it.
+
 const
   decodeScratchSize = 16384
+  maxStepInput = 64 * 1024
+    ## Most input to take in one step. Usually its output ends a step, but input can also
+    ## decode to nothing: empty blocks, empty members of a gzip body.
   maxBarren = 16 * 1024 * 1024
     ## Most input to take that decodes to nothing: headers without end, or empty blocks. No
     ## cap on the plaintext would ever stop it.
@@ -268,13 +274,15 @@ proc pending(d: StreamDecoder): bool =
 proc nextIn(d: StreamDecoder): ptr uint8 =
   if d.at < d.input.len: cast[ptr uint8](addr d.input[d.at]) else: nil
 
-proc decodeZlib(d: StreamDecoder, room: int): int =
+proc decodeZlib(d: StreamDecoder, room, take: int): int =
+  ## Decode into the first `room` bytes of `scratch`, from the next `take` bytes of input.
+  ## Returns the size of the output. Likewise for the other codecs.
   d.zs.nextIn = d.nextIn
-  d.zs.availIn = cuint(d.input.len - d.at)
+  d.zs.availIn = cuint(take)
   d.zs.nextOut = cast[ptr uint8](addr d.scratch[0])
   d.zs.availOut = cuint(room)
   let ret = inflate(addr d.zs, zNoFlush)
-  d.at = d.input.len - int(d.zs.availIn)
+  d.at += take - int(d.zs.availIn)
   # Input drained AND the codec had room left over: it is holding nothing back, more
   # input is expected (the state stays dsMidMember). A call that filled the room exactly
   # proves nothing -- zlib pulls input into its bit buffer, so availIn can hit 0 with a
@@ -297,11 +305,11 @@ proc decodeZlib(d: StreamDecoder, room: int): int =
     if inflateReset(addr d.zs) != zOk:
       raise newException(ValueError, "navi: zlib inflateReset failed")
     d.full = false
-    if d.zs.availIn == 0: d.state = dsAtBoundary   # ended exactly at a member boundary
+    if d.at == d.input.len: d.state = dsAtBoundary   # ended exactly at a member boundary
   room - int(d.zs.availOut)
 
-proc decodeBrotli(d: StreamDecoder, room: int): int =
-  var availIn = csize_t(d.input.len - d.at)
+proc decodeBrotli(d: StreamDecoder, room, take: int): int =
+  var availIn = csize_t(take)
   var nextIn = d.nextIn
   var availOut = csize_t(room)
   var nextOut = cast[ptr uint8](addr d.scratch[0])
@@ -309,13 +317,12 @@ proc decodeBrotli(d: StreamDecoder, room: int): int =
   if r < brSuccess: raise newException(ValueError, "navi: malformed brotli body")
   d.full = r == brNeedOutput
   if r == brSuccess: d.state = dsDone
-  # (if it neither ended nor wants room, it has taken all there is)
-  d.at = if d.full: d.input.len - int(availIn) else: d.input.len
+  d.at += take - int(availIn)
   room - int(availOut)
 
-proc decodeZstd(d: StreamDecoder, room: int): int =
+proc decodeZstd(d: StreamDecoder, room, take: int): int =
   d.state = dsMidMember                        # inside a frame until this step completes it
-  var inb = ZstdBuffer(buf: d.nextIn, size: csize_t(d.input.len - d.at), pos: 0)
+  var inb = ZstdBuffer(buf: d.nextIn, size: csize_t(take), pos: 0)
   var outb = ZstdBuffer(buf: cast[typeof(ZstdBuffer().buf)](addr d.scratch[0]),
                         size: csize_t(room), pos: 0)
   let r = zstdStream(d.zds, outb, inb)
@@ -339,21 +346,24 @@ proc decodeZstd(d: StreamDecoder, room: int): int =
     # while input remains instead of latching `done` and dropping every later frame.
     d.state = dsAtBoundary
 
-proc step(d: StreamDecoder, limit: int): string =
-  ## Decode on, up to `limit` bytes of plaintext. "" says only that there is none yet;
-  ## see `pending`.
+proc step(d: StreamDecoder): string =
+  ## Decode on, up to `decodeStepSize` bytes of plaintext. "" says only that there is none
+  ## yet; see `pending`.
   if d.unsure and d.pending:
     d.unsure = false
     d.startZlib(if isWrapped(d.input[0], d.input[1]): wbAuto else: wbRaw)
   # Not `result`, which Nim never frees when the proc then raises.
-  var plain = newStringOfCap(min(limit, max(decodeScratchSize, d.lastOut)))
-  while d.pending and plain.len < limit:
-    let room = min(d.scratch.len, limit - plain.len)
+  var plain = newStringOfCap(min(decodeStepSize, max(decodeScratchSize, d.lastOut)))
+  var left = maxStepInput
+  while d.pending and plain.len < decodeStepSize and left > 0:
+    let room = min(d.scratch.len, decodeStepSize - plain.len)
+    let take = min(d.input.len - d.at, left)
     let before = d.at
     let produced = case d.kind
-                   of dkZlib: d.decodeZlib(room)
-                   of dkBrotli: d.decodeBrotli(room)
-                   of dkZstd: d.decodeZstd(room)
+                   of dkZlib: d.decodeZlib(room, take)
+                   of dkBrotli: d.decodeBrotli(room, take)
+                   of dkZstd: d.decodeZstd(room, take)
+    left -= d.at - before
     d.barren = if produced > 0: 0 else: d.barren + d.at - before
     if d.barren > maxBarren:
       raise newException(ValueError, "navi: compressed body without content")
@@ -364,8 +374,8 @@ proc step(d: StreamDecoder, limit: int): string =
   d.lastOut = plain.len
   plain
 
-proc newStreamDecoder*(encoding: string): StreamDecoder =
-  ## A decoder for `encoding`, or nil for identity/unknown (pass bytes through).
+proc newStreamDecoder(encoding: string): StreamDecoder =
+  ## A decoder for `encoding`, one of those in `codingsToUndo`.
   case encoding.strip.toLowerAscii
   of "gzip", "x-gzip":
     let d = StreamDecoder(kind: dkZlib, scratch: newString(decodeScratchSize))
@@ -405,9 +415,6 @@ proc codingsToUndo(encoding: string): seq[string] =
       "navi: more than " & $maxCodings & " content codings on one response")
   result.reverse()
 
-const decodeStepSize* = 64 * 1024
-  ## Most plaintext to decode before the caller gets it, unless the input is larger still.
-
 type CappedDecoder* = object
   ## The decode-and-size-cap dance the engine repeats at every streamed-body read:
   ## pick the decoder once the content-encoding is known, decode each raw chunk step by
@@ -420,7 +427,6 @@ type CappedDecoder* = object
                         ## one for each coding, in the order of decoding: what one step of
                         ## a layer yields is the input of the next
   raw: string           ## input that is passed on as it is, if there are no layers
-  limit: int            ## most bytes `step` returns
   under: bool           ## `step` was called since the last `feed`
   ready: bool           ## the decoder has been chosen (once the headers are in)
   seen: int             ## decoded bytes so far, for the cap
@@ -430,24 +436,23 @@ type CappedDecoder* = object
 proc initCappedDecoder*(decompress: bool, cap: int): CappedDecoder =
   CappedDecoder(decompress: decompress, cap: cap)
 
-proc encodingResolved*(cd: CappedDecoder): bool = cd.ready
-  ## Whether the decoder has already been chosen (on the first non-empty chunk).
-  ## Once true the content-encoding has been read, so callers can skip the per-chunk
-  ## header lookup they would otherwise pass to `feed` for the whole download.
-
-proc feed*(cd: var CappedDecoder, raw: sink string, encoding: string) =
-  ## Take one raw body chunk, for `step` to decode. Only when nothing is `pending`. On the
-  ## first non-empty chunk the decoder is built from `encoding` (read only then). `raw` is
-  ## a sink so the identity (no-decoder) path moves it straight through with no copy.
+proc take(cd: var CappedDecoder, raw: sink string, encoding: string) =
+  ## `feed`. `raw` is a sink so the identity (no-decoder) path moves it straight through
+  ## with no copy.
   if raw.len == 0: return
   if not cd.ready:
     if cd.decompress:
       for coding in codingsToUndo(encoding): cd.layers.add newStreamDecoder(coding)
     cd.ready = true
   cd.under = false
-  cd.limit = max(decodeStepSize, raw.len)
   if cd.layers.len > 0: cd.layers[0].feed(raw)
   else: cd.raw = raw
+
+template feed*(cd: CappedDecoder, raw: string, encoding: untyped) =
+  ## Take one raw body chunk, for `step` to decode. Only when nothing is `pending`.
+  ## `encoding` is evaluated for the first chunk only, which spares the others a look at
+  ## the headers.
+  take(cd, raw, if cd.ready: "" else: encoding)
 
 proc pending*(cd: CappedDecoder): bool =
   ## Whether `step` has something to work on. If not, it is time for the next chunk.
@@ -470,7 +475,7 @@ proc step*(cd: var CappedDecoder): string =
   # it has used up what it had.
   for i in countdown(cd.layers.high, 0):
     if cd.layers[i].pending:
-      decoded = cd.layers[i].step(cd.limit)
+      decoded = cd.layers[i].step()
       if i < cd.layers.high:
         cd.layers[i + 1].feed(move decoded)
         decoded = ""

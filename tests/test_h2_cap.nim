@@ -5,7 +5,7 @@
 ## The peer runs on its own thread with blocking sockets (see support_h2cap), so its
 ## deliberate silences never block navi's event loop.
 import unittest
-import std/[asyncdispatch, times, strutils]
+import std/[asyncdispatch, importutils, random, tables, times, strutils]
 import navi/backend/asyncdispatch as be
 import navi/backend/h2mux
 import navi/backend/api            # TlsConfig / ProxyTarget

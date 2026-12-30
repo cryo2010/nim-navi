@@ -147,11 +147,11 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
   ## per-attempt budget is enforced cooperatively through `startReq.deadlineMs`
   ## (already stamped by the caller), which bounds connect and every read of this
   ## attempt, so there is nothing extra to wrap: just issue the request and follow
-  ## its redirects. `attemptMs`/`cancel` are accepted for signature parity with the
-  ## async backends, which wrap the attempt in an inner `guard`.
+  ## its redirects. Decoding a body reads nothing, so it has to look at the limits itself.
   mixin followRedirects
-  discard attemptMs
-  followRedirects(client, startReq, resp, asyncStream, userSink, gate)
+  let limits = initGiveUp(attemptMs, cancel)
+  followRedirects(client, startReq, resp, asyncStream, userSink, gate):
+    limits.check()
 
 # --- the establishment budget -------------------------------------------
 # The async backends bound establishment -- TCP connect, the proxy handshake AND

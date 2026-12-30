@@ -798,6 +798,14 @@ proc respSnapshot*(st: H2Stream): H2Response = st.resp
 proc trailers*(st: H2Stream): seq[(string, string)] = st.resp.trailers
   ## The trailers, once the body has been read to its end.
 
+proc openWindow(mux: H2Mux, st: H2Stream) =
+  ## Give back to the peer what `st` took from its window, once all of it is decoded: the
+  ## puller paces the peer. (The connection's window never waits for a puller.)
+  if st.over or st.decoder.pending or st.unacked == 0: return
+  mux.control.add mux.h2.ackRecv(st.id, st.unacked)
+  st.unacked = 0
+  mux.kick()
+
 proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
   ## Pull one decoded body chunk of `st`, or "" once the stream ends. Raises on reset /
   ## oversized / unprocessed / gone, which ends the stream. The receive window is
@@ -812,10 +820,7 @@ proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
         # the sync single-connection h2 path -- a bare StreamDecoder let a compression
         # bomb bypass maxResponseBytes on this (default async/chronos) path.
         let decoded = st.decoder.step()
-        if not st.over and not st.decoder.pending:
-          # replenish the window: gated by the puller
-          mux.control.add mux.h2.ackRecv(st.id, st.unacked)
-          mux.kick()
+        mux.openWindow(st)
         if decoded.len > 0: return decoded
       elif st.chunks.len > 0:
         if mux.drainSpent >= muxTurnBudget:
@@ -835,8 +840,9 @@ proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
           st.decoding = true
           st.decoder = initCappedDecoder(mux.decompress,
                                          if st.cap >= 0: st.cap else: mux.cap)
-        st.unacked = raw.len
-        st.decoder.feed(raw, if st.decoder.encodingResolved: "" else: st.resp.headers.contentEncoding)
+        st.unacked += raw.len
+        st.decoder.feed(raw, st.resp.headers.contentEncoding)
+        mux.openWindow(st)             # it may be of no use, as behind the end of a `br`
       elif st.over:
         if st.error != nil: raise st.error
         if st.decoding and not st.decoder.streamComplete:

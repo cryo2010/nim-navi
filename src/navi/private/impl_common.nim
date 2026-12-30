@@ -964,7 +964,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           # fall through to h2/h1 below (rq is buffered by now)
         if answered:
           drainBuffered(result, userSink, gate, client.config.wantsDecompress,
-                        client.config.maxResponseBytes)
+                        client.config.maxResponseBytes, fairYield())
           return
   # Here, ahead of the pooled, the shared and the fresh connection alike: a request on
   # a reused connection to an http proxy needs the absolute form just as much (#483).
@@ -1018,13 +1018,17 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
     if gate != nil: gate.abort = ending
     proc attemptOnce(): Future[Response] {.async.} =
       var r: Response
-      followRedirects(client, tryReq, r, source, userSink, gate)
+      followRedirects(client, tryReq, r, source, userSink, gate):
+        await fairYield()
+        throwIfCancelled(tryReq.abort)
       return r
     try: resp = await guard(attemptMs, attemptOnce(), cancel, ending)
     finally: startReq.abort.disarmHook(link)
     if gate != nil: gate.abort = startReq.abort    # not after a failure: see `wrapSink`
   else:
-    followRedirects(client, startReq, resp, asyncStream, userSink, gate)
+    followRedirects(client, startReq, resp, asyncStream, userSink, gate):
+      await fairYield()
+      throwIfCancelled(startReq.abort)
 
 proc doRequest(client: Navi, req0: Request, givenUp: GiveUp,
                asyncStream: AsyncBodyProducer = nil,

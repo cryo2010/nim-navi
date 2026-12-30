@@ -579,8 +579,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
               raise newException(IOError, truncatedBodyErr)
             sr.resp.trailers = initHeaders(trailers)
             return ""
-          sr.capped.feed(raw,
-            if sr.capped.encodingResolved: "" else: sr.resp.headers.contentEncoding)
+          sr.capped.feed(raw, sr.resp.headers.contentEncoding)
       else: discard
   except CatchableError as e:
     await sr.fail(e)
