@@ -397,7 +397,9 @@ proc digest() {.async.} =                    # #586
   let api = newNavi()
   api.config.auth = digestAuth("user", "pass")
   api.config.throwHttpErrors = false
-  for target in ["/digest?MD5", "/digest?SHA-256", "/digest?MD5 \xC3\xA9'", "/to?302%20/digest?MD5"]:
+  for target in ["/digest?MD5", "/digest?SHA-256", "/digest?MD5 \xC3\xA9'", "/to?302%20/digest?MD5",
+                 "/digest?Basic+MD5", "/digest?SHA-256+MD5", "/digest?MD5+SHA-256",
+                 "/digest?MD5+SHA-512-256", "/digest?SHA-512-256+Basic+SHA-256"]:
     let sent = await hits("/digest")
     doAssert (await api.get(Base & target)).body == "in:", target
     doAssert (await hits("/digest")) == sent + 2          # one challenge, one answer
