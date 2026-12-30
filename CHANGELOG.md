@@ -202,6 +202,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **A `__Host-` cookie without `Path=/` is refused.** One without the attribute was stored if
+  the default path happened to be `/`, as was one with an empty or relative `Path`, where
+  RFC 6265bis has the attribute present and `/` (#644).
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that
