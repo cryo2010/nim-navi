@@ -1,0 +1,41 @@
+// The server for js_hostile.sh. It speaks HTTP/1.1 on the bare socket, since node:http would
+// not send half of this. Each path is one behaviour.
+import net from 'node:net';
+
+const HOST = '127.0.0.1', PORT = 9540;
+const hits = {};                      // requests by path
+
+const answer = (status, headers = {}, body = '') => Buffer.concat([
+  Buffer.from(`HTTP/1.1 ${status} X\r\n` +
+    Object.entries({'content-length': Buffer.byteLength(body), ...headers})
+      .flatMap(([k, v]) => [].concat(v).map((one) => `${k}: ${one}\r\n`)).join('') + '\r\n',
+    'latin1'),
+  Buffer.from(body)]);
+
+const paths = {
+  '/nobody': (c, r) => c.write(`HTTP/1.1 ${r.query} X\r\n\r\n`),
+  '/ok': (c, r) => c.write(answer(200, {}, r.query)),
+};
+
+net.createServer((c) => {
+  let pending = Buffer.alloc(0);
+  c.on('error', () => {});
+  c.on('data', (chunk) => {
+    pending = Buffer.concat([pending, chunk]);
+    for (;;) {
+      const end = pending.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const [line, ...fields] = pending.subarray(0, end).toString('latin1').split('\r\n');
+      const headers = Object.fromEntries(fields.map((f) =>
+        [f.slice(0, f.indexOf(':')).toLowerCase(), f.slice(f.indexOf(':') + 1).trim()]));
+      const size = Number(headers['content-length'] ?? 0);
+      if (pending.length < end + 4 + size) return;
+      const body = pending.subarray(end + 4, end + 4 + size);
+      pending = pending.subarray(end + 4 + size);
+      const [method, target] = line.split(' ');
+      const [path, query] = target.split(/\?(.*)/s);
+      hits[path] = (hits[path] ?? 0) + 1;
+      paths[path](c, {method, target, path, query: decodeURIComponent(query ?? ''), headers, body});
+    }
+  });
+}).listen(PORT, HOST, () => console.log('ready'));

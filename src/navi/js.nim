@@ -183,6 +183,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
       # A half-delivered gated body must never be re-issued (double-feed): once the
       # sink has been fed, propagate rather than retry.
       if gate != nil and gate.fed: raise
+      if e of ValueError: raise    # the same request would be refused again
       # The native engine replays a request whose pooled connection died before any
       # response began on a fresh connection, once, outside the retry budget. The
       # runtime owns the pool here, but a socket-level `fetch` rejection is that same
@@ -765,11 +766,12 @@ proc websocket*(client: Navi, url: string,
   ## A URL with no host (`wss:///path`) raises `ValueError`, matching the native
   ## clients and `buildRequest` rather than leaving the runtime to reject it (#435).
   discard keepAlive
-  var u = url
-  if u.startsWith("http://"): u = "ws://" & u["http://".len .. ^1]
-  elif u.startsWith("https://"): u = "wss://" & u["https://".len .. ^1]
-  parseUrl(u).requireHost()
-  openWebSocket(u, maxMessageBytes)
+  var u = parseWsUrl(url)                # http(s) for ws(s), as the native clients dial it
+  u.raw.anchor = ""                      # not for the server; the runtime refuses it
+  case u.scheme.toLowerAscii
+  of "http": u.raw.scheme = "ws"
+  of "https": u.raw.scheme = "wss"
+  openWebSocket($u, maxMessageBytes)
 
 include navi/private/stream_verbs
 include navi/private/verbs

@@ -212,6 +212,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   with `mw.cache` raised a Defect, since an `int` has 32 bits there. On every client a
   `Retry-After` in seconds is now capped by `retry.maxDelay` however long it is; a very
   large one was ignored (#577).
+- **js: errors of the runtime arrive as the documented exceptions.** These were no Nim
+  exceptions, so `except CatchableError` did not catch them and Node ended the program:
+  reading a 204, 205, 304 or HEAD response through `stream()` or a sink, which now has an
+  empty body; `res.data` on a body that is not JSON, now a `JsonParsingError`; and
+  `websocket()` with a URL that the runtime refuses, now a `ValueError`. A fragment in such a
+  URL is dropped, as on the native clients. A bad URL or header of a request is a
+  `ValueError` too, and is no longer retried (#578).
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now

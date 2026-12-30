@@ -288,6 +288,12 @@ jobs:
       - name: navi/js end-of-stream runtime test
         run: bash tests/interop/js_end.sh
 
+      # A server that does its worst, under Node: every request ends in time, with the
+      # documented result or error. An error of the runtime that gets through is no Nim
+      # exception, so it would end the program.
+      - name: navi/js hostile server runtime test
+        run: bash tests/interop/js_hostile.sh
+
       # Keep-alive race replay under Node: a socket dropped before any response is
       # replayed for a GET or a keyed POST, not for an unkeyed POST, and every fetch
       # and body-read error carries undici's `err.cause`.

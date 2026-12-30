@@ -12,6 +12,7 @@ when not defined(js):
 import std/[asyncjs, jsffi]
 from std/strutils import cmpIgnoreCase
 import ../core/[headers, url, request, response, cancel, sinkgate]
+import ./jserrors
 
 type
   BodySink* = proc(data: seq[byte]): Future[void] {.closure.}
@@ -46,6 +47,7 @@ type
 
 # --- fetch / DOM bindings ---
 proc fetch(url: cstring, init: JsObject): Future[JsObject] {.importjs: "fetch(#, #)".}
+proc checkUrl(url: cstring) {.importjs: "new URL(#)".}
 proc newHeaders(): JsObject {.importjs: "new Headers()".}
 proc append(h: JsObject, name, value: cstring) {.importjs: "#.append(#, #)".}
 proc jsTextRaw(res: JsObject): Future[cstring] {.importjs: "#.text()".}
@@ -74,7 +76,9 @@ proc bytesOfBody*(s: string): seq[byte] {.importjs: "Array.prototype.slice.call(
   ## are plain JS arrays of byte values, so this is a native array copy rather than
   ## a per-char loop. For the buffered-body fallback that hands a `.text()` body to
   ## a `seq[byte]` sink.
-proc bodyReader*(res: JsObject): JsObject {.importjs: "#.body.getReader()".}
+proc bodyReader*(res: JsObject): JsObject {.importjs:
+  "(#.body?.getReader() ?? {read: async () => ({done: true})})".}
+  ## A 204, 205 or 304 response, and one to a HEAD, has `null` for a body.
 proc setTimeout(cb: proc (), ms: int) {.importjs: "setTimeout(#, #)".}
 proc abortAfter(ms: int): JsObject {.importjs: "AbortSignal.timeout(#)".}
 proc newAbortController(): JsObject {.importjs: "new AbortController()".}
@@ -82,56 +86,12 @@ proc abort(c: JsObject) {.importjs: "#.abort()".}
 proc signalOf(c: JsObject): JsObject {.importjs: "#.signal".}
 proc anySignal(a, b: JsObject): JsObject {.importjs: "AbortSignal.any([#, #])".}
 
-# --- fetch error classification ---
-proc caughtJsError(): JsObject =
-  ## The raw JS value of the exception being handled (Nim's `lastJSError`). Only
-  ## meaningful inside an `except` branch, before any `await` replaces it.
-  {.emit: "`result` = lastJSError;".}
-proc causeCode(e: JsObject): cstring {.importjs:
-  "((e) => { const c = e && e.cause; return String((c && (c.code || (c.cause && c.cause.code))) || ''); })(#)".}
-  ## `err.cause.code` (or one level deeper), e.g. ECONNRESET / UND_ERR_SOCKET; "" if none.
-proc causeMsg(e: JsObject): cstring {.importjs:
-  "((e) => { const c = e && e.cause; return c ? String(c.message !== undefined ? c.message : c) : ''; })(#)".}
-  ## `err.cause.message`, e.g. "other side closed"; "" if there is no cause.
-
-const raceCauseCodes = ["ECONNRESET", "EPIPE", "ECONNABORTED",
-                        "UND_ERR_SOCKET", "UND_ERR_CLOSED"]
-  ## Socket-level causes of a `fetch` rejection: the connection died after it was
-  ## picked (typically a reused keep-alive socket the peer closed) and no response
-  ## had begun, since `fetch` resolves once the headers arrive. Connect-phase codes
-  ## (ECONNREFUSED, ENOTFOUND, UND_ERR_CONNECT_TIMEOUT) are deliberately absent.
-
-proc describeCaught(prefix: string): (string, string) =
-  ## `prefix & message (code: cause message)` for the error being handled, and the
-  ## cause code. undici's `fetch` rejects with a bare TypeError("fetch failed") and
-  ## puts the real reason in `err.cause`; dropping it made a failure undiagnosable.
-  let e = caughtJsError()
-  let code = $causeCode(e)
-  let cmsg = $causeMsg(e)
-  var msg = prefix & getCurrentExceptionMsg()
-  if code.len > 0 and cmsg.len > 0 and cmsg != code: msg.add " (" & code & ": " & cmsg & ")"
-  elif code.len > 0: msg.add " (" & code & ")"
-  elif cmsg.len > 0: msg.add " (" & cmsg & ")"
-  (msg, code)
-
-proc fetchRejected(): ref IOError =
-  ## Map a `fetch` rejection (a native JS error) to a Nim exception carrying its cause.
-  ## A socket-level cause is a `KeepAliveRaceError`: the request may have been written
-  ## but no response began, the same ambiguous outcome the native engine raises for a
-  ## dropped pooled connection, so the retry layer replays it only when that is safe
-  ## (an idempotent method, or an Idempotency-Key; RFC 9110 9.2.2). Anything else
-  ## (DNS, refused, TLS, a browser's causeless "Failed to fetch") stays a plain IOError.
-  let (msg, code) = describeCaught("navi: fetch failed: ")
-  if code in raceCauseCodes: newException(KeepAliveRaceError, msg)
-  else: newException(IOError, msg)
-
 proc jsText(res: JsObject): Future[cstring] {.async.} =
   ## `res.text()`, with a native JS rejection mapped to an `IOError` (see `readChunk`).
   try:
     result = await jsTextRaw(res)
   except:  # noqa: bare - a body-read rejection is a native JS error (no Nim m_type)
-    if getCurrentException() != nil: raise
-    raise newException(IOError, describeCaught("navi: body read failed: ")[0])
+    rethrow caught("navi: body read failed: ")
 
 proc readChunkJs(reader: JsObject): Future[JsObject] {.importjs: "#.read()".}
 
@@ -143,8 +103,13 @@ proc readChunk(reader: JsObject): Future[JsObject] {.async.} =
   try:
     result = await readChunkJs(reader)
   except:  # noqa: bare - a body-read rejection is a native JS error (no Nim m_type)
-    if getCurrentException() != nil: raise
-    raise newException(IOError, describeCaught("navi: body read failed: ")[0])
+    rethrow caught("navi: body read failed: ")
+
+proc fetchTarget(req: Request): cstring =
+  ## The URL for `fetch`, which would say no more of a bad one than "fetch failed".
+  result = cstring(req.url.absoluteTarget)
+  let target = result
+  refuse("invalid URL '" & $target & "'"): checkUrl(target)
 
 proc buildInit(req: Request, signal: JsObject, hasSignal: bool): JsObject =
   result = newJsObject()
@@ -153,7 +118,7 @@ proc buildInit(req: Request, signal: JsObject, hasSignal: bool): JsObject =
   for (name, value) in req.headers.pairs:
     # Meant for a proxy, which `fetch` hides: the origin would receive it (#483).
     if cmpIgnoreCase(name, "proxy-authorization") == 0: continue
-    append(h, cstring(name), cstring(value))
+    refuse("invalid header '" & name & "'"): append(h, cstring(name), cstring(value))
   result["headers"] = h
   if req.body.len > 0:
     result["body"] = bodyToU8(req.body)   # raw bytes, not a transcoded cstring
@@ -250,21 +215,22 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
     controller = newAbortController()
     if wantCancel:
       hook = cancel.armHook(proc() {.gcsafe, raises: [].} = controller.abort())
+  let target = fetchTarget(req)
   var signal: JsObject
   let haveController = wantCancel or wantGated
   if haveController and timeout > 0: signal = anySignal(signalOf(controller), abortAfter(timeout))
   elif haveController:               signal = signalOf(controller)
   elif timeout > 0:                  signal = abortAfter(timeout)
+  let init = buildInit(req, signal, haveController or timeout > 0)
   var res: JsObject
   try:
-    res = await fetch(cstring(req.url.absoluteTarget),
-                      buildInit(req, signal, haveController or timeout > 0))
+    res = await fetch(target, init)
   except:  # noqa: bare - a fetch rejection is a native JS error (no Nim m_type),
            # so a typed `except` would re-raise it. Surface it as a Nim exception
            # the retry loop and user `try/except` can handle like any transport error.
     if wantCancel and cancel.cancelled:
       raise newException(RequestCancelledError, "navi: request cancelled")
-    raise fetchRejected()
+    rethrow caught("navi: fetch failed: ", sending = true)
   finally:
     cancel.disarmHook(hook)
   if wantGated:
@@ -302,13 +268,15 @@ proc fetchOpen*(req: Request, timeout = 0,
   let controller = newAbortController()
   let signal = if timeout > 0: anySignal(signalOf(controller), abortAfter(timeout))
                else: signalOf(controller)
+  let target = fetchTarget(req)
+  let init = buildInit(req, signal, true)
   let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = controller.abort())
   var res: JsObject
   try:
-    res = await fetch(cstring(req.url.absoluteTarget), buildInit(req, signal, true))
+    res = await fetch(target, init)
   except:  # noqa: bare - a fetch rejection is a native JS error (see fetchExchange).
     throwIfCancelled(cancel)
-    raise fetchRejected()
+    rethrow caught("navi: fetch failed: ", sending = true)
   finally:
     cancel.disarmHook(hook)
   result = (res, controller)

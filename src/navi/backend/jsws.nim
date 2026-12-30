@@ -10,6 +10,7 @@ when not defined(js):
   {.error: "navi/backend/jsws is JavaScript-only; compile with `nim js` via `import navi/js`.".}
 
 import std/[asyncjs, deques, jsffi]
+import ./jserrors
 
 type
   WsMessageKind* = enum wmText, wmBinary, wmClose
@@ -112,7 +113,8 @@ proc checkReceivable(ws: WebSocket) =
 
 proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async.} =
   ## Construct the native WebSocket and resolve once it opens (or raise on error).
-  let raw = jsNewSocket(cstring(url))
+  var raw: JsObject
+  refuse("invalid WebSocket URL '" & url & "'"): raw = jsNewSocket(cstring(url))
   jsSetBinary(raw)
   let ws = WebSocket(raw: raw, maxMessageBytes: maxMessageBytes)
   jsAddMessage(raw, proc(ev: JsObject) =

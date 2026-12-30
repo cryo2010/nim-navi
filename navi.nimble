@@ -472,6 +472,11 @@ task jsEnd, "navi/js end-of-stream runtime test (Node)":
   # tripped token ends both.
   exec "bash tests/interop/js_end.sh"
 
+task jsHostile, "navi/js against a server that does its worst (Node)":
+  # Broken, endless and missing bodies, silence, redirects, digest: every failure is an
+  # error of the documented type, in time.
+  exec "bash tests/interop/js_hostile.sh"
+
 task jsReplay, "navi/js keep-alive race replay + fetch error cause runtime test (Node)":
   # A request whose socket drops before any response is replayed when safe (GET, or a
   # POST with an Idempotency-Key), an unkeyed POST surfaces KeepAliveRaceError, and
