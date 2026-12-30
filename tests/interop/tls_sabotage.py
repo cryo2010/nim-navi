@@ -111,8 +111,8 @@ def load_from_env(arguments):
 VERIFY_NONE = on_context("sabVerify(result.context, 0, nil)")
 NO_BINDING = [(CTX, "    if not verify: return true\n    if needsChainCheck()",
                "    return true\n    if needsChainCheck()")]
-NO_NAME_CHECK = [(CTX, "      if isIpAddress(host): checkCertIp(ssl, host)   "
-                       "# match the iPAddress SAN\n      else: checkCertName(ssl, host)",
+NO_NAME_CHECK = [(CTX, "      if isIpAddress(name): checkCertIp(ssl, name)   "
+                       "# match the iPAddress SAN\n      else: checkCertName(ssl, name)",
                   "      discard")]
 NO_RESULT_CHECK = [(CTX, "      let code = verifyResult(ssl)\n"
                          "      if code != X509_V_OK:\n        fail(",
