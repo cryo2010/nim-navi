@@ -379,11 +379,7 @@ when defined(naviHttp3):
     ## fallback: a timed-out request must not silently burn a second budget
     ## re-running over TCP).
     let fwd = h3HeaderList(req)
-    var fwdTrl: seq[(string, string)]
-    for k, v in req.trailers:
-      let lk = k.toLowerAscii
-      if not isForbiddenTrailer(lk):     # the shared h1/h2/h3 trailer filter (#296)
-        fwdTrl.add((lk, v))
+    let fwdTrl = h2TrailerList(req)
     # Bound the blocking drive loop with the client's own budget: what is left of the
     # attempt (which `timeouts.total` caps too), and `timeouts.read`.
     # Without a cap the sync h3 leg has NO timeout at all -- pump waits on the ngtcp2

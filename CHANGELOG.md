@@ -202,6 +202,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **HTTP/2, HTTP/3: a header value with a blank at either end no longer breaks the connection.**
+  Over HTTP/1.1 the receiver ignores such a blank, as in `bearerAuth("tok ")`, or
+  `bearerAuth("")` for a token that is not set. Over HTTP/2 it makes the request malformed,
+  and a strict server closed the connection under every other request on it. navi now takes
+  the blanks off, in trailers and WebSocket handshakes too (#643).
 - **A `__Host-` cookie without `Path=/` is refused.** One without the attribute was stored if
   the default path happened to be `/`, as was one with an empty or relative `Path`, where
   RFC 6265bis has the attribute present and `/` (#644).

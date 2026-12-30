@@ -75,7 +75,7 @@ proc hasCtlChars*(s: string): bool =
     if c in {'\r', '\n', '\0'}: return true
   false
 
-const blanks = {' ', '\t'}     # OWS, RFC 9110 5.6.3; `strip` takes VT, FF and more by default
+const blanks* = {' ', '\t'}     # OWS, RFC 9110 5.6.3; `strip` takes VT, FF and more by default
 
 proc isToken(s: string): bool =
   ## Whether `s` can be a field name (RFC 9110 5.6.2).

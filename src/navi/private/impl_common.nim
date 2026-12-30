@@ -1031,11 +1031,7 @@ when defined(naviHttp3):
     ## (multiplexed with concurrent requests), building a navi Response so the
     ## policy layer is reused unchanged. Raises `QuicError`.
     let fwd = h3HeaderList(req)
-    var fwdTrl: seq[(string, string)]
-    for k, v in req.trailers:
-      let lk = k.toLowerAscii
-      if not isForbiddenTrailer(lk):     # the shared h1/h2/h3 trailer filter (#296)
-        fwdTrl.add((lk, v))
+    let fwdTrl = h2TrailerList(req)
     let origin = originKey(req.url)
     let since = getMonoTime()
     let qc = await client.getH3Conn(origin, req)
