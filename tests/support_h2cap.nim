@@ -54,7 +54,7 @@ proc runCapPeer*(arg: CapPeerArg) {.thread.} =
   let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)                        # inherits the unbuffered mode
-  client.send(encodeSettings({settingsEnableConnectProtocol: 1'u32}))  # mandatory first frame
+  client.say(encodeSettings({settingsEnableConnectProtocol: 1'u32}))  # mandatory first frame
   var
     rest: string                                 # unparsed bytes after the preface
     prefaceDropped = false
@@ -67,9 +67,7 @@ proc runCapPeer*(arg: CapPeerArg) {.thread.} =
     let now = getMonoTime()
     var still: seq[Action]
     for a in queue:
-      if a.due <= now:
-        try: client.send(a.bytes)
-        except CatchableError: eof = true        # the client is gone
+      if a.due <= now: client.say(a.bytes)
       else: still.add a
     queue = still
     # 2. poll the socket briefly, then read only when it is actually readable, so the

@@ -47,7 +47,7 @@ proc runRacePeer*(arg: RacePeerArg) {.thread.} =
   let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)
-  client.send(encodeSettings([]))                # empty SETTINGS: a real h2 peer
+  client.say(encodeSettings([]))                # empty SETTINGS: a real h2 peer
   var rest: string
   var prefaceDropped = false
   var reqStream = 0'u32                           # the first client-opened stream id
@@ -72,15 +72,15 @@ proc runRacePeer*(arg: RacePeerArg) {.thread.} =
           break read                               # request seen: act on the mode
   if reqStream != 0:
     if arg.mode == pmCloseAfterHeaders:
-      client.send(encodeHeaders(reqStream, status200Block,
-                                endStream = false, endHeaders = true))
+      client.say(encodeHeaders(reqStream, status200Block,
+                               endStream = false, endHeaders = true))
     elif arg.mode == pmInterimThenClose:
-      client.send(encodeHeaders(reqStream, status103Block,   # 1xx: response began
-                                endStream = false, endHeaders = true))
+      client.say(encodeHeaders(reqStream, status103Block,   # 1xx: response began
+                               endStream = false, endHeaders = true))
     elif arg.mode == pmResetThenClose:
-      client.send(encodeRstStream(reqStream, errCancel))     # terminal reset (not REFUSED)
+      client.say(encodeRstStream(reqStream, errCancel))     # terminal reset (not REFUSED)
     elif arg.mode == pmRefusedThenClose:
-      client.send(encodeRstStream(reqStream, errRefusedStream))  # provably unprocessed
+      client.say(encodeRstStream(reqStream, errRefusedStream))  # provably unprocessed
   # Drain what the client sent after its HEADERS (the DATA frame, the SETTINGS ACK)
   # before closing. Closing with unread bytes in the receive buffer sends an RST
   # instead of a FIN, and on Windows an RST discards whatever the client has not read

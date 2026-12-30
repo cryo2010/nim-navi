@@ -44,7 +44,7 @@ proc servePeer(ctx: PeerCtx) {.thread.} =
       tls.wrapConnectedSocket(client, handshakeAsServer)
       var hello = ""
       discard client.recv(hello, 1)
-      for _ in 1 .. records: client.send(record)      # one record each
+      for _ in 1 .. records: client.send(record, flags = {})      # one record each
       case ctx.ending
       of enOpen: discard
       of enNotify: discard SSL_shutdown(client.sslHandle)
