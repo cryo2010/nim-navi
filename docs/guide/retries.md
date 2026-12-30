@@ -36,15 +36,21 @@ and without telling you, if that is safe:
 
 If that does not help either, the request fails with the error of the last try, such as
 `UnprocessedError`, whose message says why. This holds for `request()` and `stream()` on every protocol.
+Once any part of a response has arrived, an interim one included, only `limit` allows another attempt.
+The same goes for a request that timed out: a slow server is not a closed connection.
 
 ## At most once
 
 A caller that has to account for each attempt, such as a gateway or a load generator, turns both off:
 
 ```nim
-api.config.retry.limit = 0
-api.config.retry.noReplay = true   # each request is sent at most once, or raises
+api.config.retry.noReplay = true   # a request that fails without an answer raises
+api.config.retry.limit = 0         # and no status is retried either
 ```
+
+`noReplay` rules out every re-send after an error, whatever `limit` is: the server may have acted on the request. That
+includes a connection that cannot be opened and an expired `timeouts.attempt`. A status listed in `retry.statuses` is
+an answer, so it is still retried up to `limit` times. With both settings each request is sent at most once.
 
 Redirects and digest challenges are still answered with a new request. A request that finds no HTTP/3
 connection still goes to HTTP/2 or HTTP/1.1, since nothing has been sent by then.

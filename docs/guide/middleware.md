@@ -59,14 +59,27 @@ api.config.middleware = @[
 
 | Step | What it does |
 | --- | --- |
-| `cache(store = newCacheStore())` | Serves fresh GET and HEAD responses from memory and revalidates stale ones with `If-None-Match` or `If-Modified-Since`. Honors `Cache-Control`, `Expires` and `Vary`. Pass one `store` to several clients to share it. |
-| `rateLimit(perSec, burst = 0)` | A token bucket. Over budget, a request waits its turn. `burst` defaults to `perSec`, rounded up. |
+| `cache(store = newCacheStore())` | Serves fresh GET and HEAD responses from memory and revalidates stale ones with `If-None-Match` or `If-Modified-Since`. Honors `Cache-Control` (on the request too), `Expires`, `Age` and `Vary`, and drops what is stored for a URL after a successful PUT, POST, PATCH or DELETE to it. Pass one `store` to several clients to share it. |
+| `rateLimit(perSec, burst = 0)` | A token bucket. Over budget, a request waits its turn. If that comes after `timeouts.total`, it raises `TimeoutError` without using any of the budget. `burst` defaults to `perSec`, rounded up. |
 | `concurrencyLimit(maxInFlight)` | Caps the requests in flight. For the native async clients: it does nothing on the sync client, and `navi/js` does not have it. |
 | `bearer(token)`, `basic(user, pass)` | Set the `Authorization` header. |
 
+The cache is limited to 64 MiB and 10,000 responses, and drops the least recently used ones. A response over
+a quarter of the size is not stored. Set other limits on the store:
+
+```nim
+mw.cache(newCacheStore(maxBytes = 16 * 1024 * 1024, maxEntries = 1000))
+```
+
+The answer to a request that was redirected is not stored.
+
+Do not share a store between users that only a client certificate, or a cookie or header that the server does
+not name in `Vary`, tells apart.
+
 ::: tip Order matters
 The first step is the outermost. With `cache` before `rateLimit`, a cache hit never reaches the limiter and
-does not count against the budget.
+does not count against the budget. Steps that set credentials, such as `bearer`, belong before `cache`: a
+response is only reused for the `Authorization` it was fetched with.
 :::
 
 ## Writing your own
@@ -109,8 +122,10 @@ proc refreshToken(ctx: NaviContext): Future[void] {.async.} =
 ## What it covers
 
 - A step runs **once per call**. It wraps the built-in retries and redirects, so to act on each attempt, do
-  the retrying in a middleware of your own.
+  the retrying in a middleware of your own: each `next()` runs all the steps after it again. Wait for one `next()`
+  before you call another. Several at a time are not supported, since they share the `ctx`.
 - It wraps `request()` and the verb procs. It does not apply to `stream()`, `sse()` or `websocket()`, so
-  streamed responses are not cached.
+  streamed responses are not cached. Neither is a response that goes to a [sink](/guide/downloads), but a hit
+  is given to it.
 - With middleware configured, [`parallel()`](/guide/http2-and-http3#parallel-on-the-sync-client) runs its
   requests one by one.

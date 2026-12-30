@@ -84,8 +84,6 @@ suite "sse parser":
     check ev.len == 1 and ev[0].event == "e" and ev[0].data == "x"
 
   test "a bare CR should terminate a line":
-    # A trailing lone CR is held (it may begin a CRLF split across feeds); the next
-    # feed disambiguates it, so events separated by bare CR still parse.
     var p = initSseParser()
     p.feed("data: x\r\r")
     p.feed("data: y\n\n")
@@ -101,11 +99,37 @@ suite "sse parser":
 
   test "a CRLF split across two feeds should not double-terminate":
     var p = initSseParser()
-    p.feed("data: x\r")               # trailing CR is ambiguous, held back
+    p.feed("data: x\r")               # ends the line, whatever comes next
     check p.drain().len == 0
     p.feed("\n\n")                    # the LF completes the CRLF, then a blank line
     let ev = p.drain()
     check ev.len == 1 and ev[0].data == "x"
+
+  test "a CR should end its line at once, not with the next byte (#556)":
+    var p = initSseParser()
+    p.feed("data: one\r\r")
+    check p.drain().len == 1
+    p.feed("\ndata: two\r\n\r")       # the LF belongs to the CR before it
+    let two = p.drain()
+    check two.len == 1 and two[0].data == "two"
+    p.feed("")                        # (nothing: the LF is still to come)
+    p.feed("\n")
+    p.feed("data: three\r")
+    p.reset()                         # a new connection does not go on with that line
+    p.feed("\n\ndata: four\n\n")
+    let four = p.drain()
+    check four.len == 1 and four[0].data == "four"
+
+  test "how a stream is cut into chunks should not matter (#556)":
+    const text = "data: a\r\rid: 1\rdata: b\r\n\r\ndata: c\n\r\ndata: d\ndata: e\r\n\n\r: x\r\rdata\r\r"
+    var whole = initSseParser()
+    whole.feed(text)
+    let want = whole.drain()
+    check want.len == 5
+    for size in 1 .. text.len:
+      var p = initSseParser()
+      for i in countup(0, text.high, size): p.feed(text[i .. min(i + size, text.len) - 1])
+      check p.drain() == want
 
   test "a leading UTF-8 BOM should be stripped once":
     var p = initSseParser()
@@ -319,4 +343,7 @@ suite "sse reconnect delay policy (#291)":
     check sseBackoff(100, 100, 100, 100) == 100      # floor == ceiling: nowhere to go
 
   test "the backoff cannot overflow on an extreme ceiling":
-    check sseBackoff(int.high div 2 + 10, 0, 0, int.high) == int.high
+    # The most is what a timer can be set to (high(int32)), whatever the server or the
+    # caller asks for.
+    check sseBackoff(int.high div 2 + 10, 0, 0, int.high) == high(int32).int
+    check sseRetryDelay(int.high, 0, int.high) == high(int32).int

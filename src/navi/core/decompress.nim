@@ -7,7 +7,7 @@
 ## are loaded lazily, so `br`/`zstd` decoding requires libbrotlidec/libzstd at
 ## runtime (advertised in Accept-Encoding regardless).
 
-import std/[strutils, dynlib]
+import std/[algorithm, strutils, dynlib]
 import ./headers, ./request, ./response
 
 when defined(windows):
@@ -39,7 +39,7 @@ const
   zOk = cint(0)
   zStreamEnd = cint(1)
   # Non-fatal: inflate could make no progress at all. Returned when a drain call
-  # (see updateZlib) finds the codec holding neither pending output nor input.
+  # (see decodeZlib) finds the codec holding neither pending output nor input.
   zBufError = cint(-5)
   # windowBits: +32 auto-detects a gzip or zlib header; -15 is raw deflate.
   wbAuto = cint(15 + 32)
@@ -175,6 +175,10 @@ proc loadZstd() =
 # are released by `=destroy` (there is no end-of-stream callback on a BodySink),
 # so a truncated stream still frees cleanly.
 #
+# A few hundred bytes can decode to gigabytes, so the input is never expanded in one go:
+# `step` decodes a bounded amount, and the caller hands that on, looks at its limits and
+# gives others a turn before the next one. What is left of the input waits in the decoder.
+#
 # Concatenation policy. gzip (RFC 1952) and zstd (RFC 8878 4) bodies may be several
 # members/frames back to back, and every one of them is part of the body: the decoder
 # resets at each boundary and keeps going while input remains, as curl and Go do.
@@ -204,193 +208,183 @@ type
                  ## complete
   StreamDecoderObj = object
     state: DecoderState      ## lifecycle position (see DecoderState)
+    input: string            ## the compressed bytes being decoded, from `at` on
+    at: int
+    full: bool               ## the codec filled all the room it had, so it may be holding
+                             ## output back even without more input
     scratch: string          ## reused decode-output buffer (grown once, not per chunk)
     lastOut: int             ## size of the previous decode output, to pre-reserve the
                              ## next one and avoid growing it from empty every chunk
-    allowRawRetry: bool      ## a `deflate` decoder may fall back to raw (headerless)
-                             ## deflate if the auto-detecting decoder fails on chunk 1
-    triedRaw: bool           ## already switched to raw window bits (retry only once)
+    barren: int              ## input used up since the last output
+    unsure: bool             ## a `deflate` body that has yet to show its first two
+                             ## bytes, which tell zlib from raw; see `isWrapped`
     case kind: DecoderKind
     of dkZlib: zs: ZStream
     of dkBrotli: brs: BrotliState
     of dkZstd: zds: ZstdDStream
   StreamDecoder* = ref StreamDecoderObj
 
-const decodeScratchSize = 16384
+const decodeStepSize* = 64 * 1024
+  ## Most plaintext to decode before the caller gets it.
+
+const
+  decodeScratchSize = 16384
+  maxStepInput = 64 * 1024
+    ## Most input to take in one step. Usually its output ends a step, but input can also
+    ## decode to nothing: empty blocks, empty members of a gzip body.
+  maxBarren = 16 * 1024 * 1024
+    ## Most input to take that decodes to nothing: headers without end, or empty blocks. No
+    ## cap on the plaintext would ever stop it.
 
 proc `=destroy`(d: var StreamDecoderObj) =
   # A custom `=destroy` suppresses the compiler's field destruction, so the managed
-  # `scratch` string must be freed explicitly or it leaks (one buffer per decoder).
+  # strings must be freed explicitly or they leak (one buffer per decoder).
   `=destroy`(d.scratch)
+  `=destroy`(d.input)
   case d.kind
   of dkZlib: discard inflateEnd(addr d.zs)
   of dkBrotli: (if d.brs != nil: brotliDestroy(d.brs))
   of dkZstd: (if d.zds != nil: discard zstdFree(d.zds))
 
-proc newZlibDecoder(windowBits: cint, allowRawRetry = false): StreamDecoder =
-  result = StreamDecoder(kind: dkZlib, scratch: newString(decodeScratchSize),
-                         allowRawRetry: allowRawRetry)
-  if inflateInit2(addr result.zs, windowBits, "1", cint(sizeof(ZStream))) != zOk:
+proc startZlib(d: StreamDecoder, windowBits: cint) =
+  if inflateInit2(addr d.zs, windowBits, "1", cint(sizeof(ZStream))) != zOk:
     raise newException(ValueError, "navi: zlib inflateInit failed")
 
-proc emitScratch(d: StreamDecoder, result: var string, produced, capRemaining: int) {.inline.} =
-  ## Shared per-iteration output step for every codec: append the `produced` bytes
-  ## the codec just wrote into `d.scratch`, then enforce the per-chunk output cap.
-  ## Raises ResponseTooLargeError before the whole chunk is materialized so one
-  ## highly-compressible chunk cannot blow past the budget.
-  result.addBytes(d.scratch, produced)
-  if capRemaining >= 0 and result.len > capRemaining:  # bound peak output per chunk
-    raise newException(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
+proc isWrapped(first, second: char): bool =
+  ## Whether a body that starts like this has a zlib (RFC 1950 2.2) or gzip header. The
+  ## first byte of a raw deflate body never has the 8 of a zlib header in its low half: a
+  ## stored block, with a bit set in the padding, which encoders leave zero.
+  let (a, b) = (int(first), int(second))
+  (a and 0x0F) == 8 and a shr 4 <= 7 and (a shl 8 or b) mod 31 == 0 or
+    a == 0x1F and b == 0x8B
 
-template decodeLoop(d: StreamDecoder, input: openArray[byte], capRemaining: int,
-                    step: untyped): string =
-  ## Template-method wrapper shared by every streaming codec updater. It supplies
-  ## the scaffolding common to all three -- the done/empty guard, the dsMidMember
-  ## transition, the `d.lastOut`-primed result buffer, the decode `while` loop, and
-  ## the final `d.lastOut` record -- and injects the codec-specific `step` as the
-  ## loop body. Inside `step`, `result`, `d`, `input` and `capRemaining` are in
-  ## scope; a step calls `emitScratch` to flush + cap its output and `break`s (or
-  ## sets `d.state`) at its own boundaries. The per-codec decode logic stays intact;
-  ## only the identical wrapper is unified.
-  block:
-    var res: string
-    if d.state != dsDone and input.len != 0:
-      d.state = dsMidMember
-      res = newStringOfCap(max(decodeScratchSize, d.lastOut))
-      template result: var string = res      # let `step` write via `result`
-      while true:
-        step
-      d.lastOut = res.len
-    res
+proc feed(d: StreamDecoder, input: sink string) =
+  ## Add compressed input, to be decoded by `step`. Trailing data is dropped.
+  if input.len == 0 or d.state == dsDone: return
+  d.state = dsMidMember
+  if d.at < d.input.len: d.input = d.input.substr(d.at) & input
+  else: d.input = input
+  d.at = 0
 
-proc updateZlib(d: StreamDecoder, input: openArray[byte], capRemaining: int): string =
-  # `input` is a contiguous, GC-owned buffer that is stable for this synchronous
-  # call, so point the FFI straight at it -- no throwaway copy.
-  let isFirst = d.state == dsIdle
-  if d.state != dsDone and input.len != 0:
-    d.zs.nextIn = cast[ptr uint8](unsafeAddr input[0])
-    d.zs.availIn = cuint(input.len)
-  decodeLoop(d, input, capRemaining):
-    d.zs.nextOut = cast[ptr uint8](addr d.scratch[0])
-    d.zs.availOut = cuint(d.scratch.len)
-    let ret = inflate(addr d.zs, zNoFlush)
-    if ret == zBufError and d.zs.availIn == 0:
-      # The drain call below found nothing left to flush: zlib's "no progress
-      # possible", which is not an error, just the end of what this chunk yields.
-      break
-    if ret != zOk and ret != zStreamEnd:
-      if d.allowRawRetry and isFirst and not d.triedRaw and result.len == 0:
-        # A raw (headerless) deflate body fails under the header-detecting decoder.
-        # Reinit for raw deflate and retry this (first) chunk once. Matches the
-        # buffered path's wbAuto -> wbRaw fallback (see decodeBody).
-        d.triedRaw = true
-        discard inflateEnd(addr d.zs)
-        d.zs = ZStream()
-        if inflateInit2(addr d.zs, wbRaw, "1", cint(sizeof(ZStream))) != zOk:
-          raise newException(ValueError, "navi: zlib inflateInit failed")
-        d.zs.nextIn = cast[ptr uint8](unsafeAddr input[0])
-        d.zs.availIn = cuint(input.len)
-        continue
-      raise newException(ValueError, "navi: malformed compressed body")
-    emitScratch(d, result, d.scratch.len - int(d.zs.availOut), capRemaining)
-    if ret == zStreamEnd:
-      # Multi-member gzip (RFC 1952): reset and decode any following member rather
-      # than latching `done`. A member can end exactly on a chunk boundary
-      # (availIn == 0); the next member (if any) then arrives in a later chunk and
-      # the reset state decodes it, instead of being silently truncated.
-      if inflateReset(addr d.zs) != zOk:
-        raise newException(ValueError, "navi: zlib inflateReset failed")
-      if d.zs.availIn == 0:
-        d.state = dsAtBoundary                 # ended exactly at a member boundary
-        break
-      continue
-    if d.zs.availIn == 0 and d.zs.availOut != 0:
-      # Input drained AND the codec had room left over, so it is holding nothing
-      # back: more input is expected (the state stays dsMidMember). A call that
-      # filled the scratch exactly proves nothing -- zlib pulls input into its bit
-      # buffer, so availIn can hit 0 with a match still half written -- and zlib's
-      # contract is to keep calling inflate while avail_out comes back 0. Stopping
-      # there dropped the tail of a body (and with it Z_STREAM_END), reporting a
-      # valid body as truncated (#405). Looping cannot spin: an iteration that
-      # produces less than a full scratch leaves availOut != 0 and breaks here, and
-      # one that produces nothing at all returns zBufError above.
-      break
+proc pending(d: StreamDecoder): bool =
+  ## Whether `step` has something to work on.
+  let left = d.input.len - d.at
+  d.state != dsDone and (d.full or left > (if d.unsure: 1 else: 0))
 
-proc updateBrotli(d: StreamDecoder, input: openArray[byte], capRemaining: int): string =
-  var availIn = csize_t(input.len)
-  var nextIn: ptr uint8
-  if input.len != 0: nextIn = cast[ptr uint8](unsafeAddr input[0])
-  decodeLoop(d, input, capRemaining):
-    var availOut = csize_t(d.scratch.len)
-    var nextOut = cast[ptr uint8](addr d.scratch[0])
-    let r = brotliStream(d.brs, availIn, nextIn, availOut, nextOut, nil)
-    emitScratch(d, result, d.scratch.len - int(availOut), capRemaining)
-    if r == brSuccess: d.state = dsDone; break
-    if r == brNeedOutput: continue             # output full, keep draining
-    if r < brSuccess: raise newException(ValueError, "navi: malformed brotli body")
-    break                                       # needs more input: wait for the next chunk
+proc nextIn(d: StreamDecoder): ptr uint8 =
+  if d.at < d.input.len: cast[ptr uint8](addr d.input[d.at]) else: nil
 
-proc updateZstd(d: StreamDecoder, input: openArray[byte], capRemaining: int): string =
-  var inb: ZstdBuffer
-  var pendingFlush = false   ## the last call filled the scratch exactly, so libzstd
-                             ## may still be holding decoded bytes of that frame
-  if input.len != 0:
-    inb = ZstdBuffer(buf: cast[typeof(ZstdBuffer().buf)](unsafeAddr input[0]),
-                     size: csize_t(input.len), pos: 0)
-  decodeLoop(d, input, capRemaining):
-    # Input drained, and the previous call had output room to spare, so libzstd has
-    # flushed everything it decoded (the last step set the state). A call that filled
-    # the scratch exactly may still be holding part of a frame, so drain it first
-    # rather than dropping those bytes and calling the body truncated (#405).
-    if inb.pos >= inb.size and not pendingFlush: break
-    d.state = dsMidMember                      # inside a frame until this step completes it
-    let wasAt = inb.pos                        # to prove the call made progress
-    var outb = ZstdBuffer(buf: cast[typeof(ZstdBuffer().buf)](addr d.scratch[0]),
-                          size: csize_t(d.scratch.len), pos: 0)
-    let r = zstdStream(d.zds, outb, inb)
-    if zstdIsError(r) != 0:
-      raise newException(ValueError, "navi: malformed zstd body")
-    emitScratch(d, result, int(outb.pos), capRemaining)
-    # Only a call that returned with output room left proves the flush is done; r == 0
-    # is a fully flushed frame, so it never leaves anything pending.
-    pendingFlush = r != 0 and int(outb.pos) == d.scratch.len
-    if r == 0:
-      # A zstd body may be several concatenated frames (RFC 8878 4), exactly like a
-      # multi-member gzip body. A completed frame is a clean boundary, not the end of
-      # the body: libzstd starts the next frame on the same DStream, so keep decoding
-      # while input remains instead of latching `done` and dropping every later frame.
-      #
-      # `continue` is the one branch here that loops without an exit condition of its
-      # own, so it must never run on a call that did nothing. A frame end that consumed
-      # no input and produced no output cannot happen with a working libzstd (starting
-      # the next frame reads its magic at least), but a peer must not be able to spin
-      # the decode loop forever if one ever did. Stop instead, leaving the state at
-      # dsMidMember so the body is reported as truncated rather than silently short.
-      if inb.pos == wasAt and outb.pos == 0: break
-      d.state = dsAtBoundary
-      continue                                  # the loop top breaks once input drains
-    if outb.pos == 0: break                     # no progress: needs more input
+proc decodeZlib(d: StreamDecoder, room, take: int): int =
+  ## Decode into the first `room` bytes of `scratch`, from the next `take` bytes of input.
+  ## Returns the size of the output. Likewise for the other codecs.
+  d.zs.nextIn = d.nextIn
+  d.zs.availIn = cuint(take)
+  d.zs.nextOut = cast[ptr uint8](addr d.scratch[0])
+  d.zs.availOut = cuint(room)
+  let ret = inflate(addr d.zs, zNoFlush)
+  d.at += take - int(d.zs.availIn)
+  # Input drained AND the codec had room left over: it is holding nothing back, more
+  # input is expected (the state stays dsMidMember). A call that filled the room exactly
+  # proves nothing -- zlib pulls input into its bit buffer, so availIn can hit 0 with a
+  # match still half written -- and zlib's contract is to keep calling inflate while
+  # avail_out comes back 0. Stopping there dropped the tail of a body (and with it
+  # Z_STREAM_END), reporting a valid body as truncated (#405).
+  d.full = d.zs.availOut == 0
+  if ret == zBufError and d.zs.availIn == 0:
+    # Nothing was left to flush: zlib's "no progress possible", which is not an error,
+    # just the end of what this input yields.
+    d.full = false
+    return 0
+  if ret != zOk and ret != zStreamEnd:
+    raise newException(ValueError, "navi: malformed compressed body")
+  if ret == zStreamEnd:
+    # Multi-member gzip (RFC 1952): reset and decode any following member rather
+    # than latching `done`. A member can end exactly on a chunk boundary
+    # (availIn == 0); the next member (if any) then arrives in a later chunk and
+    # the reset state decodes it, instead of being silently truncated.
+    if inflateReset(addr d.zs) != zOk:
+      raise newException(ValueError, "navi: zlib inflateReset failed")
+    d.full = false
+    if d.at == d.input.len: d.state = dsAtBoundary   # ended exactly at a member boundary
+  room - int(d.zs.availOut)
 
-proc update*(d: StreamDecoder, input: openArray[byte], capRemaining = -1): string =
-  ## Decode a chunk of compressed input into as much plaintext as it yields now.
-  ## `capRemaining` (-1 = unlimited) bounds how many additional decoded bytes this
-  ## call may produce; exceeding it raises ResponseTooLargeError before the whole
-  ## chunk is materialized, so one highly-compressible chunk cannot blow the cap.
-  case d.kind
-  of dkZlib: updateZlib(d, input, capRemaining)
-  of dkBrotli: updateBrotli(d, input, capRemaining)
-  of dkZstd: updateZstd(d, input, capRemaining)
+proc decodeBrotli(d: StreamDecoder, room, take: int): int =
+  var availIn = csize_t(take)
+  var nextIn = d.nextIn
+  var availOut = csize_t(room)
+  var nextOut = cast[ptr uint8](addr d.scratch[0])
+  let r = brotliStream(d.brs, availIn, nextIn, availOut, nextOut, nil)
+  if r < brSuccess: raise newException(ValueError, "navi: malformed brotli body")
+  d.full = r == brNeedOutput
+  if r == brSuccess: d.state = dsDone
+  d.at += take - int(availIn)
+  room - int(availOut)
 
-proc newStreamDecoder*(encoding: string): StreamDecoder =
-  ## A decoder for `encoding`, or nil for identity/unknown (pass bytes through).
+proc decodeZstd(d: StreamDecoder, room, take: int): int =
+  d.state = dsMidMember                        # inside a frame until this step completes it
+  var inb = ZstdBuffer(buf: d.nextIn, size: csize_t(take), pos: 0)
+  var outb = ZstdBuffer(buf: cast[typeof(ZstdBuffer().buf)](addr d.scratch[0]),
+                        size: csize_t(room), pos: 0)
+  let r = zstdStream(d.zds, outb, inb)
+  if zstdIsError(r) != 0:
+    raise newException(ValueError, "navi: malformed zstd body")
+  d.at += int(inb.pos)
+  result = int(outb.pos)
+  # Only a call that returned with output room left proves the flush is done; r == 0
+  # is a fully flushed frame, so it never leaves anything pending. Otherwise libzstd may
+  # still be holding part of a frame, which must not be dropped (#405).
+  d.full = r != 0 and result == room
+  if inb.pos == 0 and result == 0:
+    # No progress, although there is input. That cannot happen with a working libzstd, but
+    # a peer must not be able to spin the decode loop forever if it ever did. Drop the
+    # rest, so that the body is reported as truncated rather than silently short.
+    d.at = d.input.len
+  elif r == 0:
+    # A zstd body may be several concatenated frames (RFC 8878 4), exactly like a
+    # multi-member gzip body. A completed frame is a clean boundary, not the end of
+    # the body: libzstd starts the next frame on the same DStream, so keep decoding
+    # while input remains instead of latching `done` and dropping every later frame.
+    d.state = dsAtBoundary
+
+proc step(d: StreamDecoder): string =
+  ## Decode on, up to `decodeStepSize` bytes of plaintext. "" says only that there is none
+  ## yet; see `pending`.
+  if d.unsure and d.pending:
+    d.unsure = false
+    d.startZlib(if isWrapped(d.input[0], d.input[1]): wbAuto else: wbRaw)
+  # Not `result`, which Nim never frees when the proc then raises.
+  var plain = newStringOfCap(min(decodeStepSize, max(decodeScratchSize, d.lastOut)))
+  var left = maxStepInput
+  while d.pending and plain.len < decodeStepSize and left > 0:
+    let room = min(d.scratch.len, decodeStepSize - plain.len)
+    let take = min(d.input.len - d.at, left)
+    let before = d.at
+    let produced = case d.kind
+                   of dkZlib: d.decodeZlib(room, take)
+                   of dkBrotli: d.decodeBrotli(room, take)
+                   of dkZstd: d.decodeZstd(room, take)
+    left -= d.at - before
+    d.barren = if produced > 0: 0 else: d.barren + d.at - before
+    if d.barren > maxBarren:
+      raise newException(ValueError, "navi: compressed body without content")
+    plain.addBytes(d.scratch, produced)
+  if not d.pending and not d.unsure:
+    d.input = ""
+    d.at = 0
+  d.lastOut = plain.len
+  plain
+
+proc newStreamDecoder(encoding: string): StreamDecoder =
+  ## A decoder for `encoding`, one of those in `codingsToUndo`.
   case encoding.strip.toLowerAscii
   of "gzip", "x-gzip":
-    newZlibDecoder(wbAuto)             # wbAuto detects gzip or zlib-wrapped deflate
+    let d = StreamDecoder(kind: dkZlib, scratch: newString(decodeScratchSize))
+    d.startZlib(wbAuto)                # wbAuto detects gzip or zlib-wrapped deflate
+    d
   of "deflate":
     # Officially zlib-wrapped, but some servers send raw (headerless) deflate, which
-    # wbAuto cannot detect. Allow a one-shot raw fallback on the first chunk so a
-    # streamed raw-deflate body decodes like the buffered path (decodeBody) does.
-    newZlibDecoder(wbAuto, allowRawRetry = true)
+    # wbAuto cannot detect.
+    StreamDecoder(kind: dkZlib, scratch: newString(decodeScratchSize), unsure: true)
   of "br":
     loadBrotli()                       # resolve the lazily-bound symbols first
     let s = brotliCreate(nil, nil, nil)
@@ -404,13 +398,37 @@ proc newStreamDecoder*(encoding: string): StreamDecoder =
   else:
     nil
 
+const maxCodings = 5
+  ## Most codings to undo for one body, as in curl. More are an attack: each multiplies the
+  ## work that a few bytes can cause.
+
+proc codingsToUndo(encoding: string): seq[string] =
+  ## The codings that a Content-Encoding names, the last one applied first (RFC 9110 8.4).
+  ## None if there is nothing to undo, or if any is one we cannot decode.
+  for part in encoding.split(','):
+    let e = part.strip.toLowerAscii
+    if e.len == 0 or e == "identity": continue
+    if e notin ["gzip", "x-gzip", "deflate", "br", "zstd"]: return @[]
+    result.add e
+  if result.len > maxCodings:
+    raise newException(ValueError,
+      "navi: more than " & $maxCodings & " content codings on one response")
+  result.reverse()
+
 type CappedDecoder* = object
   ## The decode-and-size-cap dance the engine repeats at every streamed-body read:
-  ## pick the decoder once the content-encoding is known, decode each raw chunk,
-  ## and abort when the decoded total passes the cap. Collapsing it into one type
-  ## keeps the several body-read sites from drifting.
-  dec: StreamDecoder
-  ready: bool            ## the decoder has been chosen (once the headers are in)
+  ## pick the decoder once the content-encoding is known, decode each raw chunk step by
+  ## step, and abort when the decoded total passes the cap. Collapsing it into one type
+  ## keeps the several body-read sites from drifting:
+  ##
+  ##   cd.feed(raw, encoding)
+  ##   while cd.pending: consume cd.step()    # with a look at the limits in between
+  layers: seq[StreamDecoder]
+                        ## one for each coding, in the order of decoding: what one step of
+                        ## a layer yields is the input of the next
+  raw: string           ## input that is passed on as it is, if there are no layers
+  under: bool           ## `step` was called since the last `feed`
+  ready: bool           ## the decoder has been chosen (once the headers are in)
   seen: int             ## decoded bytes so far, for the cap
   cap: int              ## max decoded bytes; 0 disables
   decompress: bool      ## whether to build a decoder at all
@@ -418,31 +436,52 @@ type CappedDecoder* = object
 proc initCappedDecoder*(decompress: bool, cap: int): CappedDecoder =
   CappedDecoder(decompress: decompress, cap: cap)
 
-proc encodingResolved*(cd: CappedDecoder): bool = cd.ready
-  ## Whether the decoder has already been chosen (on the first non-empty chunk).
-  ## Once true the content-encoding has been read, so callers can skip the per-chunk
-  ## header lookup they would otherwise pass to `feed` for the whole download.
-
-proc feed*(cd: var CappedDecoder, raw: sink string, encoding: string): string =
-  ## Decode one raw body chunk. On the first non-empty chunk the decoder is built
-  ## from `encoding` (read only then). Returns the decoded bytes, or "" when the
-  ## input was empty or the decoder buffered it without output yet. Raises
-  ## ResponseTooLargeError once the decoded total passes the cap. `raw` is a sink so
-  ## the identity (no-decoder) path moves it straight out with no copy.
-  if raw.len == 0: return ""
+proc take(cd: var CappedDecoder, raw: sink string, encoding: string) =
+  ## `feed`. `raw` is a sink so the identity (no-decoder) path moves it straight through
+  ## with no copy.
+  if raw.len == 0: return
   if not cd.ready:
-    cd.dec = if cd.decompress: newStreamDecoder(encoding) else: nil
+    if cd.decompress:
+      for coding in codingsToUndo(encoding): cd.layers.add newStreamDecoder(coding)
     cd.ready = true
-  let decoded =
-    if cd.dec != nil:
-      # Pass the remaining budget so the decoder aborts mid-inflate rather than
-      # materializing an unbounded chunk before the post-check below.
-      cd.dec.update(raw.toOpenArrayByte(0, raw.high),
-                    if cd.cap > 0: cd.cap - cd.seen else: -1)
-    else: raw
-  if decoded.len == 0: return ""
+  cd.under = false
+  if cd.layers.len > 0: cd.layers[0].feed(raw)
+  else: cd.raw = raw
+
+template feed*(cd: CappedDecoder, raw: string, encoding: untyped) =
+  ## Take one raw body chunk, for `step` to decode. Only when nothing is `pending`.
+  ## `encoding` is evaluated for the first chunk only, which spares the others a look at
+  ## the headers.
+  take(cd, raw, if cd.ready: "" else: encoding)
+
+proc pending*(cd: CappedDecoder): bool =
+  ## Whether `step` has something to work on. If not, it is time for the next chunk.
+  for layer in cd.layers:
+    if layer.pending: return true
+  cd.raw.len > 0
+
+proc expanding*(cd: CappedDecoder): bool = cd.under and cd.pending
+  ## Whether the last `step` left some of its input for the next. No read of the
+  ## connection comes in between, so the caller has to see to its limits itself, and to
+  ## the others that wait for a turn.
+
+proc step*(cd: var CappedDecoder): string =
+  ## The next piece of the decoded body, or "" if there is none yet. Raises
+  ## ResponseTooLargeError once the decoded total passes the cap.
+  cd.under = true
+  # Not `result`, which Nim never frees when the proc then raises.
+  var decoded = move cd.raw
+  # What is nearest to the plaintext goes first, so that a layer gets new input only once
+  # it has used up what it had.
+  for i in countdown(cd.layers.high, 0):
+    if cd.layers[i].pending:
+      decoded = cd.layers[i].step()
+      if i < cd.layers.high:
+        cd.layers[i + 1].feed(move decoded)
+        decoded = ""
+      break
   cd.seen += decoded.len
-  if cd.cap > 0 and cd.seen > cd.cap:            # identity (no decoder) is capped here
+  if cd.cap > 0 and cd.seen > cd.cap:
     raise newException(ResponseTooLargeError,
       "navi: response exceeded maxResponseBytes")
   decoded
@@ -453,28 +492,36 @@ const truncatedBodyErr* =
 proc streamComplete*(cd: CappedDecoder): bool =
   ## Whether the body ended at a clean decode boundary. False means a compressed
   ## stream was cut short mid-member, so the caller should raise `truncatedBodyErr`
-  ## rather than deliver a partial body as complete. An identity body, or one whose
-  ## decoder was never fed, is complete.
-  cd.dec == nil or cd.dec.state != dsMidMember
+  ## rather than deliver a partial body as complete. An identity body, or one that
+  ## was empty, is complete.
+  for layer in cd.layers:
+    if layer.state == dsMidMember: return false
+  true
+
+proc markDecoded*(resp: var Response) =
+  resp.headers.del("content-encoding")
+  resp.headers["content-length"] = $resp.body.len
 
 proc markStreamDecoded*(resp: var Response) =
   ## Mark a response whose body was ALREADY decoded downstream (the async h2 mux
   ## decodes per-sid via its `CappedDecoder` before buffering) as decoded, so a later
-  ## `decodeBody` does not try to inflate an already-plaintext body. When the
-  ## Content-Encoding is a single token we can decode, drop it and set Content-Length
+  ## `decodeBody` does not try to inflate an already-plaintext body. If the
+  ## Content-Encoding is one we can decode, drop it and set Content-Length
   ## to the body length -- exactly the header rewrite `decodeBody` performs after it
-  ## decodes -- so the two paths leave identical headers. A stacked or unknown
-  ## encoding is left untouched (the mux did not decode it either).
-  let ce = resp.headers.get("content-encoding")
-  if ce.len == 0: return
-  let e = ce.strip.toLowerAscii
-  if e in ["gzip", "x-gzip", "deflate", "br", "zstd"]:
-    resp.headers.del("content-encoding")
-    resp.headers["content-length"] = $resp.body.len
+  ## decodes -- so the two paths leave identical headers. An unknown
+  ## encoding is left untouched (the mux did not decode it either), and so is a response
+  ## without content: see `decodeBody`.
+  if resp.body.len > 0 and codingsToUndo(resp.headers.contentEncoding).len > 0:
+    resp.markDecoded()
 
-proc decodeOneLayer(encoding, src: string, limit: int): string =
-  ## Decode a fully-buffered body by running it through the same `StreamDecoder` the
-  ## streaming path uses, as a single chunk.
+template decodeBody*(resp: var Response, opts: NaviConfigBase, pause: untyped) =
+  ## Decompress the body in place per Content-Encoding, then drop the headers that
+  ## described the encoded form. Handles a stacked encoding (e.g. `gzip, br`) by
+  ## decoding in reverse of the applied order. No-op when
+  ## decompression is disabled, the encoding is identity, or any layer is one we
+  ## cannot decode (the body is then left untouched, header intact). The same goes for a
+  ## response without content: a HEAD or a 304 describes the content that a GET would get.
+  ## `pause` runs between steps, so that others get a turn while a large body is decoded.
   ##
   ## There is deliberately no second, buffered implementation of each codec. Keeping
   ## one meant every rule had to be written twice -- multi-member gzip and multi-frame
@@ -482,46 +529,18 @@ proc decodeOneLayer(encoding, src: string, limit: int): string =
   ## fires -- and the two copies drifted: the buffered decoder handled concatenated
   ## zstd frames while the streaming one silently dropped everything after the first,
   ## so the same bytes gave different answers depending on how they were fetched.
-  ## Now a buffered fetch is just a streamed one with a single chunk.
-  ##
-  ## `limit` (maxResponseBytes, 0 = off) is enforced inside the decoder, so a
-  ## compression bomb is aborted mid-inflate rather than after the whole body is
-  ## materialized. A body that ends mid-member is reported as the truncation it is,
-  ## exactly as the streaming path does, instead of being handed back part-decoded.
-  if src.len == 0: return ""
-  let d = newStreamDecoder(encoding)
-  if d == nil: return src              # not reachable: decodeBody vets the encodings
-  # Not `result`, which Nim never frees when the proc then raises.
-  let decoded = d.update(src.toOpenArrayByte(0, src.high),
-                         if limit > 0: limit else: -1)
-  if d.state == dsMidMember:
-    raise newException(IOError, truncatedBodyErr)
-  decoded
+  ## Now a buffered fetch is just a streamed one with a single chunk. That goes for the
+  ## size cap and for a body that ends mid-member, too.
+  block:
+    let encoding = resp.headers.contentEncoding
+    if opts.wantsDecompress and resp.body.len > 0 and codingsToUndo(encoding).len > 0:
+      var cd = initCappedDecoder(true, opts.maxResponseBytes)
+      cd.feed(move resp.body, encoding)
+      while cd.pending:
+        resp.body.add cd.step()
+        if cd.expanding: pause
+      if not cd.streamComplete: raise newException(IOError, truncatedBodyErr)
+      resp.markDecoded()
 
 proc decodeBody*(resp: var Response, opts: NaviConfigBase) =
-  ## Decompress the body in place per Content-Encoding, then drop the headers that
-  ## described the encoded form. Handles a stacked encoding (e.g. `gzip, br`) by
-  ## decoding in reverse of the applied order (RFC 9110 8.4). No-op when
-  ## decompression is disabled, the encoding is identity, or any layer is one we
-  ## cannot decode (the body is then left untouched, header intact).
-  if not opts.wantsDecompress: return
-  let ce = resp.headers.get("content-encoding")
-  if ce.len == 0: return
-  var encodings: seq[string]
-  for part in ce.split(','):
-    let e = part.strip.toLowerAscii
-    if e.len == 0 or e == "identity": continue
-    if e notin ["gzip", "x-gzip", "deflate", "br", "zstd"]:
-      return   # an encoding we cannot decode: hand back the body as received
-    encodings.add e
-  if encodings.len == 0: return
-  # The header lists encodings in the order they were applied, so undo them from the
-  # last one back to the first. Each layer goes through `decodeOneLayer`, i.e. the
-  # streaming decoder fed one chunk: the raw-deflate fallback that "deflate" needs
-  # (some servers send it headerless) is `newStreamDecoder`'s one-shot retry, so it
-  # no longer needs a decode-twice `try`/`except` here either.
-  let limit = opts.maxResponseBytes
-  for i in countdown(encodings.high, 0):
-    resp.body = decodeOneLayer(encodings[i], resp.body, limit)
-  resp.headers.del("content-encoding")
-  resp.headers["content-length"] = $resp.body.len
+  resp.decodeBody(opts): discard

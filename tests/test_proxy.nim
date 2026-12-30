@@ -10,7 +10,7 @@ import navi
 import navi/core/[proxy, request, url, headers, h2glue, altsvc]
 import navi/proto/[h1, ws]
 import navi/core/response  # for the `response.TimeoutError` qualifier
-import navi/backend/api
+import navi/backend/[api, tunnel]
 import ./support
 
 const proxyEnvVars = ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
@@ -400,7 +400,7 @@ suite "proxy credentials on the wire (#483)":
     for (k, _) in h2HeaderList(rq): check k != "proxy-authorization"
     for (k, _) in h2ConnectHeaderList(rq.url, "websocket", withAuth()):
       check k != "proxy-authorization"
-    check "proxy-authorization" in h3SkipHeaders
+    for (k, _) in h3HeaderList(rq): check k != "proxy-authorization"
     for (k, _) in wsExtraFields(withAuth()): check k != "proxy-authorization"
     check "bearer mine" notin
       upgradeRequest(parseUrl("ws://x.test/"), "key", withAuth()).toLowerAscii
@@ -432,14 +432,16 @@ suite "proxy routing decisions (#483)":
                   "http://u:p@p.test:3128", "http://u:q@p.test:3128",
                   "socks5://p.test:3128"]
     var keys: seq[string]
-    for r in routes: keys.add resolved(proxy = r).connKey(secure)
-    when defined(ssl): keys.add resolved(proxy = "https://p.test:3128").connKey(secure)
+    for r in routes: keys.add secure.connKey(resolved(proxy = r).resolveProxy(secure))
+    when defined(ssl):
+      keys.add secure.connKey(resolved(proxy = "https://p.test:3128").resolveProxy(secure))
     check deduplicate(keys).len == keys.len
     check keys[0] == originKey(secure)       # a direct one keeps the plain origin key
-    check resolved(proxy = "http://P.test:3128").connKey(secure) == keys[1]
+    check secure.connKey(resolved(proxy = "http://P.test:3128").resolveProxy(secure)) == keys[1]
 
   test "the pool key never holds the password":
-    let key = resolved(proxy = "http://user:hunter2@p.test").connKey(secure)
+    let key =
+      secure.connKey(resolved(proxy = "http://user:hunter2@p.test").resolveProxy(secure))
     check "hunter2" notin key and "user" notin key
 
   test "http/3 is off for a target that has a proxy or a Unix socket":
@@ -499,3 +501,43 @@ suite "CONNECT request and reply (#483)":
     joinThread(th)
     check head.startsWith("CONNECT ws.test:80 HTTP/1.1\r\n")
     check "Proxy-Authorization: Basic " & encode("u:p") in head
+
+type Scripted = ref object
+  ## A proxy that sends `reply`, `step` bytes at a time, whatever it is sent.
+  reply: string
+  step, taken: int
+  endless: bool
+
+proc sockWrite(s: Scripted, data: string) = discard
+proc sockReadSome(s: Scripted, max: int): string =
+  if s.endless: return s.reply
+  result = s.reply[s.taken ..< min(s.taken + min(s.step, max), s.reply.len)]
+  s.taken += result.len
+
+proc tunnel(s: Scripted): string =
+  ## Why there is no tunnel, or "".
+  template await(x: untyped): untyped = x
+  try: proxyConnectDriver(s, "x.test", 443, "", "")
+  except CatchableError as e: result = e.msg
+
+suite "interim replies to a CONNECT (#512)":
+  const
+    interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n"
+    ok = "HTTP/1.1 200 OK\r\n\r\n"
+
+  test "the reply after them should decide, however it is split up":
+    for step in [1, 3, 7, 1024]:
+      check Scripted(reply: interim & ok, step: step).tunnel() == ""
+      check "403 no" in Scripted(reply: interim & "HTTP/1.1 403 no\r\n\r\n",
+                                 step: step).tunnel()
+
+  test "what follows the final reply should still be refused":
+    check "3 bytes after" in Scripted(reply: interim & ok & "abc", step: 1024).tunnel()
+
+  test "101 should not count as one":
+    check "101 Switching" in Scripted(step: 1024,
+      reply: "HTTP/1.1 101 Switching Protocols\r\n\r\n" & ok).tunnel()
+
+  test "a proxy that never gets to the final reply should be given up":
+    check "exceeded" in Scripted(reply: interim, endless: true).tunnel()
+    check "closed the connection" in Scripted(reply: interim, step: 1024).tunnel()

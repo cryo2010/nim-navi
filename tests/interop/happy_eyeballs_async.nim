@@ -27,4 +27,14 @@ echo "OK  raced past blackhole ", blackhole, " to 127.0.0.1 in ", ms, "ms"
 doAssert ms < 1500,
   "Happy Eyeballs should beat a sequential connect, got " & $ms & "ms"
 
+let unreachable = getEnv("NAVI_HE_UNREACHABLE")
+if unreachable.len > 0:
+  let ms = waitFor timeRace(@[unreachable, "127.0.0.1"])
+  doAssert ms < 200, "an unreachable address held up the good one: " & $ms & "ms"
+  var why = ""
+  try: discard waitFor happyConnect(@[unreachable], port)
+  except CatchableError as e: why = e.msg
+  doAssert "No route to host" in why, "it was reported as: " & why      # not as success
+  echo "OK  passed over unreachable ", unreachable, " in ", ms, "ms"
+
 echo "== happy eyeballs (asyncdispatch) passed =="

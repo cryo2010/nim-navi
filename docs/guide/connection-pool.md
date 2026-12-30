@@ -8,7 +8,9 @@ Every client reuses its connections. When a response is complete and the server 
 a pool, and the next request to the same origin skips the TCP and TLS handshakes. So create one client and keep it,
 rather than one per request.
 
-On `navi/js` the runtime manages connections, and nothing on this page applies.
+On `navi/js` the runtime manages connections, and nothing on this page applies but
+[closing a client](#closing-a-client): it ends what is under way with `ClientClosedError`, and event streams without an
+error.
 
 ## Pool size
 

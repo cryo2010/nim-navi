@@ -21,6 +21,7 @@ type
     cancel: CancelToken
     phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
                                ## spClosed (disposed without draining); see StreamPhase
+    reading: bool              ## a read is under way (its producer may call back)
     failed: ref CatchableError ## the error that ended the exchange; see `fail`
     guard: StreamGuard         ## closes the connection if the handle is dropped
                                ## before drain/close (see navi/private/streamguard)
@@ -52,15 +53,21 @@ proc noteSent(sr: StreamResponse) =
   elif sr.kind == skH3:
     when defined(naviHttp3): sr.sentAll = sr.qc.uploadSent(sr.h3sid)
 
+proc endExchange(sr: StreamResponse) =
+  ## Close the connection, and let go of the closures that made the request body.
+  closeNow(sr.guard)
+  if sr.up != nil: sr.up.release()
+
 proc close*(sr: StreamResponse) =
   ## Dispose a streaming handle whose body will not be fully drained: closes the
   ## underlying connection (a partially-read response cannot be safely pooled).
   ## A request body not fully sent is cut short, which the server sees. Idempotent, and
   ## a no-op once the body has been drained.
-  if sr.phase != spOpen: return
-  sr.noteSent()
+  if sr == nil or sr.phase != spOpen: return    # nil: by a body producer that was asked
+  sr.noteSent()                                 # before `stream` returned
   sr.phase = spClosed
-  closeNow(sr.guard)
+  if sr.reading: sr.up.stopped = true    # by the body producer, under a read: that one
+  else: sr.endExchange()                 # still needs the connection, and closes it
 
 proc status*(sr: StreamResponse): int = sr.resp.status
   ## The response status code, available before the body is drained.
@@ -133,10 +140,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
                    authority = rq.url.authority))
           conn.limitReads(client.config.readMs,
                           if totalMs > 0: max(1, remainingMs(deadline)) else: 0)
-          var fwd: seq[(string, string)]
-          for k, v in rq.headers:
-            let lk = k.toLowerAscii
-            if lk notin h3SkipHeaders: fwd.add((lk, v))
+          let fwd = h3HeaderList(rq)
           let hasBody = req0.bodyStream != nil or trailersAtEnd != nil or
                         req0.body.len > 0 or req0.trailers.len > 0
           up = if hasBody: freshUpload() else: nil
@@ -211,7 +215,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       # openStream has no outer retry loop, so this in-place fall-through is the only
       # replay (previously it replayed unconditionally, unlike the buffered path).
       if not (replayable() and replayableAfterError(req0, e)): raise
-      totalMs = deadline.freshConnMs(e)
+      totalMs = deadline.nextHopMs
 
   let transport = connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls,
                           proxy, alpn, client.config.connectMs, client.config.readMs,
@@ -241,14 +245,17 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   var rreq = buildRequest(client.config, verb, target, headers, body, params = params,
                           trailers = trailers)
   if trailersAtEnd != nil: rreq.hasStreamedBody = true   # asked for only once
-  let bounded = client.config.totalMs > 0
-  let deadline = deadlineAfter(client.config.totalMs)
+  let budgetMs = client.config.streamMs
+  let bounded = budgetMs > 0
+  let deadline = deadlineAfter(budgetMs)
   let digestOrigin = originKey(rreq.url)   # digest creds only for this origin
+  var answered = false          # this hop's Authorization answers a digest challenge
   var hops = 0
   let limit = client.config.redirectLimit
   while true:
     throwIfCancelled(cancel)
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
+    let ownCookie = rreq.headers.contains("cookie")    # not the jar's
     applyCookies(client.jar, rreq)
     let handle = openStream(client, rreq, trailersAtEnd, cancel, deadline, bounded)
     handle.cancel = cancel
@@ -294,24 +301,22 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
     # hop, so without this the "no authorization header" test would pass and
     # digest would bypass that protection.
     let mayResend = handle.up == nil or isReplayable(rreq) or not handle.up.pulled
-    if handle.status == 401 and mayResend and client.config.auth.kind == akDigest and
-       originKey(rreq.url) == digestOrigin and
-       not rreq.headers.contains("authorization"):
-      let chal = bestChallenge(handle.headers.getAll("www-authenticate"))
-      if chal.isSome:
-        let auth = digestAuthHeader(client.config.auth.user, client.config.auth.pass,
-                                    $rreq.verb, rreq.url.requestTarget, chal.get)
-        if auth.len > 0:
-          handle.close()
-          rreq.headers["authorization"] = auth
-          continue
+    if mayResend and originKey(rreq.url) == digestOrigin:
+      let auth = digestAnswer(client.config.auth, rreq, handle.resp)
+      if auth.len > 0:
+        handle.close()
+        rreq.headers["authorization"] = auth
+        answered = true
+        if not ownCookie: rreq.headers.del("cookie")   # the 401 may have set one
+        continue
     let location = handle.headers.get("location")
     let keepsBody = preservesBody(handle.status, rreq.verb)
     if shouldFollowRedirect(handle.status, hops, limit, location) and
        (mayResend or not keepsBody):
       handle.close()
       if not keepsBody: trailersAtEnd = nil
-      rreq = redirectRequest(rreq, handle.status, location)
+      rreq = redirectRequest(rreq, handle.status, location, answered)
+      answered = false
       inc hops
     else:
       return handle
@@ -341,12 +346,16 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   ##   and `bodySent` stays false.
   ## * A failing producer fails the exchange: its error is raised from here or from the
   ##   read it ran in, and the server sees an aborted request, never a complete one.
-  ## * `close`, dropping the handle, `cancel` and `timeouts.total` stop the upload too.
+  ## * `close`, dropping the handle, `cancel` and the timeouts stop the upload too.
   ## * A producer cannot rewind, so a request it has started is never sent twice: a
   ##   307/308 or a digest challenge is returned as is.
   ##
   ## `trailers` are sent after the body. `trailersAtEnd` is asked for more of them once
   ## the body has ended, for a caller that does not know them earlier.
+  ##
+  ## `timeouts.total` and `timeouts.attempt` (the smaller of the two: a stream is one
+  ## attempt) bound the exchange from the connect to the end of the body, all redirect
+  ## hops included.
   ##
   ## The verb-named sugar `api.stream.get(target)` (and the six other verbs) forwards
   ## here; this verb-as-argument form is the full-control layer, as `request` is to
@@ -366,7 +375,7 @@ proc fail(sr: StreamResponse, e: ref CatchableError) =
     sr.noteSent()
     sr.phase = spDrained
   if sr.phase != spClosed: sr.failed = e
-  closeNow(sr.guard)
+  sr.endExchange()
 
 proc readChunk*(sr: StreamResponse): string =
   ## Pull the next decoded body chunk, or "" once the body is fully read. At end the
@@ -381,6 +390,12 @@ proc readChunk*(sr: StreamResponse): string =
   if sr.phase != spOpen:
     if sr.failed != nil: raise sr.failed.again
     return ""
+  if sr.reading: raise newException(IOError, oneReadErr)
+  sr.reading = true
+  GC_ref(sr)             # the body producer may drop the last reference of the caller
+  defer:
+    sr.reading = false
+    GC_unref(sr)
   try:
     throwIfCancelled(sr.cancel)
     case sr.kind
@@ -411,6 +426,11 @@ proc readChunk*(sr: StreamResponse): string =
         # close the per-stream connection at EOF (a reset surfaces as an error). The
         # guard does freeStream + close, so closeNow both frees and tears down.
         while true:
+          if sr.capped.pending:
+            if sr.capped.expanding: discard sr.turn()    # raises if it is given up
+            let decoded = sr.capped.step()
+            if decoded.len > 0: return decoded
+            continue
           let raw = sr.qc.readStreamBody(sr.h3sid, sr.turn)
           if raw.len == 0:                       # EOF
             sr.noteSent()
@@ -429,13 +449,11 @@ proc readChunk*(sr: StreamResponse): string =
               raise newException(IOError, truncatedBodyErr)
             sr.resp.trailers = initHeaders(trailers)
             return ""
-          let decoded = sr.capped.feed(raw,
-            if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
-          if decoded.len == 0: continue          # decoder buffered input; pull more
-          return decoded
+          sr.capped.feed(raw, sr.resp.headers.contentEncoding)
       else: discard
   except CatchableError as e:
     sr.fail(e)
+    if sr.phase == spClosed: return ""         # by the body producer
     raise
 
 proc drain*(sr: StreamResponse, sink: BodySink) =
@@ -448,6 +466,8 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
   ## or close), and error handling for h1/h2/h3 alike, so drain is one loop over it
   ## for every transport (as the h3 arm always was) rather than a per-protocol ladder.
   if sr.phase != spOpen: raise sr.unreadable
+  GC_ref(sr)                       # as in `readChunk`, for the sink too
+  defer: GC_unref(sr)
   while true:
     let c = sr.readChunk()
     if c.len == 0:

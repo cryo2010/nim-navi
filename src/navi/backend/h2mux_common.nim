@@ -69,6 +69,8 @@ type
                              ## -1 for the connection's default
     decoder: CappedDecoder   ## `sink` only, from the first chunk on (`decoding`)
     decoding: bool
+    unacked: int             ## `sink` only: bytes in the decoder, which are given back to
+                             ## the peer's window once all they decode to was taken
     changed: Future[void]    ## whoever waits for the response is parked here
     pulled: Future[void]     ## and here the upload that waits for its producer
     allFramed: bool          ## `over` only: the whole request had been framed by then
@@ -123,6 +125,7 @@ type
     drainSpent: int             ## body bytes `readChunk` has handed out (across every
                                 ## stream on this mux) since a body puller last parked
                                 ## or yielded; see the turn budget above (#461)
+    readTimedOut: bool          ## `readerError` is that of `timeouts.read`
     readerError: string         ## why the reader stopped, unless the peer just closed:
                                 ## a transport read error, a runtime fault. Appended to
                                 ## the connection-closed failure, so that the two can be
@@ -177,6 +180,7 @@ proc hangUpIfIdle(mux: H2Mux) =
   ## A connection that takes no more requests closes with its last stream.
   if mux.alive and (mux.retired or mux.h2.goneAway) and mux.activeStreams == 0:
     be.shutdownConn(mux.transport)       # the reader sees EOF and closes it
+    mux.control.setLen(0)                # or the pump would write it to a dead connection
 
 proc wake(st: H2Stream) =
   let waiter = move st.changed
@@ -204,7 +208,9 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
             discardBody = false) =
   ## The outcome of `st`: the response in `st.resp`, or `error`. With `discardBody` the
   ## chunks that `readChunk` has not taken yet are not wanted either.
-  if discardBody: st.chunks.clear()
+  if discardBody:
+    st.chunks.clear()
+    st.decoder = CappedDecoder()
   if st.over: return
   st.over = true
   st.error = error
@@ -515,6 +521,7 @@ proc reader(mux: H2Mux) {.async.} =
         sliceRestart()                            # the loop just turned
   except CatchableError as e:
     mux.readerError = e.msg
+    mux.readTimedOut = e of response.TimeoutError
   mux.failAll()
   mux.control.setLen(0)
   try: await mux.closeTransport()
@@ -736,8 +743,9 @@ proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
               bodyStream: BodyProducer = nil,
               trailers: seq[(string, string)] = @[],
               asyncStream: be.AsyncBodyProducer = nil,
-              cap = -1, abort: CancelToken = nil): Future[H2Response] {.async.} =
-  ## Send a request and wait for the whole response. When `bodyStream` is set the body is
+              cap = -1, abort: CancelToken = nil): Future[ref H2Response] {.async.} =
+  ## Send a request and wait for the whole response, which is a `ref` because a future
+  ## would copy the body. When `bodyStream` is set the body is
   ## streamed chunk by chunk instead of `body`; `asyncStream` (awaited per chunk) outranks
   ## both. `cap` is the requesting client's `maxResponseBytes` (see `H2Stream.cap`).
   ## `abort` (`Request.abort`) gives the request up.
@@ -745,7 +753,8 @@ proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
                      sink = false, cap, abort)
   mux.carryOut(st, bodyStream, asyncStream, trailers, abort)
   if st.error != nil: raise st.error
-  return move st.resp
+  new result
+  result[] = move st.resp
 
 proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: string,
                          bodyStream: BodyProducer = nil,
@@ -809,9 +818,13 @@ proc respSnapshot*(st: H2Stream): H2Response = st.resp
 proc trailers*(st: H2Stream): seq[(string, string)] = st.resp.trailers
   ## The trailers, once the body has been read to its end.
 
-proc contentEncoding(st: H2Stream): string =
-  for (k, v) in st.resp.headers:
-    if k == "content-encoding": return v
+proc openWindow(mux: H2Mux, st: H2Stream) =
+  ## Give back to the peer what `st` took from its window, once all of it is decoded: the
+  ## puller paces the peer. (The connection's window never waits for a puller.)
+  if st.over or st.decoder.pending or st.unacked == 0: return
+  mux.control.add mux.h2.ackRecv(st.id, st.unacked)
+  st.unacked = 0
+  mux.kick()
 
 proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
   ## Pull one decoded body chunk of `st`, or "" once the stream ends. Raises on reset /
@@ -819,7 +832,17 @@ proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
   ## acked per chunk, so a slow puller backpressures the peer.
   try:
     while true:
-      if st.chunks.len > 0:
+      if st.decoder.pending:
+        if st.decoder.expanding:
+          await be.fairYield()
+          if not st.decoder.pending: continue          # given up meanwhile
+        # CappedDecoder enforces the decoded-size cap (and truncation) here, matching
+        # the sync single-connection h2 path -- a bare StreamDecoder let a compression
+        # bomb bypass maxResponseBytes on this (default async/chronos) path.
+        let decoded = st.decoder.step()
+        mux.openWindow(st)
+        if decoded.len > 0: return decoded
+      elif st.chunks.len > 0:
         if mux.drainSpent >= muxTurnBudget:
           # The pullers on this mux have taken a read's worth of body without once
           # waiting for the reader: give the event loop a turn before the next chunk,
@@ -837,15 +860,9 @@ proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
           st.decoding = true
           st.decoder = initCappedDecoder(mux.decompress,
                                          if st.cap >= 0: st.cap else: mux.cap)
-        # CappedDecoder enforces the decoded-size cap (and truncation) here, matching
-        # the sync single-connection h2 path -- a bare StreamDecoder let a compression
-        # bomb bypass maxResponseBytes on this (default async/chronos) path.
-        let decoded = st.decoder.feed(raw,
-          if st.decoder.encodingResolved: "" else: st.contentEncoding)
-        if not st.over:            # replenish the window: gated by the puller
-          mux.control.add mux.h2.ackRecv(st.id, raw.len)
-          mux.kick()
-        if decoded.len > 0: return decoded
+        st.unacked += raw.len
+        st.decoder.feed(raw, st.resp.headers.contentEncoding)
+        mux.openWindow(st)             # it may be of no use, as behind the end of a `br`
       elif st.over:
         if st.error != nil: raise st.error
         if st.decoding and not st.decoder.streamComplete:
@@ -878,6 +895,16 @@ proc drainDownload*(mux: H2Mux, st: H2Stream, sink: BodySink): Future[void] {.as
 
 # --- tunnels ------------------------------------------------------------
 
+proc tunnelEnd*(mux: H2Mux, e: ref CatchableError): ref CatchableError =
+  ## What the failure `e` of a tunnel means: a `TimeoutError` if the peer was silent for
+  ## `timeouts.read` or has stopped taking data, nil if the tunnel or its connection is
+  ## simply gone (reset, GOAWAY, hung up), else `e`.
+  if e of response.TimeoutError: e
+  elif mux.readTimedOut: newException(response.TimeoutError, mux.readerError)
+  elif mux.readerError.len > 0: e                  # say, a TLS record that is corrupt
+  elif e of IOError: nil
+  else: e
+
 proc openConnect*(mux: H2Mux, headers: seq[(string, string)]): Future[H2Stream] {.async.} =
   ## Open an Extended CONNECT (RFC 8441) tunnel stream and return it once the
   ## response headers arrive (send side left open). The caller checks
@@ -886,12 +913,14 @@ proc openConnect*(mux: H2Mux, headers: seq[(string, string)]): Future[H2Stream] 
   ## (RFC 8441), so an origin that does not support it fails fast and clearly.
   await mux.settingsSeen
   if not mux.alive:
-    raise newException(IOError, "navi: http/2 connection closed")
+    let e = newException(IOError, "navi: http/2 connection closed")
+    raise (if mux.readTimedOut: mux.tunnelEnd(e) else: e)
   if not mux.h2.peerAllowsConnect:
     raise newException(ProtocolError,
       "navi: server does not support WebSocket over HTTP/2 " &
       "(no SETTINGS_ENABLE_CONNECT_PROTOCOL); use an h1 WebSocket")
-  return await mux.sendAndReadHeaders(headers, "", connectTunnel = true)
+  try: return await mux.sendAndReadHeaders(headers, "", connectTunnel = true)
+  except IOError as e: raise (if mux.readTimedOut: mux.tunnelEnd(e) else: e)
 
 proc tunnelSend*(mux: H2Mux, st: H2Stream, data: string) {.async.} =
   ## Send `data` as DATA frames on a tunnel stream (never END_STREAM) and wait until it is
@@ -904,7 +933,8 @@ proc tunnelSend*(mux: H2Mux, st: H2Stream, data: string) {.async.} =
   raise newException(IOError, "navi: http/2 stream closed")
 
 proc tunnelRecv*(mux: H2Mux, st: H2Stream): Future[string] =
-  ## One inbound tunnel chunk, or "" once the peer half-closes.
+  ## One inbound tunnel chunk, or "" once the peer half-closes. For what it raises see
+  ## `tunnelEnd`.
   mux.readChunk(st)
 
 proc tunnelClose*(mux: H2Mux, st: H2Stream) {.async.} =

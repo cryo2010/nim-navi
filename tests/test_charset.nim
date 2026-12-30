@@ -46,3 +46,46 @@ suite "Response.text charset decoding":
 
   test "a BOM should win over a conflicting charset label":
     check resp("\xFF\xFEh\x00i\x00", "text/plain; charset=iso-8859-1").text == "hi"
+
+suite "Response.text and what cannot be decoded (#563)":
+  const bad = "\xEF\xBF\xBD"
+
+  test "a UTF-16 surrogate without its other half should become U+FFFD":
+    check resp("\x00\xD8", "text/plain; charset=utf-16le").text == bad
+    check resp("\xD8\x3D\xDE", "text/plain; charset=utf-16be").text == bad
+    check resp("\x00\xDCa\x00", "text/plain; charset=utf-16le").text == bad & "a"
+    check resp("\x3D\xD8\x3D\xD8\x00\xDE", "text/plain; charset=utf-16le").text ==
+      bad & "\xF0\x9F\x98\x80"
+
+  test "half a UTF-16 unit at the end should become U+FFFD":
+    check resp("\xFF\xFEa\x00b", "text/plain").text == "a" & bad
+
+  test "a byte over 0x7F should become U+FFFD in US-ASCII":
+    check resp("a\x80\xFFb", "text/plain; charset=us-ascii").text == "a" & bad & bad & "b"
+
+  test "malformed UTF-8 should become U+FFFD, once for each broken character":
+    # The expected values are what Python's errors="replace" and the browsers give.
+    for (body, want) in {
+        "a\xFF\xC3": "a" & bad & bad,
+        "\xC0\xAF": bad & bad,                            # too long a form of "/"
+        "\xED\xA0\x80": bad & bad & bad,                  # an encoded surrogate
+        "\xE2\x82x": bad & "x",                           # cut short
+        "\xF0\x9F\x98": bad,                              # cut short by the end
+        "\xF4\x90\x80\x80": bad & bad & bad & bad,        # past U+10FFFF
+        "\xE0\x80\x80": bad & bad & bad,
+        "\xF0\x9F\x98\x80\xFFend": "\xF0\x9F\x98\x80" & bad & "end",
+        "0123456789\x80abcdefghijk\xC3\xA9": "0123456789" & bad & "abcdefghijk\xC3\xA9"}:
+      check resp(body, "text/plain; charset=utf-8").text == want
+      check resp(body, "").text == want
+      check resp("\xEF\xBB\xBF" & body, "text/plain").text == want
+
+  test "a valid character of every length should pass through":
+    let all = "a\xC2\x80\xDF\xBF\xE0\xA0\x80\xED\x9F\xBF\xEE\x80\x80\xEF\xBF\xBF" &
+              "\xF0\x90\x80\x80\xF4\x8F\xBF\xBF"
+    check resp(all, "text/plain").text == all
+
+  test "a charset inside the quoted value of another parameter should not count":
+    check resp("h\x00i\x00", "text/plain; x=\"a;charset=latin1\"; charset=utf-16le").text == "hi"
+    check resp("h\x00i\x00", "text/plain; x=\"a\\\";charset=latin1\"; CharSet = \"UTF-16LE\"").text == "hi"
+    check resp("caf\xE9", "text/plain; xcharset=utf-16le; charset='latin1' ; charset=utf-8").text ==
+      "caf\xC3\xA9"

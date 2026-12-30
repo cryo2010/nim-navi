@@ -29,15 +29,19 @@ proc closeTlsStore*(store: RootRef) =
   else:
     discard store
 
-proc prebuildTlsContexts*(cfg: TlsConfig) =
+proc prebuildTlsContexts*(cfg: TlsConfig) {.raises: [CatchableError].} =
   ## Build every shared TLS context this config can need, instead of leaving them
   ## to the first connect of each ALPN shape. Only `clearTlsSecrets` calls it: the
   ## credential has to be installed in every context before it can be wiped out of
   ## the config (issue #438). A no-op without a context store, and on a
-  ## non-`-d:ssl` build.
+  ## non-`-d:ssl` build. (The procs of std/net are declared to raise any `Exception`,
+  ## which nobody could call from a chronos `{.async.}` proc.)
   when defined(ssl):
     if cfg.contextStore.isClosed: return     # nothing will connect any more
-    prebuildContexts(cfg.contextStore, cfg)
+    try: prebuildContexts(cfg.contextStore, cfg)
+    except CatchableError as e: raise e
+    except Exception as e:
+      raise newException(IOError, "navi: TLS context setup failed: " & e.msg)
   else:
     discard cfg
 

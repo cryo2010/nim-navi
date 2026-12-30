@@ -131,7 +131,10 @@ proc raiseUpload(up: StreamUpload, e: ref CatchableError) {.noreturn,
   ## cancellation of the caller's own await always goes through untouched.
   when declared(CancelledError):
     if e of CancelledError: raise e
-  if up.failure != nil: raise up.failure.again
+  let why = if up.failure != nil: up.failure else: e
+  if getCurrentException() == why:         # raised by name in its own `except`, it would
+    {.cast(raises: [CatchableError]).}: raise          # come out of `again` as another type
+  if up.failure != nil: raise why.again
   raise e
 
 proc checkStopped(up: StreamUpload) =
@@ -205,6 +208,9 @@ proc recvBounded(h: H1Side): Future[string] {.async.} =
 proc recvSome(h: H1Side): Future[string] =
   if h.up == nil or h.up.sent or h.up.stopped or h.readMs <= 0: recvSome(h.conn)
   else: recvBounded(h)
+
+proc decodePause(h: H1Side): Future[void] = fairYield()
+  ## Between two steps of decoding, which can go on for long without a read.
 
 proc closedCleanly(h: H1Side): bool = closedCleanly(h.conn)
 
@@ -293,14 +299,14 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int,
   if up == nil: head.add req.body
   var sendErr: ref CatchableError
   var hungUp = false
-  try:
-    await sendAll(conn, head)
-    if expectMs > 0: hungUp = h1AwaitExpect(conn, parser, expectMs)
+  try: await sendAll(conn, head)
   except CatchableError as e:
     raiseCancellation(e)
     throwIfCancelled(req.abort)
     if e of TimeoutError: raise        # the peer stalled; that is no keep-alive race
     sendErr = e                        # it may have answered all the same: read on
+  # Not in the `try`: reading on after an answer that the parser refused never ends.
+  if sendErr == nil and expectMs > 0: hungUp = h1AwaitExpect(conn, parser, expectMs)
   if hungUp: raiseUnanswered(parser)   # (the producer is untouched, for a replay)
   if sendErr != nil or parser.headersReady or parser.finished:
     # A FINAL status instead of the 100 (413, 401, 417, ...): the server does not want the

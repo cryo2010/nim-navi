@@ -13,7 +13,10 @@ import navi/private/[entryguard, streamguard, remembered]
 import navi/proto/sse
 import navi/core/public
 import navi/core/[engine, pool, session, decompress, redirect, retry, proxy, h2glue]
-import navi/core/[cookies, digest, cancel, url, sinkgate]
+import navi/core/[cookies, digest, cancel, url, sinkgate, exchange]
+from navi/core/headers import contentEncoding
+from navi/core/request import attach
+from navi/core/response import oneReadErr
 import navi/proto/h1
 import navi/proto/h2/conn
 from navi/proto/h2/frame import dataFrameLens
@@ -61,6 +64,8 @@ type
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call);
                              ## forwarded to the request core once the chain is spent
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
+    exchange: Exchange       ## for navi's own middleware
+    deadline: RetryDeadline  ## `timeouts.total`, for all that the chain does together
   NaviMiddleware* = proc(ctx: NaviContext) {.closure.}
     ## A middleware step: read/modify `ctx.req`, call `ctx.next()` to proceed --
     ## or skip it to short-circuit -- then read/modify `ctx.res`. Run in order;
@@ -371,10 +376,7 @@ when defined(naviHttp3):
     ## expires mid-request, which propagates like any other navi timeout (no
     ## fallback: a timed-out request must not silently burn a second budget
     ## re-running over TCP).
-    var fwd: seq[(string, string)]
-    for k, v in req.headers:
-      let lk = k.toLowerAscii
-      if lk notin h3SkipHeaders: fwd.add((lk, v))
+    let fwd = h3HeaderList(req)
     var fwdTrl: seq[(string, string)]
     for k, v in req.trailers:
       let lk = k.toLowerAscii
@@ -419,7 +421,7 @@ when defined(naviHttp3):
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,
                              req.bodyStream, fwdTrl, deadlineMs = leftMs(),
                              readMs = client.config.readMs,
-                             maxBody = uint64(max(0, client.config.maxResponseBytes)))
+                             maxBody = max(0, client.config.maxResponseBytes))
         client.h3conns[].withValue(origin, e):
           if e.conn == conn: e.lastUse = epochTime()
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
@@ -464,13 +466,13 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   ## `asyncStream` is accepted for signature parity with the async backends' wider
   ## `run` form but is always nil here (the sync backend has no event loop). `userSink`
   ## / `gate` (when set) stream the FINAL response body to the caller's gated sink; the
-  ## h3 leg stays buffered (the performRequest fallback delivers its final body).
+  ## h3 leg reads it whole first (`drainBuffered`).
   if asyncStream != nil: discard   # accepted for parity; never set on the sync path
   var fallbackMs = 0                 # what a failed h3 attempt left of the budget
   when defined(naviHttp3):
     # Any verb may use h3, whether its body is buffered or streamed (bodyStream is
-    # pulled over the h3 request stream, just like h2). The h3 body is buffered here;
-    # the gated sink is fed by the performRequest fallback, not this leg.
+    # pulled over the h3 request stream, just like h2). The h3 body is buffered here,
+    # and then handed to the gated sink.
     if client.config.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
        client.config.allowsH3(req.url):
       let ep = client.altSvc.h3Endpoint("https", req.url.host, req.url.port)
@@ -478,7 +480,11 @@ proc transport(client: Navi, req: Request, sink: BodySink,
         let budgetMs = totalMsFor(client.config, req)
         let deadline = deadlineAfter(budgetMs)
         client.reapIdle()
-        try: return h3Transport(client, req, ep.get)
+        let limits = initGiveUp(budgetMs, req.abort)
+        var answered = false
+        try:
+          result = h3Transport(client, req, ep.get)
+          answered = true
         except QuicError, UnprocessedError:
           let e = getCurrentException()
           # Same fall-back discipline as the h1/h2 fall-through (#378): a bare
@@ -492,6 +498,10 @@ proc transport(client: Navi, req: Request, sink: BodySink,
                                    e of UnprocessedError): raise
           # fall through to the h2/h1 transport below, with what is left of the budget
           if budgetMs > 0: fallbackMs = max(1, remainingMs(deadline))
+        if answered:
+          drainBuffered(result, userSink, gate, client.config.wantsDecompress,
+                        client.config.maxResponseBytes, limits.check())
+          return
   result =
     if fallbackMs > 0:
       var rq = req                     # copied only here: the body may be large
@@ -506,13 +516,16 @@ proc transport(client: Navi, req: Request, sink: BodySink,
       client.altSvc.recordFrom(req.url, alt)
 
 proc runCore(client: Navi, req0: Request, cancel: CancelToken,
-             userSink: BodySink = nil, gate: SinkGate = nil): Response =
+             userSink: BodySink, gate: SinkGate,
+             deadline: RetryDeadline): Response =
   ## The innermost `next`: the full policy layer for one buffered request. `userSink`
   ## / `gate` (when set) stream the final response body to the caller's gated sink.
+  ## `deadline` is that of the whole call, whichever `next` this is.
   var req = req0
-  # It may be a middleware's own by now. `performRequest` starts the total timeout anew.
-  req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
-  performRequest(client, req, cancel, nil, userSink, gate)
+  req.abort = cancel
+  # It may be a middleware's own by now.
+  req.bodyStream = req.bodyStream.within(initGiveUp(deadline.attemptBudgetMs, cancel))
+  performRequest(client, req, cancel, nil, userSink, gate, deadline)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -528,13 +541,17 @@ proc cookies*(client: Navi): seq[StoredCookie] =
 proc next*(ctx: NaviContext) =
   ## Run the rest of the chain: the next middleware, or -- once they are
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
-    ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate)
+    ctx.req.attach ctx.exchange
+    ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate,
+                      ctx.deadline)
   else:
-    let m = mws[ctx.idx]
+    let at = ctx.idx
     inc ctx.idx
-    m(ctx)
+    try: mws[at](ctx)
+    finally: ctx.idx = at
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   ## Adapt a caller's gated sink into the internal `BodySink` the engine drains into:
@@ -564,13 +581,16 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      userSink: BodySink = nil, gate: SinkGate = nil): Response =
   var req = buildRequest(client.config, verb, target, headers, body,
                          form, params, trailers)
+  let deadline = initRetryDeadline(client.config.totalMs)
   if client.config.middleware.len == 0:
-    return runCore(client, req, cancel, userSink, gate)
+    return runCore(client, req, cancel, userSink, gate, deadline)
   # Here, and not only in `runCore`: a middleware may read the body itself.
   req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
-                        userSink: userSink, gate: gate)
+                        userSink: userSink, gate: gate, deadline: deadline,
+                        exchange: newExchange(cancel, not userSink.isNil))
   ctx.next()
+  deliverRest(ctx)
   ctx.res
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

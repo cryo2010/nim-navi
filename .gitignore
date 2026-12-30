@@ -28,6 +28,14 @@ tests/test_request
 tests/test_charset
 tests/test_redirect
 tests/test_retry
+tests/test_httpdate
+tests/test_url
+tests/test_bad_url
+tests/test_bad_url_async
+tests/test_bad_url_chronos
+tests/test_hops
+tests/test_hops_async
+tests/test_hops_chronos
 tests/test_trailers
 tests/test_socks
 tests/test_pool
@@ -60,6 +68,8 @@ tests/test_h2_fairness_chronos
 tests/interop/jsws_server
 tests/interop/jsws_client.js
 tests/js_ws_codec.js
+tests/js_core.js
+tests/js_url.js
 navi_js.js
 # Compiled example binaries (sources are .nim)
 examples/basics/https_get
@@ -106,3 +116,6 @@ __pycache__/
 docs/node_modules/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
+tests/test_streamed
+tests/test_streamed_async
+tests/test_streamed_chronos

@@ -11,20 +11,21 @@
 
 import std/[asyncdispatch, deques, nativesockets, oserrors, strutils, tables, monotimes,
             times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness,
-  ./unsent, ./readiness
+import ./api, ./openssl_ctx, ./happyeyeballs, ./resolver, ./resolve_async, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness,
+  ./unsent, ./readiness, ./unixpath
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
 import ../core/socks
 when defined(ssl):
   import std/openssl
 when defined(posix):
-  from std/posix import Sockaddr_un, TSa_Family, EINPROGRESS, EAGAIN,
+  from std/posix import EINPROGRESS, EAGAIN,
     EWOULDBLOCK, EINTR, MSG_NOSIGNAL, errno
   proc cConnect(fd: SocketHandle, sa: ptr SockAddr, sl: SockLen): cint
     {.importc: "connect", header: "<sys/socket.h>".}
 
-export api, asyncdispatch, tls_store
+export api except accepts, tlsName
+export asyncdispatch, tls_store
 export lifetime.closeLifetime
 
 type
@@ -209,10 +210,11 @@ type
     tsUncleanEnd    ## the transport ended without one (a RST, a bare FIN, a dead peer)
     tsFailed        ## a decrypt or protocol error
 
-  TlsReadEnd = object
-    ## How the TLS stream ended, for all the value copies of a Conn.
-    unclean: bool       ## a read has reported `tsUncleanEnd`
-    met: TlsReadStep    ## the end, once `sslRead` has met it, which can be behind data that
+  ReadEnd = object
+    ## How the stream ended, for all the value copies of a Conn.
+    unclean: bool       ## a read has reported `tsUncleanEnd`, or a read or write in
+                        ## cleartext has met a reset
+    met: TlsReadStep    ## over TLS: the end, once `sslRead` has met it, which can be behind data that
                         ## it returns first; `tsData` until then. Every later read reports
                         ## it from here: OpenSSL tells a fatal error only once
 
@@ -247,6 +249,10 @@ type
                         ## read yields EOF instead of dereferencing the freed SSL (a
                         ## UAF crash). A `ref` so all copies of the Conn value observe
                         ## the same transition.
+    readEnd: ref ReadEnd
+                        ## shared across value copies like `state`, because the read
+                        ## that sees an unclean close and the engine that has to reject a
+                        ## read-until-close body hold different copies of the Conn
     when defined(ssl):
       ssl: SslPtr       ## the TLS connection; nil for plain http
       ctx: SslContext   ## the (usually shared) SSL_CTX this connection used
@@ -256,10 +262,6 @@ type
                         ## owns it (`newClientSslOver`); nil without one. An http
                         ## target has no session of its own: `ssl` is the proxy's then
       hopSlot: SessionSlot  ## `slot`, for the proxy's session
-      readEnd: ref TlsReadEnd
-                        ## shared across value copies like `state`, because the read
-                        ## that sees an unclean close and the engine that has to reject a
-                        ## read-until-close body hold different copies of the Conn
 
 var openedConnections* {.threadvar.}: int
   ## diagnostic: TCP connections opened by this backend, counted per thread (one navi
@@ -648,7 +650,7 @@ when defined(ssl):
         if n < 0 and (e == EAGAIN or e == EWOULDBLOCK): tsWantRead
         else: tsUncleanEnd
       else: tsUncleanEnd
-    of SSL_ERROR_SSL: tsFailed
+    of SSL_ERROR_SSL: (if transportEnded(): tsUncleanEnd else: tsFailed)
     else: tsUncleanEnd          # any other code -> treat as EOF, unauthenticated
 
   const maxRecordsPerRead* = 8
@@ -717,6 +719,47 @@ when defined(ssl):
           result.setLen(0); return
         raise newException(IOError, "navi: TLS read failed")
 
+proc isClosed(c: Conn): bool = not c.state.isNil and c.state[] == csClosed
+  ## The copies of a `Conn` keep the number of its socket, which the next one that this
+  ## process opens may have by now. So this is to be asked after every wait.
+
+proc plainRead(c: Conn, max: int): Future[string] =
+  ## One read of up to `max` bytes from a cleartext connection; "" means the peer closed.
+  ## A reset is an `OSError`, unlike with the default SafeDisconn (see `outcome`).
+  if c.isClosed: raise newException(IOError, "navi: connection closed")
+  when defined(windows): wakeable(c.fd, recv(c.fd, max, {}))
+  else:
+    # std's `recv` does not look whether the socket is still ours when it is woken, and
+    # `closeSocket` wakes it only after the close.
+    let fut = newFuture[string]("navi.recv")
+    var buf = newStringUninit(max)
+    addRead(c.fd, proc(_: AsyncFD): bool =
+      if c.isClosed:
+        fut.fail(newException(IOError, "navi: connection closed"))
+        return true
+      let n = posix.recv(c.fd.SocketHandle, addr buf[0], max.cint, 0)
+      if n >= 0:
+        buf.setLen(n)
+        fut.complete(move buf)
+        return true
+      let err = osLastError()
+      if err.cint == EINTR or err.cint == EAGAIN or err.cint == EWOULDBLOCK: return false
+      fut.fail(newOSError(err))
+      true)
+    wakeable(c.fd, fut)
+
+proc isPlain(c: Conn): bool {.inline.} =
+  when defined(ssl): c.ssl.isNil else: true
+
+template outcome(c: Conn, begun: Future[string]): string =
+  ## Await a read of `plainRead` or `sslRead`. A cleartext connection that failed has ended too, but not
+  ## in a way that can end a body (`readEnd`). (No proc, which would copy every chunk.)
+  yield begun
+  if begun.failed and c.isPlain and not c.isClosed and begun.error of OSError:
+    c.readEnd.unclean = true
+    ""
+  else: begun.read
+
 # Byte-I/O primitives the shared tunnel drivers (backend/tunnel) mix in.
 # `c` is the half-built connection: an fd, plus the session with an https:// proxy.
 proc sockWrite(c: Conn, s: string): Future[void] =
@@ -728,17 +771,19 @@ proc sockReadExactly(c: Conn, n: int): Future[string] {.async.} =
   ## Read exactly `n` bytes or raise; SOCKS5 replies are fixed-size frames.
   result = ""
   while result.len < n:
-    let chunk = await wakeable(c.fd, recv(c.fd, n - result.len))
+    let begun = plainRead(c, n - result.len)
+    let chunk = c.outcome(begun)
     if chunk.len == 0: raise newException(IOError, "navi: SOCKS5 proxy closed the connection")
     result.add chunk
 
-proc sockReadSome(c: Conn, max: int): Future[string] =
+proc sockReadSome(c: Conn, max: int): Future[string] {.async.} =
   ## One read of up to `max` bytes; returns "" at EOF. The CONNECT driver loops
   ## on this until the reply head is terminated, so a short read is expected. From an
   ## https:// proxy it is one TLS record, which can be longer than `max`.
   when defined(ssl):
-    if not c.ssl.isNil: return sslRead(c)
-  wakeable(c.fd, recv(c.fd, max))
+    if not c.ssl.isNil: return await sslRead(c)
+  let begun = plainRead(c, max)
+  return c.outcome(begun)
 
 proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
   proxyConnectDriver(c, host, port, user, pass)
@@ -746,129 +791,206 @@ proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.
 proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
   socksConnectDriver(c, host, port, user, pass)
 
-proc unixConnect(path: string): Future[AsyncFD] {.async.} =
-  ## Connect a non-blocking AF_UNIX/SOCK_STREAM socket to `path`, awaiting
-  ## writability on EINPROGRESS just like the TCP async connect.
-  when not defined(posix):
-    raise newException(ValueError,
-      "navi: Unix domain sockets are only supported on POSIX")
-  else:
-    var sa: Sockaddr_un
-    if path.len >= sizeof(sa.sun_path):
-      raise newException(ValueError,
-        "navi: Unix socket path exceeds " & $(sizeof(sa.sun_path) - 1) &
-        " bytes: " & path)
-    sa.sun_family = TSa_Family(toInt(nativesockets.AF_UNIX))
-    for i in 0 ..< path.len: sa.sun_path[i] = path[i]
-    let sh = createNativeSocket(nativesockets.AF_UNIX, nativesockets.SOCK_STREAM,
-                                nativesockets.IPPROTO_IP)  # protocol 0
-    if sh == osInvalidSocket:
-      raise newException(IOError, "navi: could not create a Unix socket")
-    sh.setBlocking(false)
-    register(sh.AsyncFD)
-    let fd = sh.AsyncFD
-    if cConnect(fd.SocketHandle, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) != 0:
-      if errno != EINPROGRESS:
-        closeSocket(fd)
-        raise newException(IOError, "navi: could not connect to Unix socket " & path)
-      await waitWrite(fd)
-      let err = getSockOptInt(fd.SocketHandle, SOL_SOCKET.int, SO_ERROR.int)
-      if err != 0:
-        closeSocket(fd)
-        raise newException(IOError,
-          "navi: could not connect to Unix socket " & path & " (errno " & $err & ")")
-    return fd
+# --- connecting ----------------------------------------------------------------
+#
+# Not with std's `connect`: its future is the only one that may close the socket, and it
+# ends when the system gives up, after two minutes for an address that does not answer
+# (#509). An `Attempt` can be dropped, and its socket closed, at any time.
 
-proc happyConnect*(ips: seq[string], port: int, stop: proc(): bool = nil):
+type Attempt = ref object
+  ## One connect under way.
+  fd: AsyncFD             ## `invalidFd` if there is no socket
+  settled: Future[void]   ## completes when it has connected or failed; never fails
+  why: string             ## why it failed, if that is known already
+
+proc newAttempt(): Attempt =
+  Attempt(fd: invalidFd, settled: newFuture[void]("navi.dial"))
+
+proc settle(a: Attempt) =
+  if not a.settled.finished: a.settled.complete()
+
+proc fail(a: Attempt, e: ref CatchableError) =
+  a.why = e.msg.splitLines[0]
+  a.settle()
+
+when defined(windows):
+  proc failure(a: Attempt): string = a.why
+    ## Of a settled attempt: why it did not connect, or "".
+
+  proc start(a: Attempt, domain: Domain, sa: ptr SockAddr, size: cint) =
+    # Not std's `connect`: when that completes, it updates the socket whoever has its
+    # number by then, and an error of that leaves `poll`.
+    a.fd = createAsyncNativeSocket(domain, SOCK_STREAM, IPPROTO_TCP)
+    if a.fd == osInvalidSocket.AsyncFD: raiseOSError(osLastError())
+    let sock = a.fd.SocketHandle
+    setNoDelay(sock)
+    var own: Sockaddr_storage                 # ConnectEx wants a bound socket
+    own.ss_family = typeof(own.ss_family)(toInt(domain))
+    if bindAddr(sock, cast[ptr SockAddr](addr own), SockLen(size)) != 0:
+      raiseOSError(osLastError())
+    var
+      connectEx: WSAPROC_CONNECTEX
+      id = WSAID_CONNECTEX
+      got: DWORD
+    if WSAIoctl(sock, SIO_GET_EXTENSION_FUNCTION_POINTER, addr id, DWORD(sizeof(id)),
+                addr connectEx, DWORD(sizeof(connectEx)), addr got, nil, nil) != 0:
+      raiseOSError(osLastError())
+    var ol = newCustom()                      # the dispatcher's, until it has called `cb`
+    ol.data = CompletionData(fd: a.fd,
+      cb: proc(_: AsyncFD, _: DWORD, err: OSErrorCode) {.gcsafe.} =
+        # Comes for every connect, also after `drop`. The socket is closed then, and its
+        # number may be another's.
+        if a.fd == invalidFd: return
+        if err != OSErrorCode(-1): a.fail(newOSError(err))
+        else:
+          const SO_UPDATE_CONNECT_CONTEXT = 0x7010
+          try:
+            setSockOptInt(a.fd.SocketHandle, SOL_SOCKET.int, SO_UPDATE_CONNECT_CONTEXT, 1)
+            a.settle()
+          except CatchableError as e: a.fail(e))
+    if not connectEx(sock, sa, size, nil, 0, nil, cast[POVERLAPPED](ol)):
+      let err = osLastError()
+      if err.int32 != ERROR_IO_PENDING:
+        GC_unref(ol)
+        raiseOSError(err)
+
+  proc dial(ip: string, port: int): Attempt =
+    ## Start to connect to a numeric address.
+    result = newAttempt()
+    try:
+      let domain = if ':' in ip: Domain.AF_INET6 else: Domain.AF_INET
+      let ai = getAddrInfo(ip, Port(port), domain, SOCK_STREAM, IPPROTO_TCP)
+      defer: freeAddrInfo(ai)
+      result.start(domain, ai.ai_addr, cint(ai.ai_addrlen))
+    except CatchableError as e: result.fail(e)
+else:
+  proc failure(a: Attempt): string =
+    ## Of a settled attempt: why it did not connect, or "".
+    if a.why.len == 0:
+      let err = getSockOptInt(a.fd.SocketHandle, SOL_SOCKET.int, SO_ERROR.int)
+      if err != 0: a.why = osErrorMsg(OSErrorCode(err))
+      else:
+        # SO_ERROR tells an error once, and std asks for it when epoll reports nothing but
+        # an error, as for an ICMP "no route to host". That passed for a success (#508).
+        var peer: Sockaddr_storage
+        var size = SockLen(sizeof(peer))
+        if getpeername(a.fd.SocketHandle, cast[ptr SockAddr](addr peer), addr size) != 0:
+          a.why = "the address cannot be reached"
+    a.why
+
+  proc start(a: Attempt, domain: Domain, protocol: cint, sa: ptr SockAddr,
+             size: SockLen) =
+    let sock = createNativeSocket(toInt(domain), SOCK_STREAM.toInt, protocol)
+    if sock == osInvalidSocket: raiseOSError(osLastError())
+    try:
+      sock.setBlocking(false)
+      if domain != Domain.AF_UNIX: setNoDelay(sock)
+      register(sock.AsyncFD)              # fails when there are too many descriptors
+    except CatchableError:
+      sock.close()
+      raise
+    a.fd = sock.AsyncFD
+    if cConnect(sock, sa, size) == 0: a.settle()
+    elif errno notin [EINPROGRESS, EINTR]: raiseOSError(osLastError())
+    else:
+      # A connect on this machine is often over by now.
+      var pfd = initPollFd(sock, pollWrite)
+      if pollWait(addr pfd, 1, 0) > 0: a.settle()
+      else: waitWrite(a.fd).addCallback(proc() {.gcsafe.} = a.settle())
+
+  proc dial(path: string): Attempt =
+    ## Start to connect to a Unix socket. Raises for a path that cannot be one.
+    var sa = unixAddr(path)
+    result = newAttempt()
+    try: result.start(Domain.AF_UNIX, 0, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa)))
+    except CatchableError as e: result.fail(e)
+
+  proc dial(ip: string, port: int): Attempt =
+    ## Start to connect to a numeric address.
+    result = newAttempt()
+    try:
+      let ai = getAddrInfo(ip, Port(port), AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP)
+      defer: freeAddrInfo(ai)
+      result.start((if ':' in ip: Domain.AF_INET6 else: Domain.AF_INET),
+                   posix.IPPROTO_TCP, ai.ai_addr, SockLen(ai.ai_addrlen))
+    except CatchableError as e: result.fail(e)
+
+proc drop(a: Attempt) =
+  ## Give up on an attempt, whatever its state.
+  if a.fd != invalidFd: closeSocket(a.fd)
+  a.fd = invalidFd
+
+proc unixConnect(path: string, gaveUp: Future[void]): Future[AsyncFD] {.async.} =
+  when not defined(posix): checkUnixPath(path)      # raises
+  else:
+    let attempt = dial(path)
+    if not await withinMs(attempt.settled, 0, gaveUp):
+      attempt.drop()
+      raise newException(IOError, "navi: the connect was given up")
+    let why = attempt.failure
+    if why.len == 0: return attempt.fd
+    attempt.drop()
+    raise newException(IOError,
+      "navi: could not connect to Unix socket " & path & ": " & why)
+
+proc happyConnect*(ips: seq[string], port: int, gaveUp: Future[void] = nil):
     Future[tuple[fd: AsyncFD, idx: int]] {.async.} =
   ## Happy Eyeballs (RFC 8305): start non-blocking connects to `ips` (already
   ## interleaved by family) staggered by ~250ms, and return the (fd, index) of the
-  ## first to complete, so a slow or blackholed address does not stall the others.
-  ## Losing attempts are closed. The overall bound is applied by the caller
-  ## (`withinMs` on `establish`). asyncdispatch has no cancellation, so a loser's
-  ## connect future drains in the background once its fd is closed. Once `stop` answers
-  ## true no further address is dialled and the race fails.
+  ## first to complete, so a slow or blackholed address does not stall the others. The
+  ## others are closed at once, and so are all of them once `gaveUp` completes, which
+  ## fails the race. The overall bound is applied by the caller.
   if ips.len == 0:
     raise newException(IOError, "navi: no address to connect to")
   var
-    inflight: seq[tuple[fd: AsyncFD, fut: Future[void], idx: int]]
+    inflight: seq[tuple[attempt: Attempt, idx: int]]
     nextIdx = 0
     lastStart: MonoTime
     lastErr = "no address"
+    waker: Future[void]
 
-  proc reap(fd: AsyncFD, fut: Future[void]) =
-    ## Release a losing attempt's socket. Closing an fd that still has an in-flight
-    ## asyncdispatch connect from outside its callback corrupts the dispatcher
-    ## ("File descriptor not registered"), so if the connect is still pending we
-    ## defer the close to its own completion (a true blackhole resolves when the OS
-    ## connect times out); an already-finished attempt is closed at once.
-    if fut.finished:
-      closeSocket(fd)
-    else:
-      fut.callback = proc() = closeSocket(fd)
+  proc wake() {.closure, gcsafe.} =
+    if waker != nil and not waker.finished: waker.complete()
 
-  proc launch() =
-    let ip = ips[nextIdx]
-    let domain = if ':' in ip: Domain.AF_INET6 else: Domain.AF_INET
-    let idx = nextIdx
-    inc nextIdx
-    lastStart = getMonoTime()
-    let fd = createAsyncNativeSocket(domain, SOCK_STREAM, IPPROTO_TCP)
-    if fd == osInvalidSocket.AsyncFD:
-      lastErr = "could not create socket"; return
-    setNoDelay(fd.SocketHandle)
-    inflight.add (fd, connect(fd, ip, Port(port), domain), idx)
-
+  if gaveUp != nil: gaveUp.addCallback(wake)
   try:
     while true:
-      if stop != nil and stop():
+      if gaveUp != nil and gaveUp.finished:
         raise newException(IOError, "navi: the connect was given up")
+      # First success wins; failures are dropped.
+      var i = 0
+      while i < inflight.len:
+        let (attempt, idx) = inflight[i]
+        if not attempt.settled.finished: inc i
+        else:
+          inflight.delete(i)
+          let why = attempt.failure
+          if why.len == 0: return (attempt.fd, idx)
+          lastErr = why
+          attempt.drop()
       # Start the next attempt: the first at once; the rest when nothing is in
       # flight or the stagger window has elapsed.
-      if nextIdx < ips.len and
-         (inflight.len == 0 or
-          (getMonoTime() - lastStart).inMilliseconds >= heAttemptDelayMs):
-        launch()
+      let sinceLast = (getMonoTime() - lastStart).inMilliseconds.int
+      if nextIdx < ips.len and (inflight.len == 0 or sinceLast >= heAttemptDelayMs):
+        let idx = nextIdx
+        inc nextIdx
+        lastStart = getMonoTime()
+        let attempt = dial(ips[idx], port)
+        inflight.add (attempt, idx)
+        attempt.settled.addCallback(wake)
         continue
       if inflight.len == 0:
         break                       # nothing pending and nothing left to start
-      # Wake on any inflight connect finishing, or -- if attempts remain -- the
-      # stagger window, whichever is first.
-      let waker = newFuture[void]("navi.he.wake")
-      for e in inflight:
-        e.fut.callback = proc() =
-          if not waker.finished: waker.complete()
+      waker = newFuture[void]("navi.he.wake")
       var timer: Future[void] = nil
       if nextIdx < ips.len:
-        timer = sleepAsync(heAttemptDelayMs)
-        timer.callback = proc() =
-          if not waker.finished: waker.complete()
+        timer = sleepAsync(max(1, heAttemptDelayMs - sinceLast))
+        timer.callback = wake
       await waker
       if timer != nil: timer.clearCallbacks()
-      # Harvest finished attempts: first success wins; failures are dropped.
-      var i = 0
-      while i < inflight.len:
-        let e = inflight[i]
-        if e.fut.finished:
-          e.fut.clearCallbacks()
-          if e.fut.failed:
-            lastErr = e.fut.error.msg
-            closeSocket(e.fd)                        # finished: safe to close now
-            inflight.delete(i)
-          else:
-            for j in 0 ..< inflight.len:             # release the losing attempts
-              if j != i:
-                inflight[j].fut.clearCallbacks()
-                reap(inflight[j].fd, inflight[j].fut)
-            return (e.fd, e.idx)
-        else:
-          e.fut.clearCallbacks()                     # re-armed next iteration
-          inc i
-  except CatchableError:
-    for e in inflight:
-      e.fut.clearCallbacks()
-      reap(e.fd, e.fut)
-    raise
+  finally:
+    waker = nil
+    for e in inflight: e.attempt.drop()
   raise newException(IOError, "navi: could not connect: " & lastErr)
 
 proc closeSync*(c: Conn)      # forward decl: connect's timeout cleanup reclaims with it
@@ -896,28 +1018,20 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   conn.gate = (ref SendGate)(waits: new(SendWaits))
   conn.state = new(ConnectionState)   # csOpen; shared teardown state (see Conn.state)
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`
-  when defined(ssl):
-    if tls or proxy.tls: conn.readEnd = new(TlsReadEnd)   # see closedCleanly
-  # Set by the path below that gives up on `establish`, for a connectMs that is up, a
-  # client that was closed or a request that was given up, and raises. asyncdispatch
-  # cannot cancel, so this cell is the
-  # only way to tell the still-running `establish` that its result has no owner any more
-  # (issue #443).
-  # A `ref` rather than a plain local so the value is shared no matter how the async
-  # transform captures the two closures, and an explicit flag rather than
-  # `conn.fd`/`conn.state` because the deadline can fire while `happyConnect` is still
-  # racing, when there is no fd to shut down and nothing else records the giving up.
-  let abandoned = new(bool)
+  conn.readEnd = new(ReadEnd)         # see closedCleanly
+  # Completed by whatever gives up on `establish`: a connectMs that is up, a client that
+  # was closed or a request that was given up. asyncdispatch cannot cancel, so this is how
+  # the still-running `establish` learns that its result has no owner any more (#443), and
+  # closes the sockets it has under way (#509).
+  let gaveUp = newFuture[void]("navi.connect.gaveUp")
 
   proc abandonedNow(): bool =
-    ## Whether the caller has already stopped waiting for this connect. The flag
-    ## covers the timeout and the client's close, and `conn.state` covers a teardown
-    ## that flipped the shared state off csOpen (`shutdownConn` on the timeout path does
-    ## both). `establish`
+    ## Whether the caller has already stopped waiting for this connect. `conn.state`
+    ## covers a teardown that flipped the shared state off csOpen. `establish`
     ## checks this wherever it would otherwise start NEW work -- another
     ## Happy-Eyeballs race, another TLS handshake -- so an abandoned connect cannot
     ## keep hitting the origin behind the caller's back.
-    abandoned[] or (not conn.state.isNil and conn.state[] != csOpen)
+    gaveUp.finished or (not conn.state.isNil and conn.state[] != csOpen)
 
   proc abandonedErr(): ref response.TimeoutError =
     ## The error the abandoned `establish` fails with. Nobody awaits that future (the
@@ -936,7 +1050,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       freeFailedSsl(conn.ssl, conn.hop)
       conn.ssl = nil
       conn.hop = nil
-      if not conn.readEnd.isNil: conn.readEnd[] = TlsReadEnd()   # the next one's is its own
+      conn.readEnd[] = ReadEnd()      # the next one's is its own
       if conn.ownsCtx and not conn.ctx.isNil: conn.ctx.destroyContext()
       conn.ctx = nil
       conn.ownsCtx = false
@@ -945,10 +1059,9 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
 
   proc establish() {.async.} =
     if proxy.kind == pkUnix:
-      conn.fd = await unixConnect(proxy.host)
-      # The deadline can fire while the Unix connect is in flight, i.e. while there is
-      # no fd for `shutdownConn` to wake. Nothing owns this socket any more, so hand it
-      # back instead of running a TLS handshake (SSL_CTX, mTLS, pin checks) on it.
+      conn.fd = await unixConnect(proxy.host, gaveUp)
+      # Nothing owns this socket any more, so hand it back instead of running a TLS
+      # handshake (SSL_CTX, mTLS, pin checks) on it.
       if abandonedNow():
         tearDownAttempt(conn.fd)
         raise abandonedErr()
@@ -976,9 +1089,9 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       return
     let dialHost = if proxy.isSet: proxy.host else: host
     let dialPort = if proxy.isSet: proxy.port else: port
-    var pool = resolveAddrs(dialHost, dialPort)
-    if pool.len == 0:
-      raise newException(IOError, "navi: could not resolve " & dialHost)
+    let found = await lookUpAsync(dialHost, gaveUp)
+    if found.why.len > 0: raise unresolved(dialHost, found.why)
+    var pool = found.ips
     var lastErr: ref CatchableError
     # Happy-Eyeballs TCP race, then proxy/TLS on the winner; on a *handshake*
     # failure drop that address and re-race the rest (as sync's connectAcross does).
@@ -992,15 +1105,12 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       var fd: AsyncFD
       var idx: int
       try:
-        (fd, idx) = await happyConnect(pool, dialPort, abandonedNow)
+        (fd, idx) = await happyConnect(pool, dialPort, gaveUp)
       except CatchableError as e:
         # Nothing connected. An address that did answer and then failed says more
         # than the ones that never did.
         raise (if lastErr.isNil: e else: lastErr)
-      # The race itself is unbounded from here, so the deadline may well have fired
-      # while it ran -- with `conn.fd` still invalidFd, so `shutdownConn` had no socket
-      # to shut down and this freshly won one would otherwise proceed through the full
-      # handshake unowned. Close it and stop.
+      # It may have been given up just as it was won.
       if abandonedNow():
         closeSocket(fd)
         conn.fd = invalidFd
@@ -1082,22 +1192,17 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   let estFut = establish()
   # Closing the client, or giving the request up, is one more way for the wait to end,
   # handled like the timeout.
-  var closing: Future[void] = nil
-  if not cfg.contextStore.isNil or not abort.isNil:
-    closing = newFuture[void]("navi.connect.closing")
   let quit = proc() {.closure, gcsafe, raises: [].} =
     {.cast(raises: []).}:
-      # At once, because `establish` may run before we do.
-      abandoned[] = true
       shutdownConn(conn)
-      if not closing.finished: closing.complete()
+      if not gaveUp.finished: gaveUp.complete()
   let hook = onClose(cfg.contextStore, quit)
   let aborting = abort.armHook(quit)
   defer:
     forget(cfg.contextStore, hook)
     abort.disarmHook(aborting)
-  if (connectMs > 0 or closing != nil) and
-     not await withinMs(estFut, connectMs, closing):
+    if not gaveUp.finished: gaveUp.complete()     # lets go of who waited for it
+  if not await withinMs(estFut, connectMs, gaveUp):
     # The establish future is abandoned here (asyncdispatch has no cancellation). It
     # is typically parked in the TLS handshake against a peer too busy to answer -- an
     # h2 headerbomb flood can starve even loopback handshakes past connectMs -- and if
@@ -1108,13 +1213,13 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
     # is the backstop for the race where establish instead SUCCEEDS right at the
     # deadline, leaving a fully-built conn with no owner.
     #
-    # The flag goes first and is what actually stops the orphan: `shutdownConn` only
-    # wakes an attempt we already hold an fd for, and does nothing at all when the
-    # deadline lands while `happyConnect` is racing. With the flag set, `establish`
-    # stops at its next checkpoint instead of walking the remaining addresses with a
-    # full TCP race and TLS handshake each (issue #443).
-    abandoned[] = true
+    # `shutdownConn` only wakes an attempt we already hold an fd for. `gaveUp` ends a TCP
+    # race and closes its sockets, and `establish` stops at its next checkpoint instead of
+    # walking the remaining addresses with a race and a TLS handshake each (issue #443).
+    # Not `quit()`: kept past an `await`, that closure is in a cycle with what it captures,
+    # which `--mm:arc` never frees.
     shutdownConn(conn)
+    if not gaveUp.finished: gaveUp.complete()
     estFut.addCallback(proc() {.gcsafe.} =
       {.cast(gcsafe).}:
         # The orphan now fails by design, and an asyncdispatch future that fails with
@@ -1192,13 +1297,13 @@ template writeOut(c: Conn, data: string) =
       raise newException(IOError, "navi: send on a closed connection")
     var off = 0
     while off < data.len:
+      if c.isClosed:                             # by `close`, during the last wait
+        raise newException(IOError, "navi: connection closed")
       when defined(posix):
         # Straight to the socket, like `sslWrite`, waiting only when it is full. The
         # send of asyncdispatch waits even if there is room, which would look like a
         # peer that is slow to take a WebSocket ping, and it keeps to itself both how
         # much of `data` is gone and that the peer has reset the connection.
-        if c.state[] == csClosed:                # by `close`, during the last wait
-          raise newException(IOError, "navi: connection closed")
         let n = posix.send(c.fd.SocketHandle, unsafeAddr data[off],
                            sendLen(data.len - off), MSG_NOSIGNAL)
         if n > 0:
@@ -1209,6 +1314,9 @@ template writeOut(c: Conn, data: string) =
           if c.readMs > 0: awaitFairVoid(c.boundedSend(room))
           else: awaitFairVoid(room)
         elif errno != EINTR:
+          # The write takes the error, and a read then sees a plain end. EPIPE: the end came
+          # before the reset. (macOS always says that, but reports the reset to the read.)
+          if errno == ECONNRESET: c.readEnd.unclean = true
           raise newException(IOError, "navi: socket write failed: " &
                              osErrorMsg(osLastError()))
       else:
@@ -1258,13 +1366,11 @@ proc rearm*(c: var Conn, readMs = 0, totalMs = 0) =
   c.readMs = readMs
 
 proc closedCleanly*(c: Conn): bool =
-  ## Whether the end of this connection was authenticated. True until a TLS read
-  ## sees the transport die without a close_notify, and always true for plain http,
-  ## which has no close_notify to look for. The engine consults it before accepting
-  ## a body that is delimited by the close itself (issue #426).
-  when defined(ssl):
-    if not c.readEnd.isNil: return not c.readEnd.unclean
-  true
+  ## Whether this connection was ended on purpose. True until a TLS read sees the
+  ## transport die without a close_notify (issue #426), or one in cleartext fails, on a
+  ## reset for example (issue #522): a bare FIN is all that plain http has. The engine
+  ## consults it before accepting a body that is delimited by the close itself.
+  c.readEnd.isNil or not c.readEnd.unclean
 
 proc startRead(c: Conn): Future[string] =
   ## Begin one read, resuming the one a previous `recvWithin` parked rather than
@@ -1275,7 +1381,7 @@ proc startRead(c: Conn): Future[string] =
     return
   when defined(ssl):
     if not c.ssl.isNil: return sslRead(c)
-  wakeable(c.fd, recv(c.fd, naviReadBufSize))
+  plainRead(c, naviReadBufSize)
 
 proc takenBytes*(c: Conn): int =
   ## What the peer has taken of everything sent so far.
@@ -1306,7 +1412,7 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
       if limit.expired(waits, c.fd.SocketHandle):
         retireFailure(readFut)
         raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
-  result = await readFut
+  result = c.outcome(readFut)
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
 
 proc recvKept*(c: Conn): Future[string] {.async.} =
@@ -1315,7 +1421,7 @@ proc recvKept*(c: Conn): Future[string] {.async.} =
   yieldSlice()
   let readFut = c.startRead()
   let parks = not readFut.finished
-  result = await readFut
+  result = c.outcome(readFut)
   if parks: sliceRestart()
 
 proc readLimit*(c: Conn): ReadLimit = unsent.startRead(c.gate.waits, c.fd.SocketHandle, c.readMs)
@@ -1346,7 +1452,7 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
     else:
       c.parked.fut = readFut
     return (true, "")
-  return (false, await readFut)
+  return (false, c.outcome(readFut))
 
 proc quiet*(c: Conn): bool {.raises: [].} =
   ## Whether an idle connection is open with nothing waiting to be read, so that the

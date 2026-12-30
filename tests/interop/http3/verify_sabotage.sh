@@ -138,7 +138,7 @@ ALERT = "      c->close_tls_alert = verify_alert(vr);\n"
 STARTED = "  if not d.canStart or (inFlight > 0 and d.staggerMs > 0): return \"\"\n"
 IO_ERROR = "  if (c->peer_answered || transient(err)) return 0;\n"
 REFUSAL = "    result = h3Refusal(c, name, tls)  #"
-WS_CONNECTED = "    let h = h3Connect(dial, port, name, authority, tls)\n"
+WS_CONNECTED = "    let h = h3ConnectTo(host, dial, port, name, authority, tls)\n"
 LOSERS = "    for a in live: await a.abandon()\n"
 
 # (what is broken, file, text, replacement, the checks that must fail: on every backend,
@@ -257,8 +257,11 @@ MUTANTS = [
     ("a closed client goes on connecting", LIFETIME,
      "not store.isNil and cast[ClientLifetime](store).closed", "false",
      where(CLOSED + [CLOSED_BY_CALLBACK], [], CLOSE_ENDS + [CLOSE_STOPS, CLOSE_RACE])),
-    ("a closed client looks the host up", QUIC,
-     "  requireOpen(tls.contextStore)\n  try:\n", "  try:\n", CLOSED[1:]),
+    ("a closed client looks the host up", [QUIC, ASYNC, CHRONOS],
+     ["  requireOpen(tls.contextStore)\n  dial.resolved(",
+      "      requireOpen(tls.contextStore)\n      let gaveUp",
+      "  requireOpen(tls.contextStore)\n  let looking"],
+     ["  dial.resolved(", "      let gaveUp", "  let looking"], CLOSED[1:]),
     ("a client closed by the verify callback uses the connection", QUIC,
      "  requireOpen(tls.contextStore)       #", "  #", {"sync": [CLOSED_BY_CALLBACK]}),
     ("a race goes on after the client is closed", QUIC,

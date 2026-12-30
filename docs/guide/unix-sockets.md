@@ -22,3 +22,4 @@ over https, to verify the certificate. It must therefore name a host: `https:///
 - Every request of the client uses the socket. Create another client for other targets.
 - Proxies are bypassed.
 - It works on the native clients on POSIX systems. `navi/js` and Windows raise an error.
+- A path that is longer than the system allows (107 bytes on Linux, 103 on macOS) raises a `ValueError`.

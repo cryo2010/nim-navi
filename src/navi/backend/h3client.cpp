@@ -217,6 +217,8 @@ struct Stream {
   bool buffered = false;          // the response is taken as a whole. (A streaming read
                                   // drains it incrementally, and navi caps it.)
   unsigned long long max_body = 0;  // the most body to buffer for it (0 = unlimited)
+  unsigned long long max_encoded = 0;  // ... with a Content-Encoding; navi then caps what
+                                       // it decodes to
   int too_large = 0;              // 1: the body exceeded max_body,
                                   // 2: a header section exceeded kMaxFields. Nothing
                                   // more is taken in, nor waited for: navi raises
@@ -659,6 +661,8 @@ int on_recv_header(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
         if (!vs.empty() && end && *end == '\0' && cl >= 0)
           s->content_length = cl;   // ignore a malformed value (stays -1)
       }
+      if (nm == "content-encoding" && s->status >= 200 && s->max_body > 0)
+        s->max_body = s->max_encoded;
     }
   } catch (...) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -2141,7 +2145,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
       return nullptr;
     }
     // Bind the identity the peer must prove before the handshake, the way the TCP
-    // backends' bindExpectedIdentity does: an IP-literal origin against the
+    // backends' nameTo does: an IP-literal origin against the
     // certificate's iPAddress SAN, every other host against its dNSName SANs (#451).
     std::string ip_host;
     const bool sni_is_ip = ip_literal(sni, ip_host);
@@ -2394,7 +2398,8 @@ std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
                             const char *req_headers, const char *body,
                             std::size_t body_len, NaviBodyPull pull, void *pull_env,
                             const char *req_trailers, int buffered,
-                            unsigned long long max_body) {
+                            unsigned long long max_body,
+                            unsigned long long max_encoded) {
   try {
     NewStream opened{c};
     const std::int64_t sid = opened.sid;
@@ -2403,6 +2408,7 @@ std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
     s.is_head = std::strcmp(method, "HEAD") == 0;   // its Content-Length has no body
     s.buffered = (buffered != 0);
     s.max_body = max_body;
+    s.max_encoded = max_encoded;
 
     if (pull) { s.pull = pull; s.pull_env = pull_env; }     // streamed body
     else if (body && body_len) s.req_body.assign(body, body_len);  // owned copy
@@ -2616,6 +2622,13 @@ int navi_h3_stream_reset(H3Conn *c, std::int64_t sid) {
 int navi_h3_stream_rejected(H3Conn *c, std::int64_t sid) {
   const Stream *s = find_stream(c, sid);
   return (s && s->rejected) ? 1 : 0;
+}
+
+// 1 once a header section of the response to stream `sid` has arrived, an interim one or
+// the final one: the server has the request.
+int navi_h3_stream_began(H3Conn *c, std::int64_t sid) {
+  const Stream *s = find_stream(c, sid);
+  return (s && s->began) ? 1 : 0;
 }
 
 // A number that changes whenever something arrives on stream `sid`, or the server takes,

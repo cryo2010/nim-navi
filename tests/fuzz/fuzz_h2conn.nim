@@ -15,9 +15,10 @@
 ##
 ## then asserts H2Conn reassembles the exact status, headers, and body. Any
 ## mismatch (padding leaking in, an interim block polluting the final headers, a
-## trailer surfacing) is a finding. All generated frames are well-formed, so
-## feeding must not raise and the stream must complete. Stream resets are out of
-## scope here (they abort rather than reassemble; covered by unit tests).
+## trailer surfacing) is a finding. Only the DATA of a 204 has to be ignored. All
+## generated frames are well-formed, so feeding must not raise and the stream must
+## complete. Stream resets are out of scope here (they abort rather than reassemble;
+## covered by unit tests).
 
 import std/strutils
 import navi/proto/h2/[conn, frame, hpack]
@@ -117,8 +118,10 @@ fuzzMain:
     let resp = c.takeResponse(id)
     doAssert resp.status == parseInt(status),
       "status " & $resp.status & " != " & status
-    doAssert resp.body == body,
-      "body mismatch: got " & $resp.body.len & " bytes, want " & $body.len
+    # A 204 has no content (RFC 9110 15.3.5): what the server sends as such is dropped.
+    let content = if status == "204": "" else: body
+    doAssert resp.body == content,
+      "body mismatch: got " & $resp.body.len & " bytes, want " & $content.len
     doAssert resp.headers == finalHeaders, "final headers mismatch"
   except CatchableError as e:
     doAssert false, "valid frames raised " & $e.name & ": " & e.msg

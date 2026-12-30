@@ -1,7 +1,8 @@
 ## JavaScript WebSocket: a thin wrapper over the runtime's native `WebSocket`.
 ##
 ## The browser (or Node) does the RFC 6455 handshake and framing, so unlike the
-## native backends this does not use `proto/ws`. The one real job is bridging the
+## native backends this uses no codec, only the types, the close codes and the argument
+## checks of `proto/ws`. The one real job is bridging the
 ## browser's event-callback model (`onmessage`/`onclose`) to navi's async
 ## `receive()`: incoming messages are queued, and a pending `receive` is resolved
 ## as they arrive. JavaScript-only, compiled solely through `import navi/js`.
@@ -10,16 +11,17 @@ when not defined(js):
   {.error: "navi/backend/jsws is JavaScript-only; compile with `nim js` via `import navi/js`.".}
 
 import std/[asyncjs, deques, jsffi]
+from ../proto/ws import WsMessage, WsMessageKind, WsMessageTooLarge, closeNormal,
+                        closeGoingAway, closeProtocolError, closeInvalidPayload,
+                        closeMessageTooBig, closeNoStatus, closeAbnormal, checkClose,
+                        checkText
+import ./[jserrors, jsscope]
+
+export WsMessage, WsMessageKind, WsMessageTooLarge, closeNormal, closeGoingAway,
+       closeProtocolError, closeInvalidPayload, closeMessageTooBig, closeNoStatus,
+       closeAbnormal
 
 type
-  WsMessageKind* = enum wmText, wmBinary, wmClose
-  WsMessage* = object
-    ## A received message. `data` is the payload (text, or bytes as a byte-string
-    ## for binary) and the reason for a close; `closeCode` is set for `wmClose`.
-    kind*: WsMessageKind
-    data*: string
-    closeCode*: uint16
-
   WebSocket* = ref object
     raw: JsObject
     queue: Deque[WsMessage]         ## messages received before a `receive` awaited them;
@@ -32,29 +34,10 @@ type
                                     ## it, or the peer's close has been reported
     failure: ref CatchableError     ## what ended it, if it was an error: raised by every
                                     ## later `receive`
-    maxMessageBytes: int            ## cap on a received message; 0 = unlimited
-
-  WsMessageTooLarge* = object of CatchableError
-    ## Raised by `receive` when a message exceeds `maxMessageBytes`. On js the
-    ## runtime has already buffered it (and applies its own limit), so this is an
-    ## API-consistency check with the native backends rather than a memory guard.
-
-const
-  # Close codes (RFC 6455 7.4.1); the same set the native clients re-export, so
-  # cross-client code can name them without a backend switch.
-  closeNormal* = 1000'u16
-  closeGoingAway* = 1001'u16
-  closeProtocolError* = 1002'u16
-  closeMessageTooBig* = 1009'u16   ## RFC 6455 7.4.1: a message exceeded a size limit
-  closeNoStatus* = 1005'u16
-    ## RFC 6455 7.1.5: surfaced (never sent on the wire) when a close frame carries
-    ## no status code, so an application can distinguish it from an explicit 1000.
-    ## The runtime reports it as the `CloseEvent` code, so navi surfaces it as-is.
-  closeAbnormal* = 1006'u16
-    ## RFC 6455 7.4.1: reserved, never sent on the wire. Surfaced locally when the
-    ## transport ends without a close frame, so an abrupt EOF is distinguishable
-    ## from a clean closure. The runtime reports it as the `CloseEvent` code, so
-    ## navi surfaces it as-is.
+    maxMessageBytes: int            ## cap on a received message; 0 = unlimited. The
+                                    ## runtime has buffered a message by then (and has its
+                                    ## own limit), so this is for parity with the native
+                                    ## backends rather than a memory guard
 
 # --- native WebSocket bindings ---
 proc jsNewSocket(url: cstring): JsObject {.importjs: "new WebSocket(#)".}
@@ -64,6 +47,8 @@ proc jsAddError(s: JsObject, cb: proc()) {.importjs: "#.addEventListener('error'
 proc jsAddMessage(s: JsObject, cb: proc(ev: JsObject)) {.importjs: "#.addEventListener('message', #)".}
 proc jsAddClose(s: JsObject, cb: proc(ev: JsObject)) {.importjs: "#.addEventListener('close', #)".}
 proc jsSendText(s: JsObject, data: cstring) {.importjs: "#.send(#)".}
+proc utf8(bytes: JsObject): cstring {.importjs:
+  "new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(#)".}
 proc jsSendBin(s: JsObject, data: JsObject) {.importjs: "#.send(#)".}
 proc jsClose(s: JsObject, code: int, reason: cstring) {.importjs: "#.close(#, #)".}
 proc jsCloseCodeless(s: JsObject) {.importjs: "#.close()".}
@@ -107,12 +92,16 @@ proc finish(ws: WebSocket) =
 
 proc checkReceivable(ws: WebSocket) =
   ## Raise if there is nothing more to receive.
-  if ws.failure != nil: raise ws.failure
-  if ws.over: raise newException(IOError, "navi: receive on a closed WebSocket")
+  if ws.failure != nil: rethrow ws.failure
+  if ws.over: fail(IOError, "navi: receive on a closed WebSocket")
 
-proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async.} =
-  ## Construct the native WebSocket and resolve once it opens (or raise on error).
-  let raw = jsNewSocket(cstring(url))
+proc openWebSocket*(url: string, maxMessageBytes: int, scope: Scope): Future[WebSocket]
+                    {.async.} =
+  ## Construct the native WebSocket and resolve once it opens, or raise on error and at the
+  ## end of `scope`.
+  scope.check()
+  var raw: JsObject
+  refuse("invalid WebSocket URL '" & url & "'"): raw = jsNewSocket(cstring(url))
   jsSetBinary(raw)
   let ws = WebSocket(raw: raw, maxMessageBytes: maxMessageBytes)
   jsAddMessage(raw, proc(ev: JsObject) =
@@ -123,33 +112,42 @@ proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async
   jsAddClose(raw, proc(ev: JsObject) =
     ws.open = false
     ws.deliver(WsMessage(kind: wmClose, closeCode: uint16(evCode(ev)))))
-  await newPromise(proc(resolve: proc()) =
-    jsAddOpen(raw, proc() = resolve())
-    jsAddError(raw, proc() = resolve()))       # error resolves too; readyState check below
+  try:
+    await scope.run(proc(): Future[void] = newPromise(proc(resolve: proc()) =
+      jsAddOpen(raw, proc() = resolve())
+      jsAddError(raw, proc() = resolve())))    # error resolves too; readyState check below
+  except CatchableError as e:
+    raw.jsCloseCodeless()
+    rethrow e
   if jsReadyState(raw) != 1:                    # 1 == OPEN
-    raise newException(IOError, "navi: websocket failed to open")
+    fail(IOError, "navi: websocket failed to open")
   ws.open = true
   result = ws
 
 proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} =
   ## Send a text (default) or binary message. Returns a (resolved) Future so the
   ## call site matches the native async backends (`await ws.send(...)`). Raises `IOError`
-  ## once the WebSocket is closed (or closing); the runtime would drop the message.
+  ## once the WebSocket is closed (or closing); the runtime would drop the message, and
+  ## `ValueError` for text that is not UTF-8.
   if not ws.open or jsReadyState(ws.raw) != 1:
-    raise newException(IOError, "navi: send on a closed WebSocket")
+    fail(IOError, "navi: send on a closed WebSocket")
+  if not binary: checked: checkText(data)
   if binary: ws.raw.jsSendBin(toU8(data))
-  else: ws.raw.jsSendText(cstring(data))
+  else: ws.raw.jsSendText(utf8(toU8(data)))
 
 proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
   ## Await the next message. Ping/pong are handled by the runtime; a close
   ## arrives as `wmClose`. A message over `maxMessageBytes` closes the connection and
   ## raises `WsMessageTooLarge`, as every later call does then. After a close, by the
-  ## peer (once `wmClose` was returned) or your own, it raises `IOError`.
+  ## peer (once `wmClose` was returned) or your own, it raises `IOError`. Call it again only
+  ## when it has returned: a `receive` while another one is waiting raises `ValueError`.
   ws.checkReceivable()
   var m: WsMessage
   if ws.queue.len > 0:
     m = ws.queue.popFirst()
   else:
+    if ws.resolve != nil:
+      fail(ValueError, "navi: another receive() of this WebSocket is waiting")
     m = await newPromise(proc(resolve: proc(msg: WsMessage)) =
       ws.resolve = resolve)
     ws.checkReceivable()            # closed in the meantime?
@@ -159,19 +157,19 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
     if ws.open:
       ws.open = false
       ws.raw.jsCloseCodeless()      # (the runtime does not let a script send 1009)
-    ws.failure = newException(WsMessageTooLarge,
+    ws.failure = newError(WsMessageTooLarge,
       "navi: WebSocket message exceeds maxMessageBytes (" & $ws.maxMessageBytes & ")")
     ws.finish()
-    raise ws.failure
+    rethrow ws.failure
   return m
 
 proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.async.} =
   ## Close the connection. Idempotent. Returns a Future to match the native
   ## async backends (`await ws.close()`).
   ##
-  ## `code` must be one that may appear on the wire: 1005, 1006 and 1015 are
-  ## reserved for local use (RFC 6455 7.4.1) and raise `ValueError` -- but only
-  ## while a close frame would actually be sent. Once the socket is closed there is
+  ## `code` must be one that may appear on the wire (1000 to 1003, 1007 to 1014, 3000 to
+  ## 4999) and `reason` UTF-8 of up to 123 bytes. Anything else raises `ValueError`, but
+  ## only while a close frame would actually be sent. Once the socket is closed there is
   ## nothing to send, so mirroring a code `receive` reported (`ws.close(m.closeCode)`,
   ## which is 1005 or 1006 after a codeless close or an abrupt EOF) is a safe no-op.
   ## Same rule as the native clients; without it the runtime would throw its own
@@ -182,15 +180,11 @@ proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.asyn
   if not ws.open:
     ws.finish()
     return
-  if code == closeNoStatus or code == closeAbnormal or code == 1015'u16:
-    raise newException(ValueError, "navi: WebSocket close code " & $code &
-      " is reserved and must never be sent (RFC 6455 7.4.1)")
-  if reason.len > 123:               # as on the native clients (RFC 6455 5.5)
-    raise newException(ValueError, "navi: WebSocket control frame over 125 bytes")
+  checked: checkClose(code, reason)
   ws.open = false
   ws.finish()
   if code == closeNormal or code in 3000'u16 .. 4999'u16:
-    ws.raw.jsClose(int(code), cstring(reason))
+    ws.raw.jsClose(int(code), utf8(toU8(reason)))
   else: ws.raw.jsCloseCodeless()
 
 # --- WebSocket streaming (whole-message on js) ---
@@ -215,6 +209,7 @@ type
     ws: WebSocket
     binary: bool
     buf: string
+    done: bool               ## the `stream` block has ended
 
 proc openStreamReader(ws: WebSocket): Future[WsReader] {.async.} =
   ## The runtime delivers whole messages, so a close can never interrupt one
@@ -243,18 +238,31 @@ template stream*(ws: WebSocket): untyped =
   ## Receive the next message as a (single-chunk) stream; see the note above.
   openStreamReader(ws)
 
+proc openWriter(ws: WebSocket, binary: bool): WsWriter =
+  ## Not constructed in the `stream` templates, whose `ws` parameter would replace the
+  ## name of the field as well.
+  WsWriter(ws: ws, binary: binary)
+
 proc write*(w: WsWriter, data: string): Future[void] {.async.} =
   ## Buffer a fragment; the whole message is sent when the `stream` block exits.
+  if w.done: fail(IOError, "navi: write after the end of the message")
   w.buf.add data
 
+proc abandon(w: WsWriter) = w.done = true
+
 proc finishWrite(w: WsWriter): Future[void] {.async.} =
+  if w.done: return
+  w.done = true
   await w.ws.send(w.buf, binary = w.binary)
 
 template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped) =
   block:
-    var writer {.inject.} = WsWriter(ws: ws, binary: isBinary)
-    body
-    await writer.finishWrite()
+    let writer {.inject.} = openWriter(ws, isBinary)
+    try: body
+    except:  # noqa: bare - the body is the caller's code
+      writer.abandon()
+      rethrow caught("navi: stream block failed: ")
+    finally: await writer.finishWrite()      # also when `body` leaves by `return` or `break`
 
 template stream*(ws: WebSocket; writer, body: untyped): untyped =
   ## Send the next message; `write` buffers fragments, sent whole on block exit.
