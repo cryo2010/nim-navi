@@ -216,9 +216,9 @@ MUTATIONS = {
         {"unbounded-wrong-name", "resumed-unbounded-wrong-name",
          "resumed-unbounded-expired"}, ("sync",), TAKEN),
     "no-identity-check-for-ipv6": (
-        [(CTX, "    if isIpAddress(host):\n      let param",
+        [(CTX, "    if isIp:\n      let param",
           "    if ':' in host: return true\n"
-          "    if isIpAddress(host):\n      let param"),
+          "    if isIp:\n      let param"),
          (CTX, NO_NAME_CHECK[0][1], "      if ':' in host: discard\n      el" +
           NO_NAME_CHECK[0][1].lstrip())],
         {"wrong-ip6"}, BACKENDS, TAKEN),
@@ -243,8 +243,7 @@ MUTATIONS = {
         load_from_env('nil, getEnv("SSL_CERT_DIR").cstring'),
         {"store-env-dir"}, BACKENDS, TAKEN),
     "no-sni": (
-        [(CTX, "discard SSL_set_tlsext_host_name(result, host.cstring)", "discard"),
-         (CTX, "discard SSL_set_tlsext_host_name(ssl, host.cstring)", "discard")],
+        [(CTX, "discard SSL_set_tlsext_host_name(ssl, name.cstring)", "discard")],
         {"sni"}, BACKENDS, None),
     # What navi checks itself where the library does not (`installChainCheck`).
     "libressl-no-check-of-its-own": (
