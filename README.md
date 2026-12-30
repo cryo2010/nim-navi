@@ -845,7 +845,8 @@ api.config.middleware = @[
 - **`bearer(token)`**, **`basic(user, pass)`** — set the `Authorization` header.
 
 Because middleware wraps `request()` only (not `stream()`/`sse()`), the cache
-serves and stores buffered responses; streamed responses are not cached. Order
+serves and stores buffered responses; streamed responses are not cached. A hit is given to
+the request's `sink`, if it has one, but what a sink got from the network is not stored. Order
 matters (outermost first): put `cache` before `rateLimit` so cache hits are not
 counted against the budget, and `bearer`, `basic` or a step of your own that sets
 credentials before `cache`, which has to know them.
@@ -1015,7 +1016,8 @@ The **delivery rule** is that only the body of the response actually surfaced to
 reaches the sink. A redirect hop, a digest 401 challenge, a retryable status that is
 retried, and (with `throwHttpErrors` on) a thrown non-2xx body never do; on a thrown
 non-2xx the `HttpError.response.body` still carries the buffered body, and the sink
-is not called. `HEAD`, `204`, and `304` responses have no body, so the sink is never
+is not called. A response from middleware, such as a hit in `mw.cache`, is handed to it in
+one call. `HEAD`, `204`, and `304` responses have no body, so the sink is never
 called for them. A gzip/deflate/br/zstd body is decoded before it reaches the sink.
 
 On a `-d:naviHttp3` build the HTTP/3 leg buffers the final body internally and then

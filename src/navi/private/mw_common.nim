@@ -19,7 +19,7 @@ import std/base64
 import navi/private/mw/httpcache
 export httpcache.CacheStore, httpcache.newCacheStore
 
-proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch) =
+proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch, hasBody: bool) =
   ## Store what the network (or an inner middleware) answered.
   let ex = ctx.exchange
   let sent = ctx.req.asSent(ctx.client.jar, ex)
@@ -29,6 +29,8 @@ proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch) =
     store.drop(entryKey(ctx.req, who))
   elif store.overtaken(fetch):
     discard
+  elif not hasBody:
+    store.drop(entryKey(sent, who))       # the sink has the body, or a part of it
   elif defined(js) and ctx.client.jar.isNil and "cookie" in varyNames(ctx.res):
     store.drop(entryKey(sent, who))       # the browser does not tell which cookies it sent
   else:
@@ -47,6 +49,7 @@ proc settleUnsafe(store: CacheStore, ctx: NaviContext, target: Url) =
 
 proc checkServed(ctx: NaviContext) =
   ## For a response from the store, what the engine does for one from the network.
+  enforceMaxResponse(ctx.res, ctx.client.config.maxResponseBytes)
   if ctx.client.config.wantsThrow and not ctx.res.ok:
     raise (ref HttpError)(msg: $ctx.req.verb & " " & $ctx.req.url & " -> " &
                                $ctx.res.status & " " & ctx.res.reason,
@@ -58,8 +61,9 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
   ## only; honors Cache-Control in both directions, Age and Vary. A response is only
   ## reused for the credentials (`Authorization`) it was fetched with, so a middleware
   ## that sets them belongs before this one. A successful unsafe request drops what is
-  ## stored for its URL. The answer to a redirected request is not stored. Buffered
-  ## `request()` only: streamed responses bypass middleware and are not cached.
+  ## stored for its URL. The answer to a redirected request is not stored. `request()`
+  ## only: streamed responses bypass middleware. A hit is given to the request's sink, but
+  ## a response from the network that went to one is not stored.
   mkMw(ctx):
     let ex = ctx.exchange
     ex.recording = true
@@ -112,7 +116,7 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
         # The 304 came from another URL (or for other credentials), whose validator only
         # looks the same. Ask again, without the condition.
         lk = Lookup(kind: fMiss)
-      if cacheable: settle(store, ctx, fetch)
+      if cacheable: settle(store, ctx, fetch, hasBody = confirmed or not ex.toSink)
       if not safe: settleUnsafe(store, ctx, target)
       if failure != nil: raise failure
       if confirmed: checkServed(ctx)

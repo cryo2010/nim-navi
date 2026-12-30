@@ -253,6 +253,13 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()
+  # The sink gets a body that a middleware put there, `mw.cache` for one, as it would
+  # one from the network (the engine's `deliverRest` on the native clients).
+  if not ctx.userSink.isNil and not ctx.gate.fed and ctx.res.body.len > 0:
+    let bytes = bytesOfBody(ctx.res.body)
+    ctx.res.body = ""
+    try: await ctx.userSink(bytes)
+    except SinkStopSignal: ctx.res.bodyTruncated = true
   return ctx.res
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
@@ -323,7 +330,7 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
     return await runCore(client, req, cancel, userSink, gate)
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
                         userSink: userSink, gate: gate,
-                        exchange: newExchange(cancel))
+                        exchange: newExchange(cancel, not userSink.isNil))
   return await runChain(ctx)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

@@ -12,6 +12,7 @@ when not defined(js):
 
 type
   Exchange* = ref object
+    toSink*: bool               ## the response body goes to the caller's sink
     cancel*: CancelToken        ## trips when nobody waits for the request any more; may
                                 ## be nil. On chronos the code is cancelled instead
     when defined(js): began: float
@@ -30,8 +31,8 @@ when defined(js):
   # `std/monotimes` wants `window`, which Node does not have.
   proc nowMs(): float {.importjs: "performance.now()".}
 
-proc newExchange*(cancel: CancelToken): Exchange =
-  result = Exchange(cancel: cancel)
+proc newExchange*(cancel: CancelToken, toSink = false): Exchange =
+  result = Exchange(cancel: cancel, toSink: toSink)
   when defined(js): result.began = nowMs()
   else: result.began = getMonoTime()
 

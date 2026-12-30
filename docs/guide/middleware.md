@@ -124,6 +124,7 @@ proc refreshToken(ctx: NaviContext): Future[void] {.async.} =
 - A step runs **once per call**. It wraps the built-in retries and redirects, so to act on each attempt, do
   the retrying in a middleware of your own.
 - It wraps `request()` and the verb procs. It does not apply to `stream()`, `sse()` or `websocket()`, so
-  streamed responses are not cached.
+  streamed responses are not cached. Neither is a response that goes to a [sink](/guide/downloads), but a hit
+  is given to it.
 - With middleware configured, [`parallel()`](/guide/http2-and-http3#parallel-on-the-sync-client) runs its
   requests one by one.

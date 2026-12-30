@@ -1060,6 +1060,7 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()
+  deliverRest(ctx)
   return ctx.res
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
@@ -1123,7 +1124,7 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                        cancel, abort)
   let ctx = NaviContext(req: req, clientv: client, asyncStream: asyncStream,
                         userSink: userSink, gate: gate, abort: abort, givenUp: givenUp,
-                        exchange: newExchange(abort))
+                        exchange: newExchange(abort, not userSink.isNil))
   return await guard(client.config.totalMs, runChain(ctx), cancel, abort)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

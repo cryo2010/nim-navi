@@ -50,6 +50,18 @@ proc cacheWorks() {.async.} =
   let miss = await api.request(GET, base & "/never", headers =
     {"cache-control": "only-if-cached"}.initHeaders)
   doAssert miss.status == 504
+  # a sink (#588)
+  var got = ""
+  proc sink(data: seq[byte]): Future[bool] {.async.} =
+    for b in data: got.add char(b)
+    return false
+  let sunk = await api.request(GET, base & "/sink", initHeaders(), "", sink)
+  doAssert sunk.body == "" and got.startsWith("/sink "), "network: " & got
+  let stored = await api.get("/sink")
+  doAssert stored.startsWith("/sink ") and stored != got
+  got = ""
+  let hit = await api.request(GET, base & "/sink", initHeaders(), "", sink)
+  doAssert hit.body == "" and hit.bodyTruncated and got == stored, "hit: " & got
   # revalidation
   let tagged = await api.get("/etag")
   doAssert (await api.get("/etag")) == tagged

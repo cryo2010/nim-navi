@@ -535,6 +535,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   and `only-if-cached`, which gives a 504 on a miss. An error response replaces the stored
   one, a 304 without `Cache-Control` renews the entry for its old lifetime, and a hit
   carries an `Age` header. A stored error raises `HttpError` as one from the network does.
+- **`mw.cache` works with a sink** (#588). A response that went to a sink was stored with
+  an empty body, which the next request got as a good 200. It is not stored now, and a hit
+  is given to the request's sink, with `res.body` empty and `bodyTruncated` set as for a
+  response from the network, instead of ending up in `res.body`. So is the response of any
+  middleware that does not call `next`.
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

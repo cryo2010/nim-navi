@@ -556,8 +556,9 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
   req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
                         userSink: userSink, gate: gate,
-                        exchange: newExchange(cancel))
+                        exchange: newExchange(cancel, not userSink.isNil))
   ctx.next()
+  deliverRest(ctx)
   ctx.res
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

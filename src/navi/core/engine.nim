@@ -32,6 +32,20 @@ proc raiseHttpError(req: Request, resp: Response) =
     msg: $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason,
     response: resp)
 
+template deliverRest*(ctx: typed) =
+  ## Give the caller's sink a body that the middleware chain left in `ctx.res`: one from
+  ## `mw.cache`, or from a middleware that did not call `next`. As with a body from the
+  ## network, `ctx.res.body` is empty then, and `bodyTruncated` set if the sink stopped.
+  mixin await
+  if not ctx.userSink.isNil and not ctx.gate.fed and ctx.res.body.len > 0:
+    let body = move ctx.res.body
+    try:
+      {.cast(gcsafe).}:
+        {.cast(raises: [CatchableError]).}:
+          await ctx.userSink(body)
+    except SinkStopSignal:
+      ctx.res.bodyTruncated = true
+
 proc noteStart(req: Request) =
   ## For `Request.exchange`: an attempt begins. A later digest answer or a redirect
   ## changes the header, so the caller's credentials are taken here.

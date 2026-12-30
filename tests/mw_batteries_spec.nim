@@ -17,6 +17,12 @@ proc withMw(mws: varargs[NaviMiddleware]): Navi =
 proc body(api: Navi, url: string, fields: openArray[(string, string)] = []): string =
   (waitFor api.get(url, headers = initHeaders(fields))).body
 
+proc sinkTo(got: ref string, keepOn = true): auto =
+  when mwBackendName == "sync":
+    proc(data: string): bool = (got[].add data; keepOn)
+  else:
+    proc(data: string): Future[bool] {.async.} = (got[].add data; return keepOn)
+
 suite "cache middleware (" & mwBackendName & ", end to end)":
   test "a fresh response is served from cache without a second request":
     let s = startScript(answer(200, [fresh60], "payload"))
@@ -86,6 +92,30 @@ suite "cache middleware (" & mwBackendName & ", end to end)":
     check heads.len == 5
     check "if-none-match" in heads[1].toLowerAscii
     check "if-none-match" notin heads[3].toLowerAscii
+
+  test "a response that went to a sink is not stored, and a hit goes to the sink (#588)":
+    let etag = ("ETag", "\"1\"")
+    let s = startScript(answer(200, [fresh60], "one"), answer(200, [fresh60, etag], "two"),
+                        answer(304), answer(200, [fresh60], "stop"),
+                        answer(200, [fresh60], "last"))
+    let api = withMw(cache())
+    let got = new string
+    proc viaSink(keepOn = true, fields = initHeaders()): Response =
+      got[] = ""
+      waitFor api.request(GET, s.url, fields, "", sinkTo(got, keepOn))
+    let again = {"Cache-Control": "no-cache"}.initHeaders
+    check viaSink().body == ""
+    check got[] == "one"
+    check api.body(s.url) == "two"
+    let hit = viaSink()
+    check (hit.body, hit.bodyTruncated, got[]) == ("", false, "two")
+    check viaSink(keepOn = false).bodyTruncated
+    check viaSink(fields = again).status == 200                       # after a 304
+    check got[] == "two"
+    check viaSink(keepOn = false, fields = again).bodyTruncated       # the entry is gone
+    check got[] == "stop"
+    check api.body(s.url) == "last"
+    check s.stop().len == 5
 
   test "a successful unsafe request drops what is stored for its URL (#546)":
     for verb in [PUT, POST, PATCH, DELETE]:
