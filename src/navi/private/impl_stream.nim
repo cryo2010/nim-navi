@@ -371,7 +371,8 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                     asyncStream: AsyncBodyProducer = nil): Future[StreamResponse]
                     {.async.} =
   ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
-  let totalMs = client.config.totalMs
+  # A stream is one attempt, so `timeouts.attempt` bounds it like `timeouts.total`.
+  let totalMs = effectiveAttemptMs(client.config.totalMs, client.config.attemptMs)
   # The whole-exchange deadline starts before the open, so the open and the body
   # reads share ONE total budget, just as sync's Conn.deadline (set at connect)
   # persists from connect through the body.
@@ -420,7 +421,8 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   ## `trailers` are sent after the body. `trailersAtEnd` is asked for more of them once
   ## the body has ended, for a caller that does not know them earlier.
   ##
-  ## `totalMs` bounds the OPEN phase (connect + TLS + request + response headers,
+  ## `timeouts.total` or `timeouts.attempt`, whichever is smaller (a stream is one
+  ## attempt), bounds the OPEN phase (connect + TLS + request + response headers,
   ## across every redirect/digest hop) via `guard`, consistent with the buffered
   ## `request` path, and then -- matching the sync backend's absolute `Conn`
   ## deadline -- continues to bound the body reads: the same total budget is an

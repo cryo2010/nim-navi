@@ -150,6 +150,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   each `next()` of a middleware, and the requests of a `parallel()` with middleware got a
   new budget in the same way. Now there is one deadline per call and one per attempt, as on
   the async clients (#533).
+- **`timeouts.attempt` bounds a `stream()`.** It was ignored there, so a server that did not
+  answer could hold the call for ever. A stream is one attempt: the smaller of `attempt`
+  and `total` now bounds it, from the connect to the end of the body. If you set `attempt`
+  on a client that also streams long downloads, give those a client of their own. An SSE
+  stream ignores `attempt`, as it does `total` (#534).
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
   request whose connection broke before an answer was still sent up to three times. Now
   no error leads to another try, neither a broken connection nor an expired

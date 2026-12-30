@@ -1,5 +1,5 @@
 ## Shared spec: one deadline per call and one per attempt, whatever the number of requests
-## it takes (#533), and no second request with `retry.noReplay` (#538). Instantiated by
+## it takes (#533, #534), and no second request with `retry.noReplay` (#538). Instantiated by
 ## test_hops.nim, test_hops_async.nim and test_hops_chronos.nim, which import their client
 ## and define `hopsBackend` and the shim `scenario`.
 let origin = startHops()
@@ -33,11 +33,32 @@ suite "one deadline for all requests of a call (" & hopsBackend & ")":
         timesOut(600, 3): discard await api.get(origin & "/hop/0")
         await api.close()
 
+    test "stream(): redirect hops share it, " & what:
+      scenario:
+        let api = newApi(total, attempt)
+        timesOut(600, 3): discard await api.stream(GET, origin & "/hop/0")
+        await api.close()
+
+    test "stream(): a server that does not answer, " & what:
+      scenario:
+        let api = newApi(total, attempt)
+        timesOut(600, 1): discard await api.stream(GET, origin & "/silent")
+        await api.close()
+
+    test "stream(): it goes on through the body, " & what:
+      scenario:
+        let api = newApi(total, attempt)
+        timesOut(600, 1):
+          let s = await api.stream(GET, origin & "/drip")
+          while (await s.readChunk()).len > 0: discard
+        await api.close()
+
   test "the answer to a digest challenge shares it":
     scenario:
       let api = newApi(attempt = 400)
       api.config.auth = digestAuth("u", "p")
       timesOut(400, 2): discard await api.get(origin & "/auth")
+      timesOut(400, 2): discard await api.stream(GET, origin & "/auth")
       await api.close()
 
   test "each retry gets a new timeouts.attempt, and all share timeouts.total":
@@ -57,6 +78,15 @@ suite "one deadline for all requests of a call (" & hopsBackend & ")":
       cfg.middleware.add asking
       let api = newNavi(cfg)
       timesOut(600, 4): discard await api.get(origin & "/hop/0")
+      await api.close()
+
+  test "timeouts.attempt does not end an SSE stream":
+    scenario:
+      let api = newApi(attempt = 300)
+      let s = await api.sse(origin & "/events", idleTimeoutMs = 5000, reconnect = false)
+      check (await s.next()).get.data == "1"
+      check (await s.next()).get.data == "2"           # 600 ms later
+      await s.close()
       await api.close()
 
 suite "retry.noReplay (" & hopsBackend & ", #538)":

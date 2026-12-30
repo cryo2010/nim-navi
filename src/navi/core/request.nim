@@ -85,7 +85,8 @@ type
                     ## total)`. Unlike a `total` expiry (terminal), an `attempt`
                     ## expiry is retryable under the normal policy, so a slow attempt
                     ## can be abandoned and re-tried against a healthier connection
-                    ## while `total` still caps the whole request. 0 disables.
+                    ## while `total` still caps the whole request. A `stream()` is
+                    ## one attempt, to the end of its body. 0 disables.
     h2KeepAlive*: int  ## HTTP/2 PING keepalive interval (ms) for a connection with
                        ## active streams: after this long idle, PING the peer; if a
                        ## second interval passes with no inbound frame at all, treat the

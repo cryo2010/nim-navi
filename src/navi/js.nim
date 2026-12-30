@@ -445,7 +445,9 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   throwIfCancelled(cancel)             # a producer may have taken its time
   var rq = buildRequest(client.config, verb, target, headers, resolved, params = params)
   if not client.jar.isNil: applyCookies(client.jar, rq)
-  let (res, controller) = await fetchOpen(rq, client.config.totalMs, cancel)
+  # A stream is one attempt, so `timeouts.attempt` bounds it like `timeouts.total`.
+  let budgetMs = effectiveAttemptMs(client.config.totalMs, client.config.attemptMs)
+  let (res, controller) = await fetchOpen(rq, budgetMs, cancel)
   let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
   let handle = StreamResponse(resp: headerSnapshot(res), client: client, res: res,
     controller: controller, cancel: cancel, hook: hook, cap: client.config.maxResponseBytes)

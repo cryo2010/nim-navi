@@ -48,6 +48,10 @@ api.config.timeouts.total   = 10_000   # but never spend more than 10 s overall
 The budget for one try is the smaller of `attempt` and what is left of `total`. All requests of a try share it: a
 redirect hop, or the answer to a digest challenge, gets what the ones before it have left.
 
+A `stream()` is a single attempt, from the connect to the end of its body, and it is not retried. So `attempt` ends it
+just as `total` does: leave both off, or set them on a client of their own, for downloads that may take long. An
+[SSE stream](/guide/server-sent-events#limits-and-timeouts) ignores both.
+
 ## What a timed-out request leaves behind
 
 On the async clients the operation in flight ends: the HTTP/1.1 connection is closed or the HTTP/2 stream

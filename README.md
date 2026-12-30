@@ -650,7 +650,7 @@ let api = newNavi()
 api.config.timeouts.total = 5000  # 5s; 0 (default) disables. Raises TimeoutError.
 ```
 
-`timeouts.attempt` bounds a **single attempt** instead (connect plus that try's reads and redirect hops). The redirect hops of one try, and the answer to a digest challenge, share it. The effective budget for a try is `min(attempt, remaining total)`. Unlike a `total` expiry, which is terminal, an `attempt` expiry is **retryable** under the normal policy, so a slow attempt is abandoned and re-tried against a fresh connection while `total` still caps the whole request:
+`timeouts.attempt` bounds a **single attempt** instead (connect plus that try's reads and redirect hops). The redirect hops of one try, and the answer to a digest challenge, share it. The effective budget for a try is `min(attempt, remaining total)`. Unlike a `total` expiry, which is terminal, an `attempt` expiry is **retryable** under the normal policy, so a slow attempt is abandoned and re-tried against a fresh connection while `total` still caps the whole request. A `stream()` is a single attempt, from the connect to the end of the body, and is not retried, so the smaller of the two bounds it:
 
 ```nim
 let api = newNavi()
@@ -1111,7 +1111,7 @@ front. `trailersAtEnd` is called once, after the producer has reported end of bo
   tell you that the server took the whole body.
 - **An error is not an end.** Once a read has raised, every later one raises that error too;
   `""` only ever means that the body is complete (or that you closed the handle).
-- **`close`, the `CancelToken` and `timeouts.total` stop the upload** as well as the
+- **`close`, the `CancelToken`, `timeouts.total` and `timeouts.attempt` stop the upload** as well as the
   download, whether or not you are reading at that moment. On chronos the producer's pending chunk is cancelled; asyncdispatch cannot
   cancel, so there it is dropped when it arrives. Do `close` a handle you give up on: a
   producer written in the proc that holds the handle shares its environment and keeps it
@@ -1215,9 +1215,9 @@ http/1.1 connections, its shared h2 and HTTP/3 connections, its Alt-Svc cache, i
 cookie jar and its TLS session cache, and anything the stream learns (a cookie, an
 `Alt-Svc` advertisement) lands there too. So repeated `sse()` calls cost no extra
 handshake, and an origin the client already knows speaks h3 is dialled over HTTP/3
-from the stream's **first** request, with `reconnect` off as well as on. Only three
-config values are overridden, since an SSE stream is long-lived: `maxResponseBytes`
-and `timeouts.total` go to 0 on every client, and `timeouts.read` goes to 0 on the
+from the stream's **first** request, with `reconnect` off as well as on. Only four
+config values are overridden, since an SSE stream is long-lived: `maxResponseBytes`,
+`timeouts.total` and `timeouts.attempt` go to 0 on every client, and `timeouts.read` goes to 0 on the
 async clients (on the **sync** client it is instead set *from* `idleTimeoutMs`, since
 a blocking read needs a socket-level bound to come back from a wedged server).
 
