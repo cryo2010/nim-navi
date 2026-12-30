@@ -993,11 +993,21 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`mw.cache` leaves alone what it cannot answer.** A GET with a body got the answer to an
   earlier one with another body, and a request with its own condition (`If-None-Match` and
   the like) got one that ignored it. Both go to the server now.
+- `navi/js`: a `Content-Length` of the caller's is ignored, as documented. Node waited for
+  ever for the rest of the body if it was too small, and failed if it was too large (#608).
+- `navi/js`: a request body took some 65 times its size in memory, enough for an upload of
+  5 MB to end a small Node process. navi now makes one copy of it (#609).
+- `navi/js`: Digest works in Chrome. The request waited for ever, because the browser keeps
+  a 401 for its own login prompt where it sends its cookies along. A request that navi is to
+  answer a Digest challenge of now goes without them; all others still have them (#610).
 - `navi/js`: an exception in a `ws.stream(writer)` block or in the reader's `each` closes the
   WebSocket, as documented. It stayed open and kept a Node program running, and after a
   Defect the half message was sent (#611).
 - `navi/js`: the `data` of a `wmClose` message is the reason that the peer gave. It was
   always empty (#612).
+- `navi/js`: a request with a body from a producer is sent once, as on the native clients. It
+  was sent again after a 503, for a 307 or 308 and for a Digest challenge; now you get that
+  answer. A browser still follows a 307 by itself (#613).
 - `navi/js`: an event stream whose server sends without a pause gives timers and other
   requests their turn. They waited for up to 340 ms (#614).
 - `navi/js` in a page: `//host/path` goes to that host, and not to the page's own server, and

@@ -52,4 +52,5 @@ api.jar = nil   # native clients only
 - The `Cookie` line of a request has at most 8,190 bytes, since many servers refuse a longer one. Cookies that do not
   fit are left out, longer paths being served first.
 - The jar is not saved between runs.
-- In a browser, `navi/js` leaves cookies to the browser's own store.
+- In a browser, `navi/js` leaves cookies to the browser's own store. They go along with requests to other origins too,
+  as far as the browser allows it, but not with one that uses [Digest](/guide/authentication).

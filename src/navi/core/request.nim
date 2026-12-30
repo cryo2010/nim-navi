@@ -471,25 +471,32 @@ type
     contentType*: string   ## Content-Type the body implies; "" keeps the caller's
     stream*: BodyProducer  ## set for a streamed (chunked) upload; nil otherwise
 
+proc setTyped(body: var ResolvedBody, content: var string, contentType: string) =
+  ## Takes the text out of `content`. With a `swap`, because an assignment is a copy on
+  ## js, where a body takes eight times its size (#609).
+  body.typed = true
+  swap(body.content, content)
+  body.contentType = contentType
+
 proc toBody*(s: string): ResolvedBody =
   ## Raw string body: not a typed body, so `form` still outranks it. Content is the
   ## string verbatim, with no implied Content-Type.
-  ResolvedBody(typed: false, content: s)
+  result.content = s
 
 proc toBody*(json: JsonNode): ResolvedBody =
   ## JSON body: `$json` with an application/json Content-Type. A nil node is "no
   ## body", so it does not outrank `form` (returns the default `ResolvedBody`).
-  if json == nil: ResolvedBody()
-  else: ResolvedBody(typed: true, content: $json, contentType: "application/json")
+  if json == nil: return
+  var text = $json
+  result.setTyped(text, "application/json")
 
 proc toBody*(multipart: Multipart): ResolvedBody =
   ## multipart/form-data body. An empty part list is "no body" (returns the default
   ## `ResolvedBody`); otherwise `encodeMultipart` supplies the body and the
   ## boundary-carrying Content-Type.
-  if multipart.len == 0: ResolvedBody()
-  else:
-    let (body, contentType) = encodeMultipart(multipart)
-    ResolvedBody(typed: true, content: body, contentType: contentType)
+  if multipart.len == 0: return
+  var encoded = encodeMultipart(multipart)
+  result.setTyped(encoded.body, encoded.contentType)
 
 proc toBody*(stream: BodyProducer): ResolvedBody =
   ## Streamed (chunked) upload from a pull-based producer. A nil producer is "no
@@ -526,7 +533,8 @@ proc toBody*[T: not proc](body: T): ResolvedBody =
   ## (omit `body` for no body, or pass a typed nil like `JsonNode(nil)`).
   when body is typeof(nil):
     {.error: "body = nil is ambiguous; omit `body` instead".}
-  ResolvedBody(typed: true, content: $toJson(body), contentType: "application/json")
+  var text = $toJson(body)
+  result.setTyped(text, "application/json")
 
 proc resolveBody(body: ResolvedBody, form: seq[(string, string)]): ResolvedBody =
   ## Resolve the body arguments into the winning source, normalized: a concrete
@@ -538,12 +546,13 @@ proc resolveBody(body: ResolvedBody, form: seq[(string, string)]): ResolvedBody 
   ## a `ResolvedBody`, not a tuple: the js codegen cannot represent a nil closure
   ## inside a tuple (it emits `null.bind(null)`), while a nil object field is fine.
   if body.typed:
-    body
+    result = body
   elif form.len > 0:
-    ResolvedBody(content: encodeQuery(form),
-                 contentType: "application/x-www-form-urlencoded")
+    var encoded = encodeQuery(form)
+    swap(result.content, encoded)          # (not an assignment, see `setTyped`)
+    result.contentType = "application/x-www-form-urlencoded"
   else:
-    ResolvedBody(content: body.content)
+    result.content = body.content
 
 proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
                    headers: Headers = initHeaders(),
@@ -567,8 +576,8 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   result.url.requireHttp(relativeOk = true)
   result.headers = merge(opts.headers, headers)
   result.trailers = trailers
-  let resolved = resolveBody(body, form)
-  result.body = resolved.content
+  var resolved = resolveBody(body, form)
+  swap(result.body, resolved.content)
   result.bodyStream = resolved.stream
   result.expectContinueMs = budgetMs(opts.expectContinueMs)
   result.noReplay = opts.retry.noReplay

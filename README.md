@@ -1094,7 +1094,8 @@ proc pipe() {.async.} =
 
 Like the synchronous `BodyProducer`, an async producer is **not replayable**: a
 request carrying one is sent once and never auto-retried, redirected (307/308), or
-digest-replayed, since its producer cannot rewind. The sync client rejects an async
+digest-replayed, since its producer cannot rewind. The same goes for `navi/js`, although it
+buffers the body (a browser follows a 307 or 308 out of navi's sight, though). The sync client rejects an async
 producer at compile time (it has no event loop to await it). Two paths buffer instead
 of streaming, awaiting each chunk into a full body before sending: `request()` over
 HTTP/3 (its C-side body pull is synchronous; `stream()` below has no such limit) and

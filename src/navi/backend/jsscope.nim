@@ -107,13 +107,15 @@ proc within*(outer: Scope, ms = 0): Scope =
   s.startTimer(ms)
   s
 
-proc run*[T](s: Scope, work: proc (): Future[T]): Future[T] {.async.} =
+proc run*[T](s: Scope, work: Future[T]): Future[T] {.async.} =
   ## The result of `work`, or the end of the scope, whichever is first. `work` cannot be
   ## stopped from here: it has to `check` the scope after each `await`.
+  ##
+  ## It has begun by now, so `check` the scope before that. Whoever begins it should not do
+  ## so in a closure that takes a request body along: that copies it (see `withoutBody`).
   var hook = 0
   try:
-    s.check()
-    let either = race(work(), proc (fail: proc ()) =
+    let either = race(work, proc (fail: proc ()) =
       hook = s.onEnd(proc () {.gcsafe, raises: [].} =
         {.cast(gcsafe), cast(raises: []).}: fail()))
     when T is void: await either

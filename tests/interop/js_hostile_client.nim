@@ -273,6 +273,104 @@ proc endings() {.async.} =                   # #580, #581
   parent.close()
   doAssert (await child.get(Base & "/ok?x")).body == "x"
 
+proc onceOnly() {.async.} =                  # #613
+  # A request with a producer is sent once, as on the native clients, though js holds its
+  # body in memory. The answer that would lead to a second one is the caller's.
+  type How = enum bySync, byAsync, byStream
+  proc send(api: Navi, how: How, target: string): Future[(int, string)] {.async.} =
+    var pulls = 0
+    let pull: BodyProducer = proc (): string =
+      inc pulls
+      if pulls == 1: "abc" else: ""
+    let pullLater = proc (): Future[string] {.async, closure.} = return pull()
+    if how == byStream:
+      let sr = await api.stream.put(Base & target, body = pull)
+      return (sr.status, (await sr.readChunk()).toText)
+    let res = if how == bySync: await api.put(Base & target, body = pull)
+              else: await api.put(Base & target, body = pullLater)
+    return (res.status, res.body)
+  for how in How:
+    let api = newNavi()
+    api.config.throwHttpErrors = false
+    api.config.auth = digestAuth("user", "pass")
+    api.config.retry.maxDelay = 1
+    for (target, status) in {"/status?503": 503, "/to?307%20/echo": 307, "/to?308%20/echo": 308,
+                             "/digest?MD5": 401}:
+      let path = target.split('?')[0]
+      let sent = await hits(path)
+      let (got, _) = await api.send(how, target)
+      doAssert got == status, $how & ", " & target & ": " & $got
+      doAssert (await hits(path)) == sent + 1, $how & ", " & target
+    # This one leaves the body behind.
+    let followed = parseJson((await api.send(how, "/to?303%20/echo"))[1])
+    doAssert followed["method"].getStr == "GET" and followed["body"].getStr == ""
+    doAssert parseJson((await api.send(how, "/echo"))[1])["body"].getStr == "abc"
+    let sent = await hits("/hangup")
+    discard failure(KeepAliveRaceError): discard await api.send(how, "/hangup")
+    doAssert (await hits("/hangup")) == sent + 1, $how
+  # A body in memory can be sent again.
+  let api = newNavi()
+  api.config.throwHttpErrors = false
+  api.config.retry.maxDelay = 1
+  let sent = await hits("/status")
+  discard await api.put(Base & "/status?503", body = "abc")
+  doAssert (await hits("/status")) == sent + 3
+
+proc uploads() {.async.} =
+  # The length of a body is the runtime's to tell, whatever the caller says (#608).
+  let api = newNavi()
+  api.config.timeouts.total = 5000
+  for length in ["0", "2", "3", "99", "abc", "-1", "3, 3"]:
+    for (verb, body) in {POST: "abc", DELETE: "", GET: ""}:
+      doing = "content-length " & length & " of a " & $verb
+      let seen = (await api.request(verb, Base & "/echo", body = body,
+                                    headers = initHeaders({"Content-Length": length}))).data
+      doAssert seen["body"].getStr == body
+      doAssert seen{"length"}.getStr("0") == $body.len, $seen
+  # A body in a Nim string takes eight times its size, so navi copies it once at most: when
+  # it takes it from the caller, who may go on to change it (#609).
+  const size = 300_000
+  {.emit: """const slice = Array.prototype.slice; let copies = 0;
+Array.prototype.slice = function (...args) {
+  if (this.length >= `size`) copies++;
+  return slice.apply(this, args);
+};""".}
+  proc copies(): int {.importjs: "((n) => { copies = 0; return n; })(copies)@".}
+  var big = repeat('a', size)
+  let json = %*{"a": big}
+  let parts = @[filePart("f", "a.txt", big)]
+  let api2 = newNavi()
+  api2.config.middleware = @[NaviMiddleware(proc (ctx: NaviContext): Future[void] = ctx.next())]
+  for client in [api, api2]:
+    for (kind, most) in {"string": 1, "form": 2, "json": 0, "multipart": 0, "producer": 0,
+                         "stream": 1}:
+      doing = "copies of a " & kind
+      var pulls = 0
+      let pull: BodyProducer = proc (): string =
+        inc pulls
+        if pulls <= 4: return repeat('a', size div 4)
+      let form = @{"a": big}
+      let url = Base & "/size"
+      discard copies()
+      let pending = case kind
+        of "string": client.post(url, body = big)
+        of "form": client.post(url, form = form)
+        of "json": client.post(url, body = json)
+        of "multipart": client.post(url, body = parts)
+        of "producer": client.post(url, body = pull)
+        else: nil
+      if kind == "stream": discard await client.stream.post(url, body = big)
+      else:
+        let got = parseInt((await pending).body)
+        doAssert got >= size, $got
+      let n = copies()
+      doAssert n <= most, doing & ": " & $n
+  # What the caller does to it after the call is not sent.
+  let pending = api.post(Base & "/echo", body = big)
+  big[0] = 'z'
+  doAssert (await pending).data["body"].getStr[0] == 'a'
+  {.emit: "Array.prototype.slice = slice;".}
+
 proc eventStreams() {.async.} =              # #585
   let api = newNavi()
   let why = failure(IOError):
@@ -562,6 +660,19 @@ proc digest() {.async.} =                    # #586
   let sent = await hits("/digest")
   doAssert (await api.get(Base & "/digest?MD5")).status == 401
   doAssert (await hits("/digest")) == sent + 2
+  block:                                     # what a browser is told about its cookies (#610)
+    {.emit: """globalThis.realFetch = globalThis.fetch; globalThis.modes = [];
+globalThis.fetch = (url, init) => { modes.push(init.credentials); return realFetch(url, init); };""".}
+    proc modes(): cstring {.importjs: "modes.splice(0).join(' ')@".}
+    let api = newNavi()
+    discard await api.get(Base & "/ok")
+    doAssert modes() == "include"
+    api.config.auth = digestAuth("user", "pass")
+    discard await api.get(Base & "/digest?MD5")
+    doAssert modes() == "omit omit"          # with cookies, Chrome keeps the 401 to itself
+    discard await api.get(Base & "/ok", headers = initHeaders({"authorization": "Bearer x"}))
+    doAssert modes() == "include"
+    {.emit: "globalThis.fetch = realFetch;".}
 
 proc misuse() {.async.} =
   # What the caller gets wrong is an error of the documented type as well.
@@ -689,6 +800,8 @@ proc main() {.async.} =
   check("bytes", byteExact())
   check("size cap", bodyCap())
   check("timeout, cancel, close", endings())
+  check("sent once", onceOnly())
+  check("uploads", uploads())
   check("event streams", eventStreams())
   check("redirects", redirects())
   check("forms of a URL", urlForms())

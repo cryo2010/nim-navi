@@ -50,12 +50,16 @@ The sync client has no event loop and rejects an async producer at compile time.
 ::: info Where the body is buffered
 `navi/js` collects the whole body before it sends it, because `fetch` cannot stream one. So does a
 `request()` with an async producer over HTTP/3; [`stream()`](/guide/full-duplex) has no such limit.
+
+A Nim `string` takes eight bytes for each byte on `navi/js`, and navi needs one of the whole body beside yours. So count
+on ten to twenty times the size of a large upload.
 :::
 
 ## Replays
 
 A producer cannot rewind. navi sends such a request once: it does not retry it, follow a 307 or 308 with it,
-or answer a digest challenge with it. A body that is held in memory can be sent again.
+or answer a digest challenge with it, and `navi/js`, which collects the body first, does not either. A body that you
+pass as a whole can be sent again.
 
 ## Ask before sending
 

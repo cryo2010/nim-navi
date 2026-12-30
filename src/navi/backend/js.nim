@@ -61,10 +61,16 @@ proc toLatin1(s: string): cstring {.importjs:
 proc headerEntries(res: JsObject): JsObject {.importjs: "Array.from(#.headers.entries())".}
 proc setCookieList(res: JsObject): JsObject {.importjs: "(#.headers.getSetCookie?.() ?? [])".}
 proc jsLen(arr: JsObject): int {.importjs: "#.length".}
-proc bodyToU8(s: string): JsObject {.importjs: "new Uint8Array(#)".}
-  ## A `Uint8Array` of a Nim js `string`'s bytes, byte-exact, in one copy. A Nim js
-  ## `string` is a plain JS array of byte values, so `new Uint8Array` on it already
-  ## IS its bytes. Request bodies go to `fetch` this way rather than as a `cstring`:
+proc bodyToU8(s: string): JsObject {.importjs: """((s) => {
+  const bytes = new Uint8Array(s.length);
+  bytes.set(s);
+  return bytes;
+})(#)""".}
+  ## A `Uint8Array` of a Nim js `string`'s bytes, byte-exact, in one copy: a Nim js
+  ## `string` is a plain JS array of byte values. (`new Uint8Array(s)` lists them once more
+  ## on the way in Node 22, at eight bytes for each.)
+  ##
+  ## Request bodies go to `fetch` this way rather than as a `cstring`:
   ## the `cstring` conversion decodes the bytes as UTF-8 into a JS (UTF-16) string
   ## and `fetch` re-encodes them, which is only the identity for a body that is
   ## already valid UTF-8 -- any other byte >= 0x80 went on the wire as U+FFFD (#417).
@@ -84,6 +90,16 @@ proc asString*(bytes: seq[byte]): string {.importjs: "(#)".}
   ## The same array under its other type.
 proc asBytes*(s: string): seq[byte] {.importjs: "(#)".}
   ## And back.
+proc uploadOf*(body: string): JsObject =
+  ## A request body as `fetch` takes it, or nil if there is none.
+  if body.len > 0: result = bodyToU8(body)
+
+proc withoutBody*(req: Request): Request =
+  ## `req` with an empty body. A Nim `string` takes eight bytes for each byte on js, and
+  ## each assignment of a `Request` copies it, so navi passes the body on as an `uploadOf`.
+  for name, copy, field in fieldPairs(result, req):
+    when name != "body": copy = field
+
 proc jsArray(item: JsObject): JsObject {.importjs: "[#]".}
 proc jsArray(): JsObject {.importjs: "Array(@)".}
 proc push(arr, item: JsObject) {.importjs: "#.push(#)".}
@@ -127,21 +143,24 @@ proc runtimeUrl*(url: Url): Url =
 proc runtimeUrl*(location: string, base: Url): Url = asRuntime(location, base.absoluteTarget)
   ## The target of a redirect from `base`, which is a `runtimeUrl` itself.
 
-proc buildInit(req: Request, signal: JsObject, follow: bool): JsObject =
+proc buildInit(req: Request, upload, signal: JsObject, follow: bool,
+               credentials: cstring): JsObject =
   result = newJsObject()
-  if req.body.len > 0 and req.verb in {GET, HEAD}:
+  if not upload.isNil and req.verb in {GET, HEAD}:
     fail(ValueError, "navi: fetch cannot send a " & $req.verb & " with a body")
   result["method"] = cstring($req.verb)
   let h = newHeaders()
   for (name, value) in req.headers.pairs:
     # Meant for a proxy, which `fetch` hides: the origin would receive it (#483).
     if cmpIgnoreCase(name, "proxy-authorization") == 0: continue
+    # The runtime sets it, to the size of the body. Node takes one of the caller's as well,
+    # and then waits for ever, or fails, if it is another size (#608).
+    if cmpIgnoreCase(name, "content-length") == 0: continue
     refuse("invalid header '" & name & "'"): append(h, cstring(name), toLatin1(value))
   result["headers"] = h
-  if req.body.len > 0:
-    result["body"] = bodyToU8(req.body)   # raw bytes, not a transcoded cstring
+  if not upload.isNil: result["body"] = upload
   result["redirect"] = if follow: cstring("follow") else: cstring("manual")
-  result["credentials"] = cstring("include")  # a browser owns the cookie jar
+  result["credentials"] = credentials
   result["signal"] = signal
 
 proc readHeaders(res: JsObject): Headers =
@@ -177,12 +196,16 @@ proc abort*(f: Fetched) =
   f.finish()
   f.controller.abort()
 
-proc open*(req: Request, scope: Scope, follow: bool, cap: int): Future[Fetched] {.async.} =
-  ## Send `req`, whose URL is a `runtimeUrl`; resolved with the response once its head has
+proc open*(req: Request, upload: JsObject, scope: Scope, follow: bool, credentials: cstring,
+           cap: int): Future[Fetched] {.async.} =
+  ## Send `req`, whose URL is a `runtimeUrl`, with the body `upload` (see `uploadOf`; that
+  ## of `req` is not looked at). `credentials` is that of `fetch`.
+  ##
+  ## Resolved with the response once its head has
   ## arrived. The runtime decodes the body, and with `follow` it follows redirects. Reading
   ## more than `cap` bytes of the body (0 = no limit) raises `ResponseTooLargeError`.
   let controller = newAbortController()
-  let init = buildInit(req, signalOf(controller), follow)
+  let init = buildInit(req, upload, signalOf(controller), follow, credentials)
   let f = Fetched(scope: scope, controller: controller, cap: cap)
   # At once if the scope has ended: `fetch` then sends nothing.
   f.hook = scope.onEnd(proc () {.gcsafe, raises: [].} = controller.abort())

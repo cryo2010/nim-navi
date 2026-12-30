@@ -148,11 +148,12 @@ proc clearTlsSecrets*(client: Navi) =
   clearTlsSecrets(client.config.tls)
 
 # --- request core (wrapped by middleware in request/stream) ---
-proc openReplayed(client: Navi, req: Request, scope: Scope, cap: int): Future[Fetched] {.async.} =
+proc openReplayed(client: Navi, req: Request, upload: JsObject, scope: Scope,
+                  credentials: cstring, cap: int): Future[Fetched] {.async.} =
   ## Send the request, a second time if the connection died before a response began.
   var replayed = false
   while true:
-    try: return await open(req, scope, follow = client.jar.isNil, cap)
+    try: return await open(req, upload, scope, follow = client.jar.isNil, credentials, cap)
     except CatchableError as e:
       # The native engine replays a request whose pooled connection died before any
       # response began on a fresh connection, once, outside the retry budget. The
@@ -160,8 +161,8 @@ proc openReplayed(client: Navi, req: Request, scope: Scope, cap: int): Future[Fe
       # keep-alive race (`KeepAliveRaceError`, see `caught`) and the runtime discards the
       # dead socket, so mirror it: one immediate replay when it is safe
       # (`replayableAfterError`: an idempotent method or an Idempotency-Key; RFC 9110
-      # 9.2.2). js request bodies are always buffered, hence replayable.
-      if replayed or not replayableAfterError(req, e):
+      # 9.2.2).
+      if replayed or not isReplayable(req) or not replayableAfterError(req, e):
         rethrow e
       replayed = true
 
@@ -170,8 +171,16 @@ proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetch
   ## Send the request and return the response with its body unread. A digest challenge is
   ## answered here. Without a cookie store of the runtime this is also where cookies are
   ## applied and stored, and redirects followed.
-  var req = req0
+  var req = req0.withoutBody
+  var upload = uploadOf(req0.body)
   req.url = runtimeUrl(req.url)
+  # A browser sends its cookies along, also to another origin. But where it does so, it keeps
+  # a 401 for its own login prompt: Chrome lets the request wait for that, for ever if there
+  # is none. So a request that navi is to answer the challenge of goes without (#610).
+  let credentials =
+    if client.config.auth.kind == akDigest and not req.headers.contains("authorization"):
+      cstring"omit"
+    else: cstring"include"
   let origin = originKey(req.url)
   noteStart(req)
   var hops = 0
@@ -180,13 +189,14 @@ proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetch
     var sent = req
     if not client.jar.isNil: applyCookies(client.jar, sent)      # as they are by now
     if answer.len > 0: sent.headers["authorization"] = answer
-    let fetched = await client.openReplayed(sent, scope, cap)
+    let fetched = await client.openReplayed(sent, upload, scope, credentials, cap)
     let head = fetched.head
     if not client.jar.isNil: storeCookies(client.jar, req.url, head)
     noteAnswer(sent)
     if fetched.redirected: noteRedirect(req, fetched.url)        # by the browser
     # Only the origin that the credentials were configured for gets an answer.
-    if answer.len == 0 and originKey(req.url) == origin and not fetched.redirected:
+    if answer.len == 0 and originKey(req.url) == origin and not fetched.redirected and
+       isReplayable(req):
       answer = digestAnswer(client.config.auth, req, head)
       if answer.len > 0:
         fetched.abort()
@@ -195,6 +205,9 @@ proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetch
     if client.jar.isNil or
        not shouldFollowRedirect(head.status, hops, client.config.redirectLimit, location):
       return fetched
+    let keepsBody = preservesBody(head.status, req.verb)
+    if keepsBody and not isReplayable(req): return fetched
+    if not keepsBody: upload = nil
     fetched.abort()
     let target = runtimeUrl(location, req.url)
     noteRedirect(req, target)
@@ -213,6 +226,11 @@ proc deliverWhole(resp: Response, sink: BodySink): Future[Response] {.async.} =
   except SinkStopSignal: resp.bodyTruncated = true
   return resp
 
+proc sendOnce(client: Navi, req: Request, scope: Scope, userSink: BodySink,
+              gate: SinkGate): Future[Response] {.async.} =
+  let fetched = await client.exchange(req, scope, client.config.maxResponseBytes)
+  return await fetched.receive(userSink, gate)
+
 proc runCore(client: Navi, req: Request, scope: Scope,
              userSink: BodySink, gate: SinkGate): Future[Response] {.async.} =
   ## The innermost `next`: buffered request with the policy navi owns here (cookie
@@ -223,11 +241,13 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   var resp: Response
   var attempt = 0
   let policy = client.config.retry
+  # A producer is drained before the request is sent, so its body could be sent again. It is
+  # not, as on the native clients: code that relies on that must not send twice here (#613).
+  let replayable = isReplayable(req)
   if gate != nil:
-    # js uploads are buffered (fetch cannot stream), so a js request body is always
-    # replayable. The mirrors of redirects and digest stay inert: `exchange`
-    # returns the last response of both.
-    gate.retryReplayable = true
+    # The mirrors of redirects and digest stay inert: `exchange` returns the last response
+    # of both.
+    gate.retryReplayable = replayable
     gate.retryVerb = req.verb
     gate.policy = policy
     gate.wantsThrow = client.config.wantsThrow
@@ -237,9 +257,8 @@ proc runCore(client: Navi, req: Request, scope: Scope,
     var failed = false
     let trying = scope.within(client.config.attemptMs)      # (#375)
     try:
-      resp = await trying.run(proc (): Future[Response] {.async.} =
-        let fetched = await client.exchange(req, trying, client.config.maxResponseBytes)
-        return await fetched.receive(userSink, gate))
+      trying.check()
+      resp = await trying.run(client.sendOnce(req, trying, userSink, gate))
     except CatchableError as e:
       # (The end of the call is no failure to retry: it cuts the backoff short.)
       # A half-delivered gated body must never be re-issued (double-feed): once the
@@ -249,14 +268,14 @@ proc runCore(client: Navi, req: Request, scope: Scope,
       if e of ValueError or e of ResponseTooLargeError: rethrow e
       # The policy loop, as on native: an idempotent verb via `isRetryableVerb`, any verb
       # when `replayableAnyMethod` holds (a keyed keep-alive race).
-      if not shouldRetryAfterError(attempt, true, replayableAnyMethod(req, e),
+      if not shouldRetryAfterError(attempt, replayable, replayableAnyMethod(req, e),
                                    req.verb, policy):
         rethrow e   # not retryable: propagate the fetch error
       failed = true
     finally:
       trying.done()
     if not failed and
-       not shouldRetryAfterResponse(attempt, resp.status, true, req.verb, policy):
+       not shouldRetryAfterResponse(attempt, resp.status, replayable, req.verb, policy):
       break
     inc attempt
     # When the budget does not reach for another try: the last response if there is one.
@@ -328,34 +347,43 @@ proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
     gate.fed = true
     await s(data)
 
-proc bufferBody(body: ResolvedBody, asyncStream: AsyncBodyProducer, scope: Scope):
-    Future[ResolvedBody] {.async.} =
-  ## `body` with a producer drained into a full string, since `fetch` cannot reliably
-  ## stream an upload.
-  var resolved = body
-  if asyncStream != nil:
-    # Async producer: drain it (awaiting each chunk) into a buffered body. fetch
-    # cannot stream an upload, so this is the js analog of the native awaited send.
-    var buffered = ""
-    while true:
-      let chunk = await asyncStream()
-      scope.check()
-      if chunk.len == 0: break
-      buffered.add chunk
-    resolved = ResolvedBody(typed: true, content: buffered)
-  elif resolved.stream != nil:
-    var buffered = ""
-    let stream = resolved.stream
-    while true:
-      let chunk = stream()
-      if chunk.len == 0: break
-      buffered.add chunk
-    resolved.content = buffered
-    resolved.stream = nil
-  return resolved
+proc prepare(client: Navi, verb: HttpVerb, target: string, headers: Headers,
+             body: sink ResolvedBody, asyncStream: AsyncBodyProducer,
+             form, params: seq[(string, string)], scope: Scope): Future[Request] {.async.} =
+  ## The request to send. `fetch` cannot reliably stream an upload, so a producer is drained
+  ## into memory first.
+  let pull = body.stream
+  let produced = asyncStream != nil or pull != nil
+  body.stream = nil
+  if produced: body.typed = true
+  # The content goes around `buildRequest`, which would copy it twice (see `withoutBody`).
+  var content = ""
+  swap(content, body.content)
+  var req = buildRequest(client.config, verb, target, headers, body, form, params)
+  if req.body.len == 0: swap(req.body, content)            # (if not, it is the `form`)
+  req.hasStreamedBody = produced
+  while produced:
+    let chunk = if pull != nil: pull() else: await asyncStream()
+    scope.check()
+    if chunk.len == 0: break
+    req.body.add chunk
+  return req
+
+proc perform(client: Navi, verb: HttpVerb, target: string, headers: Headers,
+             body: sink ResolvedBody, asyncStream: AsyncBodyProducer,
+             form, params: seq[(string, string)], scope: Scope,
+             userSink: BodySink, gate: SinkGate): Future[Response] {.async.} =
+  ## The work of a `request` within its `scope`.
+  var req = await client.prepare(verb, target, headers, body, asyncStream, form, params,
+                                 scope)
+  if client.config.middleware.len == 0:
+    return await runCore(client, req, scope, userSink, gate)
+  return await runChain(NaviContext(req: move(req), clientv: client, scope: scope,
+                                    userSink: userSink, gate: gate,
+                                    exchange: newExchange(nil, not userSink.isNil)))
 
 proc requestResolved(client: Navi, verb: HttpVerb, target: string,
-                     headers: Headers, body: ResolvedBody,
+                     headers: Headers, body: sink ResolvedBody,
                      form: seq[(string, string)],
                      params: seq[(string, string)],
                      cancel: CancelToken,
@@ -374,15 +402,9 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
   let scope = newScope(cancel, client.closing, client.config.totalMs)
   try:
-    result = await scope.run(proc (): Future[Response] {.async.} =
-      let resolved = await bufferBody(body, asyncStream, scope)
-      let req = buildRequest(client.config, verb, target, headers, resolved,
-                             form, params)
-      if client.config.middleware.len == 0:
-        return await runCore(client, req, scope, userSink, gate)
-      return await runChain(NaviContext(req: req, clientv: client, scope: scope,
-                                        userSink: userSink, gate: gate,
-                                        exchange: newExchange(nil, not userSink.isNil))))
+    scope.check()
+    result = await scope.run(client.perform(verb, target, headers, body, asyncStream, form,
+                                            params, scope, userSink, gate))
   finally:
     scope.done()
 
@@ -490,9 +512,16 @@ proc bodySent*(sr: StreamResponse): bool = true
   ## Whether the whole request body was sent. Always true here: the body is buffered and
   ## goes out with the request, so there is no upload left to be cut short.
 
+proc openStream(client: Navi, verb: HttpVerb, target: string, headers: Headers,
+                body: sink ResolvedBody, asyncStream: AsyncBodyProducer,
+                params: seq[(string, string)], scope: Scope): Future[Fetched] {.async.} =
+  ## The work of `stream` within its `scope`.
+  let req = await client.prepare(verb, target, headers, body, asyncStream, @[], params, scope)
+  return await client.exchange(req, scope, client.config.maxResponseBytes)
+
 proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Headers,
                     params: seq[(string, string)], cancel: CancelToken,
-                    body: ResolvedBody, hasTrailers: bool,
+                    body: sink ResolvedBody, hasTrailers: bool,
                     asyncStream: AsyncBodyProducer = nil): Future[StreamResponse]
                     {.async.} =
   ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
@@ -504,11 +533,9 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   let scope = newScope(cancel, client.closing,
                        client.config.streamMs)
   try:
-    let fetched = await scope.run(proc (): Future[Fetched] {.async.} =
-      let resolved = await bufferBody(body, asyncStream, scope)
-      return await client.exchange(buildRequest(client.config, verb, target, headers,
-                                                resolved, params = params), scope,
-                                   client.config.maxResponseBytes))
+    scope.check()
+    let fetched = await scope.run(client.openStream(verb, target, headers, body, asyncStream,
+                                                    params, scope))
     result = StreamResponse(resp: fetched.head, client: client, fetched: fetched,
                             scope: scope)
     scope.handOver(cancel, client.closing)

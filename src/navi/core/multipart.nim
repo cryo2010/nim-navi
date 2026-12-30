@@ -44,8 +44,8 @@ proc newBoundary(parts: Multipart): string =
   while true:
     result = randomBoundary(rng)
     block searchParts:
-      for p in parts:
-        if result in p.content:
+      for i in 0 ..< parts.len:       # (`items` would copy each part on js)
+        if result in parts[i].content:
           break searchParts   # collision: try another
       return
 
@@ -66,26 +66,27 @@ proc validatePart(p: MultipartPart) =
   if '\0' in p.name or '\0' in p.filename:
     raise newException(ValueError, "navi: NUL in the name of a multipart part")
 
+proc addPart(body: var string, p: MultipartPart, boundary: string) =
+  body.add("--" & boundary & "\r\n")
+  body.add("Content-Disposition: form-data; name=\"" & escapeName(p.name) & "\"")
+  if p.filename.len > 0:
+    body.add("; filename=\"" & escapeName(p.filename) & "\"")
+  body.add("\r\n")
+  let ct = if p.contentType.len > 0: p.contentType
+           elif p.filename.len > 0: "application/octet-stream"
+           else: ""
+  if ct.len > 0:
+    body.add("Content-Type: " & ct & "\r\n")
+  body.add("\r\n")
+  body.add(p.content)
+  body.add("\r\n")
+
 proc encodeMultipart*(parts: Multipart): tuple[body, contentType: string] =
   ## Serialize `parts` into a `multipart/form-data` body and return it with the
   ## Content-Type header value (including the generated boundary). Raises `ValueError` for
   ## a line break or a NUL in a content type, and for a NUL in a name.
-  for p in parts: validatePart(p)
+  for i in 0 ..< parts.len: validatePart(parts[i])
   let boundary = newBoundary(parts)
-  var body = ""
-  for p in parts:
-    body.add("--" & boundary & "\r\n")
-    body.add("Content-Disposition: form-data; name=\"" & escapeName(p.name) & "\"")
-    if p.filename.len > 0:
-      body.add("; filename=\"" & escapeName(p.filename) & "\"")
-    body.add("\r\n")
-    let ct = if p.contentType.len > 0: p.contentType
-             elif p.filename.len > 0: "application/octet-stream"
-             else: ""
-    if ct.len > 0:
-      body.add("Content-Type: " & ct & "\r\n")
-    body.add("\r\n")
-    body.add(p.content)
-    body.add("\r\n")
-  body.add("--" & boundary & "--\r\n")
-  (body, "multipart/form-data; boundary=" & boundary)
+  result.contentType = "multipart/form-data; boundary=" & boundary
+  for i in 0 ..< parts.len: result.body.addPart(parts[i], boundary)
+  result.body.add("--" & boundary & "--\r\n")

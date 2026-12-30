@@ -138,7 +138,7 @@ proc openWebSocket*(url: string, maxMessageBytes: int, scope: Scope): Future[Web
     ws.open = false
     ws.deliver(WsMessage(kind: wmClose, closeCode: uint16(evCode(ev)), data: $evReason(ev))))
   try:
-    await scope.run(proc(): Future[void] = newPromise(proc(resolve: proc()) =
+    await scope.run(newPromise(proc(resolve: proc()) =
       jsAddOpen(raw, proc() = resolve())
       jsAddError(raw, proc() = resolve())))    # error resolves too; readyState check below
   except CatchableError as e:
