@@ -124,6 +124,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   the proxy for `http://a.test.evil.test/`, `Authorization` and cookies included. Without a
   proxy the request line was invalid. A `Location` is now resolved exactly as RFC 3986
   says (#531).
+- **A `Host` header you set stays with the server it was meant for.** A redirect to another
+  host or port took it along, which told an internal name to a stranger, or made the
+  target answer for the wrong site. The target now gets the host of its own URL (#539).
 - **sync: nothing is written to a WebSocket's connection after `close`.** A `receive` after
   your own `close` still worked through what had arrived before, and answered a ping among
   it. The pong went to the closed descriptor, which may have been another socket of the

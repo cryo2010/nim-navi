@@ -21,6 +21,11 @@ suite "redirect credential stripping":
     check r.headers.get("authorization") == "Bearer secret"
     check r.headers.get("proxy-authorization") == "Basic proxy"
 
+  test "a credential in a header of its own goes along, as documented":
+    var q = req(GET, "https://a.test/x")
+    q.headers["x-api-key"] = "k"
+    check redirectRequest(q, 302, "https://b.test/y").headers.get("x-api-key") == "k"
+
   test "the Cookie header should always be dropped (recomputed from the jar)":
     let r = redirectRequest(req(GET, "https://a.test/x"), 302, "https://a.test/y")
     check not r.headers.contains("cookie")
@@ -29,6 +34,23 @@ suite "redirect credential stripping":
     let r = redirectRequest(req(GET, "https://a.test/x"), 307, "https://a.test:8443/y")
     check not r.headers.contains("authorization")
     check not r.headers.contains("proxy-authorization")
+
+suite "a caller's Host header across a redirect (#539)":
+  proc hostAfter(base, location: string): string =
+    var r = req(GET, base)
+    r.headers["host"] = "internal.example"
+    redirectRequest(r, 302, location).headers.get("host")
+
+  test "it does not go to another host or port":
+    for location in ["https://b.test/y", "//b.test/y", "https://a.test:8443/y",
+                     "http://a.test/y"]:
+      checkpoint location
+      check hostAfter("https://a.test/x", location) == ""
+
+  test "it stays for the same host and port":
+    for location in ["/y", "https://A.test/y", "https://a.test:443/y"]:
+      checkpoint location
+      check hostAfter("https://a.test/x", location) == "internal.example"
 
 suite "a redirect hop must name a host (#435)":
   # RFC 3986 resolution keeps an absolute Location verbatim when its scheme differs

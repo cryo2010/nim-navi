@@ -86,7 +86,7 @@ discard main()
 - **Streaming** uploads (chunked) and downloads (with backpressure)
 - **Server-Sent Events (SSE)** with transparent reconnection (WHATWG `EventSource`)
 - **Retries** with capped exponential backoff, honoring `Retry-After`
-- **Redirects** with method rewrites and cross-origin `Authorization` / `Proxy-Authorization` stripping
+- **Redirects** with method rewrites and cross-origin `Authorization` / `Proxy-Authorization` / `Host` stripping
 - **Throw-on-non-2xx** by default, opt-out available
 - **Decompression**: automatic gzip, deflate, brotli and zstd response decompression
 - **Charset decoding:** `res.text` decodes UTF-8, US-ASCII, Latin-1, Windows-1252, UTF-16 LE/BE

@@ -123,8 +123,8 @@ Pairs keep their order and allow duplicate keys: `@{"tag": "a", "tag": "b"}` giv
 ## Redirects
 
 navi follows up to 20 redirects, rewriting the method where HTTP asks for it. When a hop leaves the
-origin, `Authorization` and `Proxy-Authorization` are dropped. Change the limit, or turn redirects off to
-handle them yourself:
+origin, `Authorization` and `Proxy-Authorization` are dropped, and a `Host` header you set stays behind when the
+host or port changes. Change the limit, or turn redirects off to handle them yourself:
 
 ```nim
 api.config.maxRedirects = 0         # return the 3xx as it is
