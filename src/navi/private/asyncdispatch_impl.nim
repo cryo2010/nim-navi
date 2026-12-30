@@ -2,7 +2,7 @@
 # on non-js targets. Kept separate so the entry can fall back to navi/js under
 # `nim js` without pulling in std/asyncdispatch (which has no JS backend).
 
-import std/[options, tables]
+import std/[options, sequtils, tables]
 import navi/private/[entryguard, streamguard, guard_common, remembered]
 import navi/proto/sse
 import navi/core/public

@@ -532,6 +532,65 @@ proc testLargeAnswer() =
   now api.close()
   echo "a large response arrived"
 
+proc testExpiry() =
+  ## A connection that was idle for `idleConnTimeout` is closed: by itself on async, with
+  ## the next request to any origin on sync.
+  let api = client(idle = 300)
+  api.served("/ok")
+  api.served("/ok")
+  doAssert (seen("joined"), seen("left")) == (1, 0)
+  when isSync:
+    pause(500)
+    doAssert (now api.get(twoWay & "/ok")).body == "ok"
+    doAssert waitUntil(seen("left") == 1)
+    doAssert seen("joined") == 2                 # (the other origin's)
+  else:
+    doAssert waitUntil(seen("left") == 1)
+  let before = seen("joined")
+  api.served("/ok")
+  doAssert seen("joined") == before + 1
+  now api.close()
+  echo "idle connections were closed"
+
+proc testDropped() =
+  ## A client that is dropped without `close` closes its connections.
+  proc one() = client().served("/ok")
+  one()
+  doAssert waitUntil(block:
+    GC_fullCollect()
+    seen("left") == 1)
+  echo "a dropped client closed its connection"
+
+when not isSync:
+  proc testSlowHandshake() =
+    ## A connection is there for its first request, though the handshake took longer than
+    ## `idleConnTimeout`, or the event loop is slow to get to the request.
+    for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
+      if line.startsWith("pid "):
+        let pid = Pid(parseInt(line[4 .. ^1]))
+        let api = client(idle = 100)
+        doAssert kill(pid, SIGSTOP) == 0
+        let r = api.get(origin & "/ok")
+        try: pause(700)
+        finally: discard kill(pid, SIGCONT)
+        doAssert (now r).httpVersion == "HTTP/3"
+        now api.close()
+    var done = false
+    proc hog() {.async.} =
+      while not done:
+        os.sleep(60)
+        await sleepAsync(when defined(useChronos): chronos.milliseconds(1) else: 1)
+    let hogging = hog()
+    for i in 0 ..< 10:
+      let api = client(idle = 20)
+      let (a, b) = (api.get(origin & "/ok"), api.get(origin & "/ok"))
+      doAssert ((now a).httpVersion, (now b).httpVersion) == ("HTTP/3", "HTTP/3")
+      now api.close()
+    done = true
+    now hogging
+    doAssert seen("joined") == 11
+    echo "new connections saw their first request"
+
 let all = commandLineParams()
 template run(name: untyped) =
   if all == ["--list"]: echo astToStr(name)
@@ -555,3 +614,6 @@ run testFatFields
 run testCappedDrip
 run testCapChanges
 run testRefusedBody
+run testExpiry
+run testDropped
+when not isSync: run testSlowHandshake

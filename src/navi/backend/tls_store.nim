@@ -11,6 +11,8 @@
 import ./api, ./lifetime
 when defined(ssl):
   import ./openssl_ctx
+when defined(naviHttp3):
+  import ./quic
 
 proc newTlsStore*(cfg: TlsConfig): RootRef =
   ## The per-client TLS session cache, or nil when resumption is off or on a
@@ -55,6 +57,14 @@ proc closeTlsCtxStore*(store: RootRef) =
     if not store.isNil: close(cast[TlsContextStore](store))
   else:
     closeLifetime(store)
+
+proc releaseTls*(sessions, contexts: RootRef) =
+  ## Free all the TLS state of a client, once its connections are closed or left to end:
+  ## each has its own hold on its context. Idempotent.
+  closeTlsStore(sessions)
+  closeTlsCtxStore(contexts)
+  # The h3 driver caches its own SSL_CTX per policy (#454).
+  when defined(naviHttp3): h3ReleaseTlsContexts(contexts)
 
 when defined(ssl):
   proc resumeSlot*(cfg: TlsConfig, origin: string): SessionSlot =

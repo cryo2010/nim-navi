@@ -24,6 +24,10 @@ const naviTimerSliceMs* = 1000
   ## The longest timer that a bounded wait of an async client sets. Neither event loop can
   ## drop a timer before it is due, so a longer limit is waited for in slices of this.
 
+const handoutMs* = 5000
+  ## What an async client allows whoever is given a shared connection to start the request,
+  ## before `idleConnTimeout` counts: on a busy event loop that takes a few turns.
+
 proc deadlineAfter*(ms: int): MonoTime =
   ## The moment `ms` from now, clamped to 0 .. `maxBudgetMs`: a configured timeout near
   ## `high(int)` would otherwise overflow the clock arithmetic, which is a Defect.

@@ -55,19 +55,6 @@ suite "pool idle-timeout eviction":
     check reaped.len == 2
     check p.idleCount("a") == 0
 
-  test "nextExpiry should say when the oldest connection expires":
-    let p = newPool[int](idleTimeoutMs = 10_000)
-    check p.nextExpiry == -1              # there is none
-    check p.pushIdle("a", 1)
-    sleep(40)
-    check p.pushIdle("b", 2)
-    check p.nextExpiry in 1 .. 9_960
-    let quick = newPool[int](idleTimeoutMs = 20)
-    check quick.pushIdle("a", 1)
-    sleep(40)
-    check quick.nextExpiry == 0
-    check newPool[int]().nextExpiry == -1
-
   test "with no timeout an old connection should still be returned":
     let p = newPool[int]()                # idleTimeoutMs = 0 -> no eviction
     check p.pushIdle("a", 1)

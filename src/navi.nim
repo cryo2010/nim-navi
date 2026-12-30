@@ -8,7 +8,7 @@
 ## For async, import `navi/asyncdispatch` or `navi/chronos` instead (exactly
 ## one entry module per program).
 
-import std/[tables, options]
+import std/[tables, options, sequtils]
 import navi/private/[entryguard, streamguard, remembered]
 import navi/proto/sse
 import navi/core/public
@@ -139,9 +139,7 @@ proc armIdleGuard(client: Navi) =
       try:
         closeIdle(pool)
         when defined(naviHttp3): closeH3Conns(h3conns)
-        closeTlsStore(sessions)
-        closeTlsCtxStore(contexts)
-        when defined(naviHttp3): h3ReleaseTlsContexts(contexts)
+        releaseTls(sessions, contexts)
       except Exception: discard)
 
 proc initNaviConfig*(): NaviConfig =
@@ -269,11 +267,7 @@ proc close*(client: Navi) =
   closeLifetime(client.config.tls.contextStore)
   closeIdle(client.pool)
   when defined(naviHttp3): closeH3Conns(client.h3conns)
-  closeTlsStore(client.config.tls.sessionCache)
-  closeTlsCtxStore(client.config.tls.contextStore)
-  # The h3 driver caches its own SSL_CTX per policy (#454); this is that cache's
-  # half of closing the context store, and follows the h3 connections being closed.
-  when defined(naviHttp3): h3ReleaseTlsContexts(client.config.tls.contextStore)
+  releaseTls(client.config.tls.sessionCache, client.config.tls.contextStore)
 
 proc clearTlsSecrets*(client: Navi) =
   ## Zero the TLS key material navi is holding for this client: `tls.password`,
@@ -322,6 +316,29 @@ proc clearTlsSecrets*(client: Navi) =
   prebuildTlsContexts(client.config.tls)     # nothing may need it after the wipe
   clearTlsSecrets(client.config.tls)
 
+proc reapIdle(client: Navi) =
+  ## Close what has been idle for too long, or was found not quiet, whichever origin it
+  ## belongs to (#313). Nothing runs between the requests of a sync client, so each begins
+  ## with this.
+  for dead in reapExpired(client.pool):
+    try: dead.transport.close()
+    except CatchableError: discard
+  when defined(naviHttp3):
+    let limit = client.pool.idleTimeoutMs
+    let maxIdleMs = if limit > 0: min(limit, h3MaxIdleMs) else: h3MaxIdleMs
+    for origin in toSeq(client.h3conns.keys):
+      let e = client.h3conns[origin]
+      # (Busy: with a request whose body producer makes this one.)
+      if not e.conn.busy and (epochTime() - e.lastUse) * 1000 >= maxIdleMs.float:
+        client.h3conns.del(origin)
+        try: e.conn.close()
+        except CatchableError: discard
+
+proc takeIdle(client: Navi, key: string): (bool, PooledConn[Conn]) =
+  ## A pooled connection for `key`, if there is one that can be used.
+  result = popIdle(client.pool, key)
+  client.reapIdle()
+
 when defined(naviHttp3):
   proc evictH3(client: Navi, origin: string, conn: QuicConn) =
     ## Drop `conn` from the pool (if it is still the entry for `origin`) and close it,
@@ -333,15 +350,12 @@ when defined(naviHttp3):
 
   proc liveH3Conn(client: Navi, origin: string): QuicConn =
     ## The pooled connection for `origin` when it is free and still usable, else nil
-    ## (having closed and dropped an unusable one). "Usable" is `alive` -- the handle is open
-    ## and the peer has not closed it or sent a GOAWAY -- plus recently used: see `h3MaxIdleMs` for why
-    ## a long-idle connection is retired rather than probed.
+    ## (having closed and dropped an unusable one). "Usable" is `alive`: the handle is open
+    ## and the peer has not closed it or sent a GOAWAY. `reapIdle` has seen to those that
+    ## were idle for too long.
     client.h3conns[].withValue(origin, e):
       if e.conn.busy: return nil     # by a request whose body producer asks for this one
-      let limit = idleTimeoutMs(client.config)
-      let maxIdleMs = if limit > 0: min(limit, h3MaxIdleMs) else: h3MaxIdleMs
-      if e.conn.alive and (epochTime() - e.lastUse) * 1000 < maxIdleMs.float:
-        return e.conn
+      if e.conn.alive: return e.conn
       let dead = e.conn
       client.h3conns.del(origin)
       try: dead.close()
@@ -463,6 +477,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
       if ep.isSome:
         let budgetMs = totalMsFor(client.config, req)
         let deadline = deadlineAfter(budgetMs)
+        client.reapIdle()
         try: return h3Transport(client, req, ep.get)
         except QuicError, UnprocessedError:
           let e = getCurrentException()

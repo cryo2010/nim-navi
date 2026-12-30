@@ -122,6 +122,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
        client.config.tls.h3TlsUsable and not proxy.isSet:   # see `allowsH3`
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
       if ep.isSome:
+        client.reapIdle()
         try:
           # RFC 7838 2.4: stop dialling an alternative that will not connect (#432);
           # the mark-broken/mark-working pair is shared with the other h3 openers (#453).
@@ -188,9 +189,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       except CatchableError: discard
       raise
 
-  var (found, pc) = popIdle(client.pool, key)
-  for dead in reapExpired(client.pool):    # what popIdle found too old or not quiet
-    try: dead.transport.close() except CatchableError: discard
+  var (found, pc) = client.takeIdle(key)
   if found:
     # A pooled connection adopts the CURRENT config's read timeout and per-attempt
     # deadline, not the ones it was opened with (issue #360, which fixed only the

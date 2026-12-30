@@ -111,6 +111,8 @@ type
                                                 ## tear down the owner's state) and reads its
                                                 ## owner's config where a value has to be the
                                                 ## owner's (see `sharedConnCap`).
+    reaping: ref bool                           ## the task of `reapIdle` runs; shared with
+                                                ## a `sharedView`
     idleGuard: StreamGuard                      ## releases what the client holds if it is
                                                 ## dropped; nil on a `sharedView` (see
                                                 ## `armIdleGuard`)
@@ -199,7 +201,8 @@ proc newNavi*(config = initNaviConfig()): Navi =
        sseMuxes: newTable[string, H2Mux](),
        ssePendingMux: newTable[string, SharedConnect](),
        conns: new(seq[H2Mux]),
-       orphanCloses: newOrphanCloses())
+       orphanCloses: newOrphanCloses(),
+       reaping: new(bool))
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
     result.h3conns = newTable[string, QuicConn]()
@@ -224,7 +227,8 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
        sseMuxes: newTable[string, H2Mux](),
        ssePendingMux: newTable[string, SharedConnect](),
        conns: new(seq[H2Mux]),
-       orphanCloses: newOrphanCloses())
+       orphanCloses: newOrphanCloses(),
+       reaping: new(bool))
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
     result.h3conns = newTable[string, QuicConn]()
@@ -263,7 +267,8 @@ proc sharedView(client: Navi, config: NaviConfig): Navi =
   ## owner's close/prune sweeps walk) reads as "this handle is the SSE table".
   result = Navi(config: config, pool: client.pool, jar: client.jar,
                 muxes: client.sseMuxes, pendingMux: client.ssePendingMux,
-                conns: client.conns, orphanCloses: client.orphanCloses, owner: client)
+                conns: client.conns, orphanCloses: client.orphanCloses,
+                reaping: client.reaping, owner: client)
   when defined(naviHttp3):
     result.altSvc = client.altSvc
     result.h3conns = client.h3conns
@@ -405,11 +410,7 @@ proc close*(client: Navi): Future[void] {.async.} =
     when defined(naviHttp3):
       refilled = refilled or client.pendingH3.len > 0 or client.h3conns.len > 0
     if not refilled or sweeps >= 64: break
-  closeTlsStore(client.config.tls.sessionCache)
-  closeTlsCtxStore(client.config.tls.contextStore)
-  # The h3 driver caches its own SSL_CTX per policy (#454); this is that cache's
-  # half of closing the context store, and follows the h3 connections being closed.
-  when defined(naviHttp3): h3ReleaseTlsContexts(client.config.tls.contextStore)
+  releaseTls(client.config.tls.sessionCache, client.config.tls.contextStore)
 
 proc clearTlsSecrets*(client: Navi) =
   ## Zero the TLS key material navi is holding for this client: `tls.password`,
@@ -484,38 +485,36 @@ proc reapIdle(client: Navi) =
   ## Have the connections closed that stay idle for `idleConnTimeout`. To be called for
   ## each one that is added; the task ends when there are none left. It holds the
   ## connections and not the client, which can be dropped meanwhile.
-  let pool = client.pool
-  if pool.idleTimeoutMs <= 0 or pool.reaping: return
-  pool.reaping = true
+  let (pool, reaping) = (client.pool, client.reaping)
+  let limit = pool.idleTimeoutMs
+  if limit <= 0 or reaping[]: return
+  reaping[] = true
   let (conns, orphans) = (client.conns, client.orphanCloses)
   when defined(naviHttp3):
     let (h3conns, contexts) = (client.h3conns, client.config.tls.contextStore)
   proc reap() {.async.} =
     try:
-      while true:
+      var left = true
+      while left:
+        # In slices: the timer outlives a client that is dropped or closed, and on
+        # asyncdispatch it keeps a `poll` loop from running out of work.
+        await sleepAsync(msOf(clamp(limit div 4, 25, naviTimerSliceMs)))
         for dead in pool.reapExpired(): orphans.trackOrphan(closeQuietly(dead.transport))
-        var next = pool.nextExpiry
-        template isDue(idleMs: int): bool =
-          let left = pool.idleTimeoutMs - idleMs
-          if left > 0 and (next < 0 or left < next): next = left
-          left <= 0
+        left = pool.totalIdle > 0
         for i in countdown(conns[].high, 0):
           let mux = conns[][i]
           if mux.closed: conns[].del(i)
-          elif isDue(mux.idleMs): mux.retire()
+          elif mux.idleMs >= limit: mux.retire()
+          else: left = true
         when defined(naviHttp3):
-          var due: seq[string]
-          for origin, qc in h3conns:
-            if qc.alive and isDue(qc.idleMs): due.add origin
-          for origin in due:
-            orphans.trackOrphan(retireQuietly(h3conns[origin], contexts))
-            h3conns.del(origin)
-        if next < 0: break
-        # In slices: the timer outlives a client that is dropped or closed, and on
-        # asyncdispatch it keeps a `poll` loop from running out of work.
-        await sleepAsync(msOf(clamp(next, 1, naviTimerSliceMs)))
+          for origin in toSeq(h3conns.keys):
+            let qc = h3conns[origin]
+            if qc.alive and qc.idleMs < limit: left = true
+            else:
+              h3conns.del(origin)
+              orphans.trackOrphan(retireQuietly(qc, contexts))
     except CatchableError: discard
-    pool.reaping = false
+    reaping[] = false
   spawnTask reap()
 
 proc poolIdle(client: Navi, key: string, conn: Conn, keep: bool): bool =
@@ -684,6 +683,7 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
                                client.config.h2KeepAliveMs,
                                client.config.h2StreamWindow,
                                client.config.h2ConnWindow)
+      mux.handOut()
       client.conns[].add mux
       client.reapIdle()
       # Installing into `muxes` must not silently orphan a DIFFERENT live mux: its
@@ -751,7 +751,9 @@ proc resolveReusableMux(client: Navi, origin: string,
   ## in the caller's try) keeps a coalesced waiter off the fresh-connect path, so a burst
   ## -- including racers displaced by a keep-alive race -- still lands on ONE connection.
   if client.muxes.hasKey(origin) and client.muxes[origin].canReuse:
-    return client.muxes[origin]
+    result = client.muxes[origin]
+    result.handOut()
+    return
   if client.pendingMux.hasKey(origin):
     let mux = (await client.awaitConnect(client.pendingMux[origin], origin, abort)).mux
     if mux != nil and mux.canReuse: return mux
@@ -906,7 +908,9 @@ when defined(naviHttp3):
       if pooled != nil:
         if pooled.usable:
           await pooled.settled
-          if pooled.usable: return pooled
+          if pooled.usable:
+            pooled.handOut()
+            return pooled
           continue
         if pooled.alive:          # no more requests on it; those under way may finish
           client.h3conns.del(origin)
@@ -944,6 +948,7 @@ when defined(naviHttp3):
         let prior = client.h3conns.getOrDefault(origin, nil)
         if prior != nil and prior != qc:
           client.trackOrphan(closeOrphanQuic(prior))
+        qc.handOut()
         client.h3conns[origin] = qc
         client.reapIdle()
         client.pendingH3.del(origin)

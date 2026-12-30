@@ -59,8 +59,7 @@ type
     streamed: bool           ## the body is staged piece by piece once the stream is open
     sink: bool               ## the response body is read with `readChunk`, which paces the
                              ## peer: the receive window opens as the chunks are taken
-    headersIn: bool          ## `sink` only: `resp` has the status and headers, and they are
-                             ## still wanted
+    headersIn: bool          ## `sink` only: `resp` has the status and headers
     chunks: Deque[string]    ## `sink` only: body that `readChunk` has yet to take, one
                              ## entry per read off the socket, so that it is handed on in
                              ## the steps it came in
@@ -120,7 +119,7 @@ type
     sawFrameSinceTick: bool     ## the reader saw an inbound frame since the last
                                 ## keepalive tick (any frame proves liveness)
     pingOutstanding: bool       ## a keepalive PING is awaiting any inbound frame
-    idleSince: MonoTime         ## when the last stream ended (see `idleMs`)
+    idleSince: MonoTime         ## since when nobody has used it (see `idleMs`)
     drainSpent: int             ## body bytes `readChunk` has handed out (across every
                                 ## stream on this mux) since a body puller last parked
                                 ## or yielded; see the turn budget above (#461)
@@ -203,11 +202,9 @@ proc noteFramed(mux: H2Mux, st: H2Stream) =
 
 proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
             discardBody = false) =
-  ## The outcome of `st`: the response in `st.resp`, or `error`. With `discardBody` what
-  ## has arrived and not been taken yet is not wanted either.
-  if discardBody:
-    st.chunks.clear()
-    st.headersIn = false
+  ## The outcome of `st`: the response in `st.resp`, or `error`. With `discardBody` the
+  ## chunks that `readChunk` has not taken yet are not wanted either.
+  if discardBody: st.chunks.clear()
   if st.over: return
   st.over = true
   st.error = error
@@ -230,7 +227,8 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
                 (it.goal == wholeRequest and st.allFramed and not mux.writeFailed)
     if not stays: finish(it.done, false)
     stays
-  if mux.activeStreams == 0: mux.idleSince = getMonoTime()
+  # (Later if somebody has been handed the connection since `st` started.)
+  if mux.activeStreams == 0: mux.idleSince = max(mux.idleSince, getMonoTime())
   mux.hangUpIfIdle()
 
 # --- the pump -----------------------------------------------------------
@@ -586,7 +584,7 @@ proc newH2Mux*(transport: be.Conn, maxBody = 0, decompress = false,
   ## start the background reader. For the windows see `initH2Conn`.
   let mux = H2Mux(transport: transport, alive: true,
                   h2: initH2Conn(maxBody, streamWindow, connWindow),
-                  decompress: decompress, cap: maxBody, idleSince: getMonoTime(),
+                  decompress: decompress, cap: maxBody,
                   readerDone: newFuture[void]("h2mux.readerDone"),
                   settingsSeen: newFuture[void]("h2mux.settingsSeen"))
   try:
@@ -628,8 +626,12 @@ proc retire*(mux: H2Mux) =
   mux.retired = true
   mux.hangUpIfIdle()
 
+proc handOut*(mux: H2Mux) = mux.idleSince = deadlineAfter(handoutMs)
+  ## Somebody is about to start a request on the connection.
+
 proc idleMs*(mux: H2Mux): int =
-  ## For how long nobody has waited for anything on the connection; 0 if somebody does.
+  ## For how long nobody has used the connection: neither waited for anything on it nor
+  ## been handed it (`handOut`, which has to come first).
   if mux.activeStreams == 0: int((getMonoTime() - mux.idleSince).inMilliseconds) else: 0
 
 proc takenBytes*(mux: H2Mux): int = mux.transport.takenBytes
@@ -651,6 +653,7 @@ proc start(mux: H2Mux, headers: seq[(string, string)], body: string,
     result.body = body
     result.trailers = trailers
   mux.waiting.addLast result
+  mux.idleSince = getMonoTime()
   mux.kick()
 
 proc armAbort(mux: H2Mux, st: H2Stream, abort: CancelToken): int =

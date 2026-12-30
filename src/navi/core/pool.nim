@@ -10,8 +10,7 @@
 ##   * `maxIdle`        -- idle connections kept across all origins.
 ##   * `idleTimeoutMs`  -- how long an idle connection may be pooled before it is
 ##     evicted. The pool has no timer: `popIdle` skips expired entries, and `reapExpired`
-##     hands them back so the backend (which owns closing) can close them. `nextExpiry`
-##     says when there will be one.
+##     hands them back so the backend (which owns closing) can close them.
 ##
 ## A connection must also be quiet: open, with nothing waiting to be read. Bytes that
 ## arrive while no request is out are not an answer to the next one, though it would take
@@ -32,8 +31,7 @@ type
     expired: seq[C]              ## entries evicted by popIdle, awaiting close
     maxIdlePerHost: int
     maxIdle: int                 ## global idle cap; 0 = unlimited
-    idleTimeoutMs*: int          ## max idle lifetime; 0 = no timeout
-    reaping*: bool               ## the backend has a task that calls `reapExpired`
+    idleTimeoutMs: int           ## max idle lifetime; 0 = no timeout
     closed: bool                 ## drained for good: takes nothing back
     quiet: QuietTest[C]          ## nil = every connection passes
 
@@ -43,7 +41,10 @@ proc newPool*[C](maxIdlePerHost = 8, maxIdle = 0, idleTimeoutMs = 0,
           maxIdlePerHost: maxIdlePerHost, maxIdle: maxIdle,
           idleTimeoutMs: idleTimeoutMs, quiet: quiet)
 
-proc totalIdle[C](pool: Pool[C]): int =
+proc idleTimeoutMs*[C](pool: Pool[C]): int = pool.idleTimeoutMs
+
+proc totalIdle*[C](pool: Pool[C]): int =
+  ## Number of pooled idle connections, expired ones among them.
   for conns in pool.idle.values: result += conns.len
 
 proc idleCount*[C](pool: Pool[C], key: string): int =
@@ -101,16 +102,6 @@ proc reapExpired*[C](pool: Pool[C]): seq[C] =
           inc i
   result = move(pool.expired)
   pool.expired = @[]
-
-proc nextExpiry*[C](pool: Pool[C]): int =
-  ## Milliseconds until the next idle connection has expired, or -1 if none will.
-  result = -1
-  if pool.idleTimeoutMs <= 0: return
-  let now = getMonoTime()
-  for conns in pool.idle.values:
-    if conns.len > 0:                  # the oldest is the first
-      let left = max(0, pool.idleTimeoutMs - int((now - conns[0].since).inMilliseconds))
-      if result < 0 or left < result: result = left
 
 iterator drain*[C](pool: Pool[C]): C =
   ## Yield every idle connection and empty the pool, for client shutdown. The

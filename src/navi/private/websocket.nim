@@ -440,6 +440,7 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## `receive` is in progress*, and raises `TimeoutError` (closing the connection) if
   ## another interval passes with still nothing back -- so a dead peer is detected
   ## instead of blocking forever.
+  client.reapIdle()
   let httpset = client.config.http
   let u = parseWsUrl(url)   # ws:// -> http://, wss:// -> https:// (#435)
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport

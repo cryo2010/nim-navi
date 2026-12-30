@@ -55,8 +55,12 @@ proc settled*(qc: QuicConn): Future[void] {.async.} =
     dec qc.sendKey
     await qc.waitProgress(sendKeys + qc.sendKey)
 
+proc handOut*(qc: QuicConn) = qc.idleSince = deadlineAfter(handoutMs)
+  ## Somebody is about to start a request on the connection.
+
 proc idleMs*(qc: QuicConn): int =
-  ## For how long nobody has waited for anything on the connection; 0 if somebody does.
+  ## For how long nobody has used the connection: neither waited for anything on it nor
+  ## been handed it (`handOut`, which has to come first).
   if qc.unread.len == 0: int((getMonoTime() - qc.idleSince).inMilliseconds) else: 0
 
 proc retire*(qc: QuicConn, store: RootRef): Future[void] {.async.} =
@@ -125,7 +129,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
     if pe != nil: GC_unref(pe)
     raise newException(QuicError, "navi HTTP/3 submit failed")
   let fut = newFuture[void]("navi.h3.stream")
-  qc.unread.incl sid
+  qc.started sid
   qc.waiters[sid] = fut
   qc.limitReads(sid, readMs)
   qc.startWait(sid)
@@ -231,7 +235,7 @@ proc submitStream*(qc: QuicConn, verb, path: string,
   result = navi_h3_submit(qc.c, verb.cstring, path.cstring, reqHdr.cstring, bp,
                           csize_t(if pull != nil: 0 else: b.len), pull, pullEnv,
                           reqTrl.cstring, 0, 0)
-  if result >= 0: qc.unread.incl result
+  if result >= 0: qc.started result
   wake(qc)
 
 proc awaitHeaders*(qc: QuicConn, sid: int64):
@@ -375,7 +379,7 @@ proc submitUpload*(qc: QuicConn, verb, path: string,
   if not qc.alive: return -1
   let reqHdr = encodeH3Fields(headers)
   result = navi_h3_upload_open(qc.c, verb.cstring, path.cstring, reqHdr.cstring)
-  if result >= 0: qc.unread.incl result
+  if result >= 0: qc.started result
   wake(qc)
 
 proc uploadPending*(qc: QuicConn, sid: int64): int64 =
@@ -449,7 +453,7 @@ proc openConnect*(qc: QuicConn, path: string, headers: seq[(string, string)],
   let reqHdr = encodeH3Fields(headers)
   let sid = navi_h3_open_connect(qc.c, path.cstring, reqHdr.cstring, protocol.cstring)
   if sid < 0: raise newException(QuicError, "navi: HTTP/3 Extended CONNECT failed to open")
-  qc.unread.incl sid
+  qc.started sid
   wake(qc)
   try:
     let (status, fields) = await qc.awaitHeaders(sid)

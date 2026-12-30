@@ -1,7 +1,7 @@
 ## Shared spec: `idleConnTimeout` closes idle connections by itself. The includer imports
 ## its client and defines `idleBackend`, `scenario` and `nap` (see
 ## test_idle_timeout_async.nim). Not named `t*`, so the runner does not compile it alone.
-import std/atomics
+import std/[atomics, os]
 import ./support_idle
 when defined(ssl): import ./support_h2answer
 
@@ -51,13 +51,47 @@ proc idleTimeoutSpec(name, base: string, count: ptr Atomic[int]) =
         await api.close()
         check ends()
 
-    test "it ends for a client that was dropped, too":
+    test "a dropped client does not have to wait for it":
       scenario:
         step one:
-          let api = newApi(100)
+          let api = newApi(60_000)
           check (await api.get(url)).status == 200
         await one()
+        GC_fullCollect()
         check ends()
+
+  when defined(ssl):
+    if name == "http/2":
+      suite "idleConnTimeout and a shared connection (" & idleBackend & ")":
+        test "the time runs from the end of the last request":
+          scenario:
+            connections.store(0)
+            let api = newApi(2000)
+            let sr = await api.stream(GET, unended)
+            await nap(2700)
+            check (await api.get(url)).status == 200      # it joins that one
+            await nap(2700)
+            await sr.close()
+            await nap(700)
+            check (await api.get(url)).status == 200
+            check connections.load == 1
+            await api.close()
+
+        test "a new connection lives to see its first request on a busy event loop":
+          scenario:
+            var done = false
+            proc hog() {.async.} =
+              while not done:
+                os.sleep(60)                     # (blocks the loop)
+                await nap(1)
+            let hogging = hog()
+            for i in 0 ..< 10:
+              let api = newApi(20)
+              api.config.retry.limit = 0
+              check (await api.post(url, body = "x")).status == 200
+              await api.close()
+            done = true
+            await hogging
 
 idleTimeoutSpec("cleartext", startOrigin(tls = false), addr live)
 when defined(ssl):

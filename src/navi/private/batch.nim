@@ -134,9 +134,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
     var fault: ref CatchableError
     let leftMs = if budgetMs > 0: remainingMs(deadline) else: 0
     if firstTry:
-      (pooled, pc) = popIdle(client.pool, key)
-      for dead in reapExpired(client.pool):    # what popIdle found too old or not quiet
-        try: dead.transport.close() except CatchableError: discard
+      (pooled, pc) = client.takeIdle(key)
       firstTry = false
     try:
       if budgetMs > 0 and leftMs <= 0:

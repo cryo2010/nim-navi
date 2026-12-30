@@ -59,10 +59,7 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
   let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
   let key = connKey(rq.url, proxy)
 
-  var (found, pc) = popIdle(client.pool, key)
-  for dead in reapExpired(client.pool):   # popIdle only sets aside what is too old or
-    try: dead.transport.close()           # no longer quiet; closing is up to us (#313)
-    except CatchableError: discard
+  var (found, pc) = client.takeIdle(key)
   if found:
     # navi's live-config contract: `client.config.timeouts.*` are read per request,
     # so a connection taken from the idle pool must adopt the CURRENT read timeout
