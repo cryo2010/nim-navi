@@ -113,6 +113,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   request. Every later use now raises the error, or goes out on a new connection. On all
   three native clients this includes a server that closes a stream HTTP/3 cannot do without
   (#548).
+- **sync: a WebSocket over HTTP/3 no longer hangs when its connection fails while it is
+  opened.** A `receive` without a timeout waited for good (#568).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one

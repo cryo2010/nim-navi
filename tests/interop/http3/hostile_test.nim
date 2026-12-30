@@ -557,6 +557,25 @@ proc testLateError() =
   now api.close()
   echo "an error was not lost behind the data it came with"
 
+proc ws(api: Navi, path: string): auto =
+  now api.websocket("wss" & origin[5 .. ^1] & path)
+
+proc testBrokenWebSocket() =
+  ## A connection that fails with the datagram that accepts the WebSocket delivers what it
+  ## has, and then its end.
+  let api = client(http = {H3})
+  for _ in 1 .. 20:
+    let socket = api.ws("/broken")
+    let ms = timed:
+      let hello = now socket.receive()
+      doAssert (hello.kind, hello.data) == (wmText, "hello")
+      try: doAssert (now socket.receive()).closeCode == 1006
+      except QuicError: discard
+    doAssert ms < 1000, $ms
+    now socket.close()
+  now api.close()
+  echo "a WebSocket saw the end of its connection"
+
 let all = commandLineParams()
 template run(name: untyped) =
   if all == ["--list"]: echo astToStr(name)
@@ -581,3 +600,4 @@ run testCappedDrip
 run testCapChanges
 run testRefusedBody
 run testLateError
+run testBrokenWebSocket

@@ -1192,9 +1192,9 @@ when compileOption("threads"):
       if not p.drainOutbound(): break              # send-side error: stop pumping
       if navi_h3_flush(p.conn) != 0: break
       p.publish()
+      if navi_h3_draining(p.conn) != 0: break      # peer closed the connection (#278)
       navi_h3_wait(addr p.conn, 1, high(cint))     # for input, a timer or a wake
       if navi_h3_service(p.conn) != 0: break
-      if navi_h3_draining(p.conn) != 0: break      # peer closed the connection (#278)
       deliver(wsInboundHighWater)                  # only while the app keeps up
     # However it ended, the app gets all that arrived before (no more than the stream's
     # flow-control window), unless it has hung up itself.

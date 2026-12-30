@@ -16,6 +16,10 @@ not, and logs what it gets.
     /fatal/<kind> does something a client must close the connection for, in the datagram
                   that also has the "answer", or the headers and a part of the "body"
 
+A WebSocket (Extended CONNECT) is never answered on /never. On /broken it is accepted, and
+the same datagram has a message and a frame that a client must close the connection for. On
+/chat it is accepted, and gets a close frame at once.
+
 The log has `open <path>` for each request, then `complete <path> <bytes>` or
 `reset <path>`, and `foreign <path>` if a request body has a byte in it that is no "b".
 `joined` and `left` are for each connection, and `gone <path>` tells that the client wants
@@ -104,20 +108,34 @@ class Origin(QuicConnectionProtocol):
             return
         for e in self.h3.handle_event(event):
             sid = e.stream_id
-            if isinstance(e, HeadersReceived) and b":path" in dict(e.headers):
+            if isinstance(e, HeadersReceived) and dict(e.headers).get(b":method") == b"CONNECT":
+                self.tunnel(sid, dict(e.headers)[b":path"].decode())
+            elif isinstance(e, HeadersReceived) and b":path" in dict(e.headers):
                 self.paths[sid] = dict(e.headers)[b":path"].decode()
                 self.got[sid] = 0
                 say("open", self.paths[sid])
                 self.start(sid, *self.paths[sid].split("/")[1:])
-            elif isinstance(e, DataReceived):
+            elif isinstance(e, DataReceived) and sid in self.paths:
                 if sid in self.got:
                     self.got[sid] += len(e.data)
                 if e.data.count(b"b") != len(e.data):
                     say("foreign", self.paths[sid])
-            if e.stream_ended and self.got.get(sid) is not None:
+            if getattr(e, "stream_ended", False) and self.got.get(sid) is not None:
                 say("complete", self.paths[sid], self.got.pop(sid))
                 if self.paths[sid] == "/ok":
                     self.answer(sid)
+
+    def tunnel(self, sid, path):
+        say("open", path)
+        if path == "/never":
+            return
+        self.h3.send_headers(sid, [(b":status", b"200")])
+        if path == "/broken":
+            self.h3.send_data(sid, b"\x81\x05hello", end_stream=False)
+            self.raw(sid, 0x1, fields(200, []), True)
+        else:
+            self.h3.send_data(sid, b"\x88\x02\x03\xe8", end_stream=False)
+            self.transmit()
 
     def answer(self, sid, status="200"):
         self.h3.send_headers(sid, [(b":status", status.encode())])
