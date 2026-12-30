@@ -124,7 +124,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   the rest of a body could be read as another request, or the next request as a body. It is
   ignored now, except for a 0 without a body, and a buffered body has its length over h2 and
   h3 as well. A redirect that drops the body drops the fields that describe it, and a
-  WebSocket handshake sends neither `Content-Length` nor `Transfer-Encoding` (#517).
+  WebSocket handshake sends neither `Content-Length` nor `Transfer-Encoding`. Nor can a
+  caller's `Connection` name these two or `Host`, which a proxy would then remove (#517).
 - **`maxResponseBytes` ends a buffered HTTP/1.1 response at once.** The body was read to its
   end first, so a server that never ended it, or sent a very large one, could take the
   process out of memory. The request now ends as soon as the cap is passed, or at the

@@ -24,6 +24,15 @@ proc sendsExpectContinue*(req: Request): bool =
     if cmpIgnoreCase(v.strip(chars = {' ', '\t'}), "100-continue") == 0: return true
   not present
 
+proc withoutFraming(options: string): string =
+  ## A `Connection` value less the fields that a proxy must not remove as hop-by-hop,
+  ## since the next server would then find other requests in this one.
+  for option in options.split(','):
+    if option.strip(chars = {' ', '\t'}).toLowerAscii in
+       ["content-length", "transfer-encoding", "host"]: continue
+    if result.len > 0: result.add ','
+    result.add option
+
 proc serializeHead*(req: Request, chunked = false, expectContinue = false,
                     proxyAuth = ""): string =
   ## Request line, headers, and the terminating blank line (no body). Adds Host
@@ -74,6 +83,10 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false,
       # (direct, or inside a CONNECT or SOCKS5 tunnel), which must not see them (#483).
       if not req.absoluteForm: continue
       callerProxyAuth = true
+    if cmpIgnoreCase(k, "connection") == 0:
+      let options = v.withoutFraming
+      if options.len > 0: result.add(k & ": " & options.strip & "\r\n")
+      continue
     result.add(k & ": " & v & "\r\n")
   if req.absoluteForm and proxyAuth.len > 0 and not callerProxyAuth:
     result.add("Proxy-Authorization: " & proxyAuth & "\r\n")

@@ -85,6 +85,19 @@ suite "h1 serialize":
       check head.count("content-length") == ord(sent >= 0)
       if sent >= 0: check "\r\ncontent-length: " & $sent & "\r\n" in head
 
+  test "the request serializer should not let Connection name the framing fields":
+    # A proxy removes what it names, and the body would be the next request.
+    for (value, sent) in {"Content-Length": "", "transfer-encoding ,\tHOST": "",
+                          "close": "close", "X-A, content-length, X-B": "X-A, X-B",
+                          "Content-Length, keep-alive": "keep-alive"}:
+      checkpoint value
+      var req = Request(verb: POST, url: parseUrl("http://h/"), body: "hello")
+      req.headers.add("Connection", value)
+      let head = serializeHead(req)
+      check head.count("Connection") == ord(sent.len > 0)
+      if sent.len > 0: check "\r\nConnection: " & sent & "\r\n" in head
+      check "\r\nContent-Length: 5\r\n" in head
+
   test "the request serializer should reject a manually-set Transfer-Encoding on a buffered body (#273)":
     var req = Request(verb: POST, url: parseUrl("http://h/"), body: "hello")
     req.headers = initHeaders()
