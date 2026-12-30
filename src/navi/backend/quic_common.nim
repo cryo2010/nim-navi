@@ -49,7 +49,7 @@ proc usable*(qc: QuicConn): bool =
   qc.alive and not qc.silent and navi_h3_accepts(qc.c) != 0
 
 proc report*(qc: QuicConn, cache: AltSvcCache, host: string, port: int, failed: bool) =
-  qc.standing.report(qc.c, cache, host, port, failed)
+  qc.standing.report(qc.c, cache, host, port, qc.endpoint, failed)
 
 proc answered*(qc: QuicConn): bool =
   ## Whether the server has begun to answer a request on it.

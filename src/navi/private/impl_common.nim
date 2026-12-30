@@ -967,7 +967,7 @@ when defined(naviHttp3):
         # RFC 7838 2.4: an alternative that fails to connect is marked broken for a
         # backoff window, so the next request goes straight to TCP instead of stalling
         # on the same dead QUIC path again (#432). Shared with the sync openers (#453).
-        let qc = client.altSvc.openH3Tracked(req.url.host, req.url.port,
+        let qc = client.altSvc.openH3Tracked(req.url.host, req.url.port, ep.get,
           await openQuicConn(ep.get.host, ep.get.port, req.url.host, client.config.tls,
                              h3ConnectMs(client.config.connectMs,
                                          totalMsFor(client.config, req)), 0,

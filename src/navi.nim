@@ -409,14 +409,14 @@ when defined(naviHttp3):
         # the next request goes straight to TCP instead of paying the same stalled
         # QUIC handshake again until the advertisement's `ma` expires (#432). Shared
         # with the other h3 openers (#453).
-        conn = client.altSvc.openH3Tracked(req.url.host, req.url.port,
+        conn = client.altSvc.openH3Tracked(req.url.host, req.url.port, ep,
           h3Open(ep.host, ep.port, sni = req.url.host,
                  tls = client.config.tls,
                  connectMs = h3ConnectMs(client.config.connectMs, leftMs()),
                  authority = req.url.authority))
+        conn.endpoint = ep
         spare = origin in client.h3conns    # (that one is busy)
         if not spare:
-          conn.endpoint = ep
           client.h3conns[origin] = conn
       defer:
         if spare: conn.close()

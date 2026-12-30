@@ -6,6 +6,8 @@ import navi/core/altsvc {.all.}
 import navi/core/url
 import navi/backend/happyeyeballs
 
+const own = AltSvcEndpoint(host: "example.com", port: 443)    # what "h3=:443" offers there
+
 suite "parseAltSvc":
   test "parseAltSvc should read an h3 advertisement with default max-age":
     let a = parseAltSvc("h3=\":443\"")
@@ -130,14 +132,14 @@ suite "alt-svc broken-endpoint backoff":
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
     check c.h3Endpoint("https", "example.com", 443).isSome
-    c.markBroken("https", "example.com", 443)
+    c.markBroken("https", "example.com", 443, own)
     check c.h3Endpoint("https", "example.com", 443).isNone
 
   test "h3Advertised should tell of an endpoint in its backoff, but not of one withdrawn":
     let c = newAltSvcCache()
     check c.h3Advertised("https", "example.com", 443).isNone
     c.record("https", "example.com", 443, "h3=\":443\"; ma=60; persist=1")
-    c.markBroken("https", "example.com", 443)
+    c.markBroken("https", "example.com", 443, own)
     check c.h3Advertised("https", "example.com", 443).get.port == 443
     c.record("https", "example.com", 443, "clear")
     check c.h3Advertised("https", "example.com", 443).isNone
@@ -146,9 +148,9 @@ suite "alt-svc broken-endpoint backoff":
   test "markWorking should clear an active backoff":
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
-    c.markBroken("https", "example.com", 443)
+    c.markBroken("https", "example.com", 443, own)
     check c.h3Endpoint("https", "example.com", 443).isNone
-    c.markWorking("https", "example.com", 443)
+    c.markWorking("https", "example.com", 443, own)
     check c.h3Endpoint("https", "example.com", 443).isSome
 
   test "re-advertising the same endpoint should not clear the backoff":
@@ -156,14 +158,14 @@ suite "alt-svc broken-endpoint backoff":
     # re-record must not put the client straight back on the dead UDP path.
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
-    c.markBroken("https", "example.com", 443)
+    c.markBroken("https", "example.com", 443, own)
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
     check c.h3Endpoint("https", "example.com", 443).isNone
 
   test "advertising a different alt-authority should start clean":
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
-    c.markBroken("https", "example.com", 443)
+    c.markBroken("https", "example.com", 443, own)
     c.record("https", "example.com", 443, "h3=\"alt.example.com:8443\"; ma=3600")
     let ep = c.h3Endpoint("https", "example.com", 443)
     check ep.isSome
@@ -174,60 +176,76 @@ suite "alt-svc broken-endpoint backoff":
     let c = newAltSvcCache()
     c.record("https", "a.com", 443, "h3=\":443\"; ma=3600")
     c.record("https", "b.com", 443, "h3=\":443\"; ma=3600")
-    c.markBroken("https", "a.com", 443)
+    c.markBroken("https", "a.com", 443, AltSvcEndpoint(host: "a.com", port: 443))
     check c.h3Endpoint("https", "a.com", 443).isNone
     check c.h3Endpoint("https", "b.com", 443).isSome
 
   test "markUnanswered should suppress an endpoint that has not answered":
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
-    c.markUnanswered("https", "example.com", 443)
+    c.markUnanswered("https", "example.com", 443, own)
     check c.h3Endpoint("https", "example.com", 443).isNone
 
   test "markUnanswered should forgive one that has answered once":
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
     for _ in 1 .. 2:
-      c.markWorking("https", "example.com", 443)
+      c.markWorking("https", "example.com", 443, own)
       # Neither the first failure nor hearing of the endpoint again changes anything.
-      c.markUnanswered("https", "example.com", 443)
+      c.markUnanswered("https", "example.com", 443, own)
       c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
       check c.h3Endpoint("https", "example.com", 443).isSome
-      c.markUnanswered("https", "example.com", 443)
+      c.markUnanswered("https", "example.com", 443, own)
       check c.h3Endpoint("https", "example.com", 443).isNone
 
   test "markBroken should use that forgiveness up":
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
-    c.markWorking("https", "example.com", 443)
-    c.markBroken("https", "example.com", 443)
+    c.markWorking("https", "example.com", 443, own)
+    c.markBroken("https", "example.com", 443, own)
     privateAccess(AltSvcCache)
     privateAccess(CacheEntry)
     c.entries["https://example.com:443"].brokenUntil = default(MonoTime)    # it is over
     check c.h3Endpoint("https", "example.com", 443).isSome
-    c.markUnanswered("https", "example.com", 443)
+    c.markUnanswered("https", "example.com", 443, own)
     check c.h3Endpoint("https", "example.com", 443).isNone
+
+  const other = AltSvcEndpoint(host: "example.com", port: 8443)
 
   test "an answer from one alternative should not count for another":
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
-    c.markWorking("https", "example.com", 443)
+    c.markWorking("https", "example.com", 443, own)
     c.record("https", "example.com", 443, "h3=\":8443\"; ma=3600")
-    c.markUnanswered("https", "example.com", 443)
+    c.markUnanswered("https", "example.com", 443, other)
     check c.h3Endpoint("https", "example.com", 443).isNone
+    c.markWorking("https", "example.com", 443, own)          # it comes late
+    check c.h3Endpoint("https", "example.com", 443).isNone
+
+  test "a failure of one alternative should not count for another":
+    let c = newAltSvcCache()
+    c.record("https", "example.com", 443, "h3=\":8443\"; ma=3600")
+    c.markBroken("https", "example.com", 443, own)
+    check c.h3Endpoint("https", "example.com", 443) == some(other)
+    c.markUnanswered("https", "example.com", 443, own)
+    check c.h3Endpoint("https", "example.com", 443) == some(other)
+    c.markWorking("https", "example.com", 443, other)
+    c.markUnanswered("https", "example.com", 443, own)       # that is not its one failure
+    c.markUnanswered("https", "example.com", 443, other)
+    check c.h3Endpoint("https", "example.com", 443) == some(other)
 
   test "the marks on an unknown origin should be no-ops":
     let c = newAltSvcCache()
-    c.markUnanswered("https", "example.com", 443)
-    c.markBroken("https", "example.com", 443)
-    c.markWorking("https", "example.com", 443)
+    c.markUnanswered("https", "example.com", 443, own)
+    c.markBroken("https", "example.com", 443, own)
+    c.markWorking("https", "example.com", 443, own)
     check c.h3Endpoint("https", "example.com", 443).isNone
 
   test "the marks on a nil cache should not raise":
     var c: AltSvcCache = nil
-    c.markUnanswered("https", "example.com", 443)
-    c.markBroken("https", "example.com", 443)
-    c.markWorking("https", "example.com", 443)
+    c.markUnanswered("https", "example.com", 443, own)
+    c.markBroken("https", "example.com", 443, own)
+    c.markWorking("https", "example.com", 443, own)
     check c.h3Endpoint("https", "example.com", 443).isNone
 
   test "h3ConnectMs should leave part of a request's budget for the fallback":
@@ -265,9 +283,9 @@ suite "openH3Tracked":
     # A QUIC handshake proves nothing about what is behind it: only an answer does.
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
-    c.markBroken("https", "example.com", 443)
+    c.markBroken("https", "example.com", 443, own)
     check c.h3Endpoint("https", "example.com", 443).isNone
-    let conn = c.openH3Tracked("example.com", 443, openOk())
+    let conn = c.openH3Tracked("example.com", 443, own, openOk())
     check conn == "conn"
     check c.h3Endpoint("https", "example.com", 443).isNone
 
@@ -277,7 +295,7 @@ suite "openH3Tracked":
     check c.h3Endpoint("https", "example.com", 443).isSome
     var raised = false
     try:
-      discard c.openH3Tracked("example.com", 443, openFails())
+      discard c.openH3Tracked("example.com", 443, own, openFails())
     except QuicError:
       raised = true
     check raised                         # the original error reaches the caller
@@ -293,7 +311,7 @@ suite "openH3Tracked":
       raise e
     var raised = false
     try:
-      discard c.openH3Tracked("example.com", 443, openRefused())
+      discard c.openH3Tracked("example.com", 443, own, openRefused())
     except ValueError:
       raised = true
     check raised
@@ -305,10 +323,10 @@ suite "openH3Tracked":
     for broken in [false, true]:
       let c = newAltSvcCache()
       c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
-      if broken: c.markBroken("https", "example.com", 443)
+      if broken: c.markBroken("https", "example.com", 443, own)
       var raised = false
       try:
-        discard c.openH3Tracked("example.com", 443,
+        discard c.openH3Tracked("example.com", 443, own,
                                 (proc(): string = raise newException(ValueError, "x"))())
       except ValueError:
         raised = true
@@ -317,7 +335,7 @@ suite "openH3Tracked":
 
   test "openH3Tracked on a nil cache should still yield the connection":
     var c: AltSvcCache = nil
-    check c.openH3Tracked("example.com", 443, openOk()) == "conn"
+    check c.openH3Tracked("example.com", 443, own, openOk()) == "conn"
 
 suite "recordFrom scheme gate":
   # RFC 7838 2.1: an alternative service may only be learned from a response that

@@ -148,7 +148,10 @@ proc recordFrom*(c: AltSvcCache, url: Url, header: string) =
   if not url.isTls: return
   c.record("https", url.host, url.port, header)
 
-proc markBroken*(c: AltSvcCache, scheme, host: string, port: int) =
+# Each mark is about the `endpoint` that a connection was made to, and says nothing of the
+# one that the origin offers by now, if that is another.
+
+proc markBroken*(c: AltSvcCache, scheme, host: string, port: int, endpoint: AltSvcEndpoint) =
   ## Note the origin's h3 alternative as broken (RFC 7838 2.4): the QUIC handshake
   ## failed before anything was submitted (or see `markUnanswered`), so `h3Endpoint`
   ## suppresses it for a backoff window and requests go straight to h2/h1. The window
@@ -158,21 +161,24 @@ proc markBroken*(c: AltSvcCache, scheme, host: string, port: int) =
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
+    if e.endpoint != endpoint: return
     e.failures = min(max(e.failures, 0) + 1, 16)      # clamped so the shift below cannot overflow
     let secs = min(brokenBackoffSecs shl (e.failures - 1), brokenBackoffMaxSecs)
     e.brokenUntil = getMonoTime() + initDuration(seconds = secs)
 
-proc markWorking*(c: AltSvcCache, scheme, host: string, port: int) =
+proc markWorking*(c: AltSvcCache, scheme, host: string, port: int, endpoint: AltSvcEndpoint) =
   ## The origin's h3 alternative has answered a request. That clears the backoff, so an
   ## alternative that recovers is used again immediately instead of serving out the
   ## window. A QUIC handshake alone does not: it proves nothing about what is behind it.
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
+    if e.endpoint != endpoint: return
     e.failures = -1
     e.brokenUntil = default(MonoTime)
 
-proc markUnanswered*(c: AltSvcCache, scheme, host: string, port: int) =
+proc markUnanswered*(c: AltSvcCache, scheme, host: string, port: int,
+                     endpoint: AltSvcEndpoint) =
   ## A connection to the origin's h3 alternative was made, but ended, or let a request
   ## run into a timeout, before it had answered anything. That is as good as no
   ## connection, except once for an alternative that has answered before: any connection
@@ -180,8 +186,9 @@ proc markUnanswered*(c: AltSvcCache, scheme, host: string, port: int) =
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
+    if e.endpoint != endpoint: return
     if e.failures < 0: e.failures = 0
-    else: c.markBroken(scheme, host, port)
+    else: c.markBroken(scheme, host, port, endpoint)
 
 proc h3ConnectMs*(connectMs, budgetMs: int): int =
   ## The bound on the QUIC handshake with an alternative, for a request that has
@@ -196,8 +203,8 @@ proc h3ConnectMs*(connectMs, budgetMs: int): int =
   else: max(1, budgetMs div 2)
 
 template openH3Tracked*(cache: AltSvcCache, host: string, port: int,
-                        openExpr: untyped): untyped =
-  ## Open an h3 connection through `openExpr`, keeping the origin's RFC 7838 2.4
+                        endpoint: AltSvcEndpoint, openExpr: untyped): untyped =
+  ## Open an h3 connection to `endpoint` through `openExpr`, keeping the origin's RFC 7838 2.4
   ## bookkeeping in one place: an error out of the open that is the alternative's
   ## fault (`isH3EndpointFailure`: a `QuicError`, or a refused SPKI pin or verify
   ## callback, which is a `ValueError`) marks the alternative broken and is re-raised
@@ -222,11 +229,12 @@ template openH3Tracked*(cache: AltSvcCache, host: string, port: int,
   block:
     let trackedHost = host
     let trackedPort = port
+    let trackedEndpoint = endpoint
     try:
       openExpr
     except CatchableError as e:
       if isH3EndpointFailure(e):
-        cache.markBroken("https", trackedHost, trackedPort)
+        cache.markBroken("https", trackedHost, trackedPort, trackedEndpoint)
       raise
 
 proc h3Endpoint*(c: AltSvcCache, scheme, host: string, port: int): Option[AltSvcEndpoint] =

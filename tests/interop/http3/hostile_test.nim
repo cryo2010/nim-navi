@@ -881,6 +881,16 @@ proc testAltSvc() =
     doAssert waitUntil(seen("left") == seen("joined")), "left open, streamed=" & $streamed
     doAssert where() == "tcp"
     now api.close()
+  when not isSync:             # What fails where it was says nothing of where it is now.
+    let api = client(read = 1000)
+    privateAccess(typeof(api[]))
+    let open = seen("open /never")
+    let request = api.get(twoWay & "/never")
+    doAssert waitUntil(seen("open /never") == open + 1)
+    api.altSvc.record("https", "localhost", port + 1, "h3=\":" & $hasty & "\"")
+    request.failure.must(naviresp.TimeoutError, "a request without an answer")
+    doAssert api.offered, "the new endpoint was blamed"
+    now api.close()
   echo "Alt-Svc was heeded over h3"
 
 proc ws(api: Navi, path: string): auto =

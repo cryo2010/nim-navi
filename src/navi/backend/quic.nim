@@ -115,7 +115,7 @@ type
     bounded: bool
     deadline: MonoTime
     standing: H3Standing
-    endpoint*: AltSvcEndpoint   ## what the client's pool has it for
+    endpoint*: AltSvcEndpoint   ## where it goes to, if the client looked that up
     idleSince: MonoTime         ## the end of its last `request`
 
 proc ngtcp2_version(least: cint): ptr Ngtcp2Info
@@ -735,17 +735,17 @@ proc look*(s: var H3Standing, handle: pointer) =
   if handle != nil and navi_h3_answered(handle) != 0: s.answered = true
 
 proc report*(s: var H3Standing, handle: pointer, cache: AltSvcCache, host: string,
-             port: int, failed: bool) =
+             port: int, endpoint: AltSvcEndpoint, failed: bool) =
   ## A request to the origin `host` and `port` was answered, or `failed` because of the
-  ## endpoint. All that fail with one connection count once.
+  ## `endpoint` that it went to. All that fail with one connection count once.
   s.look(handle)
-  if not failed: cache.markWorking("https", host, port)
+  if not failed: cache.markWorking("https", host, port, endpoint)
   elif not (s.answered or s.judged):
     s.judged = true
-    cache.markUnanswered("https", host, port)
+    cache.markUnanswered("https", host, port, endpoint)
 
 proc report*(c: QuicConn, cache: AltSvcCache, host: string, port: int, failed: bool) =
-  c.standing.report(c.handle, cache, host, port, failed)
+  c.standing.report(c.handle, cache, host, port, c.endpoint, failed)
 
 type H3Leftover* = object
   ## Frees the driver of a dead connection whose last reader was dropped, not finished.
