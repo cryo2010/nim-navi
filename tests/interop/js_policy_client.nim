@@ -48,6 +48,13 @@ proc main() {.async.} =
   timesOut("timeouts.total ends the retries of a status", 700):
     discard await newApi(total = 700, limit = 50).get(Base & "/busy")
   block:
+    let api = newApi(total = 2000, limit = 2)
+    api.config.retry.maxDelay = 60_000
+    let start = epochTime()
+    let r = await api.get(Base & "/later")
+    check("a Retry-After beyond timeouts.total returns the answer at once",
+          r.status == 503 and epochTime() - start < 1.5)
+  block:
     let api = newApi(total = 600)
     api.config.middleware.add asking
     timesOut("a middleware that asks again gets no more of it", 600):

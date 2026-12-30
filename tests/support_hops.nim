@@ -8,8 +8,12 @@
 ##   /digest-to/PORT the same, with a redirect to /seen on that port
 ##   /digest-cookie  a challenge that sets the cookie n=1, then 200 with the Cookie field
 ##   /busy-cookie    503 that sets the cookie n=1, then 200 with the Cookie field
+##   /busy-cookie/N  the same, with the 200 after N ms
+##   /busy/N   503 after N ms
+##   /auth-hang   after 800 ms a Digest challenge, and no answer to one that is met
 ##   /old-cookie     200 that sets the cookie n=0
 ##   /to-slow/N   a redirect to /slow/N
+##   /slow-to-ok/N   a redirect to /ok after N ms
 ##   /slow/N   200 after N ms
 ##   /seen     200 with the Authorization field, or "none"
 ##   /silent   no answer
@@ -48,20 +52,32 @@ proc serveConn(fd: SocketHandle) {.thread.} =
         if "authorization: digest" in head.toLowerAscii: c.reply("302 Found\r\nLocation: /auth")
         else: c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"")
       elif path.startsWith("/to-slow/"): c.reply("302 Found\r\nLocation: " & "/" & path[4 .. ^1])
+      elif path.startsWith("/slow-to-ok/"):
+        sleep(parseInt(path[12 .. ^1]))
+        c.reply("302 Found\r\nLocation: /ok")
+      elif path.startsWith("/busy/"):
+        sleep(parseInt(path[6 .. ^1]))
+        c.reply("503 Service Unavailable")
+      elif path == "/auth-hang":
+        if "uri=" notin head:
+          sleep(800)
+          c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"")
       elif path.startsWith("/slow/"):
         sleep(parseInt(path[6 .. ^1]))
         c.reply("200 OK", "ok")
       elif path == "/old-cookie": c.reply("200 OK\r\nSet-Cookie: n=0; Path=/")
-      elif path in ["/digest-cookie", "/busy-cookie"]:
+      elif path == "/digest-cookie" or path.startsWith("/busy-cookie"):
         var cookie = ""
         for line in head.splitLines:
           if line.toLowerAscii.startsWith("cookie:"): cookie = line[7 .. ^1].strip
         if path == "/digest-cookie" and "uri=" notin head:
           c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"\r\n" &
                   "Set-Cookie: n=1; Path=/")
-        elif path == "/busy-cookie" and "n=1" notin cookie:
-          c.reply("503 Service Unavailable\r\nSet-Cookie: n=1; Path=/")
-        else: c.reply("200 OK", cookie)
+        elif path != "/digest-cookie" and "n=1" notin cookie:
+          c.reply("503 Service Unavailable\r\nSet-Cookie: n=1; Path=/", cookie)
+        else:
+          if path.startsWith("/busy-cookie/"): sleep(parseInt(path[13 .. ^1]))
+          c.reply("200 OK", cookie)
       elif path.startsWith("/digest"):
         if ("uri=\"" & path & "\"") notin head:
           c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"" &

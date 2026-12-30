@@ -22,6 +22,7 @@ const server = http.createServer((req, res) => {
   const say = (status, headers, body) => { res.writeHead(status, headers); res.end(body); };
   if (req.url === '/silent') return;                              // no answer at all
   if (req.url === '/busy') { setTimeout(() => say(503, {}, 'busy'), 200); return; }
+  if (req.url === '/later') { say(503, {'Retry-After': '30'}, 'later'); return; }
   if (req.url === '/drip') {                                      // a body without an end
     res.writeHead(200);
     const t = setInterval(() => res.write('x'), 50);

@@ -1,7 +1,7 @@
 ## Shared spec: a timeout too long to compute with, or a negative one, is no limit, and no
-## error. Instantiated
-## by test_big_timeouts.nim, test_big_timeouts_async.nim and test_big_timeouts_chronos.nim,
-## which import their client and define `bigBackend` and the shim `scenario`.
+## error. Instantiated by test_big_timeouts.nim, test_big_timeouts_async.nim and
+## test_big_timeouts_chronos.nim, which import their client and define `bigBackend` and the
+## shim `scenario`.
 let origins = [("HTTP/1.1", startOrigin(tls = false).url("")),
                ("HTTP/2", startOrigin(tls = true).url(""))]
 let hops = startHops()

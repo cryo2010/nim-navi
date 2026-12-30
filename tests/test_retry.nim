@@ -1,5 +1,6 @@
 ## Retry backoff unit tests, focused on Retry-After parsing (RFC 9110).
 import unittest
+from std/os import sleep
 import navi/core/[headers, response, retry, request]
 import navi/backend/timing
 
@@ -27,9 +28,17 @@ suite "retry backoff (Retry-After)":
 
   test "a malformed HTTP-date Retry-After falls back to exponential backoff (#530)":
     # Each of these raised a Defect in `times.parse`, which ends the program.
-    for raw in ["Sun, 06 Nov 2094 08:49:37 GM", "Sun, 06 Nov 2094 08:49:61 GMT",
-                "Sun, 06 Nov 2094 08:60:00 GMT"]:
-      check backoffMs(1, respWith(raw), policy) in [100, 5000]
+    for raw in ["Sun, 06 Nov 2094 08:49:61 GMT", "Sun, 06 Nov 2094 08:60:00 GMT"]:
+      check backoffMs(1, respWith(raw), policy) == 100
+    # This one can be read: the zone is always GMT.
+    check backoffMs(1, respWith("Sun, 06 Nov 2094 08:49:37 GM"), policy) == 5000
+
+  test "a budget that has just run out is not taken for no budget":
+    let ends = initRetryDeadline(1)
+    sleep(5)
+    check ends.isSpent
+    check ends.attemptBudgetMs == 1              # 0 would mean without a limit
+    check initRetryDeadline(0).attemptBudgetMs == 0
 
   test "all three date forms of RFC 9110 are honored":
     for raw in ["Sun, 06 Nov 2094 08:49:37 GMT", "Sunday, 06-Nov-44 08:49:37 GMT",

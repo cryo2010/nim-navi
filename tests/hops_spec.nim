@@ -4,8 +4,9 @@
 ## and define `hopsBackend` and the shim `scenario`.
 let origin = startHops()
 
-template timesOut(limitMs, maxHits: int, body: untyped) =
-  ## `body` ends with a TimeoutError soon after `limitMs`, after `maxHits` requests at most.
+template timesOut(limitMs, maxHits: int, body: untyped; lateMs = 1500) =
+  ## `body` ends with a TimeoutError within `lateMs` after `limitMs`, and after
+  ## `maxHits` requests at most.
   hits.store(0)
   let start = getMonoTime()
   var error = "nothing"
@@ -14,7 +15,7 @@ template timesOut(limitMs, maxHits: int, body: untyped) =
   let ms = (getMonoTime() - start).inMilliseconds.int
   checkpoint error & " after " & $ms & " ms, " & $hits.load & " requests"
   check error.startsWith("TimeoutError")
-  check ms >= limitMs - 50 and ms < limitMs + 1500
+  check ms >= limitMs - 50 and ms < limitMs + lateMs
   check hits.load <= maxHits
 
 proc newApi(total = 0, attempt = 0, limit = 0): Navi =

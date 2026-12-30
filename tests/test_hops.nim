@@ -1,7 +1,7 @@
 ## Deadlines across the requests of one call, on the sync client: hops_spec.nim, and
 ## parallel(), which only this client has.
 import unittest
-import std/[monotimes, times, options, strutils, atomics]
+import std/[monotimes, times, options, os, strutils, atomics]
 import navi
 from navi/core/cookies import newCookieJar
 import ./support_hops
@@ -50,15 +50,65 @@ suite "one deadline for all requests of a batch (#533)":
     api.close()
 
   test "the time that other origins take does not count for timeouts.attempt":
-    let other = startHops()
+    # 1.2 s in all, and 600 ms for each. The redirect waits for the other origin.
     let api = newApi(attempt = 1000)
-    let r = api.parallel([origin & "/to-slow/200", other & "/slow/300", other & "/slow/300",
-                          other & "/slow/300"])
-    for i in 0 .. 3: check r[i].status == 200
+    for r in api.parallel([origin & "/to-slow/600", startHops() & "/slow/600"]):
+      check r.status == 200
+    api.close()
+
+  test "a retry after a status gets a new timeouts.attempt":
+    let api = newApi(attempt = 1000, limit = 1)
+    check api.parallel([origin & "/busy/600"])[0].status == 503
+    api.close()
+
+  test "a new attempt does not get what is left of another's":
+    # The second round has a redirect with 400 ms left and a retry that takes 600.
+    let api = newApi(attempt = 1000, limit = 1)
+    for r in api.parallel([origin & "/slow-to-ok/600", origin & "/busy-cookie/600"]):
+      check r.status == 200
+    api.close()
+
+  test "with middleware, one request after another uses up timeouts.total":
+    var cfg = initNaviConfig()
+    cfg.timeouts.total = 1000
+    cfg.middleware.add proc(ctx: NaviContext) = ctx.next()
+    let api = newNavi(cfg)
+    timesOut(1000, 2):
+      discard api.parallel([origin & "/slow/700", origin & "/slow/700"])
     api.close()
 
   test "a retry sends the cookies that the answer before it has set":
     let api = newApi(limit = 1)
     discard api.get(origin & "/old-cookie")
     check api.parallel([origin & "/busy-cookie"])[0].body == "n=1"
+    api.close()
+
+  test "but a Cookie header of the config stays":
+    var cfg = initNaviConfig()
+    cfg.headers["cookie"] = "mine=1"
+    cfg.retry.limit = 1
+    let api = newNavi(cfg)
+    let r = api.parallel([origin & "/busy-cookie"])[0]
+    check r.status == 503 and r.body == "mine=1"
+    api.close()
+
+suite "what the sync client does without a guard":
+  test "the answer to a digest challenge gets the rest of timeouts.attempt":
+    let api = newApi(attempt = 1000)
+    api.config.auth = digestAuth("u", "p")
+    timesOut(1000, 2, (discard api.get(origin & "/auth-hang")), lateMs = 600)
+    api.close()
+
+  test "a body that a middleware makes gets the rest of timeouts.total":
+    var cfg = initNaviConfig()
+    cfg.timeouts.total = 1000
+    cfg.middleware.add proc(ctx: NaviContext) =
+      sleep(800)
+      ctx.req.bodyStream = proc(): string =
+        sleep(20)
+        "x"
+      ctx.req.hasStreamedBody = true
+      ctx.next()
+    let api = newNavi(cfg)
+    timesOut(1000, 1, (discard api.post(origin & "/silent")), lateMs = 600)
     api.close()
