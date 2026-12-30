@@ -849,7 +849,8 @@ proc runClose(ca, goodUrl, silentUrl: string) =
         case what
         of "request": closeDuring api.get(silentUrl)
         of "stream": closeDuring api.stream.get(silentUrl)
-        else: closeDuring api.websocket("wss://localhost:" & $silentPort & "/")
+        # (One address: a second one would wake the race as well, now or later.)
+        else: closeDuring api.websocket("wss://127.0.0.1:" & $silentPort & "/")
         waitUntil openFds() <= fds
         doAssert cached() == before
     check "closing the client while its h3 connect waits: no other address is tried":
