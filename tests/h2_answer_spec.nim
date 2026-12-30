@@ -80,3 +80,21 @@ suite "h2 answers (" & answerBackend & ")":
           check api.outcome("/ok", streamed) == "200 fine"
           check requests.load == 2
           await api.close()
+
+  test "what arrives in the same read as a reset is handed out first":
+    scenario:
+      for i in 0 ..< 5:
+        let api = newApi()
+        let sr = await api.stream(GET, answers & "/reset")
+        check sr.status == 200
+        check (await sr.readChunk()) == "fi"
+        expect IOError: discard await sr.readChunk()
+        let events = await api.sse(answers & "/reset-event")
+        let event = await events.next()
+        check event.isSome and event.get.data == "one"
+        await events.close()
+        let ws = await api.websocket(answers.replace("https", "wss") & "/reset-ws")
+        check (await ws.receive()).data == "hi"
+        await ws.close()
+        check (await api.get(answers & "/ok")).body == "fine"
+        await api.close()

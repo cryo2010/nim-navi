@@ -59,7 +59,8 @@ type
     streamed: bool           ## the body is staged piece by piece once the stream is open
     sink: bool               ## the response body is read with `readChunk`, which paces the
                              ## peer: the receive window opens as the chunks are taken
-    headersIn: bool          ## `sink` only: `resp` has the status and headers
+    headersIn: bool          ## `sink` only: `resp` has the status and headers, and they are
+                             ## still wanted
     chunks: Deque[string]    ## `sink` only: body that `readChunk` has yet to take, one
                              ## entry per read off the socket, so that it is handed on in
                              ## the steps it came in
@@ -202,9 +203,11 @@ proc noteFramed(mux: H2Mux, st: H2Stream) =
 
 proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
             discardBody = false) =
-  ## The outcome of `st`: the response in `st.resp`, or `error`. With `discardBody` the
-  ## chunks that `readChunk` has not taken yet are not wanted either.
-  if discardBody: st.chunks.clear()
+  ## The outcome of `st`: the response in `st.resp`, or `error`. With `discardBody` what
+  ## has arrived and not been taken yet is not wanted either.
+  if discardBody:
+    st.chunks.clear()
+    st.headersIn = false
   if st.over: return
   st.over = true
   st.error = error
@@ -406,9 +409,10 @@ proc failAll(mux: H2Mux) =
 # --- the reader ---------------------------------------------------------
 
 proc advance(mux: H2Mux, st: H2Stream) =
-  ## The peer has sent something on `st`.
+  ## The peer has sent something on `st`. If the last of it was a reset, what came before
+  ## is still handed out, and then the error.
   let h2 = mux.h2
-  if h2.streamReset(st.id):
+  if h2.streamReset(st.id) and not h2.streamResetByPeer(st.id):
     let error = mux.resetError(st)
     mux.noteFramed(st)
     discard h2.takeResponse(st.id)
@@ -425,13 +429,15 @@ proc advance(mux: H2Mux, st: H2Stream) =
       st.chunks.addLast raw
       news = true
   if h2.streamEnded(st.id):
+    let reset = if h2.streamReset(st.id): mux.resetError(st) else: nil
     let short = h2.streamLengthMismatch(st.id)   # body != declared Content-Length
     mux.noteFramed(st)
     st.resp = h2.takeResponse(st.id)
     # (An `if` expression would be a nil `ref IOError` converted to its parent type, which
     # is undefined behaviour in the C that Nim makes of it.)
     var error: ref CatchableError
-    if short: error = newException(IOError, bodyLengthErr)
+    if reset != nil: error = reset
+    elif short: error = newException(IOError, bodyLengthErr)
     mux.settle(st, error)
   elif news: st.wake()
 
@@ -759,7 +765,7 @@ proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: strin
                      connectTunnel or bodyStream != nil or asyncStream != nil,
                      sink = true, cap, abort)
   mux.carryOut(st, bodyStream, asyncStream, trailers, abort)
-  if st.error != nil and st.chunks.len == 0: raise st.error
+  if st.error != nil and not st.headersIn: raise st.error
   return st
 
 proc openRequest*(mux: H2Mux, headers: seq[(string, string)], body: string,
@@ -792,7 +798,7 @@ proc awaitHeaders*(mux: H2Mux, st: H2Stream, abort: CancelToken = nil) {.async.}
   ## Wait until the response headers of `st` are in (`respSnapshot`). Raises if there will
   ## be none; the stream has then ended, as it has if this is cancelled or `abort` trips.
   mux.whileWanted(st, abort): awaitHead(st)
-  if st.error != nil and st.chunks.len == 0: raise st.error
+  if st.error != nil and not st.headersIn: raise st.error
 
 proc respSnapshot*(st: H2Stream): H2Response = st.resp
   ## Status and headers of a stream once they are in.

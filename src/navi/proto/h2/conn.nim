@@ -36,6 +36,7 @@ type
     reset: bool
     refused: bool         ## RST_STREAM(REFUSED_STREAM) before anything else: the server
                           ## did not process it
+    resetByPeer: bool     ## `reset`, by a RST_STREAM of the peer's
     tooLarge: bool        ## response body exceeded maxBodyBytes (we RST'd it)
     hdrBuf: string
     hdrEndStream: bool
@@ -848,6 +849,7 @@ proc handleRstStream(c: H2Conn, f: Frame, outbuf: var string) =
     # answer has done something with the request.
     s.refused = not s.began and readU32(f.payload, 0) == errRefusedStream
     s.reset = true
+    s.resetByPeer = true
     s.ended = true
     closeSendSide(f.streamId, s, outbuf)     # drop any queued body; no DATA after RST
 
@@ -975,6 +977,12 @@ proc streamEnded*(c: H2Conn, streamId: uint32): bool =
 proc streamReset*(c: H2Conn, streamId: uint32): bool =
   let s = c.streams.getOrDefault(streamId)
   s != nil and s.reset
+
+proc streamResetByPeer*(c: H2Conn, streamId: uint32): bool =
+  ## Whether it was the peer that reset the stream. What it sent before that is good, unlike
+  ## the response of a stream that we have reset.
+  let s = c.streams.getOrDefault(streamId)
+  s != nil and s.resetByPeer
 
 proc streamTooLarge*(c: H2Conn, streamId: uint32): bool =
   ## The stream was RST because its body exceeded `maxBodyBytes`.

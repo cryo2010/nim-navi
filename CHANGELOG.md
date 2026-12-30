@@ -119,6 +119,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   server's, for good. It now also holds for the shared h2 and h3 connections, which it did
   not cover at all. The sync client still closes them with the next request, and no longer
   reuses an h3 connection beyond the limit either (#590).
+- **asyncdispatch, chronos: what arrives over HTTP/2 together with a reset is no longer
+  lost.** When a server sent the last of its data and an RST_STREAM in one flight, the data
+  was thrown away, and `stream()`, `sse()` or `websocket()` could raise although the
+  response had begun. The data is now handed out first and the error raised after it, as on
+  the sync client, over h1 and over h3 (#591).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one

@@ -30,6 +30,14 @@ proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   of "/two-status": head([(":status", "200"), (":status", "404")]) & body("fine")
   of "/newline": head([(":status", "200"), ("x", "a\r\nset-cookie: b=c")]) & body("fine")
   of "/short": ok & body("fin")
+  # The server gives up in the middle.
+  of "/reset": ok & encodeData(sid, "fi", endStream = false) & encodeRstStream(sid, errCancel)
+  of "/reset-event":
+    head([(":status", "200"), ("content-type", "text/event-stream")]) &
+      encodeData(sid, "data: one\n\n", endStream = false) & encodeRstStream(sid, errCancel)
+  of "/reset-ws":
+    head([(":status", "200")]) & encodeData(sid, "\x81\x02hi", endStream = false) &
+      encodeRstStream(sid, errCancel)
   # The server says that it did not process the request, but something of the answer was there.
   of "/refused-103": head([(":status", "103")]) & refusal
   of "/refused-200": ok & encodeData(sid, "fi", endStream = false) & refusal
@@ -53,12 +61,12 @@ proc serve(fd: SocketHandle) {.thread.} =
                            keyFile = dir / "localhost.key.pem")
       discard SSL_CTX_set_alpn_select_cb(ctx.context, pickAlpn, nil)
       ctx.wrapConnectedSocket(c, handshakeAsServer)
-      c.send(encodeSettings([]), {})
+      c.send(encodeSettings([(settingsEnableConnectProtocol, 1'u32)]), {})
       let enc = HpackEncoder()
       var dec = initHpackDecoder()
       var frames: FrameDecoder
       var preface = connectionPreface.len
-      var path = ""
+      var path, verb = ""
       while true:
         let data = c.recv(16384)
         if data.len == 0: break
@@ -72,7 +80,9 @@ proc serve(fd: SocketHandle) {.thread.} =
           elif f.typ == uint8(ftHeaders):
             for (k, v) in dec.decode(f.payload):
               if k == ":path": path = v
-          if f.typ in {uint8(ftHeaders), uint8(ftData)} and (f.flags and flagEndStream) != 0:
+              if k == ":method": verb = v
+          if f.typ == uint8(ftHeaders) and verb == "CONNECT" or
+             f.typ in {uint8(ftHeaders), uint8(ftData)} and (f.flags and flagEndStream) != 0:
             requests.atomicInc
             c.send(answer(path, f.streamId, enc), {})
     except CatchableError: discard
