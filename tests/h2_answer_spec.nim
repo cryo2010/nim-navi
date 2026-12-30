@@ -98,3 +98,22 @@ suite "h2 answers (" & answerBackend & ")":
         await ws.close()
         check (await api.get(answers & "/ok")).body == "fine"
         await api.close()
+
+  test "so is the head, if there is nothing else":
+    scenario:
+      let api = newApi()
+      let sr = await api.stream(GET, answers & "/reset-head")
+      check sr.status == 200
+      expect IOError: discard await sr.readChunk()
+      let ws = await api.websocket(answers.replace("https", "wss") & "/reset-head")
+      try: check (await ws.receive()).kind == wmClose
+      except IOError: discard
+      await api.close()
+
+  test "of a response over maxResponseBytes nothing is":
+    scenario:
+      let api = newApi()
+      api.config.maxResponseBytes = 1
+      check api.outcome("/reset", streamed = true) ==
+        (if answerBackend == "sync": "body: " else: "") & "ResponseTooLargeError"
+      await api.close()

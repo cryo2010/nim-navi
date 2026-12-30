@@ -32,6 +32,7 @@ proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   of "/short": ok & body("fin")
   # The server gives up in the middle.
   of "/reset": ok & encodeData(sid, "fi", endStream = false) & encodeRstStream(sid, errCancel)
+  of "/reset-head": head([(":status", "200")]) & encodeRstStream(sid, errCancel)
   of "/reset-event":
     head([(":status", "200"), ("content-type", "text/event-stream")]) &
       encodeData(sid, "data: one\n\n", endStream = false) & encodeRstStream(sid, errCancel)

@@ -117,8 +117,11 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **asyncdispatch, chronos: `idleConnTimeout` closes connections on time.** They were closed
   when the next request came, so a client that went quiet kept its sockets, and the
   server's, for good. It now also holds for the shared h2 and h3 connections, which it did
-  not cover at all. The sync client still closes them with the next request, and no longer
-  reuses an h3 connection beyond the limit either (#590).
+  not cover at all. The sync client still closes them with the next request, to whichever
+  origin, and no longer reuses an h3 connection beyond the limit either (#590).
+- **sync: a WebSocket over HTTP/2 that ends right after it was accepted no longer hangs.**
+  When the end of the stream arrived in the same flight as the server's 200, `receive`
+  waited for more, for good unless `timeouts.read` was set.
 - **asyncdispatch, chronos: what arrives over HTTP/2 together with a reset is no longer
   lost.** When a server sent the last of its data and an RST_STREAM in one flight, the data
   was thrown away, and `stream()`, `sse()` or `websocket()` could raise although the

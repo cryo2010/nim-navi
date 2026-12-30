@@ -61,11 +61,17 @@ type
                               ## by every later receive
   WebSocket* = ref WebSocketObj
 
+proc takeTunnel(w: WsH2) =
+  ## Buffer what has arrived in the tunnel, and note its end.
+  let body = w.h2.takeBody(w.sid)         # drain before the eof check: a final DATA
+  if body.len > 0: w.inbuf.add body       # frame can carry END_STREAM with its payload
+  if w.h2.connError.len > 0 or w.h2.streamEnded(w.sid) or w.h2.streamReset(w.sid):
+    w.eof = true
+
 proc advance(w: WsH2, chunk: string) =
   ## Take in what the socket brought ("" at its end): `feed` answers PING /
   ## SETTINGS, replenishes flow-control windows, and releases any window-blocked
-  ## outbound DATA (returned as bytes to write). Buffer inbound tunnel bytes and
-  ## note a half-close.
+  ## outbound DATA (returned as bytes to write).
   inc w.heard
   if chunk.len == 0:
     w.eof = true
@@ -77,10 +83,7 @@ proc advance(w: WsH2, chunk: string) =
       w.stalled = e
       raise
     except CatchableError: w.eof = true   # what was just read still counts
-  let body = w.h2.takeBody(w.sid)         # drain before the eof check: a final DATA
-  if body.len > 0: w.inbuf.add body       # frame can carry END_STREAM with its payload
-  if w.h2.connError.len > 0 or w.h2.streamEnded(w.sid) or w.h2.streamReset(w.sid):
-    w.eof = true
+  w.takeTunnel()
 
 proc pumpH2(w: WsH2) = w.advance(w.sock.recvSome())
   ## One blocking read, so callers stay in control.
@@ -375,7 +378,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
       "WebSocket over h2 rejected with :status " & $answer.status)
   rearm(conn, client.config.readMs)      # `total` was for the open (see `sendRaw`)
   let w = WsH2(sock: conn, h2: h2, sid: sid)
-  w.inbuf.add h2.takeBody(sid)           # any DATA already buffered behind the 2xx
+  w.takeTunnel()                         # what came with the 2xx, the end included
   result = WebSocket(tr: WsTransport(kind: wkH2, h2c: w), open: true,
                      readMs: client.config.readMs,
                      sendMs: client.config.totalMs,
