@@ -11,23 +11,21 @@ when not defined(js):
 
 import std/[asyncjs, jsffi]
 from std/strutils import cmpIgnoreCase
-import ../core/[headers, url, request, response, cancel, sinkgate]
-import ./jserrors
+import ../core/[headers, url, request, response, sinkgate]
+import ./[jserrors, jsscope]
+export jsscope.sleep
 
 type
   BodySink* = proc(data: seq[byte]): Future[void] {.closure.}
-    ## Streaming download sink for the js backend. Awaitable: `drainToSink` `await`s
+    ## Streaming download sink for the js backend. Awaitable: `receive` `await`s
     ## it per chunk read from the fetch `ReadableStream`, so a slow sink naturally
     ## paces reads from the stream rather than buffering the whole body. Takes an
     ## owned `seq[byte]` (the chunk crosses an `await`).
     ##
     ## Deliberately `seq[byte]`, unlike the native backends' `string` sink: the chunk
     ## originates as a JS `Uint8Array` (bulk-copied into Nim, so there is no owned
-    ## Nim buffer to move regardless of type), and `seq[byte]` is the
-    ## binary-clean representation here -- the buffered `.text()` path goes through a
-    ## JS (UTF-16) string and a UTF-8 transcode, so routing bytes through it would
-    ## risk the same lossiness. Portable sinks targeting both js and native must
-    ## handle both element types.
+    ## Nim buffer to move regardless of type). Portable sinks targeting both js and
+    ## native must handle both element types.
 
   GatedBodySink* = proc(data: seq[byte]): Future[bool] {.closure.}
     ## A response sink for `request()` that can stop the download early. Like
@@ -88,7 +86,7 @@ proc bytesOfBody*(s: string): seq[byte] {.importjs: "Array.prototype.slice.call(
   ## are plain JS arrays of byte values, so this is a native array copy rather than
   ## a per-char loop. For the buffered-body fallback that hands a buffered body to
   ## a `seq[byte]` sink.
-proc bodyReader*(res: JsObject): JsObject {.importjs: """((res, done) =>
+proc bodyReader(res: JsObject): JsObject {.importjs: """((res, done) =>
   res.body ? res.body.getReader() : {read: async () => {
     if (done) return {done};
     done = true;
@@ -96,24 +94,10 @@ proc bodyReader*(res: JsObject): JsObject {.importjs: """((res, done) =>
   }})(#, false)""".}
   ## A 204, 205 or 304 response, and one to a HEAD, has `null` for a body, and so has every
   ## response on a runtime that does not stream them.
-proc setTimeout(cb: proc (), ms: int) {.importjs: "setTimeout(#, #)".}
-proc abortAfter(ms: int): JsObject {.importjs: "AbortSignal.timeout(#)".}
 proc newAbortController(): JsObject {.importjs: "new AbortController()".}
 proc abort(c: JsObject) {.importjs: "#.abort()".}
 proc signalOf(c: JsObject): JsObject {.importjs: "#.signal".}
-proc anySignal(a, b: JsObject): JsObject {.importjs: "AbortSignal.any([#, #])".}
-
-proc readChunkJs(reader: JsObject): Future[JsObject] {.importjs: "#.read()".}
-
-proc readChunk(reader: JsObject): Future[JsObject] {.async.} =
-  ## `reader.read()`, with a native JS rejection (undici's TypeError("terminated")
-  ## when the connection drops mid-body, an AbortError) turned into a Nim `IOError`
-  ## carrying its cause, so `except CatchableError` handlers (the SSE reconnect loop,
-  ## `drain`, the retry loop) see it instead of a foreign error escaping them all.
-  try:
-    result = await readChunkJs(reader)
-  except:  # noqa: bare - a body-read rejection is a native JS error (no Nim m_type)
-    rethrow caught("navi: body read failed: ")
+proc read(reader: JsObject): Future[JsObject] {.importjs: "#.read()".}
 
 proc fetchTarget(req: Request): cstring =
   ## The URL for `fetch`, which would say no more of a bad one than "fetch failed".
@@ -121,7 +105,7 @@ proc fetchTarget(req: Request): cstring =
   let target = result
   refuse("invalid URL '" & $target & "'"): checkUrl(target)
 
-proc buildInit(req: Request, signal: JsObject, hasSignal: bool): JsObject =
+proc buildInit(req: Request, signal: JsObject): JsObject =
   result = newJsObject()
   result["method"] = cstring($req.verb)
   let h = newHeaders()
@@ -134,8 +118,7 @@ proc buildInit(req: Request, signal: JsObject, hasSignal: bool): JsObject =
     result["body"] = bodyToU8(req.body)   # raw bytes, not a transcoded cstring
   result["redirect"] = cstring("follow")      # the browser follows redirects
   result["credentials"] = cstring("include")  # and owns the cookie jar
-  if hasSignal:
-    result["signal"] = signal   # aborts on timeout and/or the caller's cancel
+  result["signal"] = signal
 
 proc readHeaders(res: JsObject): Headers =
   result = initHeaders()
@@ -153,10 +136,69 @@ proc readHeaders(res: JsObject): Headers =
   for i in 0 ..< jsLen(cookies):
     result.add("set-cookie", fromLatin1(cookies[i]))
 
-proc toResponse(res: JsObject, body: string): Response =
-  initResponse(res["status"].to(int), $res["statusText"].to(cstring),
+type Fetched* = ref object
+  ## A response of `fetch` whose body has not been read yet. `abort` it if it will not be.
+  res: JsObject
+  scope: Scope                ## what it is part of; its end aborts it
+  hook: int
+  controller: JsObject        ## its AbortController
+  reader: JsObject            ## the reader of its body, from the first `pull` on
+
+proc finish(f: Fetched) = f.scope.forget(f.hook)
+
+proc abort*(f: Fetched) =
+  ## Drop what is left of the response, so that the runtime frees the connection.
+  f.finish()
+  f.controller.abort()
+
+proc open*(req: Request, scope: Scope): Future[Fetched] {.async.} =
+  ## Send `req`; resolved with the response once its head has arrived. Redirects and
+  ## decoding are the runtime's.
+  scope.check()
+  let controller = newAbortController()
+  let target = fetchTarget(req)
+  let init = buildInit(req, signalOf(controller))
+  let f = Fetched(scope: scope, controller: controller)
+  f.hook = scope.onEnd(proc () {.gcsafe, raises: [].} = controller.abort())
+  try: f.res = await fetch(target, init)
+  except:  # noqa: bare - a fetch rejection is a native JS error (no Nim m_type)
+    let e = caught("navi: fetch failed: ", sending = true)
+    f.finish()
+    scope.check()              # its end, if that is why
+    rethrow e
+  return f
+
+proc head*(f: Fetched): Response =
+  ## The status and the headers, with an empty body.
+  initResponse(f.res["status"].to(int), $f.res["statusText"].to(cstring),
                "",                    # fetch does not expose the negotiated version
-               readHeaders(res), body)
+               readHeaders(f.res), "")
+
+proc pull(f: Fetched): Future[JsObject] {.async.} =
+  ## The next chunk of the body, a `Uint8Array` that is not empty, or nil at its end.
+  var chunk: JsObject
+  while true:
+    try:
+      f.scope.check()
+      if f.reader.isNil: f.reader = bodyReader(f.res)
+      chunk = await f.reader.read()
+    except:  # noqa: bare - a body-read rejection is a native JS error (no Nim m_type),
+             # e.g. undici's TypeError("terminated") when the connection drops
+      let e = caught("navi: body read failed: ")
+      f.scope.check()
+      rethrow e
+    f.scope.check()
+    if chunk["done"].to(bool):
+      f.finish()
+      return default(JsObject)
+    if jsLen(chunk["value"]) > 0: return chunk["value"]
+
+proc readOne*(f: Fetched): Future[seq[byte]] {.async.} =
+  ## The next non-empty chunk of the body as bytes, or @[] at its end. The caller applies the
+  ## size cap.
+  let chunk = await f.pull()
+  if chunk.isNil: return newSeq[byte](0)
+  return joinBytes(jsArray(chunk))
 
 proc tooLarge() {.noreturn.} =
   fail(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
@@ -166,149 +208,46 @@ proc announcedBytes(res: JsObject): float {.importjs: """((res) =>
     ? Number(res.headers.get('content-length')) || 0 : 0)(#)""".}
   ## The size of the body if its head tells: not for a compressed one, which arrives here
   ## decoded. A `float`, since an `int` has 32 bits.
-proc cancelReader(reader: JsObject) {.importjs: "#.cancel?.().catch(() => {})".}
 
-proc eachChunk(res: JsObject, cap: int,
-               take: proc(chunk: JsObject): Future[void]): Future[void] {.async.} =
+proc eachChunk(f: Fetched, cap: int,
+               take: proc (chunk: JsObject): Future[void]): Future[void] {.async.} =
   ## Hand the chunks of the body to `take`, awaiting it so that it paces the reads
   ## (backpressure). More than `cap` bytes (when > 0), counted after decoding, raise
   ## `ResponseTooLargeError`, at once if the head announces them. An error frees the
   ## connection.
-  let reader = bodyReader(res)
   try:
-    if cap > 0 and announcedBytes(res) > cap.float: tooLarge()
+    if cap > 0 and announcedBytes(f.res) > cap.float: tooLarge()
     var seen = 0.0
     while true:
-      let chunk = await readChunk(reader)
-      if chunk["done"].to(bool): break
-      if jsLen(chunk["value"]) == 0: continue
-      seen += jsLen(chunk["value"]).float
+      let chunk = await f.pull()
+      if chunk.isNil: break
+      seen += jsLen(chunk).float
       if cap > 0 and seen > cap.float: tooLarge()
-      await take(chunk["value"])
-  except:  # noqa: bare - whatever it was, `caught` returns or passes it on
-    cancelReader(reader)
-    rethrow caught("navi: sink failed: ")
+      await take(chunk)
+  except:  # noqa: bare - the sink is the caller's code
+    let e = caught("navi: sink failed: ")
+    f.abort()
+    rethrow e
 
-proc readBody(res: JsObject, cap: int): Future[string] {.async.} =
-  ## The whole body, byte for byte: `res.text()` would decode it as UTF-8, which loses
-  ## every byte that is not.
-  let chunks = jsArray()
-  await eachChunk(res, cap, proc(chunk: JsObject): Future[void] {.async.} =
-    chunks.push(chunk))
-  return joinBytes(chunks).asString
-
-proc drainToSink*(res: JsObject, sink: BodySink, cap: int): Future[void] =
-  ## Stream the response body to `sink`; see `eachChunk`.
-  eachChunk(res, cap, proc(chunk: JsObject): Future[void] = sink(joinBytes(jsArray(chunk))))
-
-proc readOne*(reader: JsObject): Future[seq[byte]] {.async.} =
-  ## Read one non-empty chunk from a fetch body reader as bytes, or @[] at end of
-  ## body. The pull equivalent of `drainToSink`; the caller holds the reader across
-  ## calls and applies the size cap.
-  while true:
-    let chunk = await readChunk(reader)
-    if chunk["done"].to(bool): return newSeq[byte](0)
-    let arr = chunk["value"]
-    if jsLen(arr) == 0: continue            # empty chunk mid-stream: read more
-    return joinBytes(jsArray(arr))
-
-proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
-                    cancel: CancelToken = nil, cap = 0,
-                    userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
-  ## One request/response through `fetch`. With a `sink`, the body streams to it
-  ## and `Response.body` is left empty; otherwise the body is buffered. A nonzero
-  ## `timeout` aborts the fetch after that many ms; `cancel` aborts it on demand.
-  ## `cap` (when > 0) caps the body size.
-  ##
-  ## `userSink`/`gate` (when set) are the buffered `request()` gated-sink path: after
-  ## the headers arrive the gate decides whether this response is surfaced; if so the
-  ## body streams to `userSink` (a wrapped sink that raises `SinkStopSignal` on an
-  ## early stop, which aborts the fetch body and returns a truncated response); if not
-  ## the body is buffered for the policy layer. To make the early-stop abort possible
-  ## an AbortController is always created when `userSink` is set (folded into the
-  ## signal combination), even without a cancel token or timeout.
-  var controller: JsObject
-  let wantCancel = cancel != nil
-  var hook = 0
-  let wantGated = not userSink.isNil and not gate.isNil
-  if wantCancel or wantGated:
-    controller = newAbortController()
-    if wantCancel:
-      hook = cancel.armHook(proc() {.gcsafe, raises: [].} = controller.abort())
-  let target = fetchTarget(req)
-  var signal: JsObject
-  let haveController = wantCancel or wantGated
-  if haveController and timeout > 0: signal = anySignal(signalOf(controller), abortAfter(timeout))
-  elif haveController:               signal = signalOf(controller)
-  elif timeout > 0:                  signal = abortAfter(timeout)
-  let init = buildInit(req, signal, haveController or timeout > 0)
-  var res: JsObject
-  try:
-    res = await fetch(target, init)
-  except:  # noqa: bare - a fetch rejection is a native JS error (no Nim m_type),
-           # so a typed `except` would re-raise it. Surface it as a Nim exception
-           # the retry loop and user `try/except` can handle like any transport error.
-    if wantCancel and cancel.cancelled:
-      fail(RequestCancelledError, "navi: request cancelled")
-    rethrow caught("navi: fetch failed: ", sending = true)
-  finally:
-    cancel.disarmHook(hook)
-  if wantGated:
-    # js `fetch` hides the negotiated version, so httpVersion is "" (protocolAllowed
-    # passes on js, http == {}); the redirect/digest mirrors are inert (fetch follows
-    # redirects itself, js has no digest), so the gate reduces to the retry/throw
-    # decisions the js retry mirror fills.
-    let snap = toResponse(res, "")
-    if gate.wantsDelivery("", snap.status, snap.headers):
-      try:
-        await drainToSink(res, userSink, cap)
-      except SinkStopSignal:
-        abort(controller)              # stop the body stream; the request still returns
-        var r = toResponse(res, "")
-        r.bodyTruncated = true
-        return r
-      return toResponse(res, "")
-    # Not surfaced: buffer for the policy layer (the runCore fallback delivers a
-    # surfaced final body via the same userSink).
-    result = toResponse(res, await readBody(res, cap))
-  elif sink.isNil:
-    result = toResponse(res, await readBody(res, cap))
+proc receive*(f: Fetched, cap: int, userSink: BodySink = nil,
+              gate: SinkGate = nil): Future[Response] {.async.} =
+  ## The whole response, its body of `cap` bytes at most. With `userSink` and `gate` the
+  ## body streams to the sink if the gate lets this response be surfaced, and is buffered
+  ## for the policy layer if not. The sink raises `SinkStopSignal` to stop early; the
+  ## response is then truncated.
+  var response = f.head
+  # httpVersion is "" here, which passes the gate as config.http is {}.
+  if not userSink.isNil and
+     gate.wantsDelivery("", response.status, response.headers):
+    try:
+      await f.eachChunk(cap, proc (chunk: JsObject): Future[void] =
+        userSink(joinBytes(jsArray(chunk))))
+    except SinkStopSignal: response.bodyTruncated = true
   else:
-    await drainToSink(res, sink, cap)
-    result = toResponse(res, "")
-
-proc fetchOpen*(req: Request, timeout = 0,
-                cancel: CancelToken = nil): Future[(JsObject, JsObject)] {.async.} =
-  ## Fetch and resolve the response (status + headers), leaving the body unread for
-  ## the pull-based streaming handle. Returns `(response, abortController)`; the
-  ## controller aborts the still-open body stream when the caller closes the handle
-  ## without draining it. Redirects and decoding are the runtime's, as in
-  ## `fetchExchange`. A nonzero `timeout` aborts the fetch after that many ms, and
-  ## `cancel` aborts it on demand.
-  let controller = newAbortController()
-  let signal = if timeout > 0: anySignal(signalOf(controller), abortAfter(timeout))
-               else: signalOf(controller)
-  let target = fetchTarget(req)
-  let init = buildInit(req, signal, true)
-  let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = controller.abort())
-  var res: JsObject
-  try:
-    res = await fetch(target, init)
-  except:  # noqa: bare - a fetch rejection is a native JS error (see fetchExchange).
-    throwIfCancelled(cancel)
-    rethrow caught("navi: fetch failed: ", sending = true)
-  finally:
-    cancel.disarmHook(hook)
-  result = (res, controller)
-
-proc headerSnapshot*(res: JsObject): Response = toResponse(res, "")
-  ## The status/headers of a fetch response, with an empty body: the snapshot a
-  ## streaming handle exposes before its body is drained.
-
-proc abortBody*(controller: JsObject) = controller.abort()
-  ## Abort a fetch whose body stream is still open, so the runtime frees the
-  ## connection. Used when a streaming handle is closed without being drained.
-
-proc sleep*(ms: int): Future[void] =
-  ## Retry backoff, resolved by the runtime's timer.
-  newPromise(proc (resolve: proc ()) = setTimeout(resolve, ms))
+    # Byte for byte: `res.text()` would decode it as UTF-8, which loses every byte that
+    # is not.
+    let chunks = jsArray()
+    await f.eachChunk(cap, proc (chunk: JsObject): Future[void] {.async.} =
+      chunks.push(chunk))
+    response.body = joinBytes(chunks).asString
+  return response

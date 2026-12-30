@@ -112,6 +112,90 @@ proc bodyCap() {.async.} =                   # #582
         if c.len > 0: raise newException(KeyError, "mine"))
   await closed()
 
+proc never[T](t: typedesc[T]): Future[T] {.importjs: "((t) => new Promise(() => {}))(#)".}
+
+type
+  Ending = enum byTotal, byCancel, byClose
+  Call = proc (api: Navi, token: CancelToken): Future[void] {.closure.}
+
+proc calls(): seq[(string, Call)] =
+  ## Every place where a call can be stuck.
+  let drop = proc (c: seq[byte]): Future[void] {.async.} = discard
+  template stuck(what: string, body: untyped) =
+    let call = proc (api {.inject.}: Navi,
+                     token {.inject.}: CancelToken): Future[void] {.async.} = body
+    result.add (what, Call(call))
+  stuck("head"): discard await api.get(Base & "/silent", cancel = token)
+  stuck("body"): discard await api.get(Base & "/stall", cancel = token)
+  stuck("sink body"): discard await api.get(Base & "/stall", sink = drop, cancel = token)
+  stuck("sink"): discard await api.get(Base & "/ok?x", cancel = token,
+    sink = proc (c: seq[byte]): Future[void] = never(void))
+  stuck("backoff"): discard await api.get(Base & "/busy", cancel = token)
+  stuck("producer"): discard await api.request(POST, Base & "/ok", cancel = token,
+    body = proc (): Future[string] {.closure.} = never(string))
+  stuck("middleware"):
+    api.config.middleware = @[NaviMiddleware(proc (ctx: NaviContext): Future[void] = never(void))]
+    discard await api.get(Base & "/ok", cancel = token)
+  stuck("stream head"): discard await api.stream.get(Base & "/silent", cancel = token)
+  stuck("stream body"):
+    let sr = await api.stream.get(Base & "/stall", cancel = token)
+    await sr.drain(drop)
+  stuck("stream producer"): discard await api.stream.post(Base & "/ok", cancel = token,
+    body = proc (): Future[string] {.closure.} = never(string))
+
+proc endings() {.async.} =                   # #580, #581
+  for ending in Ending:
+    for (what, call) in calls():
+      let api = newNavi()
+      let token = newCancelToken()
+      if ending == byTotal: api.config.timeouts.total = 80
+      let started = nowMs()
+      let pending = call(api, token)
+      {.emit: "`pending`.catch(() => {});".}
+      if ending != byTotal: await after(40)
+      case ending
+      of byTotal:
+        let why = failure(TimeoutError): await pending
+        doAssert why == "navi: request timed out after 80 ms", what & ": " & why
+      of byCancel:
+        token.cancel()
+        discard failure(RequestCancelledError): await pending
+      of byClose:
+        api.close()
+        discard failure(ClientClosedError): await pending
+        discard failure(ClientClosedError): discard await api.get(Base & "/ok")
+      doAssert nowMs() - started < 1500, what & " by " & $ending
+  doAssert (await hits("/busy")) == 3        # one request each, none after the end
+
+  block:                                     # a middleware that goes on alone sends nothing
+    let api = newNavi()
+    api.config.timeouts.total = 30
+    api.config.middleware = @[NaviMiddleware(proc (ctx: NaviContext): Future[void] {.async.} =
+      await after(80)
+      await ctx.next())]
+    discard failure(TimeoutError): discard await api.get(Base & "/late")
+    await after(100)
+    doAssert (await hits("/late")) == 0
+  block:                                     # an attempt that is too slow is tried again
+    let api = newNavi()
+    api.config.timeouts.attempt = 40
+    api.config.retry.limit = 2
+    api.config.retry.maxDelay = 1
+    let before = await hits("/stall")
+    let why = failure(TimeoutError): discard await api.get(Base & "/stall")
+    doAssert "40 ms" in why, why
+    doAssert (await hits("/stall")) == before + 3
+  for close in [false, true]:                # the opening of a WebSocket
+    let api = newNavi()
+    if not close: api.config.timeouts.total = 80
+    let pending = api.websocket("ws://" & Host & "/silent")
+    {.emit: "`pending`.catch(() => {});".}
+    await after(40)
+    if close:
+      api.close()
+      discard failure(ClientClosedError): discard await pending
+    else: discard failure(TimeoutError): discard await pending
+
 proc errorTypes() {.async.} =                # #583
   let api = newNavi()
   block:                                     # every read has the type, the first one and
@@ -178,10 +262,14 @@ proc main() {.async.} =
   check("error types", errorTypes())
   check("bytes", byteExact())
   check("size cap", bodyCap())
+  check("timeout, cancel, close", endings())
   check("errors of the runtime", foreignErrors())
   echo "js hostile: all checks passed"
 
 proc run() {.async.} =
+  setTimeout(proc () =
+    echo "failed: a call hangs"
+    {.emit: "process.exit(1);".}, 60_000)
   check("errors awaited later", raisedLater())             # with no `try` around it
   try: await main()
   except: echo "failed: ", getCurrentExceptionMsg()        # node shows no Nim message

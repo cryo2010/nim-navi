@@ -674,7 +674,7 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 - **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by **total** or **attempt**.
 - Over HTTP/3, **connect** bounds the QUIC handshake. Without it the handshake may take half of what **attempt** and **total** leave, so that a request on a network that drops UDP can still fall back to h2/h1 in time, and 30 seconds if neither is set. **read** does not bound a handshake, on TCP or QUIC.
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
-- On `navi/js` only **total** and **attempt** apply (via `AbortSignal.timeout` — `fetch` hides the connect/read phases).
+- On `navi/js` only **total** and **attempt** apply, since `fetch` hides the connect/read phases. **total** covers all of a call there too: middleware, a producer that is drained first, retries with their backoff, and the opening of a `websocket()`.
 
 All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
 

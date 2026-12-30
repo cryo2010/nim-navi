@@ -29,7 +29,7 @@ api.config.timeouts.total   = 30_000
 
 The async clients enforce `total` with an outer guard that aborts the IO in flight. The sync client checks
 it at each connect and read. On `navi/js` only `total` and `attempt` apply, because `fetch` hides the other
-phases.
+phases. `total` bounds the opening of a WebSocket there too.
 
 ## Per attempt
 

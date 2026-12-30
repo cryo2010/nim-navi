@@ -10,7 +10,7 @@ when not defined(js):
   {.error: "navi/backend/jsws is JavaScript-only; compile with `nim js` via `import navi/js`.".}
 
 import std/[asyncjs, deques, jsffi]
-import ./jserrors
+import ./[jserrors, jsscope]
 
 type
   WsMessageKind* = enum wmText, wmBinary, wmClose
@@ -113,8 +113,11 @@ proc checkReceivable(ws: WebSocket) =
   if ws.failure != nil: rethrow ws.failure
   if ws.over: fail(IOError, "navi: receive on a closed WebSocket")
 
-proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async.} =
-  ## Construct the native WebSocket and resolve once it opens (or raise on error).
+proc openWebSocket*(url: string, maxMessageBytes: int, scope: Scope): Future[WebSocket]
+                    {.async.} =
+  ## Construct the native WebSocket and resolve once it opens, or raise on error and at the
+  ## end of `scope`.
+  scope.check()
   var raw: JsObject
   refuse("invalid WebSocket URL '" & url & "'"): raw = jsNewSocket(cstring(url))
   jsSetBinary(raw)
@@ -127,9 +130,13 @@ proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async
   jsAddClose(raw, proc(ev: JsObject) =
     ws.open = false
     ws.deliver(WsMessage(kind: wmClose, closeCode: uint16(evCode(ev)))))
-  await newPromise(proc(resolve: proc()) =
-    jsAddOpen(raw, proc() = resolve())
-    jsAddError(raw, proc() = resolve()))       # error resolves too; readyState check below
+  try:
+    await scope.run(proc(): Future[void] = newPromise(proc(resolve: proc()) =
+      jsAddOpen(raw, proc() = resolve())
+      jsAddError(raw, proc() = resolve())))    # error resolves too; readyState check below
+  except CatchableError as e:
+    raw.jsCloseCodeless()
+    rethrow e
   if jsReadyState(raw) != 1:                    # 1 == OPEN
     fail(IOError, "navi: websocket failed to open")
   ws.open = true

@@ -41,6 +41,13 @@ const paths = {
     more();
   },
   '/hits': (c, r) => c.write(answer(200, {}, String(hits[r.query] ?? 0))),
+  '/silent': () => {},
+  '/stall': (c, r) => c.write('HTTP/1.1 200 X\r\ncontent-length: 10\r\n\r\nabc'),
+  '/busy': (c, r) => c.write(answer(503, {'retry-after': 5})),
+  '/events': (c, r) => c.write('HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\n\r\n' +
+    `data: ${hits['/events']}\n\n`),       // and nothing more
+  '/events-once': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
+    'retry: 20000\ndata: one\n\n')),
   '/ok': (c, r) => c.write(answer(200, {}, r.query)),
 };
 

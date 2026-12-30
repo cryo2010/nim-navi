@@ -232,6 +232,14 @@ onward (pre-1.0, minor versions may include breaking changes).
   however large, until Node was out of memory. The request now ends at the cap, or at the
   head if that announces more, and is not retried. An error raised by a response sink frees
   the connection as well (#582).
+- **js: `timeouts.total` is one limit for the whole call, and raises `TimeoutError`.** It
+  applied to each attempt alone, so a request with retries took several times as long, and
+  not at all to the backoff between them, to middleware, producers and `websocket()`. What
+  it raised was an `IOError`. `timeouts.attempt` raises `TimeoutError` as well, and also
+  bounds a `stream()` (#581).
+- **js: `cancel()` ends a request wherever it is.** Once the head of the response had
+  arrived, a stalled body went on for ever, and a backoff ran to its end first (#580).
+- **js: event streams send the cookies of the client's jar**, and keep those they are given.
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now
