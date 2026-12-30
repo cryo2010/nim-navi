@@ -56,9 +56,9 @@ proc wsReadHead(c: Socket): string =
       result.add b
   except CatchableError: return ""
 
-proc wsHandshake(c: Socket): bool =
-  ## Read the upgrade request and answer with the RFC 6455 101 accept. False if the
-  ## client vanished before completing the request.
+proc wsHandshake(c: Socket, early = ""): bool =
+  ## Read the upgrade request and answer with the RFC 6455 101 accept, and `early` in the
+  ## same write. False if the client vanished before completing the request.
   let head = wsReadHead(c)
   if head.len == 0: return false
   var key = ""
@@ -68,7 +68,7 @@ proc wsHandshake(c: Socket): bool =
       key = line[i + 1 .. ^1].strip
   c.send("HTTP/1.1 101 Switching Protocols\r\n" &
          "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
-         "Sec-WebSocket-Accept: " & acceptFor(key) & "\r\n\r\n")
+         "Sec-WebSocket-Accept: " & acceptFor(key) & "\r\n\r\n" & early)
   true
 
 template wsAcceptOne(ctx: WsSrv, server, c: untyped; body: untyped) =
@@ -339,6 +339,19 @@ proc serveWsLastWords(ctx: WsSrv) {.thread.} =
       all.add encodeFrame(opClose, closePayload(closeGoingAway), masked = false)
       c.send(all)
 
+const wsEarlyTexts* = ["{\n \"a\": 1\n}", "ten bytes\n", "0123456789"]
+
+proc serveWsEarly(ctx: WsSrv) {.thread.} =
+  ## The handshake and `wsEarlyTexts` in one write. The length byte of the last two is an
+  ## LF as well.
+  wsAcceptOne(ctx, server, c):
+    var all = ""
+    for text in wsEarlyTexts: all.add encodeFrame(opText, text, masked = false)
+    if wsHandshake(c, all):
+      try:
+        while c.recv(4096).len > 0: discard
+      except CatchableError: discard
+
 proc serveWsProtocol(ctx: WsSrv) {.thread.} =
   ## Select the last offered subprotocol; answer 403 when none is offered. Reports in
   ## `closeBody` what the client left behind after the handshake ("" for a bare EOF).
@@ -510,6 +523,7 @@ proc startWsTorn*(th: var Thread[WsSrv], port: var int, cert, key: string) =
 proc startWsPingCounter*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsPingCounter, port)
 proc startWsStreamEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStreamEcho, port)
 proc startWsLastWords*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLastWords, port)
+proc startWsEarly*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsEarly, port)
 proc startWsHeaderFlood*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsHeaderFlood, port)
 
 proc startWsBreak*(th: var Thread[WsSrv], port: var int, sawEof: var bool,

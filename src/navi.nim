@@ -356,10 +356,7 @@ when defined(naviHttp3):
     ## expires mid-request, which propagates like any other navi timeout (no
     ## fallback: a timed-out request must not silently burn a second budget
     ## re-running over TCP).
-    var fwd: seq[(string, string)]
-    for k, v in req.headers:
-      let lk = k.toLowerAscii
-      if lk notin h3SkipHeaders: fwd.add((lk, v))
+    let fwd = h3HeaderList(req)
     var fwdTrl: seq[(string, string)]
     for k, v in req.trailers:
       let lk = k.toLowerAscii

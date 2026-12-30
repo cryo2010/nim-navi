@@ -145,16 +145,17 @@ proc openH2(client: Navi, mux: H2Mux, req: Request, up: StreamUpload,
     resp: toResponse(stream.respSnapshot), client: client, key: origin, up: up,
     decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
 
-proc openStreamConn(client: Navi, req: Request,
+proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
                     source: StreamSource): Future[StreamResponse] {.async.} =
   ## Send one request and read its headers, returning a handle with the body
   ## pending: multiplexed over a shared h2 connection when available/negotiable,
   ## otherwise a pooled http/1.1 connection. Mirrors `transport`, but stops at the
-  ## response headers. Does not throw on non-2xx. `applyProxy` must have run on `req`.
+  ## response headers. Does not throw on non-2xx. `applyProxy` must have run on `req`
+  ## for `proxy`.
   ##
   ## A produced body (`producer`, or a sync `bodyStream`) is sent once. A failed attempt
   ## moves on to another connection only if its producer was never asked for a chunk.
-  let origin = connKey(client.config, req.url)   # the bare origin whenever h3 is allowed
+  let origin = connKey(req.url, proxy)   # the bare origin whenever h3 is allowed
   let produced = source.producer != nil or req.bodyStream != nil or
                  source.trailersAtEnd != nil
   proc upload(needed: bool): StreamUpload =
@@ -186,10 +187,7 @@ proc openStreamConn(client: Navi, req: Request,
         let up = upload(produced or req.body.len > 0 or req.trailers.len > 0)
         try:
           let qc = await client.getH3Conn(origin, ep.get, req)
-          var fwd: seq[(string, string)]
-          for k, v in req.headers:
-            let lk = k.toLowerAscii
-            if lk notin h3SkipHeaders: fwd.add((lk, v))
+          let fwd = h3HeaderList(req)
           let sid =
             if up == nil:
               qc.submitStream($req.verb, req.url.requestTarget, fwd, "")
@@ -247,8 +245,7 @@ proc openStreamConn(client: Navi, req: Request,
       try:
         return await client.openH2(mux, req, up, origin)
       except CatchableError as e:
-        if not (isReplayClassError(e) and replayable(up) and
-                replayableAfterError(req, e)): raise
+        if not (replayable(up) and replayableAfterError(req, e)): raise
         if attempted: break          # already retried once: stop coalescing, go fresh
         attempted = true             # loop once more through resolveReusableMux
 
@@ -280,7 +277,7 @@ proc openStreamConn(client: Navi, req: Request,
       if not (replayable(up) and replayableAfterError(req, e)): raise
 
   throwIfCancelled(req.abort)
-  let (conn, mux) = await client.openFreshConn(req, origin, wantH2)
+  let (conn, mux) = await client.openFreshConn(req, proxy, origin, wantH2)
   if mux != nil: return await client.openH2(mux, req, h2UploadOf(), origin)
   return await client.openH1(conn, req, upload(h1Duplex), origin)
 
@@ -309,8 +306,9 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
     let ownCookie = rreq.headers.contains("cookie")    # not the jar's
     applyCookies(client.jar, rreq)
-    rreq.applyProxy(resolveProxy(client.config, rreq.url))
-    let handle = await openStreamConn(client, rreq, source)
+    let proxy = resolveProxy(client.config, rreq.url)
+    rreq.applyProxy(proxy)
+    let handle = await openStreamConn(client, rreq, proxy, source)
     handle.cancel = source.cancel
     handle.resp.trailers = initHeaders()   # they may be in already; see `trailers`
     if abort.cancelled:                    # nobody is left to take the handle

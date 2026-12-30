@@ -178,6 +178,16 @@ suite "multi-frame zstd (RFC 8878)":
     joinThread(th)
 
 suite "the buffered path runs on the streaming decoder":
+  test "a response without content should keep its headers (#523)":
+    # Those of a HEAD or a 304 describe what a GET would get.
+    for rewrite in [proc(r: var Response) = decodeBody(r, NaviConfigBase(decompress: true)),
+                    markStreamDecoded]:
+      var r = Response(status: 304, headers: initHeaders({
+        "Content-Encoding": "gzip", "Content-Length": "1234"}))
+      rewrite(r)
+      check r.headers.get("content-encoding") == "gzip"
+      check r.headers.get("content-length") == "1234"
+
   # `decodeBody` has no codec implementation of its own any more: it feeds the whole
   # body to the same StreamDecoder a streamed response uses. These cover the rules
   # that used to live in the deleted buffered trio, so the two paths cannot drift.

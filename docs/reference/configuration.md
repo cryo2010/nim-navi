@@ -22,7 +22,7 @@ let api = newNavi(config)
 ```
 
 ::: warning Set connection options first
-`tls`, `http`, `proxy`, `unixSocket` and the pool sizes are bound when the client is created or a connection opens.
+`tls`, `http` and the pool sizes are bound when the client is created or a connection opens.
 Changing them on a live client has no reliable effect, so pass them to `newNavi`. The other fields apply from the next
 request on.
 :::
@@ -64,7 +64,7 @@ In milliseconds; `0` disables one. See [Timeouts](/guide/timeouts).
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `timeouts.connect` | `int` | `0` | TCP connect and TLS handshake. |
+| `timeouts.connect` | `int` | `0` | Name lookup, TCP connect and TLS handshake. |
 | `timeouts.read` | `int` | `0` | Waiting for data, or for the peer to take some. On HTTP/2 it bounds the whole connection. |
 | `timeouts.attempt` | `int` | `0` | One attempt. Retryable. |
 | `timeouts.total` | `int` | `0` | The whole request, with retries and redirects. |

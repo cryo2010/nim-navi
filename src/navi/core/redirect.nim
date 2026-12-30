@@ -49,15 +49,11 @@ proc redirectRequest*(req: Request, status: int, location: string;
   ## Build the follow-up request for a redirect response, applying the usual
   ## method rewrites and stripping Authorization when the origin changes. Other header
   ## fields go along, credentials like `X-Api-Key` included: navi cannot tell which are.
-  ## Raises `UrlError` when the Location is not an http(s) URL with a host, the same
-  ## rejection `buildRequest` applies to a caller's target (#435, #507).
+  ## The new URL is not checked here, but by `validateRequest` before it is dispatched, as
+  ## any other: a Location need not be an http(s) URL, nor have a host (#435, #507).
   result = req
   let previousOrigin = req.url.originKey
   result.url = resolve(req.url, location)
-  # An absolute Location whose scheme differs from the base's is taken verbatim by RFC
-  # 3986 resolution, so `http:///y` off `https://a.test/x` has no host. A Location that
-  # only omits the authority under the *same* scheme is relative and inherits the host.
-  result.url.requireHttp()
   result.headers.del("cookie") # recomputed from the jar for the new target
   if cmpIgnoreCase(result.url.host, req.url.host) != 0 or result.url.port != req.url.port:
     # A Host set by the caller names the server it was set for. Another one would route by

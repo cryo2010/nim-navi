@@ -72,8 +72,9 @@ On `navi/js` the runtime decodes bodies.
 api.config.maxResponseBytes = 10 * 1024 * 1024   # 10 MiB; 0, the default, is unlimited
 ```
 
-On the native clients the cap counts decompressed bytes, so it also stops decompression bombs. A streamed
-body is checked chunk by chunk.
+On the native clients the cap counts decompressed bytes, so it also stops decompression bombs. It is
+checked as the body arrives: the request ends as soon as the cap is passed, or at once if `Content-Length`
+says that it will be.
 
 ::: warning Set a cap for servers you do not trust
 Without one, a server can send as much as it likes. The cap does not cover WebSockets, which have

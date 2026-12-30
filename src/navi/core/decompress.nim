@@ -465,6 +465,7 @@ proc markStreamDecoded*(resp: var Response) =
   ## to the body length -- exactly the header rewrite `decodeBody` performs after it
   ## decodes -- so the two paths leave identical headers. A stacked or unknown
   ## encoding is left untouched (the mux did not decode it either).
+  if resp.body.len == 0: return        # see `decodeBody`
   let ce = resp.headers.get("content-encoding")
   if ce.len == 0: return
   let e = ce.strip.toLowerAscii
@@ -503,8 +504,9 @@ proc decodeBody*(resp: var Response, opts: NaviConfigBase) =
   ## described the encoded form. Handles a stacked encoding (e.g. `gzip, br`) by
   ## decoding in reverse of the applied order (RFC 9110 8.4). No-op when
   ## decompression is disabled, the encoding is identity, or any layer is one we
-  ## cannot decode (the body is then left untouched, header intact).
-  if not opts.wantsDecompress: return
+  ## cannot decode (the body is then left untouched, header intact). The same goes for a
+  ## response without content: a HEAD or a 304 describes the content that a GET would get.
+  if not opts.wantsDecompress or resp.body.len == 0: return
   let ce = resp.headers.get("content-encoding")
   if ce.len == 0: return
   var encodings: seq[string]

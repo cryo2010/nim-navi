@@ -272,7 +272,7 @@ api.config.prefixUrl = "https://api.example.com"
 ```
 
 > [!IMPORTANT]
-> The `api.config` fields `tls`, `http` and `proxy` are bound once a connection is
+> The `api.config` fields `tls` and `http` are bound once a connection is
 > opened. Changing them afterwards will have no effect. For `tls` that covers the whole
 > client, new connections included: see
 > [Changing trust needs a new client](#changing-trust-needs-a-new-client).
@@ -310,7 +310,7 @@ let api = newNavi(config)
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Response statuses that trigger a retry. |
 | `throwHttpErrors` | `bool` | `true` | Raise `HttpError` on a non-2xx response. |
 | `unixSocket` | `string` | `""` | Dial this Unix socket path instead of TCP (POSIX; native clients); the URL host is used only for the Host header and TLS SNI. Bypasses proxies. |
-| `timeouts.connect` | `int` | `0` | TCP connect + TLS handshake deadline (ms); `0` disables. |
+| `timeouts.connect` | `int` | `0` | Name lookup + TCP connect + TLS handshake deadline (ms); `0` disables. With `--threads:off` a name lookup [cannot be interrupted](#happy-eyeballs). |
 | `timeouts.read` | `int` | `0` | Per-read idle deadline (ms), which also ends a send once the peer has taken nothing for that long; `0` disables. On a shared HTTP/2 connection it bounds the connection: an expiry retires it and replays its in-flight requests on a fresh one. Over HTTP/3 it bounds each request by itself. |
 | `timeouts.total` | `int` | `0` | Whole-request deadline including retries/redirects (ms); `0` disables. |
 | `timeouts.attempt` | `int` | `0` | Per-attempt deadline, `min(attempt, remaining total)` (ms); retryable on expiry. `0` disables. |
@@ -385,6 +385,8 @@ for (name, value) in h.pairs:
   echo name & ": " & value
 ```
 
+navi sets `Content-Length` itself, to the size of a buffered body. A value of yours is ignored.
+
 ### Transport Layer Security (TLS)
 
 ```nim
@@ -456,8 +458,8 @@ config.tls.verifyCallback = proc(leafDer: string): bool =
   leafDer.len > 0
 ```
 
-A non-matching pin, or a callback returning false, rejects the connection at
-connect time. Both are honored on the three native clients (`navi/js` defers TLS
+A non-matching pin, or a callback that returns false or fails (with a `Defect` too),
+rejects the connection at connect time. Both are honored on the three native clients (`navi/js` defers TLS
 to the runtime), on every protocol they speak: in a `-d:naviHttp3` build the
 HTTP/3 leg checks the pin and runs the callback on the QUIC peer's leaf right
 after the handshake, before the connection carries a request or enters the pool.
@@ -607,10 +609,17 @@ api.config.throwHttpErrors = false
 A URL that navi cannot send a request to raises `UrlError`, a `ValueError`, before anything
 is dialled, and is not retried. `request`, `stream`, `sse` and `parallel` take `http` and
 `https`; `websocket` takes `ws` and `wss` as well. The URL must name a host (`https:///path`
-does not), and a port must be a number from 1 to 65535. The same goes for a URL that a
-middleware sets and for a redirect: one to `ftp://` is an error and is not followed. A
-target without a scheme is resolved against `prefixUrl`; without that, only a web page's
-own URL can complete it (`navi/js`).
+does not), and a port must be a number from 1 to 65535. A host must not contain a blank, a
+control character or any of `\ % " < > @ ^ { | }` or a backtick, only an IPv6 address may
+stand in brackets, and a user name or password needs `%5B` and `%5D` for its own. The same
+goes for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is
+not followed. A target without a scheme is resolved against `prefixUrl`; without that, only
+a web page's own URL can complete it (`navi/js`). There the runtime reads the `Location` of a
+redirect, by the rules of `fetch`.
+
+A space, a control character or a non-ASCII byte in the path or the query is sent as `%XX`,
+and what is escaped already stays as it is. CR, LF and NUL raise `UrlError`. Escape what
+has a meaning in a URL, such as `?` or `&` in a name, yourself or use `params`.
 
 ### Retries
 
@@ -631,7 +640,7 @@ api.config.retry.statuses = @[429, 503]           # response statuses that trigg
 api.config.retry.maxDelay = 30_000                # cap the wait between attempts (ms)
 ```
 
-`limit` does not cover one case. A pooled connection that the server closed while it was idle is not used, but one may still be closed at the moment a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it (an h2 or h3 stream it refused, or one that its GOAWAY leaves out), which allows it for any method and up to twice per attempt. If that does not help either, the request fails with the error of the last try, such as `UnprocessedError`, whose message says why. This holds for `request()` and `stream()` on every protocol. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
+`limit` does not cover one case. A pooled connection that the server closed while it was idle is not used, but one may still be closed at the moment a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it (an h2 or h3 stream it refused, or one that its GOAWAY leaves out), which allows it for any method and up to twice per attempt. If that does not help either, the request fails with the error of the last try, such as `UnprocessedError`, whose message says why. This holds for `request()` and `stream()` on every protocol. Once any part of a response has arrived, an interim one included, only `limit` allows another attempt, and so it does after a timeout: a slow server is not a closed connection. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
 
 ```nim
 let api = newNavi()
@@ -666,7 +675,7 @@ For finer control, set `config.timeouts` (a `Timeouts`) to bound individual phas
 
 ```nim
 let api = newNavi()
-api.config.timeouts.connect = 2_000   # TCP connect + TLS handshake
+api.config.timeouts.connect = 2_000   # name lookup + TCP connect + TLS handshake
 api.config.timeouts.read    = 5_000   # stall waiting for a response chunk, or for the peer to take data
 api.config.timeouts.total   = 30_000  # whole request, including retries/redirects
 ```
@@ -675,12 +684,12 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 - **read** also ends a request, or a WebSocket send, whose data the peer has stopped taking. The wait for an answer starts once the peer's system has taken all of the upload, on Linux and macOS; elsewhere navi cannot see that, and it starts with the last write. What the peer's own system has taken but its application has not read yet is visible to nobody, and it announces room in steps (up to about 1 MB), so keep `read` longer than the slowest peer you accept needs to work through one step and to answer.
 - **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime. Nothing is lost by that, and the WebSocket stays open: the next `receive` goes on where this one stopped. (Over h2 on the async clients the bound is the connection's, which ends.)
 - Every timeout is cut to about 24 days, so a very large number means "practically never"; a negative one is `0`, no limit.
-- **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by **total** or **attempt**.
+- **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one, or raise `TimeoutError` on the sync client, where a connection has one request at a time (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by **total** or **attempt**.
 - Over HTTP/3, **connect** bounds the QUIC handshake. Without it the handshake may take half of what **attempt** and **total** leave, so that a request on a network that drops UDP can still fall back to h2/h1 in time, and 30 seconds if neither is set. **read** does not bound a handshake, on TCP or QUIC.
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
 - On `navi/js` only **total** and **attempt** apply, since `fetch` hides the connect/read phases. **total** covers all of a call there too: middleware, a producer that is drained first, retries with their backoff, and the opening of a `websocket()`.
 
-All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
+All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. After an **attempt** timeout, new requests, the retry included, no longer use that HTTP/2 or HTTP/3 connection, since its server may be stuck; what others have under way on it can finish. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
 
 ### Query parameters
 
@@ -707,7 +716,7 @@ token.cancel()
 
 ### Response size limits
 
-`maxResponseBytes` caps the response body; a larger response raises `ResponseTooLargeError`. Streaming enforces the cap incrementally (per chunk); buffered requests enforce it on the assembled body. On the native clients the cap counts decompressed bytes, so it also guards against decompression bombs. It does not bound a WebSocket on any protocol (h1, h2 or h3), and none is exposed to that bomb: WebSocket tunnel bytes are never content-decoded, even if the server's handshake response names a `content-encoding`. Use `maxMessageBytes` on `websocket()` to bound a WebSocket.
+`maxResponseBytes` caps the response body; a larger response raises `ResponseTooLargeError`. Streaming enforces the cap incrementally (per chunk); a buffered request ends as soon as the bytes that have arrived pass it, or at once if its `Content-Length` says that they will. On the native clients the cap counts decompressed bytes, so it also guards against decompression bombs. It does not bound a WebSocket on any protocol (h1, h2 or h3), and none is exposed to that bomb: WebSocket tunnel bytes are never content-decoded, even if the server's handshake response names a `content-encoding`. Use `maxMessageBytes` on `websocket()` to bound a WebSocket.
 
 ```nim
 let api = newNavi()
@@ -1263,7 +1272,7 @@ client that *issued* it, not from the connection, so the stream reads unbounded 
 your own `stream()` and `get()` on that connection still stop at your cap.
 
 Everything else is the client's live configuration, with one exception:
-`tls`, `http`, `proxy` and `decompress` are bound when a connection is opened (as for
+`tls`, `http` and `decompress` are bound when a connection is opened (as for
 any navi request), so a stream that reuses one of the caller's connections gets what
 that connection was opened with. A sync `SseStream` also shares mutable
 state with its client (the pool, the cookie jar, the h3 connection table), so the two
@@ -1466,8 +1475,10 @@ surface is otherwise the same.
 
 ### Auth and proxy
 
-`auth` can be changed on a live client (it applies per request); `proxy` is bound
-when connections open, so set it before the first request or build a new client.
+`auth` and `proxy` can be changed on a live client and apply from the next request on. A
+connection is only reused for the proxy it was opened through. An invalid `proxy` raises
+`ValueError` in `newNavi`, or from the request if it was set later. The environment
+variables are read when the client is created and when `proxy` changes.
 
 ```nim
 var config = initNaviConfig()
@@ -1533,7 +1544,11 @@ listen on a socket file (the Docker daemon, systemd-activated services, local
 sidecars). The URL still carries the host (used for the `Host` header and, over
 https, the TLS SNI/verification name) and the path; only where the bytes go
 changes. Proxies are bypassed. Supported on the native clients on POSIX
-(`navi/js` and Windows raise a clear error).
+(`navi/js` and Windows raise a clear error). The path can have 107 bytes on Linux, and 103
+on macOS and the BSDs; a longer one raises `ValueError`, as does one with a NUL.
+
+`api.config.unixSocket` can be changed on a client. It applies from the next request on,
+which opens a connection of its own; `""` goes back to TCP.
 
 The URL must name a host. A URL with no authority (`https:///path`, which
 `std/uri` parses to an empty hostname) is rejected with a `ValueError`, because
@@ -1596,6 +1611,8 @@ let results = api.parallel(@[
 ### Happy Eyeballs
 
 When a host resolves to several addresses (typical of dual-stack IPv4/IPv6 hosts and CDN pools), navi follows [RFC 8305](https://www.rfc-editor.org/rfc/rfc8305): it interleaves the address families and **races** the connection attempts, staggered by ~250ms, using whichever completes first. At most 16 addresses are tried. A slow or blackholed address no longer stalls the whole connect for the full timeout before the next is tried. If the TLS handshake then fails on the winning address, the remaining addresses are re-raced (handshake-aware fallback). Over HTTP/3 the whole QUIC handshake, certificate check included, is what is raced, because a UDP connect on its own says nothing about whether the address answers.
+
+The name itself is looked up on a thread, so a name server that does not answer cannot outlast the timeouts or hold up the event loop. The lookup ends in the background. A request for the same name shares a lookup that is less than a second old; later ones start another, up to three per name, so a lost datagram does not fail the retries. At most 64 lookups that somebody waits for run at a time, and the others queue; those that were given up do not count, but there are never more than 512 threads. A program built with `--threads:off` has no such threads: there a lookup blocks until the system gives up, whatever the timeouts are.
 
 > [!NOTE]
 > `navi/js` delegates connection setup to the host runtime's `fetch`.

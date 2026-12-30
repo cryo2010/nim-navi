@@ -104,14 +104,18 @@ proc initResponse*(status: int; reason, httpVersion: string; headers: Headers;
     # `data` reparse each call instead of caching (see the nil branch there).
     new(result.dataCache)
 
+proc enforceMaxResponse*(size, limit: int) =
+  ## Raise `ResponseTooLargeError` if a body of `size` bytes exceeds `limit` (0 = off).
+  if limit > 0 and size > limit:
+    raise newException(ResponseTooLargeError,
+      "navi: response body of " & $size & " bytes exceeds " &
+      "maxResponseBytes (" & $limit & ")")
+
 proc enforceMaxResponse*(r: Response, limit: int) =
   ## Raise `ResponseTooLargeError` if a buffered body exceeds `limit` (0 = off).
-  ## The streaming path enforces the same cap incrementally as chunks are decoded
-  ## in the engine (and via the h2 receive-window RST on the async mux).
-  if limit > 0 and r.body.len > limit:
-    raise newException(ResponseTooLargeError,
-      "navi: response body of " & $r.body.len & " bytes exceeds " &
-      "maxResponseBytes (" & $limit & ")")
+  ## Every read path enforces the same cap as the bytes arrive; this is the last word on
+  ## the decoded body.
+  enforceMaxResponse(r.body.len, limit)
 
 proc ok*(r: Response): bool {.inline.} =
   ## True for 2xx status codes.

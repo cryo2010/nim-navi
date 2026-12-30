@@ -56,23 +56,26 @@ suite "a redirect hop must name a host (#435)":
   # RFC 3986 resolution keeps an absolute Location verbatim when its scheme differs
   # from the base's, so a Location with no authority survives as a dialable scheme
   # with an empty host: not dialable, and over TLS no SNI and no certificate
-  # identity to check. `buildRequest` never sees a redirect target, so
-  # `redirectRequest` repeats its check.
+  # identity to check. `buildRequest` never sees a redirect target; what does is
+  # `validateRequest`, which every client calls before it dispatches a hop.
+  proc follow(r: Request, status: int, location: string) =
+    validateRequest(redirectRequest(r, status, location))
+
   test "a cross-scheme Location with no authority should be rejected":
     for (base, location) in [("https://a.test/x", "http:///y"),
                              ("http://a.test/x", "https:///y"),
                              ("https://a.test/x", "wss:///y")]:
       expect ValueError:
-        discard redirectRequest(req(GET, base), 302, location)
+        follow(req(GET, base), 302, location)
 
   test "the rejection should apply to every redirect status":
     for status in [301, 302, 303, 307, 308]:
       expect ValueError:
-        discard redirectRequest(req(POST, "https://a.test/x"), status, "http:///y")
+        follow(req(POST, "https://a.test/x"), status, "http:///y")
 
   test "the rejection should name the offending URL":
     var msg = ""
-    try: discard redirectRequest(req(GET, "https://a.test/x"), 302, "http:///y")
+    try: follow(req(GET, "https://a.test/x"), 302, "http:///y")
     except ValueError as e: msg = e.msg
     check "no host" in msg
     check "http:///y" in msg

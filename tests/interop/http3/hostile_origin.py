@@ -5,6 +5,8 @@ not, and logs what it gets.
     /early/<status>  answers at once and completely, whatever comes of the request
     /stop         the same, and refuses the rest of the body (STOP_SENDING)
     /cut          the same, and resets its half of the stream 20 ms later
+    /begun/<what> resets its half of the stream 20 ms after an "interim" response, or after
+                  the "head" of the final one
     /hole         answers after 50 ms, and loses all that the client sends for 300 ms
     /refuse       refuses the body (STOP_SENDING) and never answers
     /give/<bytes> answers with a body of that size
@@ -134,6 +136,10 @@ class Origin(QuicConnectionProtocol):
                 after(0.02, self.cut, sid)
             self.transmit()
 
+        elif what == "begun":
+            arg = arg.split("?")[0]
+            self.raw(sid, 0x1, fields(103 if arg == "interim" else 200, [(b"x-a", b"b")]))
+            after(0.02, self.reset, sid)
         elif what == "refuse":
             self._quic.stop_stream(sid, 0x100)
             self.transmit()
@@ -173,8 +179,10 @@ class Origin(QuicConnectionProtocol):
             after(0.02, self.drip, sid)
 
     def cut(self, sid):
-        if sid not in self.got:    # over already
-            return
+        if sid in self.got:        # else it is over already
+            self.reset(sid)
+
+    def reset(self, sid):
         self._quic.reset_stream(sid, 0x100)
         self.transmit()
 

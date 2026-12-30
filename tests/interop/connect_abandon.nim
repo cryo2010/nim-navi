@@ -25,14 +25,14 @@ else:
   const backend = "asyncdispatch"
   template napMs(ms: int): untyped = sleepAsync(ms)
 import navi/backend/api                 # TlsConfig / ProxyTarget
-import navi/backend/happyeyeballs       # resolveAddrs: the pool the backend will race
+import navi/backend/resolver       # lookUp: the pool the backend will race
 import navi/core/response as naviresp   # navi's TimeoutError
 
 proc main() =
   # Locals rather than module globals: a chronos `{.async.}` proc must be gcsafe, and
   # touching global GC'ed memory from one is a compile error.
   let port = parseInt(getEnv("NAVI_ABANDON_PORT"))
-  let pool = resolveAddrs("localhost", port)
+  let pool = lookUp("localhost").ips
   echo backend, ": pool for localhost:", port, " = ", pool
   doAssert pool.len >= 2,
     "this test needs a dual-homed localhost (an IPv4 and an IPv6 loopback address)"

@@ -30,6 +30,7 @@ import navi/private/entryguard
 import navi/proto/sse
 from navi/proto/ws import checkHandshake
 import navi/core/public
+from navi/core/url import parseWsUrl
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/[digest, redirect, retry]
 import navi/core/[sinkgate, exchange]
@@ -160,7 +161,7 @@ proc openReplayed(client: Navi, req: Request, scope: Scope, cap: int): Future[Fe
       # dead socket, so mirror it: one immediate replay when it is safe
       # (`replayableAfterError`: an idempotent method or an Idempotency-Key; RFC 9110
       # 9.2.2). js request bodies are always buffered, hence replayable.
-      if replayed or not isReplayClassError(e) or not replayableAfterError(req, e):
+      if replayed or not replayableAfterError(req, e):
         rethrow e
       replayed = true
 
@@ -218,6 +219,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   ## jar, redirects, retries with backoff, size cap, throw-on-non-2xx). Decoding is the
   ## runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
   ## the caller's gated sink.
+  checkUnsupported(client.config)      # it may have been changed since `newNavi` (#587)
   var resp: Response
   var attempt = 0
   let policy = client.config.retry
@@ -494,6 +496,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                     asyncStream: AsyncBodyProducer = nil): Future[StreamResponse]
                     {.async.} =
   ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
+  checkUnsupported(client.config)
   if hasTrailers:
     fail(ValueError,
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
@@ -638,6 +641,7 @@ proc release(s: SseStream) =
 
 proc openConn(s: SseStream): Future[void] {.async.} =
   ## (Re)open the fetch stream and require a 200 text/event-stream response.
+  checkUnsupported(s.client.config)
   s.parser.reset()
   var req = s.req
   let lid = s.parser.lastEventId()
@@ -839,6 +843,7 @@ proc websocket*(client: Navi, url: string,
   ## clients rather than leaving the runtime to reject it (#435, #507).
   ## `timeouts.total` bounds the opening.
   discard keepAlive
+  checkUnsupported(client.config)
   let scope = newScope(nil, client.closing, client.config.totalMs)
   try:
     # http(s) for ws(s), as the native clients dial it

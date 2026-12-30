@@ -2141,7 +2141,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
       return nullptr;
     }
     // Bind the identity the peer must prove before the handshake, the way the TCP
-    // backends' bindExpectedIdentity does: an IP-literal origin against the
+    // backends' nameTo does: an IP-literal origin against the
     // certificate's iPAddress SAN, every other host against its dNSName SANs (#451).
     std::string ip_host;
     const bool sni_is_ip = ip_literal(sni, ip_host);
@@ -2616,6 +2616,13 @@ int navi_h3_stream_reset(H3Conn *c, std::int64_t sid) {
 int navi_h3_stream_rejected(H3Conn *c, std::int64_t sid) {
   const Stream *s = find_stream(c, sid);
   return (s && s->rejected) ? 1 : 0;
+}
+
+// 1 once a header section of the response to stream `sid` has arrived, an interim one or
+// the final one: the server has the request.
+int navi_h3_stream_began(H3Conn *c, std::int64_t sid) {
+  const Stream *s = find_stream(c, sid);
+  return (s && s->began) ? 1 : 0;
 }
 
 // A number that changes whenever something arrives on stream `sid`, or the server takes,

@@ -3,6 +3,7 @@
 import std/[strutils, times]
 when not defined(js): import std/monotimes
 import ./headers, ./request, ./response, ./httpdate
+from ./url import UrlError
 from ../backend/timing import maxBudgetMs
 
 proc isRetryableVerb*(verb: HttpVerb, policy: RetryPolicy): bool =
@@ -47,24 +48,27 @@ proc replayableAnyMethod*(req: Request, e: ref Exception): bool =
   ## Mirrors Go net/http's post-write replay rule (RFC 9110 9.2.2).
   (e of UnprocessedError) or ((e of KeepAliveRaceError) and hasIdempotencyKey(req))
 
-proc isReplayClassError*(e: ref Exception): bool =
+proc isReplayClassError(e: ref Exception): bool =
   ## Whether `e` is one of the two transport error classes a reused/pooled
   ## fall-through may replay on a fresh connection: `KeepAliveRaceError` (the request
   ## was written, then the connection dropped before any response began -- ambiguous)
   ## or `UnprocessedError` (the peer proved it was not processed). Any other error
   ## (a post-response truncation, a cancellation, a protocol error) is terminal and
-  ## must propagate. The single place the replayable-error TYPE set lives, shared by
+  ## must propagate. So is a timeout: a slow server is no closed connection, and must not
+  ## get the request twice (#561). The single place the replayable-error TYPE set lives, shared by
   ## every fall-through so the set cannot diverge (see `replayableAnyMethod`).
   e of KeepAliveRaceError or e of UnprocessedError
 
 proc replayableAfterError*(req: Request, e: ref Exception): bool =
   ## The single transport-layer replay predicate, shared by every reused/pooled
   ## connection fall-through (h1 + h2, sync + async, streaming + buffered): re-send `req`
-  ## on a fresh connection after `e` when the method is idempotent, or the error makes it
-  ## replayable regardless of method (`replayableAnyMethod`). Orthogonal to `isReplayable`
+  ## on a fresh connection after `e` when no response had begun (`isReplayClassError`), and
+  ## the method is idempotent or the error makes the request replayable regardless of
+  ## method (`replayableAnyMethod`). Orthogonal to `isReplayable`
   ## (body rewindability), which the caller must also check.
   ## Never with `retry.noReplay`.
-  not req.noReplay and (isIdempotent(req.verb) or replayableAnyMethod(req, e))
+  not req.noReplay and isReplayClassError(e) and
+    (isIdempotent(req.verb) or replayableAnyMethod(req, e))
 
 proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): bool =
   ## Whether an HTTP/3 attempt that failed with a `QuicError` may be re-sent over
@@ -89,6 +93,12 @@ proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): boo
   if unprocessed: return not req.noReplay and isReplayable(req)
   if not submitted: return true
   not req.noReplay and isReplayable(req) and isIdempotent(req.verb)
+
+proc isFinal*(e: ref CatchableError): bool =
+  ## Whether no later attempt can do better than the one that ended with `e`: the client
+  ## is closed, the response is over `maxResponseBytes`, and would be again, or the URL (or
+  ## `Location`) is not one.
+  e of ClientClosedError or e of ResponseTooLargeError or e of UrlError
 
 proc shouldRetryAfterError*(attempt: int; bodyReplayable, replayableAnyMethod: bool;
                             verb: HttpVerb; policy: RetryPolicy): bool =
@@ -171,17 +181,11 @@ proc isSpent*(d: RetryDeadline): bool = d.active and d.remainingMs <= 0
   ## Whether the budget has run out. Never, when unbounded.
 
 proc nextHopMs*(d: RetryDeadline): int =
-  ## The budget for the next request of one attempt, a redirect hop or the answer to a
-  ## digest challenge: the rest of the attempt's own. 0 when unbounded. Raises a timeout
+  ## The budget for the next request of one attempt, a redirect hop, the answer to a
+  ## digest challenge or what a stale pooled connection could not serve: the rest of the attempt's own. 0 when unbounded. Raises a timeout
   ## when nothing is left.
   if d.isSpent: raise newException(TimeoutError, "navi: request timed out")
   d.attemptBudgetMs
-
-proc freshConnMs*(d: RetryDeadline, e: ref CatchableError): int =
-  ## `nextHopMs` for replaying on a fresh connection what just failed with `e` on a
-  ## pooled one. If that was a timeout, it is the one raised.
-  if d.isSpent and e of TimeoutError: raise e
-  d.nextHopMs
 
 proc effectiveAttemptMs*(remainingTotalMs, attemptMs: int): int =
   ## The wall-clock budget for one attempt: the smaller of the per-attempt cap

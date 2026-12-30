@@ -50,13 +50,16 @@ const staticTable: array[1 .. 61, HeaderPair] = [
 
 const entryOverhead = 32  # RFC 7541 section 4.1
 
+const defaultTableSize* = 4096
+  ## SETTINGS_HEADER_TABLE_SIZE until the decoder's side sets another (RFC 9113 6.5.2).
+
 const defaultMaxHeaderList* = 256 * 1024
   ## Default SETTINGS_MAX_HEADER_LIST_SIZE (matches common browsers). The decoded
   ## header list -- sum of name + value + 32 per field -- is capped here so a
   ## small header block of indexed references cannot amplify into a huge
   ## allocation (HPACK bomb).
 
-proc initHpackDecoder*(maxSize = 4096, maxList = defaultMaxHeaderList): HpackDecoder =
+proc initHpackDecoder*(maxSize = defaultTableSize, maxList = defaultMaxHeaderList): HpackDecoder =
   result.dyn.maxSize = maxSize
   result.dyn.hardMax = maxSize
   result.maxList = maxList
@@ -219,6 +222,12 @@ proc staticFind(name, value: string): (int, bool) =
       if staticTable[idx][1] == value: return (idx, true)
       if nameOnly == 0: nameOnly = idx
   (nameOnly, false)
+
+proc tableSizeUpdate*(size: int): string =
+  ## A dynamic table size update, which only the start of a header block may hold
+  ## (RFC 7541 6.3).
+  result = encodeInteger(size, 5)
+  result[0] = char(uint8(result[0]) or 0x20)
 
 proc encode*(enc: HpackEncoder, headers: openArray[HeaderPair]): string =
   for (name, value) in headers:

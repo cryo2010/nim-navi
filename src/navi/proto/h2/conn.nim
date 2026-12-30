@@ -21,7 +21,8 @@
 
 import std/[deques, strutils, tables]
 import ./frame, ./hpack
-from ../../core/headers import maxHeaderListBytes   # the cross-protocol header cap
+from ../../core/headers import maxHeaderListBytes,   # the cross-protocol header cap
+                               connectionFields
 
 type
   H2Response* = object
@@ -82,6 +83,7 @@ type
 
   H2Conn* = ref object
     enc: HpackEncoder
+    tableUpdateDue: bool         ## the next header block has to begin with a table size
     dec: HpackDecoder            ## connection-wide (dynamic table is per-direction)
     frames: FrameDecoder
     nextId: uint32
@@ -185,7 +187,11 @@ proc encodeHeaderFrames(c: H2Conn, streamId: uint32, headers: openArray[HeaderPa
   if s != nil:                               # content-length describes an absent body
     for (k, v) in headers:
       if k == ":method": s.isHead = v == "HEAD"; break
-  let headerBlock = c.enc.encode(headers)
+  var headerBlock = ""
+  if c.tableUpdateDue:
+    headerBlock = tableSizeUpdate(0)         # `HpackEncoder` puts nothing in the table
+    c.tableUpdateDue = false
+  headerBlock.add c.enc.encode(headers)
   let mfs = c.maxFrameSize
   if headerBlock.len <= mfs:
     result = encodeHeaders(streamId, headerBlock, endStream = endStream,
@@ -419,6 +425,10 @@ proc replenishRecv(c: H2Conn, sid: uint32, s: Stream, n: int, outbuf: var string
   c.replenishStream(sid, s, n, outbuf)
   c.replenishConn(n, outbuf)
 
+proc hasNoContent(s: Stream): bool =
+  ## Whether the response is one that never has content (RFC 9110 6.4.1).
+  s.isHead or s.resp.status in [204, 304]
+
 proc malformedResponse(s: Stream, sid: uint32, outbuf: var string) =
   ## RFC 9113 8.1.1: a malformed response is a STREAM error (RST_STREAM), not a
   ## connection error -- the header block was already HPACK-decoded, so the shared
@@ -471,8 +481,7 @@ proc applyHeaders(c: H2Conn, s: Stream, sid: uint32, outbuf: var string) =
     # A CR, LF or NUL in a value would start a new field wherever it is passed on as text.
     if value.find({'\r', '\n', '\0'}) >= 0: malformed = true
     if malformed: continue
-    if name in ["connection", "keep-alive", "proxy-connection", "transfer-encoding",
-                "upgrade"]:
+    if name in connectionFields:
       malformed = true; continue                          # connection-specific field (8.2.2)
     if name == "te" and value.strip.toLowerAscii != "trailers":
       malformed = true; continue                          # TE may only be "trailers" (8.2.2)
@@ -557,6 +566,10 @@ proc handleSettings(c: H2Conn, f: Frame, outbuf: var string) =
         c.connFail(errProtocolError, "SETTINGS_MAX_FRAME_SIZE out of range", outbuf)
         return
       c.maxFrameSize = int(value)
+    elif id == settingsHeaderTableSize:
+      # A lower limit must be answered at the start of the next header block (RFC 7541
+      # 4.2), or the peer may fail the connection with a COMPRESSION_ERROR.
+      if value < defaultTableSize: c.tableUpdateDue = true
     elif id == settingsEnablePush:
       if value > 1'u32:                               # RFC 9113 6.5.2: must be 0 or 1
         c.connFail(errProtocolError, "SETTINGS_ENABLE_PUSH must be 0 or 1", outbuf)
@@ -640,6 +653,15 @@ proc handleData(c: H2Conn, h: FrameHeader, outbuf: var string) =
       var contentLen = h.length
       if (h.flags and flagPadded) != 0 and
          not c.stripPadding(contentOff, contentLen, outbuf): return
+      if contentLen > 0 and s.hasNoContent:
+        # It was complete with its headers, as over http/1.1, so drop this, and take no
+        # more of it: how much is coming, and whether it ever ends, nobody knows.
+        if s.endSent and (h.flags and flagEndStream) == 0:
+          outbuf.add encodeRstStream(h.streamId, errCancel)
+        s.ended = true
+        closeSendSide(h.streamId, s, outbuf)   # resets it too if the request is not all out
+        c.replenishConn(h.length, outbuf)
+        return
       if contentLen > 0 and s.resp.body.len == 0:
         # `takeBody` drains the body once per feed batch, so it restarts empty with
         # every batch and would regrow frame by frame. Size it once for the run of
@@ -1006,8 +1028,7 @@ proc streamLengthMismatch*(c: H2Conn, streamId: uint32): bool =
   ## HEAD, and 1xx / 204 / 304 statuses.
   let s = c.streams.getOrDefault(streamId)
   if s == nil or not s.ended or s.reset: return false
-  if s.isHead or s.resp.status < 200 or s.resp.status == 204 or s.resp.status == 304:
-    return false
+  if s.hasNoContent or s.resp.status < 200: return false
   s.contentLength >= 0 and s.contentLength != s.bodyTotal
 
 proc takeBody*(c: H2Conn, streamId: uint32): string =

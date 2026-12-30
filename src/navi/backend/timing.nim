@@ -9,11 +9,11 @@
 import std/[times, monotimes]
 
 proc establishMs*(connectMs, fallbackMs: int, defaultMs = 0): int =
-  ## The establishment budget for a connect: `connectMs` wins when set, then
-  ## `fallbackMs` (a total deadline caps establishment when no explicit connect
-  ## limit is given), then `defaultMs` (a backend-specific floor, e.g. quic's 30s
-  ## handshake default; 0 = no floor, meaning unbounded).
-  if connectMs > 0: connectMs
+  ## The establishment budget for a connect: the smaller of `connectMs` and `fallbackMs`
+  ## (a total deadline), of those that are set, else `defaultMs` (a backend-specific
+  ## floor, e.g. quic's 30s handshake default; 0 = no floor, meaning unbounded).
+  if connectMs > 0 and fallbackMs > 0: min(connectMs, fallbackMs)
+  elif connectMs > 0: connectMs
   elif fallbackMs > 0: fallbackMs
   else: defaultMs
 

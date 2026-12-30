@@ -62,7 +62,7 @@ suite "the wire of a WebSocket, " & backendName:
           for headers in [@[("x-a", "b" & bad)], @[("x-a" & bad, "b")],
                           @[("sec-websocket-key", bad)]]:
             check errorOf(await client.websocket(url, initHeaders(headers))) == "ValueError"
-          check errorOf(await client.websocket(url & "x" & bad)) == "ValueError"
+          check errorOf(await client.websocket(url & "x" & bad)) == "UrlError"
   for h2 in [false, true]:
     let over = if h2: " (h2)" else: " (h1)"
 

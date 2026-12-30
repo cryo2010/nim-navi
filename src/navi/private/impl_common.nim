@@ -450,6 +450,8 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   # shared between the client and anything that `extend`s nothing of it, and the cap
   # is live configuration the caller may change between requests (#466), so the mux
   # applies it per stream.
+  req.setOnExpiry(proc() {.gcsafe, raises: [].} =
+    {.cast(raises: []).}: mux.retire())
   if userSink.isNil or gate.isNil:
     # The buffered request path: `sink` is always nil here (stream() drains via the
     # handle's own h2OpenDuplex, not muxRequest), so this buffers into r.body.
@@ -615,6 +617,10 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
       sc.unclaimed = true
   except CatchableError as e:
     sc.error = e
+  except Defect as e:
+    # A bug, in navi or a library. Without an outcome `openFreshConn` would connect again,
+    # and again (#506).
+    sc.error = newException(IOError, "navi: the connect failed: " & e.msg)
   if client.pendingMux.getOrDefault(origin, nil) == sc: client.pendingMux.del(origin)
   if sc.waiting == 0: client.dropUnclaimed(sc, origin)
 
@@ -674,7 +680,7 @@ proc resolveReusableMux(client: Navi, origin: string,
     # else: that connect turned out http/1.1, or resolved dead -- fall through
   return nil
 
-proc openFreshConn(client: Navi, rq: Request, origin: string,
+proc openFreshConn(client: Navi, rq: Request, proxyTarget: ProxyTarget, origin: string,
                    wantH2: bool): Future[tuple[conn: Conn, mux: H2Mux]] {.async.} =
   ## Open a fresh connection to `rq`'s origin, coalescing concurrent cold connects
   ## to the same new origin through one `SharedConnect` so a burst still lands on
@@ -682,9 +688,9 @@ proc openFreshConn(client: Navi, rq: Request, origin: string,
   ## shared h2 connection (use `mux`); a nil `mux` means the origin negotiated http/1.1
   ## (use `conn`). Raises on connect/handshake failure, and so do the requests that
   ## joined. `applyProxy` must already have run on `rq` (it is what the caller sends
-  ## with). Shared by the buffered (transportInner) and streaming
+  ## with), for `proxyTarget`, and `origin` must be the key for it: the config may have
+  ## changed since. Shared by the buffered (transportInner) and streaming
   ## (openStreamConn) routers so the coalescing dance lives in one place.
-  let proxyTarget = resolveProxy(client.config, rq.url)
   if not wantH2:
     let conn = await connect(rq.url.host, rq.url.port, rq.url.isTls,
                              client.config.tls, proxyTarget, @[],
@@ -705,7 +711,7 @@ proc openFreshConn(client: Navi, rq: Request, origin: string,
     if got.hasConn: return (got.conn, H2Mux(nil))
     if got.mux != nil and (own or got.mux.canReuse): return (default(Conn), got.mux)
 
-proc transportInner(client: Navi, req: Request, sink: BodySink,
+proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySink,
                     asyncStream: AsyncBodyProducer = nil,
                     userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
   ## Multiplex over a shared h2 connection when available/negotiable; otherwise
@@ -713,8 +719,8 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
   ## cold burst still ends up on one h2 connection. `asyncStream` (when set) is an
   ## awaited pull-based upload producer, streamed up in place of a buffered body.
   ## `userSink`/`gate` (when set) stream the FINAL response body to the caller's gated
-  ## sink (the buffered `request()` sink path). `applyProxy` must have run on `req`.
-  let origin = connKey(client.config, req.url)
+  ## sink (the buffered `request()` sink path). `applyProxy` must have run on `req` for `proxy`.
+  let origin = connKey(req.url, proxy)
   let wantH2 = client.config.wantsH2 and req.url.isTls
   client.pruneDeadMuxes()          # evict muxes that died since the last request (#312)
 
@@ -749,8 +755,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
         # connect); a second failure falls through to steps 2/3. Any other error class
         # (a post-response truncation, a cancellation) is terminal and propagates.
         if (gate != nil and gate.fed) or
-           not (isReplayClassError(e) and isReplayable(req) and
-                replayableAfterError(req, e)): raise
+           not (isReplayable(req) and replayableAfterError(req, e)): raise
         if attempted: break          # already retried once: stop coalescing, go fresh
         attempted = true             # loop once more through resolveReusableMux
 
@@ -780,7 +785,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
       # else fall through to a fresh connection below
 
   # 3. Open a fresh connection (coalescing concurrent cold h2 connects).
-  let (conn, mux) = await client.openFreshConn(req, origin, wantH2)
+  let (conn, mux) = await client.openFreshConn(req, proxy, origin, wantH2)
   if mux != nil:
     result = await client.muxRequest(mux, req, sink, asyncStream, userSink, gate)
   else:
@@ -875,16 +880,18 @@ when defined(naviHttp3):
               raise
           pending.fail(e)
         raise
+      except Defect as e:              # a bug; nobody is to wait, now or later (#506)
+        let failure = newException(QuicError, "navi: the HTTP/3 connect failed: " & e.msg)
+        client.pendingH3.del(origin)
+        if not pending.finished: pending.fail(failure)
+        raise failure
 
   proc h3Transport(client: Navi, req: Request,
                         ep: AltSvcEndpoint): Future[Response] {.async.} =
     ## Send `req` (any verb with a buffered body) over a shared HTTP/3 connection
     ## (multiplexed with concurrent requests), building a navi Response so the
     ## policy layer is reused unchanged. Raises `QuicError`.
-    var fwd: seq[(string, string)]
-    for k, v in req.headers:
-      let lk = k.toLowerAscii
-      if lk notin h3SkipHeaders: fwd.add((lk, v))
+    let fwd = h3HeaderList(req)
     var fwdTrl: seq[(string, string)]
     for k, v in req.trailers:
       let lk = k.toLowerAscii
@@ -892,6 +899,11 @@ when defined(naviHttp3):
         fwdTrl.add((lk, v))
     let origin = originKey(req.url)
     let qc = await client.getH3Conn(origin, ep, req)
+    req.setOnExpiry(proc() {.gcsafe, raises: [].} =
+      {.cast(raises: []).}:
+        if client.h3conns.getOrDefault(origin, nil) == qc:
+          client.h3conns.del(origin)
+          client.trackOrphan(qc.retire(client.config.tls.contextStore)))
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
                                      req.bodyStream, fwdTrl, req.abort,
@@ -918,6 +930,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   ## stream the FINAL response body to the caller's gated sink; the h3 leg stays
   ## buffered (the performRequest fallback delivers its final body).
   var rq = req
+  rq.setOnExpiry(nil)              # not that of an earlier hop
   var producer = asyncStream
   when defined(naviHttp3):
     if client.config.wantsH3 and rq.url.isTls and client.config.tls.h3TlsUsable and
@@ -964,8 +977,9 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           # fall through to h2/h1 below (rq is buffered by now)
   # Here, ahead of the pooled, the shared and the fresh connection alike: a request on
   # a reused connection to an http proxy needs the absolute form just as much (#483).
-  rq.applyProxy(resolveProxy(client.config, rq.url))
-  result = await transportInner(client, rq, sink, producer, userSink, gate)
+  let proxy = resolveProxy(client.config, rq.url)
+  rq.applyProxy(proxy)
+  result = await transportInner(client, rq, proxy, sink, producer, userSink, gate)
   when defined(naviHttp3):
     client.recordAltSvc(rq, result)
 
@@ -991,6 +1005,9 @@ proc within(producer: AsyncBodyProducer, g: GiveUp): AsyncBodyProducer =
 proc trip(t: CancelToken) = t.cancel()
   ## For `guardedAttempt`, where `cancel` is the name of a parameter.
 
+proc isAttemptCap(client: Navi, ms: int): bool = ms == client.config.attemptMs
+  ## Likewise: whether `ms` is `timeouts.attempt`, and not what is left of the total.
+
 template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
                          asyncStream, userSink, gate: typed) =
   ## Run one attempt of the retry loop, bounded by the per-attempt budget (issue
@@ -1010,13 +1027,23 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
     var tryReq = startReq
     tryReq.abort = ending
     tryReq.bodyStream = tryReq.bodyStream.within(givenUp)
+    # A shared connection on which an attempt got nowhere gets no new requests: its server
+    # may answer PINGs but nothing else, and every retry would end the same way (#528).
+    # Those that are under way may finish, and all that come now share one new connection.
+    # Not when only `timeouts.total` ran out, which may be short on purpose, nor when a
+    # producer may have been what took the time.
+    if client.isAttemptCap(attemptMs) and isReplayable(startReq): tryReq.armExpiry()
     let source = asyncStream.within(givenUp)
     if gate != nil: gate.abort = ending
     proc attemptOnce(): Future[Response] {.async.} =
       var r: Response
       followRedirects(client, tryReq, r, source, userSink, gate)
       return r
-    try: resp = await guard(attemptMs, attemptOnce(), cancel, ending)
+    try:
+      resp = await guard(attemptMs, attemptOnce(), cancel, ending)
+    except TimeoutError:
+      tryReq.expireAttempt()
+      raise
     finally: startReq.abort.disarmHook(link)
     if gate != nil: gate.abort = startReq.abort    # not after a failure: see `wrapSink`
   else:
