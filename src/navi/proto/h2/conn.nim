@@ -291,9 +291,9 @@ proc sendable*(c: H2Conn): bool =
 
 proc bodySent*(c: H2Conn, streamId: uint32): int =
   ## How many bytes of the request body have been framed; `high(int)` once the end of it
-  ## has been as well.
+  ## has been as well. What the peer's end of the stream cut off never is.
   let s = c.streams.getOrDefault(streamId)
-  if s == nil: 0 elif s.endSent: high(int) else: s.framed
+  if s == nil: 0 elif s.endSent and not s.sendAborted: high(int) else: s.framed
 
 proc stage*(c: H2Conn, streamId: uint32, data: sink string): int {.discardable.} =
   ## Append `data` to the request body, for `release` to frame. Returns what `bodySent`

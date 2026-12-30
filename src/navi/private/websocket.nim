@@ -90,11 +90,16 @@ proc pumpH2(w: WsH2) = w.advance(w.sock.recvSome())
 proc h2Send(w: WsH2, data: string) =
   ## Emit `data` as tunnel DATA, pumping the socket for a WINDOW_UPDATE whenever the
   ## send window is exhausted, so a frame larger than the peer's window cannot
-  ## deadlock. Inbound bytes read while waiting are buffered for the next `recv`.
+  ## deadlock. Inbound bytes read while waiting are buffered for the next `recv`. Raises
+  ## if the tunnel ends before all of `data` is out: `conn` drops the rest then.
+  template checkOpen =
+    if w.eof: raise newException(IOError, "navi: websocket h2 tunnel closed by peer")
+  checkOpen()
+  let goal = w.h2.bodySent(w.sid) + data.len       # (nothing is left of an earlier send)
   let first = w.h2.queueSend(w.sid, data)
   if first.len > 0: w.sock.sendAll(first)
-  while not w.h2.sendDrained(w.sid):
-    if w.eof: raise newException(IOError, "navi: websocket h2 tunnel closed by peer")
+  while w.h2.bodySent(w.sid) < goal:
+    checkOpen()
     w.pumpH2()
 
 proc takeInbuf(w: WsH2): string =
