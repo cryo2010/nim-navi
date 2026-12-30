@@ -11,7 +11,8 @@ when defined(posix): from std/posix import SO_RCVBUF, SOL_SOCKET
 else:
   from std/winlean import SOL_SOCKET
   const SO_RCVBUF = 0x1002           # winlean lacks it
-import ./support_port
+import ./[support_port, support_shared]
+export support_shared
 import navi/proto/ws   # sans-io WS core (handshake + frame codec)
 import navi/core/headers   # maxHeaderListBytes: the head cap the flood server passes
 
@@ -30,9 +31,9 @@ type WsSrv* = object
   ready: ptr bool
   portOut: ptr int
   sawEof: ptr bool     ## optional: set to whether the client tore the transport down
-  echoBody: ptr string ## optional: set to the body of the client's close echo
+  echoBody: ptr SharedText ## optional: gets "body:" and the body of the client's close echo
   rcvBuf: int          ## the receive buffer of the connection; 0 for the default
-  closeBody: ptr string  ## optional: the payload of the close frame the client sent back
+  closeBody: ptr SharedText  ## optional: the payload of the close frame the client sent back
   cert, key: string    ## PEM files, for a server that speaks TLS
 
 proc wsBind(ctx: WsSrv): Socket =
@@ -274,13 +275,13 @@ proc serveWsMisbehave(ctx: WsSrv) {.thread.} =
             while back.next(rf):
               if rf.opcode == opClose and not gotClose:
                 gotClose = true
-                if ctx.closeBody != nil: ctx.closeBody[] = rf.payload
+                if ctx.closeBody != nil: ctx.closeBody[].add rf.payload
         except CatchableError: discard             # timeout: the client kept it open
 
 proc serveWsCodelessClose(ctx: WsSrv) {.thread.} =
   ## Handshake, then answer the client's first frame with a close frame carrying NO
   ## status code (an empty body, explicitly legal per RFC 6455 5.5.1), and record the
-  ## body of the client's close echo in `echoBody`. The echo must be empty too: the
+  ## body of the client's close echo in `echoBody`, after "body:". The echo must be empty too: the
   ## client reports the close as 1005, but 1005 is reserved for local use and must
   ## never go on the wire (7.4.1), so it may not be written into the reply.
   wsAcceptOne(ctx, server, c):
@@ -303,9 +304,9 @@ proc serveWsCodelessClose(ctx: WsSrv) {.thread.} =
             let chunk = c.recv(4096, timeout = 1500)       # bounded: never hang the suite
             if chunk.len == 0: break
             dec.feed(chunk)
-          if got and g.opcode == opClose: echoed = g.payload
+          if got and g.opcode == opClose: echoed = "body:" & g.payload
         except CatchableError: discard                     # timeout: treat as no echo
-        if ctx.echoBody != nil: ctx.echoBody[] = echoed
+        if ctx.echoBody != nil: ctx.echoBody[].add echoed
 
 proc serveWsHeaderFlood(ctx: WsSrv) {.thread.} =
   ## Read the upgrade request, then answer with a 101 status line and a header field
@@ -519,7 +520,7 @@ proc startWsBreak*(th: var Thread[WsSrv], port: var int, sawEof: var bool,
                                        sawEof: addr sawEof, cert: cert, key: key))
   while not ready: sleep(1)
 
-proc startWsBurst*(th: var Thread[WsSrv], port: var int, sent: var string,
+proc startWsBurst*(th: var Thread[WsSrv], port: var int, sent: var SharedText,
                    cert = "", key = "") =
   var ready = false
   createThread(th, serveWsBurst, WsSrv(ready: addr ready, portOut: addr port,
@@ -533,8 +534,8 @@ proc opcodes*(sent: string): seq[Opcode] =
   var f: Frame
   while dec.next(f): result.add f.opcode
 
-proc startWsCodelessClose*(th: var Thread[WsSrv], port: var int, echoBody: var string) =
-  ## The codeless-close server, plus the string it records the client's close echo
+proc startWsCodelessClose*(th: var Thread[WsSrv], port: var int, echoBody: var SharedText) =
+  ## The codeless-close server, plus the text it records the client's close echo
   ## into (see serveWsCodelessClose).
   var ready = false
   createThread(th, serveWsCodelessClose,
@@ -549,7 +550,7 @@ proc startWsMisbehave*(th: var Thread[WsSrv], port: var int, sawEof: var bool) =
   while not ready: sleep(1)
 
 proc startWsMisbehaveClose*(th: var Thread[WsSrv], port: var int, sawEof: var bool,
-                            closeBody: var string) =
+                            closeBody: var SharedText) =
   ## The misbehaving server, reporting both the teardown flag and the payload of the
   ## close frame the client answered with, so a test can tell a 1002 protocol-error
   ## close from an echo of the peer's own bad frame.
@@ -559,7 +560,7 @@ proc startWsMisbehaveClose*(th: var Thread[WsSrv], port: var int, sawEof: var bo
                      closeBody: addr closeBody))
   while not ready: sleep(1)
 
-proc startWsProtocol*(th: var Thread[WsSrv], port: var int, after: var string) =
+proc startWsProtocol*(th: var Thread[WsSrv], port: var int, after: var SharedText) =
   ## The subprotocol server, plus the bytes the client sent after the handshake.
   var ready = false
   createThread(th, serveWsProtocol,

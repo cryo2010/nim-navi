@@ -6,19 +6,14 @@ import unittest
 import std/[net, os, options, monotimes, times]
 import navi
 import navi/core/response as naviresp   # navi's TimeoutError (net also exports one)
+import ./support_port
 
 # A one-shot loopback server that speaks a valid SSE response then stalls. It
-# binds an ephemeral port, reports it back over a channel, sends the 200
-# text/event-stream headers plus one event, then holds the socket open without
-# sending another byte for `stallMs`, modeling a wedged server.
-var portChan: Channel[int]
-
+# binds an ephemeral port, sends the 200 text/event-stream headers plus one event,
+# then holds the socket open without sending another byte for `stallMs`, modeling a
+# wedged server.
 proc runSilentSse(stallMs: int) {.thread.} =
-  var srv = newSocket()
-  srv.setSockOpt(OptReuseAddr, true)
-  srv.bindAddr(Port(0), "127.0.0.1")
-  srv.listen()
-  portChan.send(srv.getLocalAddr()[1].int)
+  let srv = listenAnywhere()
   var client: Socket
   srv.accept(client)
   var line = ""
@@ -38,10 +33,9 @@ proc runSilentSse(stallMs: int) {.thread.} =
 
 suite "sync SSE idle timeout (#357)":
   test "a wedged server (headers then silence) trips idleTimeoutMs instead of hanging forever":
-    portChan.open()
     var th: Thread[int]
     createThread(th, runSilentSse, 8000)   # stall well past the idle bound
-    let port = portChan.recv()             # blocks until the worker has bound + listened
+    let port = awaitPort()
     let api = newNavi()
     let s = api.sse("http://127.0.0.1:" & $port & "/events",
                     reconnect = false, idleTimeoutMs = 500)
@@ -61,7 +55,6 @@ suite "sync SSE idle timeout (#357)":
     check elapsed < 4000                   # fired near the 500ms bound, not the 8s stall
     s.close()
     joinThread(th)
-    portChan.close()
 
   test "idleTimeoutMs is accepted by the sync sse signature and defaults on":
     # Contract guard: the sync signature accepts idleTimeoutMs (default 45_000,

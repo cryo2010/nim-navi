@@ -2,13 +2,14 @@
 ## request heads. For tests that count what reached the network.
 
 import std/[net, strutils]
+import ./support_shared
 
 type
   ScriptObj = object
     port: int
     ready: bool
     answers: seq[string]
-    heads: seq[string]
+    heads: SharedText
     th: Thread[ptr ScriptObj]
   ScriptSrv* = ptr ScriptObj
 
@@ -23,6 +24,7 @@ proc serve(s: ScriptSrv) {.thread.} =
   server.setSockOpt(OptReuseAddr, true)
   server.bindAddr(Port(0), "127.0.0.1")
   server.listen()
+  var served = 0
   s.port = server.getLocalAddr()[1].int
   atomicStoreN(addr s.ready, true, ATOMIC_RELEASE)
   while true:
@@ -35,10 +37,11 @@ proc serve(s: ScriptSrv) {.thread.} =
         if c.len == 0: break
         head.add c
       if head.len > 0:
-        let n = s.heads.len
         s.heads.add head
-        client.send(if n < s.answers.len: s.answers[n]
-                    else: answer(500, body = "not in the script"), flags = {})
+        let reply = if served < s.answers.len: s.answers[served]
+                    else: answer(500, body = "not in the script")
+        inc served
+        client.send(reply, flags = {})
     except CatchableError: discard          # the client went away
     client.close()
     if head.len == 0: break                 # `stop`
@@ -57,7 +60,6 @@ proc stop*(s: ScriptSrv): seq[string] =
   let sock = dial("127.0.0.1", Port(s.port))
   sock.close()
   joinThread(s.th)
-  result = s.heads
+  result = s.heads.takeHeads()
   s.answers.reset
-  s.heads.reset
   deallocShared(s)
