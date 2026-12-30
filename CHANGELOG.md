@@ -114,7 +114,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   whole frame before it looked at its size, so with a limit of 1000 bytes a server could still
   have some 230 MB of memory taken per socket, by one frame of 60 MB. `receive` now closes with
   1009 and raises `WsMessageTooLarge` as soon as a frame's header tells that the message will
-  not fit. A large frame also takes about its own size of memory, no longer four times that.
+  not fit. A large frame also takes about one and a half times its size of memory with the sync
+  client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
 - **A WebSocket refuses to send what the server has to refuse.** `send` and `write` raise
@@ -140,6 +141,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`return` and `break` in a `ws.stream(writer)` block finish the message.** It was left
   open, so the next `send` broke the connection, and `navi/js` did not send it at all. If the
   message cannot be finished the connection is closed, and the next `send` or `receive` raises.
+- `closeCode` of a `ws.stream()` reader is 1002 after a new message in the middle of another
+  too, where it stayed 0.
+- `navi/js`: a `write` after its `ws.stream(writer)` block raises `IOError`. It was lost.
 - **`ws.stream(writer):` compiles whatever the WebSocket is called.** With a variable of any
   other name than `ws` it was an error about an undeclared field, on all four clients, and
   so was `streamBinary`.
