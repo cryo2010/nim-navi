@@ -107,4 +107,4 @@ without a limit, while your own requests on that connection still stop at `maxRe
 A stream of the sync client shares mutable state with its client (the pool, the cookie jar, the HTTP/3
 connections), so use both from the same thread.
 
-On `navi/js` events go through `fetch`, so any method and headers work there too, and chunks are decoded as UTF-8.
+On `navi/js` events go through `fetch`, so any method and headers work there too.

@@ -240,6 +240,13 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **js: `cancel()` ends a request wherever it is.** Once the head of the response had
   arrived, a stalled body went on for ever, and a backoff ran to its end first (#580).
 - **js: event streams send the cookies of the client's jar**, and keep those they are given.
+- **js: a silent server no longer holds an event stream for ever.** `sse()` has the
+  `idleTimeoutMs` of the native clients, 45 s by default, for its opening and each read.
+  `events.close()` and `cancel()` end the wait for a reconnect at once, not after it (#585).
+- **js: `api.close()` is final.** It did nothing. Requests on a closed client now raise
+  `ClientClosedError`, also those under way, and its event streams end. An open WebSocket
+  carries on. A second `events.next()` or `ws.receive()` while one is waiting raises a
+  `ValueError`; it left the first one waiting for ever (#585).
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now

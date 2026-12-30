@@ -158,12 +158,15 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
   ## Await the next message. Ping/pong are handled by the runtime; a close
   ## arrives as `wmClose`. A message over `maxMessageBytes` closes the connection and
   ## raises `WsMessageTooLarge`, as every later call does then. After a close, by the
-  ## peer (once `wmClose` was returned) or your own, it raises `IOError`.
+  ## peer (once `wmClose` was returned) or your own, it raises `IOError`. Call it again only
+  ## when it has returned: a `receive` while another one is waiting raises `ValueError`.
   ws.checkReceivable()
   var m: WsMessage
   if ws.queue.len > 0:
     m = ws.queue.popFirst()
   else:
+    if ws.resolve != nil:
+      fail(ValueError, "navi: another receive() of this WebSocket is waiting")
     m = await newPromise(proc(resolve: proc(msg: WsMessage)) =
       ws.resolve = resolve)
     ws.checkReceivable()            # closed in the meantime?

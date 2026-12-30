@@ -577,8 +577,10 @@ type
     connScope: Scope          ## its part of `scope`, which ends after `idleTimeoutMs`
     parser: SseParser
     closed: bool
+    waiting: bool             ## a `next` is under way
     failed: ref CatchableError  ## what ended the stream, if it was an error
     scope: Scope              ## the stream: cancellation, the client's `close`, its own
+    idleTimeoutMs: int        ## bound on a single read / (re)open wait; 0 = unbounded
   SseStream* = ref SseStreamObj
 
 proc release(s: SseStream) =
@@ -594,8 +596,10 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   let lid = s.parser.lastEventId()
   if lid.len > 0: req.headers["last-event-id"] = lid
   s.connScope = s.scope.within()     # no total timeout: long-lived
+  s.connScope.startTimer(s.idleTimeoutMs, "SSE connect")
   try:
     s.conn = await s.client.exchange(req, s.connScope)
+    s.connScope.stopTimer()
     let head = s.conn.head
     if head.status != 200:
       fail(IOError, "navi: SSE got status " & $head.status & " (expected 200)")
@@ -605,6 +609,7 @@ proc openConn(s: SseStream): Future[void] {.async.} =
         "navi: SSE expected Content-Type text/event-stream, got '" & ct & "'")
   except CatchableError as e:
     s.release()
+    if e of TimeoutError: fail(IOError, e.msg)      # as on the native clients
     rethrow e
 
 proc sse*(client: Navi, target: string, verb = GET,
@@ -612,7 +617,7 @@ proc sse*(client: Navi, target: string, verb = GET,
           params: seq[(string, string)] = @[],
           lastEventId = "", reconnect = true,
           retryMs = 3000, maxRetryMs = 30_000,
-          minRetryMs = defaultSseMinRetryMs,
+          minRetryMs = defaultSseMinRetryMs, idleTimeoutMs = 45_000,
           cancel: CancelToken = nil): Future[SseStream] {.async.} =
   ## Open a Server-Sent Events stream over fetch. The initial response is validated
   ## up front (a non-200 or non `text/event-stream` response raises). Consume with
@@ -630,6 +635,11 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## events) cannot spin the reconnect loop. It is capped by `maxRetryMs`. A connect
   ## that closes without delivering an event also doubles the delay; only a connect
   ## that delivered at least one event resets it to the base.
+  ##
+  ## `idleTimeoutMs` bounds how long a single read or (re)open may wait before the stream
+  ## reconnects, or raises with `reconnect` off. Any byte counts, a keep-alive comment
+  ## included. 0 disables it. `timeouts.total` and `timeouts.attempt` do not apply, and
+  ## closing the client ends the stream.
   var h = headers
   if not h.contains("accept"): h["accept"] = "text/event-stream"
   if not h.contains("cache-control"): h["cache-control"] = "no-cache"
@@ -640,7 +650,7 @@ proc sse*(client: Navi, target: string, verb = GET,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
-    parser: initSseParser(lastEventId),
+    parser: initSseParser(lastEventId), idleTimeoutMs: idleTimeoutMs,
     scope: newScope(cancel, client.closing))
   try: await s.openConn()
   except CatchableError as e:
@@ -716,7 +726,9 @@ proc arrival(s: SseStream): Future[Option[SseEvent]] {.async.} =
         continue
     var chunk: seq[byte]
     try:
+      s.connScope.startTimer(s.idleTimeoutMs, "SSE read")
       chunk = await s.conn.readOne()
+      s.connScope.stopTimer()
     except CatchableError as e:
       if s.over: break
       if not s.reconnect or s.scope.why != nil:
@@ -738,14 +750,18 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## The next event, or none once the stream ends. Reconnects transparently on a
   ## drop when enabled, resending Last-Event-ID.
   ##
-  ## An error ends the stream, and every later `next` raises it again: a drop with
-  ## `reconnect` off, an event over `maxSseEventBytes`, and
-  ## `RequestCancelledError` once the stream's `cancel` token is tripped.
+  ## An error ends the stream, and every later `next` raises it again: a drop or an
+  ## expired `idleTimeoutMs` with `reconnect` off, an event over `maxSseEventBytes`, and
+  ## `RequestCancelledError` once the stream's `cancel` token is tripped. Call it again only
+  ## when it has returned: a `next` while another one is waiting raises `ValueError`.
   if s.failed != nil: rethrow s.failed
+  if s.waiting: fail(ValueError, "navi: another next() of this event stream is waiting")
   if s.over: return none(SseEvent)
   let ready = s.parsed()
   if ready.isSome: return ready
-  return await s.arrival()
+  s.waiting = true
+  try: result = await s.arrival()
+  finally: s.waiting = false
 
 template each*(s: SseStream; ev, body: untyped): untyped =
   ## Consume events until the stream ends, binding `ev` to each `SseEvent`. A real

@@ -196,6 +196,49 @@ proc endings() {.async.} =                   # #580, #581
       discard failure(ClientClosedError): discard await pending
     else: discard failure(TimeoutError): discard await pending
 
+proc eventStreams() {.async.} =              # #585
+  let api = newNavi()
+  let why = failure(IOError):
+    discard await api.sse(Base & "/silent", idleTimeoutMs = 50)
+  doAssert "timed out" in why, why
+  block:                                     # silence: raise, or connect again
+    let once = await api.sse(Base & "/events", idleTimeoutMs = 50, reconnect = false)
+    doAssert (await once.next()).isSome
+    for _ in 1 .. 2: discard failure(TimeoutError): discard await once.next()
+    let events = await api.sse(Base & "/events", idleTimeoutMs = 50, retryMs = 1, minRetryMs = 1)
+    for n in 2 .. 4: doAssert (await events.next()).get.data == $n
+    events.close()
+    doAssert (await events.next()).isNone
+  for path in ["/events", "/events-once"]:   # wake a read, and the wait for a reconnect
+    for ending in Ending:
+      let api = newNavi()
+      let token = newCancelToken()
+      let events = await api.sse(Base & path, cancel = token)
+      doAssert (await events.next()).isSome
+      let pending = events.next()
+      {.emit: "`pending`.catch(() => {});".}
+      await after(30)
+      let started = nowMs()
+      discard failure(ValueError): discard await events.next()
+      case ending
+      of byTotal: events.close()
+      of byCancel: token.cancel()
+      of byClose: api.close()
+      if ending == byCancel:
+        for _ in 1 .. 2: discard failure(RequestCancelledError): discard await pending
+      else: doAssert (await pending).isNone and (await events.next()).isNone
+      doAssert nowMs() - started < 1000
+      doAssert (await hits("/events-once")) <= 3
+  block:                                     # an open WebSocket outlives its client
+    let api = newNavi()
+    let ws = await api.websocket("ws://" & Host & "/ws?hello")
+    api.close()
+    doAssert (await ws.receive()).data == "hello"
+    let pending = ws.receive()
+    discard failure(ValueError): discard await ws.receive()
+    await ws.close()
+    discard failure(IOError): discard await pending
+
 proc errorTypes() {.async.} =                # #583
   let api = newNavi()
   block:                                     # every read has the type, the first one and
@@ -263,6 +306,7 @@ proc main() {.async.} =
   check("bytes", byteExact())
   check("size cap", bodyCap())
   check("timeout, cancel, close", endings())
+  check("event streams", eventStreams())
   check("errors of the runtime", foreignErrors())
   echo "js hostile: all checks passed"
 
