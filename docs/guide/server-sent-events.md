@@ -74,6 +74,9 @@ other connections.
 
 A server ends a stream for good by answering a reconnect with `204 No Content`: `next()` then returns `none`.
 
+On the async clients `close()` also ends a `next()` that another task is waiting in, at once: it returns `none`, even
+in the middle of a reconnect delay.
+
 Closing the *client* ends its event streams instead of letting them reconnect. On `navi/js`, `events.close()` returns
 nothing, so leave out the `await`.
 

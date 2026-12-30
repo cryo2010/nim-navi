@@ -513,6 +513,11 @@ proc unreadable(sr: StreamResponse): ref CatchableError =
   if sr.failed != nil: sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
+proc requireOpen(sr: StreamResponse) =
+  ## Raise if `close` came while a read was waiting. The end of the connection that it
+  ## sees is then ours, and not that of the body.
+  if sr.phase != spOpen: raise sr.unreadable
+
 proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
   ## `readChunk` without the limits. At the end an h1 connection is returned to the pool
   ## (or closed), an h2 or h3 stream is dropped on the shared connection, and the guard is
@@ -534,6 +539,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
     of skH1:
       result = h1ReadChunk(sr.h1Side, sr.parser, sr.capped)
       if result.len == 0:                 # end of body: we own the teardown now
+        sr.requireOpen()
         sr.phase = spDrained
         disarm(sr.guard)
         let whole = await sr.settle()
@@ -554,6 +560,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
             continue
           let raw = await sr.qc.readStreamBody(sr.h3sid)
           if raw.len == 0:                # EOF
+            sr.requireOpen()
             sr.phase = spDrained
             if sr.up != nil and sr.qc.uploadSent(sr.h3sid): sr.up.sent = true
             stop(sr.up)

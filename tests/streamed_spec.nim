@@ -106,6 +106,71 @@ suite "streamed responses (" & streamedBackend & ")":
           check (await sr.readChunk()) == ""
           await api.close()
 
+    test "what ends an event stream should wake a next that waits to reconnect (#557)":
+      scenario:
+        for origin in origins:
+          for way in ["close", "cancel", "client.close"]:
+            checkpoint origin & " " & way
+            let api = newApi()
+            let token = newCancelToken()
+            let s = await api.sse(origin & "/events", retryMs = 20_000, cancel = token)
+            check (await s.next()).isSome
+            let pending = s.next()
+            await sleepAsync(ms(50))
+            check not pending.finished
+            case way
+            of "close": await s.close()
+            of "cancel": token.cancel()
+            else: await api.close()
+            var got = "nothing"
+            try:
+              if await pending.withTimeout(ms(5_000)):
+                got = if (await pending).isNone: "none" else: "an event"
+            except CatchableError as e: got = $e.name
+            check got == (if way == "cancel": "RequestCancelledError" else: "none")
+            await s.close()
+            await api.close()
+
+    test "a body whose handle is closed under a pending read is not complete (#558)":
+      scenario:
+        for origin in origins:
+          for drained in [false, true]:
+            checkpoint origin & " drained: " & $drained
+            let api = newApi()
+            let sr = await api.stream(GET, origin & "/held")
+            check (await sr.readChunk()) == "one"
+            proc finish() {.async.} =
+              if drained: await sr.drain(voidSink())
+              else: discard await sr.readChunk()
+            let pending = finish()
+            await sleepAsync(ms(20))
+            await sr.close()
+            var got = "a complete body"
+            try: await pending
+            except CatchableError as e: got = $e.name
+            check got == "IOError"
+            await api.close()
+
+    test "closing an event stream under a pending next should end that one (#558)":
+      scenario:
+        for origin in origins:
+          checkpoint origin
+          let api = newApi()
+          for round in 1 .. 40:
+            let s = await api.sse(origin & "/events", retryMs = 1, minRetryMs = 1)
+            var pending = @[s.next(), s.next(), s.next()]
+            for _ in 1 .. round mod 8:
+              await sleepAsync(ms(1))
+              for p in pending.mitems:           # it reconnects all the time
+                if p.finished: p = s.next()
+            await s.close()
+            for p in pending:
+              let inTime = await p.withTimeout(ms(5_000))
+              check inTime
+              discard await p                    # an event or none
+            check (await s.next()).isNone
+          await api.close()
+
   test "a 204 should end an event stream for good (#564)":
     scenario:
       for origin in origins:

@@ -11,6 +11,9 @@ template scenario(body: untyped) =
     {.cast(gcsafe).}:                      # `check` is annotated for neither
       {.cast(raises: [CatchableError]).}: body
   waitFor run()
+template ms(n: int): untyped = n.milliseconds
+proc voidSink(): auto =
+  proc(data: string): Future[void] {.async.} = discard
 proc sinkOf(f: proc(data: string): bool): auto =
   proc(data: string): Future[bool] {.async.} =
     {.cast(gcsafe).}:

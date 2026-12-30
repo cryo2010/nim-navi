@@ -11,7 +11,8 @@ type Answer = object
   fields: seq[(string, string)]
   pieces: seq[string]          ## each sent in a write of its own
   gapMs: int                   ## how long to wait before each piece but the first
-  open: bool                   ## the body does not end; the client has to
+  open: bool                   ## the body does not end; the client has to. (On h1 it would
+                               ## be the end of the connection that ends it.)
 
 const bombSize* = 4 shl 20
 
@@ -40,7 +41,11 @@ proc answerTo(path: string): Answer =
   of "/stacked-cut": encoded("gzip, br", stackedCut)
   of "/five": encoded("gzip, gzip, gzip, gzip, gzip", five)
   of "/six": encoded("gzip, gzip, gzip, gzip, gzip, gzip", five)
+  of "/held": Answer(status: 200, pieces: @["one"], open: true)
   of "/slow": Answer(status: 200, pieces: @["one", "two"], gapMs: 200)
+  of "/events":                     # and the connection ends
+    Answer(status: 200, fields: @[("content-type", "text/event-stream")],
+           pieces: @["data: one\n\n"])
   of "/events-once":                # then nothing more: do not come back
     if hits.load == 0:
       Answer(status: 200, fields: @[("content-type", "text/event-stream")],
@@ -68,10 +73,11 @@ proc serveH1(c: Socket) =
     var lines = "HTTP/1.1 " & $a.status & " x\r\n"
     for (k, v) in a.fields: lines.add k & ": " & v & "\r\n"
     let bodiless = a.status == 204
-    c.send(lines & (if bodiless: "\r\n" else: "transfer-encoding: chunked\r\n\r\n"), {})
+    let bare = bodiless or a.open
+    c.send(lines & (if bare: "\r\n" else: "transfer-encoding: chunked\r\n\r\n"), {})
     for i, p in a.pieces:
       if i > 0: sleep(a.gapMs)
-      c.send(toHex(p.len) & "\r\n" & p & "\r\n", {})
+      c.send(if bare: p else: toHex(p.len) & "\r\n" & p & "\r\n", {})
     if a.open:
       discard c.recv(1)
       return

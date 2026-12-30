@@ -143,6 +143,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   `next()` returns `none` instead of asking again and again (#564).
 - **A second `readChunk()` while one is pending raises an `IOError`.** On HTTP/2 it took the
   place of the first, which then never returned (#564).
+- **`close()` on an async `sse()` stream, its `cancel` token and `client.close()` end a
+  pending `next()` at once.** One that waited to reconnect came back only when the delay was
+  over, which the server chooses, up to `maxRetryMs` (#557).
+- **Closing an async stream while another task reads from it no longer crashes, or passes for
+  the end of the body.** `next()` crashed if `close()` came while it was reconnecting or
+  if another `next()` overlapped. A `drain()` over HTTP/1.1 whose handle was closed ended
+  without an error, as if the body were complete (#558).
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends
