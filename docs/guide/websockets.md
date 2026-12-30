@@ -87,7 +87,7 @@ section applies to the native clients: on `navi/js` the runtime does the handsha
 ## Limits
 
 Pass `maxMessageBytes` to bound a message. A larger one closes the connection with code 1009 and raises
-`WsMessageTooLarge`.
+`WsMessageTooLarge`, as soon as the header of a frame tells that it will not fit.
 
 ```nim
 let ws = api.websocket("wss://example.com/socket", maxMessageBytes = 8 * 1024 * 1024)

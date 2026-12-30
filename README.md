@@ -1319,9 +1319,10 @@ A server that refuses the handshake raises `WsHandshakeError` (an `IOError`) wit
 the server sees as 1006. (Native clients only.)
 
 Pass `maxMessageBytes` to bound a reassembled message; a peer can otherwise grow a
-single message without limit via continuation frames. When a message exceeds the cap,
-`receive` closes the connection with code 1009 (Message Too Big; `navi/js` cannot send
-one) and raises `WsMessageTooLarge`. It is `0` (unlimited) by default, so set it for untrusted servers.
+single message without limit via continuation frames. As soon as the header of a frame tells
+that a message will exceed the cap, `receive` closes the connection with code 1009 (Message
+Too Big; `navi/js` cannot send one, and gets the whole message first) and raises
+`WsMessageTooLarge`. It is `0` (unlimited) by default, so set it for untrusted servers.
 It is the only size bound on a WebSocket: `config.maxResponseBytes` caps response
 bodies and never a WebSocket tunnel, over h1, h2 or h3 alike (the tunnel is neither
 capped nor content-decoded).

@@ -1,0 +1,47 @@
+## Shared spec: what a server may put on the wire of a WebSocket, and what navi puts there,
+## over http/1.1 and h2, on every native client. Instantiated by test_ws_closed.nim,
+## test_ws_closed_async.nim and test_ws_closed_chronos.nim, see ws_closed_spec.nim.
+
+proc part(op: Opcode, data: string, fin = true): string =
+  encodeFrame(op, data, masked = false, fin = fin)
+
+proc header(op: Opcode, length: int, fin = true): string =
+  ## Of a frame whose payload is not there.
+  result = newString(10)
+  result[0] = char((if fin: 0x80 else: 0) or op.ord)
+  result[1] = '\x7f'
+  for i in 0 ..< 8: result[2 + i] = char((length shr (8 * (7 - i))) and 0xff)
+
+proc says(all: varargs[string]): seq[WsPeerPart] =
+  for s in all: result.add WsPeerPart(say: s)
+
+proc api(h2: bool, read = 10_000): Navi =
+  var cfg = initNaviConfig()
+  cfg.tls.insecureSkipVerify = true
+  cfg.http = if h2: {H2} else: {H1}
+  cfg.timeouts.read = read
+  newNavi(cfg)
+
+template errorOf(value: untyped): string =
+  ## The name of what `value` raises, "" when nothing.
+  block:
+    var got = ""
+    try: discard value
+    except CatchableError as e: got = $e.name
+    got
+
+suite "the wire of a WebSocket, " & backendName:
+  for h2 in [false, true]:
+    let over = if h2: " (h2)" else: " (h1)"
+
+    test "a message should be refused as soon as a header tells that it is too large" & over:
+      for say in [header(opBinary, 60 shl 20) & "abc",
+                  part(opBinary, "a".repeat(600), fin = false) & header(opContinuation, 401)]:
+        let peer = startWsPeer(WsPeerPlan(h2: h2, parts: says(say)))
+        scenario:
+          let ws = await api(h2).websocket(peer.url, maxMessageBytes = 1000)
+          check errorOf(await ws.receive()) == "WsMessageTooLarge"
+          check errorOf(await ws.receive()) == "WsMessageTooLarge"
+        let frames = peer.ended.frames
+        check frames.len == 1 and frames[0].opcode == opClose
+        check frames[0].payload == closePayload(closeMessageTooBig)

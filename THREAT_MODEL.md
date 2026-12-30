@@ -233,9 +233,10 @@ indefinitely, or spin.
 - **WebSocket frames / messages.** A single WebSocket frame is capped at 64 MiB
   (always on) and a reserved opcode or an out-of-range 64-bit length fails the
   connection (`src/navi/proto/ws.nim`). A *reassembled* message (across continuation
-  frames) is bounded by the **opt-in** `websocket(..., maxMessageBytes)`; past it navi
-  closes with 1009 and raises `WsMessageTooLarge`, so a peer cannot grow one message
-  without bound.
+  frames) is bounded by the **opt-in** `websocket(..., maxMessageBytes)`; once a frame's
+  header takes the message past it navi closes with 1009 and raises `WsMessageTooLarge`,
+  so a peer cannot grow one message without bound. Memory is taken as the payload arrives,
+  not on the word of the header.
 - **`Retry-After` tarpit.** A `Retry-After` value is honored but clamped to
   `retry.maxDelay` (10 s default), so a server cannot park the client for hours
   (`src/navi/core/retry.nim`).

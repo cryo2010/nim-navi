@@ -4,10 +4,11 @@ import std/[monotimes, os, strutils]
 from std/times import inMilliseconds
 import navi
 from navi/core/response import nil
-from navi/proto/ws import Opcode
+from navi/proto/ws import Opcode, encodeFrame, closePayload
 import ./support_heirs
 import ./support_tls
 import ./support_ws
+import ./support_wspeer
 
 const backendName = "sync"
 template scenario(body: untyped) =
@@ -16,3 +17,4 @@ template scenario(body: untyped) =
 
 include ./ws_closed_spec
 include ./ws_empty_spec
+include ./ws_wire_spec

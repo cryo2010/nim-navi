@@ -472,8 +472,8 @@ proc websocket*(client: Navi, url: string,
   ## `{H3}` for h3 (RFC 9220, needs `-d:naviHttp3`). The whole open is bounded by
   ## `timeout`. Use `send`, `receive`, and `close`.
   ##
-  ## `maxMessageBytes` (0 = unlimited) caps a reassembled message: past it `receive`
-  ## closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted servers,
+  ## `maxMessageBytes` (0 = unlimited) caps a reassembled message: as soon as a frame's
+  ## header goes past it `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted servers,
   ## since a peer can otherwise grow one message without bound via continuation frames.
   ##
   ## `config.timeouts.total` bounds the open, then each send; `timeouts.read` bounds a
@@ -500,7 +500,7 @@ proc ping*(ws: WebSocket, data = ""): Future[void] {.async.} =
   if not ws.open: raise newException(IOError, "navi: ping on a closed WebSocket")
   await ws.sendRaw(encodeFrame(opPing, data), control = true)
 
-proc failClose(ws: WebSocket, code: uint16, e: ref CatchableError): Future[void] {.async.} =
+proc failClose(ws: WebSocket, e: ref CatchableError): Future[void] {.async.} =
   ## Fail the connection after the protocol error `e` (RFC 6455 7.1.7): tell the peer why
   ## (best effort), then tear the transport down. Idempotent, and it never raises
   ## over the error that triggered it, so a caller can `raise` straight after. Nothing
@@ -510,7 +510,7 @@ proc failClose(ws: WebSocket, code: uint16, e: ref CatchableError): Future[void]
   ws.asmb = default(WsAssembler)
   if ws.open:
     ws.open = false
-    try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, closePayload(code))))
+    try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, closePayload(closeCodeFor(e)))))
     except CatchableError: discard
   try: await ws.closeRaw()
   except CatchableError: discard
@@ -532,9 +532,9 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
       # frame, bad length) is a protocol error like any other: fail the connection
       # instead of leaving the transport open with a desynced decoder.
       try:
-        got = ws.dec.next(f)
-      except ValueError as e:
-        await ws.failClose(closeProtocolError, e)
+        got = ws.dec.next(f, ws.maxMessageBytes, ws.asmb.held)
+      except CatchableError as e:                # (or one that is too large)
+        await ws.failClose(e)
         raise
       if got: break
       if not ws.nextData:
@@ -549,15 +549,12 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
       # delivered message, so the message is never copied on the way out (#411).
       # `f` is refilled wholesale by the next `dec.next(f)`.
       o = ws.asmb.offer(move(f), ws.maxMessageBytes, rejectMasked = true)
-    except WsMessageTooLarge as e:
-      await ws.failClose(closeMessageTooBig, e)   # tell the peer why (1009), then drop
-      raise
-    except ValueError as e:
-      # Every other `offer` rejection is a protocol error (a masked server frame, a
-      # bad close body or code, invalid UTF-8, broken fragmentation): close with
-      # 1002 and tear the transport down, else it leaks and the assembler stays
+    except CatchableError as e:
+      # A message that is too large, or a protocol error (a masked server frame, a
+      # bad close body or code, invalid UTF-8, broken fragmentation): tell the peer why
+      # and tear the transport down, else it leaks and the assembler stays
       # desynced for the next receive.
-      await ws.failClose(closeProtocolError, e)
+      await ws.failClose(e)
       raise
     case o.reply
     of wrPong:
@@ -647,8 +644,8 @@ template readDataFrame(ws: WebSocket, f: var Frame, eof: var bool) =
     var got = false
     ws.checkReceivable()
     try: got = ws.takeDataFrame(f)
-    except ValueError as e:                    # a malformed frame fails the connection
-      await ws.failClose(closeProtocolError, e)   # (see receive)
+    except CatchableError as e:                    # a malformed frame fails the connection
+      await ws.failClose(e)                    # (see receive)
       raise
     if got: break
     if not ws.nextData:
@@ -682,7 +679,7 @@ proc closeFromPeer(ws: WebSocket, f: Frame, eof: bool): Future[uint16] {.async.}
   try:
     code = parseClose(f).code
   except ValueError as e:
-    await ws.failClose(closeProtocolError, e)
+    await ws.failClose(e)
     raise
   await ws.closeOnFrame(f)
   return code
@@ -707,7 +704,7 @@ proc openStreamReader(ws: WebSocket): Future[WsReader] {.async.} =
     # rather than leaving the transport open behind the raise (#284).
     let e = newException(IOError,
       "navi: WebSocket message started with a continuation frame")
-    await ws.failClose(closeProtocolError, e)
+    await ws.failClose(e)
     raise e
 
 proc checkTextUtf8(r: WsReader, chunk: string): Future[void] {.async.} =
@@ -719,7 +716,7 @@ proc checkTextUtf8(r: WsReader, chunk: string): Future[void] {.async.} =
   if r.kind != wmText: return
   if not r.utf8.scanUtf8(chunk) or (r.done and r.utf8.midCodePoint):
     let e = newException(ValueError, "navi: invalid UTF-8 in a WebSocket text message")
-    await r.ws.failClose(closeProtocolError, e)
+    await r.ws.failClose(e)
     raise e
 
 proc protocolFailed(r: WsReader) =
@@ -767,7 +764,7 @@ proc readChunk*(r: WsReader): Future[string] {.async.} =
           return ""
         else:
           let e = newException(IOError, "navi: expected a continuation frame mid-message")
-          await r.ws.failClose(closeProtocolError, e) # tear down, don't just raise (#284)
+          await r.ws.failClose(e) # tear down, don't just raise (#284)
           raise e
       await r.checkTextUtf8(chunk)
       if chunk.len > 0 or r.done: return chunk

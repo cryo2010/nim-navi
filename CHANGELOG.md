@@ -106,6 +106,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
 
+- **`maxMessageBytes` ends a WebSocket message before it is stored.** navi used to receive a
+  whole frame before it looked at its size, so with a limit of 1000 bytes a server could still
+  have some 230 MB of memory taken per socket, by one frame of 60 MB. `receive` now closes with
+  1009 and raises `WsMessageTooLarge` as soon as a frame's header tells that the message will
+  not fit. A large frame also takes about its own size of memory, no longer four times that.
+
 ### Fixed
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of

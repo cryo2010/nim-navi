@@ -72,6 +72,12 @@ type
     masked*: bool      ## whether the received frame was masked (a server frame must not be)
 
   WsDecoder* = object
+    head: Frame        ## of the frame whose header has been read: its `payload` is what
+                       ## has arrived of the payload so far (see `next`)
+    inFrame: bool      ## `head` is set: the payload, or the rest of it, is due next
+    left: uint64       ## payload bytes still to be taken out of `buf`
+    key: array[4, byte]  ## for a masked frame, turned so that key[0] is for the next byte
+    room: int          ## capacity of `head.payload`
     buf: string
     pos: int           ## read cursor into `buf`: bytes consumed by `next` but not
                        ## yet dropped. Popping a frame only advances the cursor, and
@@ -93,11 +99,9 @@ const
     ## RFC 6455 7.1.5: surfaced (never sent on the wire) when a close frame carries
     ## no status code, so an application can distinguish it from an explicit 1000.
   maxFramePayload* = 64 * 1024 * 1024
-    ## Reject a single incoming frame larger than this (64 MiB). A 64-bit length
-    ## with its high bit set (RFC 6455 5.2 forbids it) would otherwise become a
-    ## negative `int` that slips past the bounds check and crashes `newString`.
-  frameLenError = "navi: WebSocket frame length is invalid or exceeds the " &
-    $maxFramePayload & "-byte limit"
+    ## The largest single frame that `next` takes without a `maxMessageBytes` (64 MiB).
+  maxPieceBytes = 64 * 1024
+    ## A frame up to this size gets all the memory it needs at once.
 
 # --- opening handshake ---
 
@@ -238,18 +242,27 @@ proc feed*(d: var WsDecoder, data: string) =
   d.buf.add data
 
 proc buffered*(d: WsDecoder): int = d.buf.len - d.pos
-  ## Bytes received but not yet consumed by `next`: a partial frame, plus any
-  ## whole frames still waiting to be popped.
+  ## Bytes received but not yet consumed by `next`: any whole frames still waiting to be
+  ## popped, and a partial frame that it has not seen.
 
 proc bufferLen*(d: WsDecoder): int = d.buf.len
   ## The retained buffer, consumed prefix included. Diagnostic: it lets a test
   ## assert the buffer stays bounded across feed/consume cycles instead of growing
   ## with the number of frames decoded.
 
-proc next*(d: var WsDecoder, f: var Frame): bool =
-  ## Pop one complete frame from the buffer, unmasking if needed. Returns false
-  ## when more bytes are required. Consuming a frame only advances the read
-  ## cursor; those bytes are reclaimed by the next `feed`.
+type
+  WsMessageTooLarge* = object of CatchableError
+    ## A message would exceed the caller's `maxMessageBytes`. The caller should close with
+    ## `closeMessageTooBig` (1009).
+
+proc tooLarge(maxMessageBytes: int): ref WsMessageTooLarge =
+  newException(WsMessageTooLarge,
+    "navi: WebSocket message exceeds maxMessageBytes (" & $maxMessageBytes & ")")
+
+proc readHeader(d: var WsDecoder): bool =
+  ## Read a frame's header, and everything that can be told from it, into `head`. False
+  ## when more bytes are required.
+  if d.inFrame: return true
   let base = d.pos
   let avail = d.buf.len - base
   if avail < 2: return false
@@ -257,43 +270,10 @@ proc next*(d: var WsDecoder, f: var Frame): bool =
   let b1 = ord(d.buf[base + 1])
   if (b0 and 0x70) != 0:        # RFC 6455 5.2: RSV1/2/3 must be 0 (no extension negotiated)
     raise newException(ValueError, "navi: WebSocket reserved bit (RSV) set")
-  let masked = (b1 and 0x80) != 0
-  var length = b1 and 0x7F
-  var pos = base + 2
-  if length == 126:
-    if avail < 4: return false
-    length = (ord(d.buf[base + 2]) shl 8) or ord(d.buf[base + 3])
-    pos = base + 4
-  elif length == 127:
-    if avail < 10: return false
-    # Accumulate the 64-bit length into an explicit uint64 and cap it before
-    # narrowing. `int` is only 32 bits on some targets (32-bit natives, and the
-    # js backend), where shifting the eight bytes into an `int` silently drops
-    # the high word: 0x0000_0001_0000_0005 would arrive as 5 and let the peer
-    # under-declare a frame. uint64 also keeps a high-bit-set length (RFC 6455
-    # 5.2 forbids it) from turning into a negative `int`.
-    var len64 = 0'u64
-    for i in base + 2 ..< base + 10: len64 = (len64 shl 8) or uint64(ord(d.buf[i]))
-    if len64 > uint64(maxFramePayload):
-      raise newException(ValueError, frameLenError)
-    length = int(len64)
-    pos = base + 10
-  # An oversized length must fail the connection, not reach `newString(length)`
-  # (a RangeDefect / huge allocation).
-  if length < 0 or length > maxFramePayload:
-    raise newException(ValueError, frameLenError)
-  var key: array[4, byte]
-  if masked:
-    if d.buf.len < pos + 4: return false
-    for i in 0 ..< 4: key[i] = byte(d.buf[pos + i])
-    pos += 4
-  if d.buf.len < pos + length: return false     # payload not fully arrived
-  f.fin = (b0 and 0x80) != 0
-  f.masked = masked
   # Map the 4-bit opcode explicitly: Opcode has holes (0x3-0x7 and 0xB-0xF are
   # reserved), so a blind int-to-enum conversion is unsafe. A reserved opcode
   # must fail the connection (RFC 6455 5.2).
-  f.opcode = case b0 and 0x0F
+  let opcode = case b0 and 0x0F
     of 0x0: opContinuation
     of 0x1: opText
     of 0x2: opBinary
@@ -302,24 +282,88 @@ proc next*(d: var WsDecoder, f: var Frame): bool =
     of 0xA: opPong
     else: raise newException(ValueError,
       "navi: reserved WebSocket opcode 0x" & toHex(b0 and 0x0F, 1))
-  if f.opcode in {opClose, opPing, opPong}:     # RFC 6455 5.5: control frames must be
+  let fin = (b0 and 0x80) != 0
+  let masked = (b1 and 0x80) != 0
+  # The length is a uint64 throughout: `int` is only 32 bits on some targets (32-bit
+  # natives, and the js backend), where the high word would silently get lost and let the
+  # peer under-declare a frame.
+  var length = uint64(b1 and 0x7F)
+  if opcode in {opClose, opPing, opPong}:       # RFC 6455 5.5: control frames must be
     if length > 125:                            # <= 125 bytes and never fragmented
       raise newException(ValueError, "navi: WebSocket control frame over 125 bytes")
-    if not f.fin:
+    if not fin:
       raise newException(ValueError, "navi: fragmented WebSocket control frame")
-  # Take the payload straight out of the buffer: `newString` + unmask, or
-  # `newString` + copyMem. A `d.buf[pos ..< pos + length]` slice would add a
-  # second allocation and a per-byte loop (Nim's string slice; see #400).
-  f.payload = newString(length)
+  let extended = if length == 126: 2 elif length == 127: 8 else: 0
+  var pos = base + 2 + extended
+  if d.buf.len < pos + (if masked: 4 else: 0): return false
+  if extended > 0:
+    length = 0
+    for i in base + 2 ..< pos: length = (length shl 8) or uint64(ord(d.buf[i]))
+    if (length shr 63) != 0:                    # RFC 6455 5.2 forbids it
+      raise newException(ValueError, "navi: WebSocket frame length is invalid")
   if masked:
-    applyMask(f.payload, 0, d.buf, pos, length, key)
-  elif length > 0:
-    when defined(js):                             # no copyMem on the js target
-      for i in 0 ..< length: f.payload[i] = d.buf[pos + i]
-    else:
-      copyMem(addr f.payload[0], unsafeAddr d.buf[pos], length)
-  d.pos = pos + length
+    for i in 0 ..< 4: d.key[i] = byte(d.buf[pos + i])
+    pos += 4
+  d.head = Frame(fin: fin, opcode: opcode, masked: masked)
+  d.left = length
+  d.room = 0
+  d.pos = pos
+  d.inFrame = true
   true
+
+proc take(d: var WsDecoder, n: int) =
+  ## Move `n` bytes of payload from the buffer to the end of `head.payload`, unmasking if
+  ## needed. Not with a `d.buf[a ..< b]` slice, which would add a second allocation and a
+  ## per-byte loop (Nim's string slice; see #400).
+  let have = d.head.payload.len
+  if have + n > d.room:
+    # Never more capacity than the frame needs, but only as the bytes arrive: the length
+    # is no more than the peer's word.
+    let whole = uint64(have) + d.left
+    d.room = int(min(whole, uint64(max(max(have + n, 2 * d.room), maxPieceBytes))))
+    var bigger = newStringOfCap(d.room)
+    bigger.add d.head.payload
+    d.head.payload = move(bigger)
+  d.head.payload.setLen(have + n)
+  if d.head.masked:
+    applyMask(d.head.payload, have, d.buf, d.pos, n, d.key)
+    let key = d.key
+    for i in 0 ..< 4: d.key[i] = key[(i + n) and 3]
+  elif n > 0:
+    when defined(js):                             # no copyMem on the js target
+      for i in 0 ..< n: d.head.payload[have + i] = d.buf[d.pos + i]
+    else:
+      copyMem(addr d.head.payload[have], unsafeAddr d.buf[d.pos], n)
+  d.pos += n
+  d.left -= uint64(n)
+
+proc takeFrame(d: var WsDecoder, f: var Frame): bool =
+  ## The frame whose header has been read, once all of it is there.
+  d.take(int(min(d.left, uint64(d.buf.len - d.pos))))
+  if d.left > 0: return false
+  f = move(d.head)
+  d.inFrame = false
+  true
+
+proc next*(d: var WsDecoder, f: var Frame, maxMessageBytes = 0, held = 0): bool =
+  ## Pop one complete frame from the buffer, unmasking if needed. Returns false
+  ## when more bytes are required. Consuming a frame only advances the read
+  ## cursor; those bytes are reclaimed by the next `feed`. The payload of a frame that has
+  ## arrived in part is taken out as well, so what is buffered stays near its size.
+  ##
+  ## Raises `WsMessageTooLarge` as soon as the header tells that the frame does not fit in
+  ## a message of `maxMessageBytes`, of which there are `held` bytes already (see
+  ## `offer`). Without that limit a frame may have `maxFramePayload`.
+  if not d.readHeader(): return false
+  if d.head.opcode in {opContinuation, opText, opBinary}:
+    let size = uint64(d.head.payload.len) + d.left
+    if maxMessageBytes > 0:
+      if size > uint64(max(maxMessageBytes - held, 0)): raise tooLarge(maxMessageBytes)
+    elif size > uint64(maxFramePayload):
+      raise newException(WsMessageTooLarge, "navi: WebSocket frame of " & $size &
+        " bytes exceeds the " & $maxFramePayload & "-byte limit that applies without " &
+        "maxMessageBytes; set that higher")
+  d.takeFrame(f)
 
 proc closePayload*(code: uint16, reason = ""): string =
   ## The 2-byte big-endian code followed by an optional UTF-8 reason.
@@ -350,10 +394,6 @@ type
     kind: WsMessageKind
     buf: string
     fragmented: bool         ## a data message is open (a fin=false frame started it)
-
-  WsMessageTooLarge* = object of CatchableError
-    ## Raised by `offer` when a reassembled message would exceed the caller's
-    ## `maxMessageBytes`. The caller should close with `closeMessageTooBig` (1009).
 
 proc isValidUtf8(s: openArray[char]): bool =
   ## Strict UTF-8 well-formedness (RFC 3629): rejects overlong encodings, surrogate
@@ -428,6 +468,13 @@ proc parseClose*(f: Frame): tuple[code: uint16, reason: string] =
   if not isValidUtf8(result.reason):     # RFC 6455 8.1: the close reason must be valid UTF-8
     raise newException(ValueError, "navi: invalid UTF-8 in a WebSocket close reason")
 
+proc closeCodeFor*(e: ref CatchableError): uint16 =
+  ## What to tell the peer when `next` or `offer` has raised `e`.
+  if e of WsMessageTooLarge: closeMessageTooBig else: closeProtocolError
+
+proc held*(a: WsAssembler): int = a.buf.len
+  ## The size so far of the fragmented message that is under way.
+
 proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
             rejectMasked = false): WsOutcome =
   ## Feed one decoded frame. Handles fragmentation (text/binary + continuation)
@@ -443,14 +490,13 @@ proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
   ## and let the next `WsDecoder.next` refill it.
   ##
   ## `maxMessageBytes` (0 = unlimited) bounds a *reassembled* message across its
-  ## fragments: the per-frame length cap does not, so without it a peer can grow the
+  ## fragments: the limit of `next` for one frame does not, so without it a peer can grow the
   ## buffer without limit via a stream of continuation frames. When the next frame
   ## would push the message past the cap, `offer` raises `WsMessageTooLarge` before
   ## buffering it.
   template guardSize(add: int) =
     if maxMessageBytes > 0 and a.buf.len + add > maxMessageBytes:
-      raise newException(WsMessageTooLarge,
-        "navi: WebSocket message exceeds maxMessageBytes (" & $maxMessageBytes & ")")
+      raise tooLarge(maxMessageBytes)
   template finishMessage() =
     ## Complete the reassembled data message. A text message must be valid UTF-8
     ## (RFC 6455 8.1); a binary message is delivered as-is.

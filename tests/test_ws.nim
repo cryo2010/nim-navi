@@ -398,7 +398,7 @@ suite "websocket frame codec":
     try:
       discard d.next(f)
     except ValueError as e: msg = e.msg
-    check "invalid or exceeds" in msg
+    check "length is invalid" in msg
 
   test "the frame codec should reject a 64-bit length whose high word is set (#285)":
     # 0x0000_0001_0000_0005: well under the 63-bit limit, so the high-bit guard
@@ -411,8 +411,46 @@ suite "websocket frame codec":
     var msg = ""
     try:
       discard d.next(f)
-    except ValueError as e: msg = e.msg
-    check "invalid or exceeds" in msg
+    except WsMessageTooLarge as e: msg = e.msg
+    check "4294967301 bytes exceeds" in msg
+
+  test "a frame should be refused by its header when the message gets too large (#566)":
+    for (held, max, ok) in [(0, 200, true), (0, 199, false), (50, 250, true),
+                            (50, 249, false), (300, 299, false), (0, 0, true)]:
+      checkpoint $(held, max)
+      var d: WsDecoder
+      var f: Frame
+      d.feed("\x82\x7e\x00\xc8")                 # 200 bytes, none of them there
+      if ok: check not d.next(f, max, held)
+      else:
+        expect WsMessageTooLarge: discard d.next(f, max, held)
+
+  test "maxMessageBytes should be able to raise the limit of a single frame (#575)":
+    const wire = "\x82\x7f\x00\x00\x00\x00\x04\x00\x00\x01"      # 64 MiB and a byte
+    var f: Frame
+    for max in [0, maxFramePayload, maxFramePayload + 1]:
+      var d: WsDecoder
+      d.feed(wire)
+      if max > maxFramePayload: check not d.next(f, max)
+      else:
+        expect WsMessageTooLarge: discard d.next(f, max)
+
+  test "a large frame should be buffered once, and not before it arrives (#566)":
+    var payload = newString(5_000_000)
+    for i in 0 ..< payload.len: payload[i] = char(i * 7 mod 251)
+    for masked in [false, true]:
+      let wire = encodeFrame(opBinary, payload, masked = masked)
+      var d: WsDecoder
+      var f: Frame
+      var at = 0
+      while not d.next(f):
+        check d.bufferLen <= 70_000
+        let n = min(70_000 - at mod 999, wire.len - at)     # not a multiple of the mask's
+        d.feed(wire[at ..< at + n])
+        at += n
+      check at == wire.len
+      check f.payload == payload
+      check f.payload.capacity <= payload.len + 16
 
 suite "websocket close":
   test "the close payload should carry the big-endian code then the reason":
