@@ -130,6 +130,11 @@ suite "cache core (RFC 9111 subset)":
       check s.lookup(req(GET, "http://x/n", {"cache-control":
         "max-stale=99999999999999999999, min-fresh=0"})).kind == kind
 
+  test "a caller's own condition goes past the cache":
+    let s = newCacheStore()
+    s.storeResponse(req(GET, "http://x/c"), resp(200, {"cache-control": "max-age=60"}, "hi"))
+    check s.lookup(req(GET, "http://x/c", {"if-none-match": "x"})).kind == fMiss
+
   test "a change while the request was on its way (#546)":
     let s = newCacheStore()
     let f = s.begin(parseUrl("http://x/a"))

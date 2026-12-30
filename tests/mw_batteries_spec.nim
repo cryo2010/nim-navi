@@ -93,6 +93,13 @@ suite "cache middleware (" & mwBackendName & ", end to end)":
     check "if-none-match" in heads[1].toLowerAscii
     check "if-none-match" notin heads[3].toLowerAscii
 
+  test "a request with a body is not answered from the cache":
+    let s = startScript(answer(200, [fresh60], "one"), answer(200, [fresh60], "two"))
+    let api = withMw(cache())
+    check (waitFor api.request(GET, s.url, body = "q=1")).body == "one"
+    check (waitFor api.request(GET, s.url, body = "q=2")).body == "two"
+    check s.stop().len == 2
+
   test "a response that went to a sink is not stored, and a hit goes to the sink (#588)":
     let etag = ("ETag", "\"1\"")
     let s = startScript(answer(200, [fresh60], "one"), answer(200, [fresh60, etag], "two"),

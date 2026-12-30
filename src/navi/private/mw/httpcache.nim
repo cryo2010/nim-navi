@@ -2,7 +2,7 @@
 ## client cache). No I/O, no async, no `NaviContext` -- pure decisions over
 ## `Request`/`Response` so the sync and async middleware factories share it.
 ##
-## Scope: caches GET/HEAD with cacheable statuses; computes freshness
+## Scope: caches GET/HEAD without a body and with cacheable statuses; computes freshness
 ## from `Cache-Control: max-age` / `Expires` and `Age` (honoring `no-store`, `no-cache`,
 ## `private`), and honors the request directives; revalidates stale entries with
 ## `If-None-Match` / `If-Modified-Since` and refreshes them on a 304. `Vary` is honored by
@@ -83,7 +83,8 @@ proc newCacheStore*(maxBytes = 64 * 1024 * 1024, maxEntries = 10_000): CacheStor
 
 const
   cacheableStatuses = [200, 203, 204, 300, 301, 308, 404, 410]
-  conditionals = ["if-none-match", "if-modified-since"]
+  conditionals = ["if-none-match", "if-modified-since", "if-match",
+                  "if-unmodified-since", "if-range"]
   maxVary = 32              ## header names; more than that counts as `*`
   forever = int(high(int32))
   slotOverhead = 512        ## estimate: the slot, the entry and the tables
@@ -284,8 +285,12 @@ proc usable(e: CacheEntry, asked: CacheControl, age: int): bool =
 # --- public decisions ---------------------------------------------------------
 
 proc isCacheableRequest*(req: Request): bool =
-  ## Only GET and HEAD, and not when the caller asked to bypass the cache.
-  if req.verb notin {GET, HEAD}: return false
+  ## Whether the cache may answer `req` and store the response: only GET and HEAD
+  ## without a body, not when the caller asked to bypass the cache, and not when they
+  ## bring their own condition, whose answer is theirs.
+  if req.verb notin {GET, HEAD} or req.carriesBody: return false
+  for name in conditionals:
+    if req.headers.contains(name): return false
   not parseCacheControl(req.headers).noStore
 
 proc onlyIfCached*(req: Request): bool =
