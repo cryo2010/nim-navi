@@ -160,6 +160,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   an `IOError`, so `except TimeoutError` did not catch it.
 - **js: a retry sends the cookies of the answer before it.** It repeated the `Cookie` header
   of the first try, so a cookie set along with a 503 was missing.
+- **Digest: more challenges are answered.** One behind another on the same line
+  (`Basic realm="x", Digest ...`), one with escaped quotes or with spaces around `=`, and
+  one for a `-sess` algorithm without `qop`, for which the client nonce was never sent (#541).
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
   request whose connection broke before an answer was still sent up to three times. Now
   no error leads to another try, neither a broken connection nor an expired
