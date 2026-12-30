@@ -16,6 +16,7 @@ not, and logs what it gets.
     /fatal/<kind> does something a client must close the connection for, in the datagram
                   that also has the "answer", or the headers and a part of the "body"
     /die          closes the connection instead of answering
+    /tardy        answers "ok" 300 ms after the request, and has it acknowledged
     /clear        answers "ok" and withdraws h3 (Alt-Svc)
     /moved/<port> answers "ok" and says that h3 is on <port> from now on
 
@@ -192,6 +193,8 @@ class Origin(QuicConnectionProtocol):
             self.transmit()
         elif what == "die":
             self.close(0x100)
+        elif what == "tardy":
+            after(0.3, self.answer, sid)
         elif what == "clear":
             self.answer(sid, more=[(b"alt-svc", b"clear")])
         elif what == "moved":

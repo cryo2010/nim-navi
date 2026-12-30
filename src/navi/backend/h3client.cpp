@@ -314,6 +314,7 @@ struct H3Conn {
   std::size_t held = 0;     // memory that is kept for released streams only
   std::uint64_t opened = 0;   // when the last stream was opened on it, 0 = none was
   std::uint64_t last_io = 0;  // when a datagram last went out or was taken in
+  bool idled = false;         // that was too long ago at some time (see idled_out)
   // The first error on the connection (`fail`). It is of no use after that, though ngtcp2
   // does not say so: it would go on waiting for a peer that has been told nothing.
   bool failed = false;
@@ -1769,9 +1770,29 @@ int navi_h3_handshake_done(H3Conn *c) {
   return ngtcp2_conn_get_handshake_completed(c->conn);
 }
 
+// Whether the server has dropped the connection by now, without a word: it does so when the
+// lesser of the two idle timeouts has passed (RFC 9000 10.1). What we send needs time to
+// get there, so a little earlier too. ngtcp2 would not tell: its own idle timer starts anew
+// with a datagram that has been waiting in the socket all the while.
+static bool idled_out(H3Conn *c) {
+  std::uint64_t limit = kMaxIdle;
+  const auto *peer = ngtcp2_conn_get_remote_transport_params(c->conn);
+  if (peer && peer->max_idle_timeout > 0) limit = std::min(limit, peer->max_idle_timeout);
+  const std::uint64_t margin = std::min({3 * ngtcp2_conn_get_pto(c->conn),
+                                         std::uint64_t{NGTCP2_SECONDS}, limit / 2});
+  return now_ns() - c->last_io >= limit - margin;
+}
+
+// A datagram went out or was taken in. After a pause that was too long this is no sign of
+// life: an event loop that was blocked comes to it before anybody asks navi_h3_accepts.
+static void took_part(H3Conn *c) {
+  c->idled = c->idled || idled_out(c);
+  c->last_io = now_ns();
+}
+
 ngtcp2_ssize navi_h3_send(H3Conn *c, std::uint8_t *buf, std::size_t buflen) {
   const ngtcp2_ssize n = send_step(c, {buf, buflen});
-  if (n > 0) c->last_io = now_ns();
+  if (n > 0) took_part(c);
   return n;
 }
 
@@ -1787,7 +1808,7 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
   int rv = ngtcp2_conn_read_pkt(c->conn, &c->path, &pi, pkt, len, now_ns());
   if (g_authentic) c->peer_answered = true;
   if (rv == 0) {
-    c->last_io = now_ns();
+    took_part(c);
     return 0;
   }
   // A received CONNECTION_CLOSE (closing/draining) or a drop-connection signal is the
@@ -1826,25 +1847,12 @@ static bool used_up(H3Conn *c) {
   return !wanted || (unended && now_ns() - c->opened > NGTCP2_SECONDS);
 }
 
-// Whether the server has dropped the connection by now, without a word: it does so when the
-// lesser of the two idle timeouts has passed (RFC 9000 10.1). What we send needs time to
-// get there, so a little earlier too. ngtcp2 would not tell: its own idle timer starts anew
-// with a datagram that has been waiting in the socket all the while.
-static bool idled_out(H3Conn *c) {
-  std::uint64_t limit = kMaxIdle;
-  const auto *peer = ngtcp2_conn_get_remote_transport_params(c->conn);
-  if (peer && peer->max_idle_timeout > 0) limit = std::min(limit, peer->max_idle_timeout);
-  const std::uint64_t margin = std::min({3 * ngtcp2_conn_get_pto(c->conn),
-                                         std::uint64_t{NGTCP2_SECONDS}, limit / 2});
-  return now_ns() - c->last_io >= limit - margin;
-}
-
 // 1 if a new request may start, as far as is known: not closed, no GOAWAY, not too much
 // kept for old ones (kMaxHeld), not used up, and not idle for too long. Ask before
 // navi_h3_service, which would take in what is no sign of life any more.
 int navi_h3_accepts(H3Conn *c) {
   return c->draining || c->goaway || c->failed || c->held > kMaxHeld || used_up(c) ||
-         idled_out(c) ? 0 : 1;
+         c->idled || idled_out(c) ? 0 : 1;
 }
 
 // 1 once the server has begun to answer a request on the connection, or refused one.

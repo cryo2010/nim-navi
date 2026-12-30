@@ -588,6 +588,24 @@ proc testIdle() =
   now api.close()
   echo "a connection that was idle for too long was not used"
 
+when not isSync:
+  proc testBlockedLoop() =
+    ## What came while the event loop was blocked is taken in, but is no sign of life of a
+    ## connection that the server must have dropped by now.
+    let api = client(via = hasty)
+    for round in 1 .. 2:
+      let request = api.get(origin & "/tardy")
+      doAssert waitUntil(seen("open /tardy") == round)
+      os.sleep(2000)
+      let r = now request
+      doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
+      let ms = timed:
+        doAssert (now api.post(origin & "/ok", body = "b")).httpVersion == "HTTP/3"
+      doAssert ms < 1000, $ms
+      doAssert seen("joined") == round + 1
+    now api.close()
+    echo "an old datagram was no sign of life"
+
 proc testUnanswered() =
   ## An endpoint that has yet to answer anything is left alone after a failure, one that
   ## has answered before after two. An answer makes up for all of them.
@@ -797,6 +815,7 @@ run testCapChanges
 run testRefusedBody
 run testLateError
 run testIdle
+when not isSync: run testBlockedLoop
 run testUnanswered
 run testProducerNotBlamed
 run testAltSvc
