@@ -37,6 +37,9 @@ await ws.close()
 It works on all four clients and takes `ws://` and `wss://` URLs. `http` and `https` are mapped to them.
 
 - `send` sends text, which must be UTF-8, or it raises a `ValueError`. Pass `binary = true` to send bytes.
+- A `send` that returns has given all of the message to the connection, which does not mean that the peer got it. An
+  `IOError` from `send` means that the connection or its stream has ended. Whether the `send` that crosses with that
+  end raises depends on timing, so leave the end to `receive`: it still returns what had arrived, and then the close.
 - `receive` always returns a whole message. navi reassembles fragments and answers pings for you.
 - [Middleware](/guide/middleware) does not apply to `websocket()`.
 

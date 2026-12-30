@@ -1331,7 +1331,10 @@ await ws.close()
 `receive` returns a `WsMessage`: `kind` is `wmText`, `wmBinary`, or `wmClose`; `data`
 is the payload (or the reason on a close); `closeCode` is set on `wmClose`. navi
 answers pings automatically and reassembles fragmented messages, so `receive` always
-yields a whole message. A relative URL is resolved against `prefixUrl`, as for a request.
+yields a whole message. A `send` that returns has given the message to the connection, which
+does not mean that the peer got it. If the connection ends at about that time, `send` raises
+`IOError` or not, depending on timing; `receive` still returns what had arrived, and then the
+close. A relative URL is resolved against `prefixUrl`, as for a request.
 Middleware does not apply to `websocket()`.
 
 `closeCode` reports what the peer actually sent, following RFC 6455 7.1.5, and two of

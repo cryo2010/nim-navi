@@ -300,13 +300,26 @@ suite "the wire of a WebSocket, " & backendName:
       scenario:
         let ws = await api(h2).websocket(peer.url)
         check (await ws.receive()).data == "hi"
-        if ends == peReset: await ws.send("go")
+        if ends == peReset:
+          await ws.send("go")                  # it has got there, so this is no failure
+          check (await ws.receive()).data == "late"
         let last = await ws.receive()
         check last.kind == wmClose
         check last.closeCode == closeAbnormal
         check errorOf(await ws.receive()) == "IOError"
         await ws.close()
       discard peer.ended
+
+  test "a send that the end of the stream cuts off should raise, and receive go on (h2)":
+    let peer = startWsPeer(WsPeerPlan(h2: true, ends: peReset))
+    scenario:
+      let ws = await api(true).websocket(peer.url)
+      check errorOf((await ws.send("a".repeat(1 shl 20)); true)) == "IOError"
+      check errorOf((await ws.send("b"); true)) == "IOError"
+      check (await ws.receive()).data == "late"
+      check (await ws.receive()).closeCode == closeAbnormal
+      await ws.close()
+    discard peer.ended
 
   for h2 in [false, true]:
     test "a server that says nothing for timeouts.read should be a timeout, h2: " & $h2:

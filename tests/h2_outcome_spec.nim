@@ -218,3 +218,40 @@ suite "h2 tunnel sends, " & backendName:
       await mux.close()
     check (waitFor run()) == ["IOError", "IOError", "IOError"]
     joinThread(th)
+
+  test "a reset of the stream should not fail a send that is being written":
+    # As in "a request should count as sent": the size grows until the write is stuck.
+    # Which of the two the client hears of first, the reset or the end of its write, is up
+    # to the system, so it must not matter.
+    proc run(port, size: int): Future[(bool, seq[string])] {.async.} =
+      let mux = await connectTunnel(port)
+      let tunnel = await mux.openConnect(hdrs("CONNECT"))
+      proc send(): Future[string] {.async.} =
+        await mux.tunnelSend(tunnel, repeat('a', size))
+        return "sent"
+      let sending = send()
+      untilStuck mux
+      result[0] = not sending.finished
+      widenWindow()                          # resets the stream
+      result[1].add outcome(await mux.tunnelRecv(tunnel))
+      result[1].add outcome(await mux.tunnelRecv(tunnel))
+      if size < bigBody: result[1].add $sending.finished
+      resume()
+      result[1].add outcome(await sending)
+      await mux.close()
+    var hit = false
+    for size in countup(100_000, 3_000_000, 150_000):
+      var th: Thread[BlockedPeer]
+      let port = startBlocked(th, beResetStream, tunnel = true)
+      let (stuck, said) = waitFor run(port, size)
+      joinThread(th)
+      checkpoint $size & ": " & $said
+      if stuck:
+        hit = true
+        check said == ["late", "IOError", "false", "sent"]
+        break
+    check hit
+    var th: Thread[BlockedPeer]              # and here most of it was never framed
+    let port = startBlocked(th, beResetStream, tunnel = true)
+    check (waitFor run(port, bigBody)) == (true, @["late", "IOError", "IOError"])
+    joinThread(th)

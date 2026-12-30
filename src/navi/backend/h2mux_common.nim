@@ -73,7 +73,7 @@ type
                              ## the peer's window once all they decode to was taken
     changed: Future[void]    ## whoever waits for the response is parked here
     pulled: Future[void]     ## and here the upload that waits for its producer
-    allFramed: bool          ## `over` only: the whole request had been framed by then
+    framed: int              ## `over` only: what `H2Conn.bodySent` had come to by then
   LateTrailers* = proc(): seq[(string, string)] {.closure, gcsafe,
                                                  raises: [CatchableError].}
     ## The request trailers, asked for once the body producer has ended.
@@ -193,16 +193,14 @@ proc parked(st: H2Stream): Future[void] =
   st.changed = result
 
 const wholeRequest = high(int)
-  ## The goal of someone who waits for the end of the request. A stream that ends does not
-  ## end that wait if everything had been framed, since the write may be under way.
+  ## The goal of someone who waits for the end of the request.
 
 proc framed(mux: H2Mux, st: H2Stream, goal: int): bool {.inline.} =
-  if goal == wholeRequest: st.allFramed or mux.h2.sendComplete(st.id)
-  else: st.id != 0 and mux.h2.bodySent(st.id) >= goal
+  st.id != 0 and max(st.framed, mux.h2.bodySent(st.id)) >= goal
 
 proc noteFramed(mux: H2Mux, st: H2Stream) =
   ## Before the stream is dropped, which forgets it.
-  if mux.h2.sendComplete(st.id): st.allFramed = true
+  st.framed = max(st.framed, mux.h2.bodySent(st.id))
 
 proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
             discardBody = false) =
@@ -229,8 +227,9 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
   st.wake()
   finish st.pulled
   mux.sends.keepItIf:
-    let stays = it.stream != st or
-                (it.goal == wholeRequest and st.allFramed and not mux.writeFailed)
+    # What had been framed is written or about to be, and only the pump can tell. If the
+    # end of the stream decided, a send would fail or not by which of the two was first.
+    let stays = it.stream != st or (mux.framed(st, it.goal) and not mux.writeFailed)
     if not stays: finish(it.done, false)
     stays
   # (Later if somebody has been handed the connection since `st` started.)
@@ -328,10 +327,9 @@ proc kick(mux: H2Mux) {.gcsafe, raises: [].} =
 
 proc written(mux: H2Mux, st: H2Stream, goal: int): Future[bool] {.async.} =
   ## Wait until the first `goal` bytes of the request body (0: its header block) are
-  ## written. False if the stream ended first.
+  ## written. False if the stream ended before they were framed, or the write failed.
   mux.kick()
-  if st.over and (goal != wholeRequest or not st.allFramed or mux.writeFailed):
-    return false
+  if st.over and (mux.writeFailed or not mux.framed(st, goal)): return false
   if not mux.pumping and mux.framed(st, goal): return true
   let done = newFuture[bool]("h2mux.written")
   mux.sends.add SendWait(stream: st, goal: goal, done: done)
@@ -463,6 +461,7 @@ proc received(mux: H2Mux, chunk: string) =
     for st in refused:
       let error = if mux.h2.streamUnprocessed(st.id): mux.unprocessed(st)
                   else: newException(IOError, "navi: http/2 server gave up the request")
+      mux.noteFramed(st)
       discard mux.h2.takeResponse(st.id)
       mux.settle(st, error)
   mux.kick()                               # answers, room in a window, a free slot
@@ -925,7 +924,8 @@ proc openConnect*(mux: H2Mux, headers: seq[(string, string)]): Future[H2Stream] 
 proc tunnelSend*(mux: H2Mux, st: H2Stream, data: string) {.async.} =
   ## Send `data` as DATA frames on a tunnel stream (never END_STREAM) and wait until it is
   ## written, which takes room in the peer's window. Tunnel bytes go out in the order of
-  ## the calls. Raises if the tunnel ends before all of `data` is out.
+  ## the calls. Raises if the tunnel ends before all of `data` is out. An end that comes
+  ## later, even while the write is under way, is for `tunnelRecv` to tell.
   if not st.over:
     let goal = mux.h2.stage(st.id, data)
     if await mux.written(st, goal): return

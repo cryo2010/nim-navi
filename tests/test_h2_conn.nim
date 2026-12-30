@@ -1011,6 +1011,15 @@ suite "h2 staged request bodies":
     check c.bodySent(sid) == high(int)
     check not c.sendable
 
+  test "what a reset cuts off does not count as sent":
+    let c = newServerConn()
+    let sid = c.opened("")
+    c.stage(sid, "abc")
+    discard c.released()
+    c.stage(sid, "de")
+    discard c.receive(encodeRstStream(sid, errCancel))
+    check c.bodySent(sid) == 3
+
   test "streams share what is released, and take turns when it is little":
     let c = newServerConn()
     discard c.receive(encodeWindowUpdate(0, 1_000_000) &
