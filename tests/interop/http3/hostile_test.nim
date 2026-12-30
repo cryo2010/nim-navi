@@ -654,6 +654,25 @@ proc testProducerNotBlamed() =
     now api.close()
   echo "an endpoint was not blamed for a body"
 
+proc testAltSvc() =
+  ## What an answer over h3 says about h3 counts, however it was asked for.
+  for streamed in [false, true]:
+    let api = client()
+    privateAccess(typeof(api[]))
+    proc ask(path: string): string =
+      if streamed:
+        let s = now api.stream.get(twoWay & path)
+        result = s.httpVersion
+        now s.close()
+      else: result = (now api.get(twoWay & path)).httpVersion
+    doAssert ask("/ok") == "HTTP/3"
+    doAssert ask("/moved/" & $lossy) == "HTTP/3"
+    doAssert api.altSvc.h3Endpoint("https", "localhost", port + 1).get.port == lossy
+    doAssert ask("/clear") == "HTTP/3"
+    doAssert ask("/ok") == "HTTP/1.1", "streamed=" & $streamed
+    now api.close()
+  echo "Alt-Svc was heeded over h3"
+
 proc ws(api: Navi, path: string): auto =
   now api.websocket("wss" & origin[5 .. ^1] & path)
 
@@ -741,6 +760,7 @@ run testLateError
 run testIdle
 run testUnanswered
 run testProducerNotBlamed
+run testAltSvc
 run testSilentWebSocket
 run testBrokenWebSocket
 run testManyWebSockets

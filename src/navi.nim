@@ -478,6 +478,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
         let deadline = deadlineAfter(budgetMs)
         try:
           result = h3Transport(client, req, ep.get)
+          client.recordAltSvc(req, result)
           return
         except QuicError, UnprocessedError:
           let e = getCurrentException()

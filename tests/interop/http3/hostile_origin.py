@@ -16,6 +16,8 @@ not, and logs what it gets.
     /fatal/<kind> does something a client must close the connection for, in the datagram
                   that also has the "answer", or the headers and a part of the "body"
     /die          closes the connection instead of answering
+    /clear        answers "ok" and withdraws h3 (Alt-Svc)
+    /moved/<port> answers "ok" and says that h3 is on <port> from now on
 
 A WebSocket (Extended CONNECT) is never answered on /never. On /broken it is accepted, and
 the same datagram has a message and a frame that a client must close the connection for. On
@@ -139,8 +141,8 @@ class Origin(QuicConnectionProtocol):
             self.h3.send_data(sid, b"\x88\x02\x03\xe8", end_stream=False)
             self.transmit()
 
-    def answer(self, sid, status="200"):
-        self.h3.send_headers(sid, [(b":status", status.encode())])
+    def answer(self, sid, status="200", more=()):
+        self.h3.send_headers(sid, [(b":status", status.encode()), *more])
         self.h3.send_data(sid, b"ok", end_stream=True)
         self.transmit()
 
@@ -190,6 +192,10 @@ class Origin(QuicConnectionProtocol):
             self.transmit()
         elif what == "die":
             self.close(0x100)
+        elif what == "clear":
+            self.answer(sid, more=[(b"alt-svc", b"clear")])
+        elif what == "moved":
+            self.answer(sid, more=[(b"alt-svc", b'h3=":%s"' % arg.encode())])
         elif what == "give":
             self.h3.send_headers(sid, [(b":status", b"200")])
             self.h3.send_data(sid, b"x" * int(arg), end_stream=True)

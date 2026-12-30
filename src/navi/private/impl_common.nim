@@ -921,6 +921,7 @@ when defined(naviHttp3):
       result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
       result.trailers = initHeaders(r.trailers)
       client.reportH3(qc, req, since)
+      client.recordAltSvc(req, result)
     except CatchableError as e:
       client.reportH3(qc, req, since, e)
       # A connection that lives on stays for the others: its server reset this one stream,

@@ -126,6 +126,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   like one that cannot be reached, and requests go over h2 or h1. Each request used to try
   it again and fail. An endpoint that has answered before is forgiven one lost connection
   (#551).
+- **`Alt-Svc` is heeded on responses over HTTP/3.** `request()` ignored it there, so that a
+  server could not withdraw or move HTTP/3; `stream()` did not (#552).
 - **sync: a WebSocket over HTTP/3 no longer hangs when its connection fails while it is
   opened.** A `receive` without a timeout waited for good (#568).
 - **sync: opening one WebSocket over HTTP/3 after the other no longer costs memory each
