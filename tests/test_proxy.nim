@@ -473,9 +473,9 @@ suite "proxy routing decisions (#483)":
 suite "CONNECT request and reply (#483)":
   test "an IPv6 target is bracketed in the CONNECT request":
     var port = 0
-    var head = ""
+    var seen: SharedText
     var th: Thread[TrickleCtx]
-    startTrickleProxy(th, port, "HTTP/1.1 403 \x1b[31mno\r\n\r\n", 0, seen = addr head)
+    startTrickleProxy(th, port, "HTTP/1.1 403 \x1b[31mno\r\n\r\n", 0, seen = addr seen)
     var cfg = initNaviConfig()
     cfg.proxy = "http://127.0.0.1:" & $port
     cfg.retry.limit = 0
@@ -485,20 +485,21 @@ suite "CONNECT request and reply (#483)":
     try: discard api.get("https://[::1]:8443/")
     except CatchableError as e: msg = e.msg
     joinThread(th)
-    check head.startsWith("CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n")
+    check seen.take().startsWith("CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n")
     check "proxy CONNECT failed: HTTP/1.1 403 ?[31mno" in msg   # no terminal escape
 
   test "ws:// through an http proxy asks for a tunnel":
     var port = 0
-    var head = ""
+    var seen: SharedText
     var th: Thread[TrickleCtx]
-    startTrickleProxy(th, port, "HTTP/1.1 407 no\r\n\r\n", 0, seen = addr head)
+    startTrickleProxy(th, port, "HTTP/1.1 407 no\r\n\r\n", 0, seen = addr seen)
     var cfg = initNaviConfig()
     cfg.proxy = "http://u:p@127.0.0.1:" & $port
     let api = newNavi(cfg)
     defer: api.close()
     expect CatchableError: discard api.websocket("ws://ws.test/chat")
     joinThread(th)
+    let head = seen.take()
     check head.startsWith("CONNECT ws.test:80 HTTP/1.1\r\n")
     check "Proxy-Authorization: Basic " & encode("u:p") in head
 

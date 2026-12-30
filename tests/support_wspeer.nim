@@ -2,7 +2,7 @@
 ## is a WebSocket's to say or not, over http/1.1 or in an HTTP/2 tunnel (TLS, RFC 8441).
 ## One connection, on a thread of its own.
 import std/[nativesockets, net, openssl, os, strutils]
-import ./support_port
+import ./[support_port, support_shared]
 import navi/proto/ws
 import navi/proto/h2/[frame, hpack]
 
@@ -29,7 +29,7 @@ type
     ends*: WsPeerEnd
   PeerObj = object
     plan: WsPeerPlan
-    got, request: string
+    got, request: SharedText
     thread: Thread[ptr PeerObj]
   WsPeer* = ref object
     port*: int
@@ -43,15 +43,17 @@ proc hear(c: Socket, size = 16384): string =
   c.recv(size)
 
 proc serveH1(p: ptr PeerObj, c: Socket) =
-  while "\r\n\r\n" notin p.request:
+  var request = ""
+  while "\r\n\r\n" notin request:
     let b = c.hear(1)
     if b.len == 0: return
-    p.request.add b
+    request.add b
+  p.request.add request
   if p.plan.ends == peSilent:
     discard c.hear(1)
     return
   var key = ""
-  for line in p.request.splitLines:
+  for line in request.splitLines:
     if line.toLowerAscii.startsWith("sec-websocket-key:"): key = line.split(':', 1)[1].strip
   var head = p.plan.interim & "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" &
              "Connection: Upgrade\r\nSec-WebSocket-Accept: " & acceptFor(key) & "\r\n"
@@ -157,9 +159,9 @@ proc ended*(peer: WsPeer): tuple[request: string, frames: seq[ws.Frame]] =
   ## Wait until the client is gone: the head of its handshake, and all the WebSocket
   ## frames that it sent.
   joinThread(peer.shared.thread)
-  result.request = peer.shared.request
+  result.request = peer.shared.request.take()
   var dec: WsDecoder
-  dec.feed(peer.shared.got)
+  dec.feed(peer.shared.got.take())
   var f: ws.Frame
   while dec.next(f): result.frames.add f
   reset(peer.shared[])

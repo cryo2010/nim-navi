@@ -80,7 +80,11 @@ jobs:
       # `-d:ssl` and `--path:src` come from nim.cfg; the memory manager is matrixed
       # via --nimflags. Discovery and excludes (e.g. tests/interop) live in
       # .checkmate.toml.
+      # The tunable unmaps the stack of a thread as soon as it is joined, as Windows does,
+      # so whoever frees what such a thread allocated crashes here as well.
       - name: Run tests
+        env:
+          GLIBC_TUNABLES: glibc.pthread.stack_cache_size=0
         run: checkmate --loop=3 --loop-in-process --bail --nimflags:"--mm:${{ matrix.mm }}"
 
       # refc runs a destructor in the middle of a collection, where it must not allocate.

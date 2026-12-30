@@ -914,7 +914,7 @@ suite "websocket lifecycle guards (#289)":
     # close echo the client sends back must carry an empty body, not the code 1005.
     var th: Thread[WsSrv]
     var port: int
-    var echoed = "<unset>"
+    var echoed: SharedText
     startWsCodelessClose(th, port, echoed)
 
     let api = newNavi()
@@ -926,7 +926,7 @@ suite "websocket lifecycle guards (#289)":
     check m.data == ""
     ws.close(m.closeCode)                      # mirroring it back stays a no-op
     joinThread(th)
-    check echoed == ""                         # empty body on the wire: no 1005 sent
+    check echoed.take() == "body:"             # empty body on the wire: no 1005 sent
 
   test "close should accept a reserved code once the socket is already closed":
     # `receive` reports 1006 on an abrupt EOF and 1005 for a codeless close, so a
@@ -1074,7 +1074,7 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false
-    var reply = ""
+    var reply: SharedText
     startWsMisbehaveClose(th, port, sawEof, reply)
 
     let api = newNavi()
@@ -1083,7 +1083,7 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     expect ValueError:
       discard ws.stream()
     joinThread(th)
-    check reply == closePayload(code)                 # not the frame echoed
+    check reply.take() == closePayload(code)          # not the frame echoed
     check sawEof                                      # torn down, not leaked
     ws.close()
 
@@ -1092,7 +1092,7 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false
-    var reply = ""
+    var reply: SharedText
     startWsMisbehaveClose(th, port, sawEof, reply)
 
     let api = newNavi()
@@ -1104,7 +1104,7 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
       discard r.readChunk()                    # the bad close
     check r.closeCode == code                  # what `receive` would report too
     joinThread(th)
-    check reply == closePayload(code)
+    check reply.take() == closePayload(code)
     check sawEof
     ws.close()
 
@@ -1515,7 +1515,7 @@ suite "sync websocket handshake response (vortex #432)":
   test "the selected subprotocol should be readable, and abort should send no close frame":
     var th: Thread[WsSrv]
     var port: int
-    var after: string
+    var after: SharedText
     startWsProtocol(th, port, after)
     let api = newNavi()
     let ws = api.websocket("ws://127.0.0.1:" & $port & "/chat",
@@ -1525,12 +1525,13 @@ suite "sync websocket handshake response (vortex #432)":
     ws.abort()                          # idempotent
     joinThread(th)
     check selected == "json"
-    check after == ""
+    check after.take() == ""
 
   test "a refused handshake should raise the status and headers":
     var th: Thread[WsSrv]
     var port: int
-    var after, got: string
+    var after: SharedText
+    var got: string
     startWsProtocol(th, port, after)
     let api = newNavi()
     try: discard api.websocket("ws://127.0.0.1:" & $port & "/chat")

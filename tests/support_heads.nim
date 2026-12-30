@@ -1,14 +1,13 @@
 ## A cleartext peer that answers one request per connection, each with the next of a list
 ## of replies (the last one again after that), and keeps the heads it was sent. After an
 ## `answer` with `keep` it takes another request on the connection, until the client closes.
-import std/[atomics, locks, net, os, strutils]
-import ./support_port
+import std/[atomics, net, os, strutils]
+import ./[support_port, support_shared]
 
 type
   HeadsPeer* = ref object
     port*: int
-    lock: Lock
-    heads: seq[string]
+    heads: SharedText
     replies: seq[string]
     stopping: Atomic[bool]
     thread: Thread[ptr HeadsPeerObj]
@@ -33,7 +32,7 @@ proc serveHeads(peer: ptr HeadsPeerObj) {.thread.} =
           let b = client.recv(1, timeout = patienceMs)
           if b.len == 0: raise newException(IOError, "the client hung up")
           head.add b
-        withLock peer.lock: {.cast(gcsafe).}: peer.heads.add head
+        peer.heads.add head
         let reply = peer.replies[min(served, peer.replies.high)]
         # No SafeDisconn: on Windows std/net then retries a reset for good.
         client.send(reply, flags = {})
@@ -45,7 +44,6 @@ proc serveHeads(peer: ptr HeadsPeerObj) {.thread.} =
 
 proc startHeads*(replies: varargs[string]): HeadsPeer =
   result = HeadsPeer(replies: @replies)
-  initLock result.lock
   createThread(result.thread, serveHeads, addr result[])
   result.port = awaitPort()
 
@@ -56,7 +54,7 @@ proc finish*(peer: HeadsPeer): seq[string] =
   last.connect("127.0.0.1", Port(peer.port))
   joinThread(peer.thread)
   last.close()
-  peer.heads
+  peer.heads.takeHeads()
 
 proc answer*(status: int, fields = "", body = "", keep = false): string =
   "HTTP/1.1 " & $status & " x\r\n" & fields & "Content-Length: " & $body.len &

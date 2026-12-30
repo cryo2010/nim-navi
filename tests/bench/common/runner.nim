@@ -68,6 +68,9 @@ proc runThreaded*(cfg: Config, name: string,
   let merged = newBenchRecorder()
   for i in 0 ..< n:
     if args[i].rec != nil: merged.merge(args[i].rec)
+    # Left to the process's end: freeing what a thread allocated, once that thread has
+    # ended, writes to its heap's administration, which is gone.
+    wasMoved(args[i].rec)
   # Divide by the REAL window, not the nominal cfg.seconds. Every client -- navi and
   # every reference client alike -- records a unit that started before the deadline
   # and completed after it, and each reference client puts that overshoot in its own
