@@ -384,6 +384,8 @@ for (name, value) in h.pairs:
   echo name & ": " & value
 ```
 
+navi sets `Content-Length` itself, to the size of a buffered body. A value of yours is ignored.
+
 ### Transport Layer Security (TLS)
 
 ```nim

@@ -47,10 +47,11 @@ The budget for one try is the smaller of `attempt` and what is left of `total`.
 ## What a timed-out request leaves behind
 
 On the async clients the operation in flight ends: the HTTP/1.1 connection is closed or the HTTP/2 stream
-reset, and nothing more of the request is sent. After an
-`attempt` timeout, new requests, the retry included, no longer use that HTTP/2 or HTTP/3 connection, since
-its server may be stuck. What others have under way on it can finish. The server may still act on what it had received by then.
+reset, and nothing more of the request is sent. The server may still act on what it had received by then.
 If several requests to one origin are waiting for the same connect, it goes on for the others.
+
+After an `attempt` timeout, new requests, the retry included, no longer use that HTTP/2 or HTTP/3
+connection, since its server may be stuck. What others have under way on it can finish.
 
 ## Read timeouts in detail
 

@@ -105,6 +105,8 @@ for (name, value) in h.pairs:
   echo name, ": ", value
 ```
 
+navi sets `Content-Length` itself, to the size of a buffered body. A value of yours is ignored.
+
 ## Query parameters
 
 `params` appends a url-encoded query string to the target. It takes a seq or array of pairs, the
