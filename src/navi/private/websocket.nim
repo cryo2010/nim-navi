@@ -35,7 +35,7 @@ type
     of wkH1: conn: Conn
     of wkH2: h2c: WsH2
     of wkH3:
-      # The sync h3 pump is a thread + channels, so it exists only in a
+      # The sync h3 pump is a thread + queues, so it exists only in a
       # --threads:on build; without threads the h3 arm carries no state and
       # `websocketH3` raises before one can be constructed (#450).
       when defined(naviHttp3) and compileOption("threads"):

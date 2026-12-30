@@ -19,6 +19,9 @@ OPENSSL_CONF=/dev/null "$OSSL/bin/openssl" req -x509 -newkey rsa:2048 -nodes -da
 export NAVI_H3_CA="$TMP/cert.pem"
 # No leak detection: std/asyncdispatch loses some memory for each exception (see verify.sh).
 export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1
+# The memory of a thread is to go when the thread ends, as it may elsewhere: glibc keeps some
+# stacks, with the heap that Nim has there, which hides a block that is freed too late.
+export GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
 
 BACKENDS=${NAVI_H3V_BACKENDS:-sync async chronos}
 for backend in $BACKENDS; do

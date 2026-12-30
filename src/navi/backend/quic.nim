@@ -1193,31 +1193,87 @@ proc openFailure*(l: WsH3Limit, e: ref QuicError): ref CatchableError =
 # a sync app only calls in during send/receive. So a WebSocket has a pump thread
 # that drives the connection for its whole life. The thread is the ONLY one that
 # touches the ngtcp2/nghttp3 state (it is not thread-safe); the app thread talks to
-# it through two channels + the wake pipe (navi_h3_wake only touches the pipe). The
+# it through two queues + the wake pipe (navi_h3_wake only touches the pipe). The
 # sync blocking API is unchanged -- this is purely behind the scenes.
 
-# The pump needs Channel/Thread, so it exists only in a --threads:on build (Nim 2's
+# The pump needs Thread, so it exists only in a --threads:on build (Nim 2's
 # default). private/websocket.nim gates the sync h3 WebSocket on the same condition
 # and raises a clear error otherwise, so a --threads:off -d:naviHttp3 build still
 # compiles and keeps h1/h2 WebSockets plus every h3 request path (#450).
 when compileOption("threads"):
   import std/[atomics, locks]   # only the pump needs them
+  from system/ansi_c import c_calloc, c_free, c_malloc
+
+  # Nothing that two threads touch is on a Nim heap. Under orc and arc that is a part of the
+  # thread which allocated: a block freed after it has ended, or in a child process that
+  # does not have it, is written to memory that may be gone. That goes for `allocShared`,
+  # and so for a `Channel`, too.
+  type
+    Chunk = object
+      next: ptr Chunk
+      len: int
+      data: UncheckedArray[char]
+    ChunkQueue = object
+      ## Frame bytes on their way from one thread to the other.
+      lock: Lock
+      came: Cond
+      first, last: ptr Chunk
+      count: int
+
+  proc zeroed(size: int): pointer =
+    result = c_calloc(1, csize_t(size))
+    if result == nil: raise newException(OutOfMemDefect, "navi: out of memory")
+
+  proc open(q: var ChunkQueue) =
+    initLock(q.lock)
+    initCond(q.came)
+
+  proc put(q: var ChunkQueue, data: string, len = data.len) =
+    let chunk = cast[ptr Chunk](c_malloc(csize_t(sizeof(Chunk) + len)))
+    if chunk == nil: raise newException(OutOfMemDefect, "navi: out of memory")
+    chunk.next = nil
+    chunk.len = len
+    if len > 0: copyMem(addr chunk.data, addr data[0], len)
+    withLock q.lock:
+      if q.last == nil: q.first = chunk
+      else: q.last.next = chunk
+      q.last = chunk
+      inc q.count
+      signal(q.came)
+
+  proc take(q: var ChunkQueue, wait: bool): ptr Chunk =
+    ## The next chunk, for `c_free`, or nil if there is none and `wait` is off.
+    withLock q.lock:
+      while wait and q.first == nil: q.came.wait(q.lock)
+      result = q.first
+      if result != nil:
+        q.first = result.next
+        if q.first == nil: q.last = nil
+        dec q.count
+
+  proc len(q: var ChunkQueue): int =
+    withLock q.lock: result = q.count
+
+  proc close(q: var ChunkQueue) =
+    while (let chunk = q.take(wait = false); chunk != nil): c_free(chunk)
+    deinitCond(q.came)
+    deinitLock(q.lock)
 
   type
     WsH3PumpObj = object
       conn: pointer                  ## H3Conn*; the pump thread drives it, wsClose frees it
       sid: int64
       readMs: int                    ## per-read stall bound for wsRecv; 0 = block indefinitely
-      toApp: Channel[string]         ## inbound frame bytes; "" signals peer-close / error
+      toApp: ChunkQueue              ## inbound frame bytes; "" signals peer-close / error
       full: Atomic[bool]             ## the pump waits for the app to take some of `toApp`
-      toNet: Channel[string]         ## outbound frame bytes queued by the app thread
+      toNet: ChunkQueue              ## outbound frame bytes queued by the app thread
       control: ControlBacklog        ## (used by the app thread only)
       sent: int64                    ## bytes given to `toNet` (used by the app thread only)
       written: Atomic[int64]         ## how many of them are on the wire
       over: Atomic[bool]             ## no more will be: the tunnel or the pump has ended
       stop: Atomic[bool]             ## wsClose asks the pump to wind down
       worker: ptr PumpWorker         ## the thread that runs it
-    WsH3Pump* = ptr WsH3PumpObj      ## shared (allocShared), not a GC ref: two threads touch it
+    WsH3Pump* = ptr WsH3PumpObj      ## not a GC ref: two threads touch it
     PumpWorker = object
       ## A pump thread. It is never ended, but serves one WebSocket after the other, since
       ## Nim (as of 2.2.10) does not give the heap of a finished thread back: 84 KB each.
@@ -1240,11 +1296,11 @@ when compileOption("threads"):
     ## false if a send fails (stream gone / OOM), so the pump can wind down instead of
     ## silently dropping frames.
     while true:
-      let (has, data) = p.toNet.tryRecv()
-      if not has: return true
-      var d = data
-      let bp = if d.len > 0: cast[pointer](addr d[0]) else: nil
-      if navi_h3_tunnel_send(p.conn, p.sid, bp, csize_t(d.len)) != 0: return false
+      let chunk = p.toNet.take(wait = false)
+      if chunk == nil: return true
+      let rc = navi_h3_tunnel_send(p.conn, p.sid, addr chunk.data, csize_t(chunk.len))
+      c_free(chunk)
+      if rc != 0: return false
 
   proc publish(p: ptr WsH3PumpObj, ended = false) =
     ## Tell a `wsSend` that waits how far its bytes have come.
@@ -1263,13 +1319,13 @@ when compileOption("threads"):
       ## `wsRecv` wakes the pump for the rest, so `full` is set before the last look.
       p.full.store(false)
       while eof == 0:
-        if p.toApp.peek() >= limit:
+        if p.toApp.len >= limit:
           if p.full.load(): return
           p.full.store(true)
           continue
         let n = navi_h3_read_body(p.conn, p.sid, cast[ptr char](addr buf[0]),
                                   csize_t(buf.len), addr eof)
-        if n > 0: p.toApp.send(buf[0 ..< n.int])
+        if n > 0: p.toApp.put(buf, n.int)
         elif n == 0: break
         else: eof = 1
     while eof == 0 and not p.stop.load():
@@ -1291,7 +1347,7 @@ when compileOption("threads"):
     discard navi_h3_tunnel_close(p.conn, p.sid)
     discard navi_h3_flush(p.conn)
     p.publish(ended = true)
-    p.toApp.send("")                               # unblock a parked wsRecv with eof
+    p.toApp.put("")                                # unblock a parked wsRecv with eof
 
   var
     idleWorkers: ptr PumpWorker                    # guarded by `idleLock`
@@ -1332,7 +1388,7 @@ when compileOption("threads"):
         p.worker = idleWorkers
         if p.worker != nil: idleWorkers = p.worker.next
     if p.worker == nil:
-      let w = cast[ptr PumpWorker](allocShared0(sizeof(PumpWorker)))
+      let w = cast[ptr PumpWorker](zeroed(sizeof(PumpWorker)))
       initLock(w.lock)
       initCond(w.changed)
       w.forks = forks
@@ -1340,7 +1396,7 @@ when compileOption("threads"):
       except ResourceExhaustedError:
         deinitCond(w.changed)
         deinitLock(w.lock)
-        deallocShared(w)
+        c_free(w)
         raise
       p.worker = w
     withLock p.worker.lock:
@@ -1360,12 +1416,9 @@ when compileOption("threads"):
   proc freePump(p: WsH3Pump) =
     ## Free the connection and the shared state of a pump that does not run.
     navi_h3_close(p.conn)
-    # What nobody took: closing a channel does not free it.
-    while p.toApp.tryRecv().dataAvailable: discard
-    while p.toNet.tryRecv().dataAvailable: discard
     p.toApp.close()
     p.toNet.close()
-    deallocShared(p)
+    c_free(p)
 
   proc openWsH3*(host: string, port: int, sni: string, tls: TlsConfig,
                  path: string, headers: seq[(string, string)],
@@ -1444,7 +1497,7 @@ when compileOption("threads"):
         failWs("navi: the server reset the Extended CONNECT stream")
       pumpWs("the CONNECT response")
     navi_h3_enable_wake(h)
-    let p = cast[WsH3Pump](allocShared0(sizeof(WsH3PumpObj)))
+    let p = cast[WsH3Pump](zeroed(sizeof(WsH3PumpObj)))
     p.conn = h
     p.sid = sid
     p.readMs = readMs
@@ -1462,7 +1515,7 @@ when compileOption("threads"):
     ## Send a frame and wait until it is written, which takes room in the peer's window: at
     ## most `totalMs`, and at most `readMs` without the peer taking anything. A `control`
     ## frame does not wait, within the limit of `ControlBacklog`.
-    p.toNet.send(data)
+    p.toNet.put(data)
     p.sent += data.len
     navi_h3_wake(p.conn)
     if control and p.control.admits(data.len, p.sent, p.written.load()): return
@@ -1502,7 +1555,7 @@ when compileOption("threads"):
     ## True if an inbound chunk is queued within ~`ms` (coarse poll; for ws keepalive).
     var left = ms
     while true:
-      if p.toApp.peek() > 0: return true
+      if p.toApp.len > 0: return true
       if left <= 0: return false
       let step = min(left, 5)
       sleep(step)
@@ -1510,8 +1563,11 @@ when compileOption("threads"):
 
   proc wsTake(p: WsH3Pump): string =
     ## The next chunk. The pump goes on once half of what it had queued is taken.
-    result = p.toApp.recv()
-    if p.full.load() and p.toApp.peek() < wsInboundHighWater div 2:
+    let chunk = p.toApp.take(wait = true)
+    result = newString(chunk.len)
+    if chunk.len > 0: copyMem(addr result[0], addr chunk.data, chunk.len)
+    c_free(chunk)
+    if p.full.load() and p.toApp.len < wsInboundHighWater div 2:
       p.full.store(false)
       navi_h3_wake(p.conn)
 

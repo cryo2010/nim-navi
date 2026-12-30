@@ -8,6 +8,9 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$DIR/../../.." && pwd)"
 WORK=/work
 mkdir -p "$WORK"
+# The memory of a thread is to go when the thread ends, as it may elsewhere: glibc keeps some
+# stacks, with the heap that Nim has there, which hides a block that is freed too late.
+export GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
 
 # Self-signed cert for Caddy (SAN localhost/127.0.0.1). OPENSSL_CONF=/dev/null
 # because `make install_sw` does not install openssl.cnf (none is needed here).

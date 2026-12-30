@@ -134,7 +134,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **sync: opening one WebSocket over HTTP/3 after the other no longer costs memory each
   time.** Nim keeps the memory of a thread that has ended, about 85 KB for each socket. The
   threads are used again now, so there are as many as WebSockets were ever open at once.
-  Messages that nobody received are freed as well. A child process after a `fork` starts
+  Messages that nobody received are freed as well. Closing such a WebSocket could also
+  crash, on Windows in particular, as it freed memory of the thread that had just ended:
+  the threads share none of Nim's memory any more. A child process after a `fork` starts
   threads of its own (#569).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of

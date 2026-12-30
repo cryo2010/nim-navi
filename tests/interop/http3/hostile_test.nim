@@ -7,7 +7,7 @@ from navi/core/headers as naviheaders import nil
 when isSync:
   import std/locks
   from std/posix import exitnow, fork, waitpid, SIGKILL, WNOHANG
-  from navi/backend/quic {.all.} import idleLock
+  from navi/backend/quic {.all.} import idleLock, openWsH3, wsClose, wsRecv, wsSend, WsH3Pump
 
 {.compile: "endless_recv.c".}
 var flood {.importc: "navi_flood", nodecl.}: cint
@@ -807,6 +807,30 @@ proc testManyWebSockets() =
   now api.close()
   echo "WebSockets shared their threads"
 
+when isSync:
+  var handed: WsH3Pump             # past the end of the thread that opened it
+
+  proc openAndEnd() {.thread.} =
+    {.cast(gcsafe).}:
+      let api = client(http = {H3})
+      handed = openWsH3("localhost", port, "localhost", api.config.tls, "/chat", @[]).pump
+      for _ in 1 .. 50: handed.wsSend(repeat('p', 100), control = true, 0)   # does not wait
+      api.close()
+
+proc testEndedThread() =
+  ## The thread that opened a WebSocket may end before the one that drives it is done with
+  ## what it was given. Nothing of what they share is lost with it. (The `WebSocket` itself
+  ## is: Nim has it on the heap of the thread.) Without GLIBC_TUNABLES, see hostile.sh, the
+  ## memory of an ended thread is still there, and nothing shows.
+  when isSync:
+    for _ in 1 .. 5:
+      var thread: Thread[void]
+      createThread(thread, openAndEnd)
+      joinThread(thread)
+      doAssert handed.wsRecv().len > 0
+      handed.wsClose()
+  echo "a WebSocket outlived its thread"
+
 proc testFork() =
   ## A child process has none of its parent's threads, which a WebSocket of the sync client
   ## needs, nor whoever may have held a lock at the time.
@@ -874,4 +898,5 @@ run testSilentWebSocket
 run testBrokenWebSocket
 when defined(useChronos): run testCancelledWebSocket
 run testManyWebSockets
+run testEndedThread
 run testFork

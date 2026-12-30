@@ -23,6 +23,9 @@ port=${WS_PORT:-4433}
 noconnect_port=$((port + 1))
 deaf_port=$((port + 2))
 tmp=$(mktemp -d)
+# The memory of a thread is to go when the thread ends, as it may elsewhere: glibc keeps some
+# stacks, with the heap that Nim has there, which hides a block that is freed too late.
+export GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
 trap 'kill "${srv:-0}" "${srv_nc:-0}" "${srv_deaf:-0}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 env -u LD_LIBRARY_PATH openssl req -x509 -newkey rsa:2048 -nodes \
