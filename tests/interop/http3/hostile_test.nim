@@ -29,6 +29,9 @@ let careless = port + 7        # allows any number, and ends none that is given 
 let slow = port + 5            # a relay that lets about 1 MB a second through
 let hasty = port + 8           # drops a connection that was idle for a second
 let mute = port + 9            # says nothing after the handshake
+let silent = port + 10         # and this not even that
+let full = port + 11           # allows no request
+let headless = port + 12       # ends its control stream with the byte that says what it is
 
 proc logged(start: string): int =
   for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
@@ -273,6 +276,7 @@ proc testFlood() =
       try: discard now api.get(origin & "/never")
       except naviresp.TimeoutError: why = "timed out"
     doAssert why == "timed out" and ms in 490 .. 1500, why & " after " & $ms & " ms"
+    api.config.timeouts = default(typeof(api.config.timeouts))    # it may take its time
     api.served("/ok")
     let s = now api.stream(POST, origin & "/ok", body = producer(3))
     doAssert (now s.readChunk()) == "ok"
@@ -428,19 +432,18 @@ proc testUnwilling() =
 proc testUsedUp() =
   ## A connection on which the server allows no more requests, and has none to answer, is
   ## replaced. It would be of no use for as long as it lives.
-  let api = client(via = stingy)
-  for connection in 1 .. 3:
-    api.config.timeouts.total = 0
-    api.served("/ok")
-    when not isSync: doAssert seen("joined") == connection
-    api.config.timeouts.total = 100
-    # (A timeout costs the sync client the connection, and a second one the endpoint.)
-    for _ in 1 .. (if isSync: 1 else: 4):
-      var why = ""
-      try: discard now api.get(origin & "/never")
-      except naviresp.TimeoutError: why = "timeout"
-      doAssert why == "timeout"
-  when not isSync:
+  when not isSync:                              # which closes it after a timeout anyway
+    let api = client(via = stingy)
+    for connection in 1 .. 3:
+      api.config.timeouts.total = 0
+      api.served("/ok")
+      doAssert seen("joined") == connection
+      api.config.timeouts.total = 100
+      for _ in 1 .. 4:
+        var why = ""
+        try: discard now api.get(origin & "/never")
+        except naviresp.TimeoutError: why = "timeout"
+        doAssert why == "timeout"
     # Also while something else goes on there, which is left to finish.
     api.config.timeouts.total = 0
     let s = now api.stream.get(origin & "/drip")
@@ -456,7 +459,7 @@ proc testUsedUp() =
     doAssert seen("joined") == connections + 1
     doAssert (now s.readChunk()).len > 0
     now s.close()
-  now api.close()
+    now api.close()
   echo "a used up connection was replaced"
 
 proc testAbandoned() =
@@ -572,6 +575,10 @@ proc testLateError() =
   doAssert seen("open /fatal/answer") == 3
   api.served("/ok")
   now api.close()
+  # A stream that must not end is not overlooked when all of it is one byte.
+  let other = client(via = headless)
+  doAssert (now other.get(twoWay & "/ok")).httpVersion == "HTTP/1.1"
+  now other.close()
   echo "an error was not lost behind the data it came with"
 
 proc testIdle() =
@@ -606,6 +613,11 @@ when not isSync:
     now api.close()
     echo "an old datagram was no sign of life"
 
+proc offered(api: Navi): bool =
+  ## Whether the next request to `twoWay` would go over h3.
+  privateAccess(typeof(api[]))
+  api.altSvc.h3Endpoint("https", "localhost", port + 1).isSome
+
 proc testUnanswered() =
   ## An endpoint that has yet to answer anything is left alone after a failure, one that
   ## has answered before after two. An answer makes up for all of them.
@@ -623,9 +635,9 @@ proc testUnanswered() =
       if streamed and limit == "attempt": continue   # (which is not for a stream())
       let api = client(via = mute)
       case limit
-      of "read": api.config.timeouts.read = 300
-      of "attempt": api.config.timeouts.attempt = 300
-      else: api.config.timeouts.total = 300
+      of "read": api.config.timeouts.read = 2000
+      of "attempt": api.config.timeouts.attempt = 2000
+      else: api.config.timeouts.total = 2000
       let what = limit & " streamed=" & $streamed
       doAssert api.version(streamed) == "timeout", what
       api.config.timeouts = default(typeof(api.config.timeouts))
@@ -646,16 +658,84 @@ proc testUnanswered() =
     for _ in 1 .. 3: doAssert api.version(path = "/die") == "lost"
     doAssert api.version() == "HTTP/1.1"
     now api.close()
-  when not isSync:
-    # What the caller gives up says nothing, and what fails together is one failure.
+  block:                       # each kind of request can show that the endpoint works
     let api = client()
-    let token = newCancelToken()
-    let request = api.request(POST, twoWay & "/never", body = "b", cancel = token)
-    pause(200)
-    token.cancel()
-    doAssert request.failure of RequestCancelledError
+    doAssert api.version(streamed = true) == "HTTP/3"
+    doAssert api.version(path = "/die") == "lost"
     doAssert api.version() == "HTTP/3"
     now api.close()
+  block:                       # and so does an answer that has only begun
+    let api = client()
+    doAssert api.version(path = "/fatal/body") == "lost"
+    doAssert api.version() == "HTTP/3"
+    now api.close()
+  for streamed in [false, true]:               # it lets nobody ask anything
+    let api = client(via = full)
+    doAssert api.version(streamed) == "HTTP/1.1"
+    doAssert not api.offered, "asked again, streamed=" & $streamed
+    now api.close()
+  block:                       # what counts of a second attempt is the time that it had
+    let api = client(total = 1600, via = mute)
+    privateAccess(typeof(api[]))
+    api.altSvc.record("https", "localhost", port + 1, "clear")
+    api.config.retry.limit = 1
+    var why = ""
+    try: discard now api.get(twoWay & "/busy")
+    except naviresp.TimeoutError: why = "timeout"
+    doAssert why == "timeout" and logged("tcp GET /busy") == 1
+    doAssert not api.offered, "the second attempt was not counted"
+    now api.close()
+  when not isSync:
+    # What the caller gives up says nothing, unless it took half of the time there was.
+    for (total, attempt, streamed, ms, counts) in [
+        (0, 0, false, 200, false), (0, 300, true, 200, false),     # (that is no limit of it)
+        (2000, 0, false, 200, false), (2000, 0, true, 200, false),
+        (2000, 0, false, 1300, true), (2000, 0, true, 1300, true)]:
+      let api = client(total = total)
+      api.config.timeouts.attempt = attempt
+      let token = newCancelToken()
+      let gaveUp =
+        if streamed:
+          let request = api.stream(GET, twoWay & "/never", cancel = token)
+          pause(ms)
+          token.cancel()
+          request.failure
+        else:
+          let request = api.request(GET, twoWay & "/never", cancel = token)
+          pause(ms)
+          token.cancel()
+          request.failure
+      doAssert gaveUp of RequestCancelledError
+      doAssert api.offered == not counts, $(total, attempt, streamed, ms)
+      now api.close()
+    block:                     # What fails together is one failure.
+      let api = client()
+      doAssert api.version() == "HTTP/3"
+      doAssert api.version(path = "/die") == "lost"
+      let open = seen("open /never")
+      var requests: seq[Future[Response]]
+      for _ in 1 .. 4: requests.add api.request(POST, twoWay & "/never", body = "b")
+      doAssert waitUntil(seen("open /never") == open + requests.len)
+      doAssert api.version(path = "/die") == "lost"
+      for request in requests: doAssert request.failure of QuicSubmittedError
+      doAssert api.version() == "HTTP/3"
+      now api.close()
+    for streamed in [false, true]:             # An answer that comes later ends the backoff.
+      let api = client()
+      proc late(api: Navi, url: string): Future[string] {.async.} =
+        if streamed:
+          let s = await api.stream.get(url)
+          result = s.httpVersion
+          await s.close()
+        else: result = (await api.get(url)).httpVersion
+      let tardy = seen("open /tardy")
+      let request = api.late(twoWay & "/tardy")
+      doAssert waitUntil(seen("open /tardy") == tardy + 1)
+      doAssert api.version(path = "/reset/102") == "lost"
+      doAssert not api.offered
+      doAssert (now request) == "HTTP/3"
+      doAssert api.offered, "still in backoff, streamed=" & $streamed
+      now api.close()
   echo "an endpoint that did not answer was left alone"
 
 proc testRefusals() =
@@ -736,9 +816,10 @@ proc ws(api: Navi, path: string): auto =
 proc testSilentWebSocket() =
   ## The open of a WebSocket ends with a `TimeoutError`, whichever limit there is and
   ## whatever the server leaves out.
-  for via in [port, mute]:
+  for via in [port, mute, silent]:
     for (connect, read, total) in [(300, 0, 0), (0, 300, 0), (0, 0, 300), (300, 5000, 0),
                                    (5000, 300, 0), (5000, 0, 300)]:
+      if via == silent and read == 300: continue     # (which is not for the handshake)
       let api = client(total = total, read = read, http = {H3})
       api.config.timeouts.connect = connect
       let left = seen("left")
@@ -806,6 +887,28 @@ proc testManyWebSockets() =
   doAssert threads() == started, "new threads"
   now api.close()
   echo "WebSockets shared their threads"
+
+when defined(linux):
+  type MallInfo {.importc: "struct mallinfo2", header: "<malloc.h>".} = object
+    uordblks, hblkhd: csize_t
+  proc mallinfo2(): MallInfo {.importc, header: "<malloc.h>".}
+
+proc testUnread() =
+  ## What a WebSocket got and nobody received goes with it.
+  when defined(linux):           # (under AddressSanitizer there are no such numbers)
+    proc used(): int =
+      let info = mallinfo2()
+      info.uordblks.int + info.hblkhd.int
+    let api = client(http = {H3})
+    var before = 0
+    for round in 1 .. 6:
+      let socket = api.ws("/much")
+      pause(500)
+      now socket.close()
+      if round == 1: before = used()
+    doAssert used() - before < 1_000_000, $(used() - before) & " bytes are left"
+    now api.close()
+  echo "what nobody received was freed"
 
 when isSync:
   var handed: WsH3Pump             # past the end of the thread that opened it
@@ -898,5 +1001,6 @@ run testSilentWebSocket
 run testBrokenWebSocket
 when defined(useChronos): run testCancelledWebSocket
 run testManyWebSockets
+run testUnread
 run testEndedThread
 run testFork

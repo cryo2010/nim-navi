@@ -105,8 +105,12 @@ jobs:
   # `HTTP/3 interop` job builds.
   h3-sabotage:
     runs-on: ubuntu-latest
-    name: HTTP/3 verification sabotage
-    timeout-minutes: 350     # it takes about 3 h 20 min
+    name: HTTP/3 sabotage (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [verify.sh, hostile.sh]     # one after the other they come near the 6 h limit
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,4 +118,4 @@ jobs:
       - name: Build the HTTP/3 toolchain image
         run: docker build -f tests/interop/http3/Dockerfile -t navi-h3 .
       - name: Run the sabotage check
-        run: docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify_sabotage.sh
+        run: docker run --rm --entrypoint bash navi-h3 tests/interop/http3/verify_sabotage.sh ${{ matrix.suite }}

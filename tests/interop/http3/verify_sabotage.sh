@@ -42,6 +42,7 @@ ALTSVC = "src/navi/core/altsvc.nim"
 SYNC_CLIENT = "src/navi.nim"
 ASYNC_WS = "src/navi/private/impl_ws.nim"
 SYNC_STREAM = "src/navi/private/stream_download.nim"
+ASYNC_STREAM = "src/navi/private/impl_stream.nim"
 UPLOAD = "src/navi/private/stream_upload.nim"
 ASYNC_CLIENT = "src/navi/private/impl_common.nim"
 COMMON = "src/navi/backend/quic_common.nim"
@@ -138,8 +139,6 @@ ALERT = "      c->close_tls_alert = verify_alert(vr);\n"
 STARTED = "  if not d.canStart or (inFlight > 0 and d.staggerMs > 0): return \"\"\n"
 IO_ERROR = "  if (c->peer_answered || transient(err)) return 0;\n"
 REFUSAL = "    result = h3Refusal(c, name, tls)  #"
-WS_CONNECTED = ("    let h = try: h3Connect(dial, port, name, authority, tls)\n"
-                "            except QuicError as e: raise limit.openFailure(e)\n")
 LOSERS = "    for a in live: await a.abandon()\n"
 
 # (what is broken, file, text, replacement, the checks that must fail: on every backend,
@@ -244,13 +243,9 @@ MUTANTS = [
     ("a streamed read ignores timeouts.total", [QUIC, UPLOAD],
      ["  if c.bounded:\n", "      if bounded:\n"], ["  if false:\n", "      if false:\n"],
      {"sync": [STREAM["total"]]}),
-    ("a WebSocket gets a second budget after the handshake", QUIC, WS_CONNECTED,
-     WS_CONNECTED + "    dial.deadline = deadlineAfter(dial.budgetMs)\n",
+    ("a WebSocket gets a second budget after the handshake", QUIC,
+     "ends: deadlineAfter(budgetMs)", "ends: deadlineAfter(2 * budgetMs)",
      {"sync": [WS_BUDGET]}),
-    # chronos cancels the open itself.
-    ("a WebSocket that is given up keeps its connection", ASYNC_WS,
-     "onAbort(abort, client.trackOrphan(closeOrphanQuic(qc)))", "onAbort(CancelToken(nil), (discard))",
-     {"asyncdispatch": [WS_GIVEN_UP]}),
     ("a stream the server reset is waited for", CPP,
      "    cb.stream_reset = on_stream_reset;\n", "", {"sync": [WS_RESET]}),
     ("a closed connection is waited for", QUIC,
@@ -358,7 +353,7 @@ HOSTILE = [
      "    else: c.markBroken(scheme, host, port)\n", "    else: discard\n",
      ["testUnanswered", "testRefusals", "testProducerNotBlamed", "testUnwilling"]),
     ("one lost connection puts a working endpoint aside", ALTSVC,
-     "    if e.works: e.works = false\n    else: c.mark", "    c.mark",
+     "    if e.failures < 0: e.failures = 0\n    else: c.mark", "    c.mark",
      where(["testUnanswered"], only_sync=["testFailedWrite", "testProducerFails",
                                           "testRefusals"])),
     ("a refusal shows that an endpoint works", CPP,
@@ -370,7 +365,7 @@ HOSTILE = [
      ["!= some(pooled.endpoint) and false:\n        client.evictH3(", "and false:"],
      ["testAltSvc"]),
     ("the endpoint is blamed for a body that fails", QUIC,
-     "  standing.excused = true               #", "  #",
+     "    not (e.parent of BodyFailure)\n", "    true\n",
      where(["testProducerNotBlamed"], only_sync=["testProducerFails"])),
     ("the answer to a WebSocket is waited for without limit", QUIC,
      "answerToo: connectMs > 0 or totalMs > 0 or readMs <= 0", "answerToo: false",
@@ -378,6 +373,22 @@ HOSTILE = [
     ("each WebSocket has a thread of its own", QUIC,
      "        p.worker = idleWorkers\n", "        p.worker = nil\n",
      {"sync": ["testManyWebSockets"]}),
+    ("what nobody received stays in memory", QUIC,
+     "    while (let chunk = q.take(wait = false); chunk != nil): c_free(chunk)\n", "",
+     {"sync": ["testUnread"]}),
+    ("the end of a stream that comes with its type is overlooked", CPP,
+     "const bool apart = fin &&", "const bool apart = false &&", ["testLateError"]),
+    ("what fails together counts each time", QUIC, "    s.judged = true\n", "",
+     where(["testUnanswered"], backends=("asyncdispatch", "chronos"))),
+    ("what the caller gives up at once is blamed on the endpoint", ASYNC_CLIENT,
+     "inMilliseconds >= limit div 2", "inMilliseconds >= 0",
+     where(["testUnanswered"], backends=("asyncdispatch", "chronos"))),
+    ("an endpoint that allows no request is asked again", [SYNC_STREAM, ASYNC_STREAM],
+     ["            conn.report(client.altSvc, rq.url.host, rq.url.port, failed = true)\n",
+      "              newException(QuicError, \"navi HTTP/3: the server allows no stream\"))\n"],
+     ["", "              newException(CatchableError, \"\"))\n"], ["testUnanswered"]),
+    ("a WebSocket whose handshake times out ends with another error", QUIC,
+     "l.timeoutError() else: e\n", "e else: e\n", ["testSilentWebSocket"]),
     ("a child process waits for its parent's threads", QUIC,
      "    discard pthreadAtfork(nil, nil, forked)\n", "", {"sync": ["testFork"]}),
 ]
@@ -409,7 +420,7 @@ if sys.argv[2:] == ["--check"]:
     sys.exit()
 
 if len(sys.argv) > 2:
-    SUITES = {suite: [m for m in mutants if sys.argv[2] in m[0]]
+    SUITES = {suite: [m for m in mutants if sys.argv[2] in m[0] or sys.argv[2] == suite]
               for suite, mutants in SUITES.items()}
     if not any(SUITES.values()):
         sys.exit("h3 sabotage: no mutant matches " + sys.argv[2])

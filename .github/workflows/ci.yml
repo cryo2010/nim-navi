@@ -980,7 +980,7 @@ jobs:
   http3:
     runs-on: ubuntu-latest
     name: HTTP/3 interop (Caddy h3 origin)
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:

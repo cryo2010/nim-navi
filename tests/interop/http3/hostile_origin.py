@@ -18,6 +18,7 @@ not, and logs what it gets.
     /die          closes the connection instead of answering
     /tardy        answers "ok" 300 ms after the request, and has it acknowledged
     /reset/<code> resets the stream instead of answering
+    /much         accepts a WebSocket and sends 4 MB of messages on it
     /where        answers with its port
     /clear        answers "ok" and withdraws h3 (Alt-Svc)
     /moved/<port> answers "ok" and says that h3 is on <port> from now on
@@ -37,10 +38,13 @@ what /hole wants lost) and <port> + 3 (every eighth, in both directions). The on
 <port> + 4 sends a GOAWAY after each handshake. Those on <port> + 6 and + 7
 ignore that the client gives a request up. The first allows five on a connection, never more,
 the other as many as one likes. The one on <port> + 8 drops a connection that was idle for a
-second, and the one on <port> + 9 says nothing after the handshake. <port> + 1 is http/1.1
-over TCP, which answers "tcp".
+second, and the one on <port> + 9 says nothing after the handshake. Nothing at all comes
+from <port> + 10. The origin on <port> + 11 allows no request, and that on <port> + 12 ends
+its control stream with the byte that says what it is. <port> + 1 is http/1.1 over TCP, which
+answers "tcp", but to /busy that it is, and that h3 is on <port> + 9.
 Usage: hostile_origin.py <port> <cert> <key>"""
 import asyncio
+import functools
 import os
 import random
 import socket
@@ -87,6 +91,7 @@ def fields(status, more):
 
 
 class Origin(QuicConnectionProtocol):
+    http = H3Connection
     h3 = None
     unwilling = False
 
@@ -99,7 +104,7 @@ class Origin(QuicConnectionProtocol):
 
     def quic_event_received(self, event):
         if isinstance(event, ProtocolNegotiated):
-            self.h3 = H3Connection(self._quic)
+            self.h3 = self.http(self._quic)
             if self.unwilling:
                 self.raw(self.h3._local_control_stream_id, 0x7, b"\0")    # GOAWAY
         elif isinstance(event, StreamReset) and \
@@ -140,6 +145,10 @@ class Origin(QuicConnectionProtocol):
         if path == "/broken":
             self.h3.send_data(sid, b"\x81\x05hello", end_stream=False)
             self.raw(sid, 0x1, fields(200, []), True)
+        elif path == "/much":
+            for _ in range(256):
+                self.h3.send_data(sid, b"\x82\x7e\x40\x00" + b"x" * 16384, end_stream=False)
+            self.transmit()
         else:
             self.h3.send_data(sid, b"\x88\x02\x03\xe8", end_stream=False)
             self.transmit()
@@ -259,6 +268,22 @@ class Stingy(Origin):
         self._quic.stingy = True
 
 
+class Full(Stingy):
+    """Allows no request at all."""
+    allowed = 0
+
+
+class Headless(Origin):
+    """Has a control stream that ends right behind its type (RFC 9114 6.2.1)."""
+
+    class http(H3Connection):
+        def _init_connection(self):
+            control = self._create_uni_stream(0)
+            self._quic.send_stream_data(control, b"", True)
+            self._local_encoder_stream_id = self._create_uni_stream(2)
+            self._local_decoder_stream_id = self._create_uni_stream(3)
+
+
 class Careless(Stingy):
     """Does not end the requests that were given up, and allows any number of them."""
     allowed = 1 << 20
@@ -336,11 +361,16 @@ class Relay(asyncio.DatagramProtocol):
             back.sendto(data)
 
 
-async def answer_tcp(reader, writer):
+async def answer_tcp(port, reader, writer):
     try:
         head = await reader.readuntil(b"\r\n\r\n")
-        say("tcp", *head.decode().split(" ", 2)[:2])
-        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntcp")
+        what = head.decode().split(" ", 2)[:2]
+        say("tcp", *what)
+        status = b"200 OK"
+        if what[1] == "/busy":
+            status = b'503 Busy\r\nRetry-After: 1\r\nAlt-Svc: h3=":%d"' % (port + 9)
+        writer.write(b"HTTP/1.1 " + status +
+                     b"\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntcp")
         await writer.drain()
         await reader.read()
     except (OSError, asyncio.IncompleteReadError):
@@ -364,11 +394,15 @@ async def main(port, cert, key):
     hasty.load_cert_chain(cert, key)
     await serve("127.0.0.1", port + 8, configuration=hasty, create_protocol=Origin)
     await serve("127.0.0.1", port + 9, configuration=config, create_protocol=Mute)
+    await loop.create_datagram_endpoint(asyncio.DatagramProtocol,
+                                        local_addr=("127.0.0.1", port + 10))
+    await serve("127.0.0.1", port + 11, configuration=config, create_protocol=Full)
+    await serve("127.0.0.1", port + 12, configuration=config, create_protocol=Headless)
     await loop.create_datagram_endpoint(lambda: SlowRelay(("127.0.0.1", port)),
                                         local_addr=("127.0.0.1", port + 5))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
-    await asyncio.start_server(answer_tcp, "127.0.0.1", port + 1, ssl=tls)
+    await asyncio.start_server(functools.partial(answer_tcp, port), "127.0.0.1", port + 1, ssl=tls)
     say("pid", os.getpid())
     say("listening")
     await asyncio.Event().wait()

@@ -59,7 +59,7 @@ for backend in $BACKENDS; do
     kill -CONT $ORIGIN 2>/dev/null || true
     kill $ORIGIN 2>/dev/null || true
     wait $ORIGIN 2>/dev/null || true
-    port=$((port + 10))
+    port=$((port + 20))
   done
 done
 if [ "$failures" -gt 0 ]; then

@@ -305,17 +305,12 @@ consequences worth knowing when you set a cap:
   `maxMessageBytes` on `websocket()` (a larger message closes with 1009 and raises
   `WsMessageTooLarge`), and set it for untrusted servers, since it defaults to
   unlimited.
-* **HTTP/3 buffered responses are capped per connection, not per request.** The h3
-  driver enforces the cap while it buffers a whole response in C memory, and a shared
-  h3 connection carries the cap of whichever client opened it. navi hands it the cap
-  of the client that *owns* the connection, never an `sse()` view's, so a cap you set
-  is never silently dropped by a stream that happened to open the connection. h3
-  **streamed** reads (`stream()`, and so every SSE stream) are submitted with that
-  connection-wide enforcement switched off, because the body is drained incrementally
-  and nothing accumulates: they are capped navi-side per request instead, from the
-  `maxResponseBytes` of the client that issued the read, and a breach raises the same
-  `ResponseTooLargeError`. So an SSE stream reads unbounded over a connection your
-  capped requests share, and your own `stream()` on it still stops at your cap.
+* **HTTP/3 responses are capped per request too**, whatever else shares the connection.
+  The h3 driver, which buffers a whole response in C memory, gets the cap with each
+  request. `stream()` reads are drained as they come, and navi counts them itself. Either
+  way a breach raises `ResponseTooLargeError`. So an SSE stream reads unbounded over a
+  connection your capped requests share, and your own `stream()` on it still stops at
+  your cap.
 
 ### Redirects
 

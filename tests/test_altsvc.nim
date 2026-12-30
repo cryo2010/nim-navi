@@ -1,8 +1,9 @@
 ## Unit tests for Alt-Svc parsing and the per-client h3 discovery cache.
 
 import unittest
-import std/options
-import navi/core/[altsvc, url]
+import std/[importutils, monotimes, options, tables]
+import navi/core/altsvc {.all.}
+import navi/core/url
 import navi/backend/happyeyeballs
 
 suite "parseAltSvc":
@@ -185,6 +186,18 @@ suite "alt-svc broken-endpoint backoff":
       check c.h3Endpoint("https", "example.com", 443).isSome
       c.markUnanswered("https", "example.com", 443)
       check c.h3Endpoint("https", "example.com", 443).isNone
+
+  test "markBroken should use that forgiveness up":
+    let c = newAltSvcCache()
+    c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")
+    c.markWorking("https", "example.com", 443)
+    c.markBroken("https", "example.com", 443)
+    privateAccess(AltSvcCache)
+    privateAccess(CacheEntry)
+    c.entries["https://example.com:443"].brokenUntil = default(MonoTime)    # it is over
+    check c.h3Endpoint("https", "example.com", 443).isSome
+    c.markUnanswered("https", "example.com", 443)
+    check c.h3Endpoint("https", "example.com", 443).isNone
 
   test "an answer from one alternative should not count for another":
     let c = newAltSvcCache()
