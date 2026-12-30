@@ -202,6 +202,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **A change of the config no longer reaches into requests that are under way.** `auth`,
+  `maxResponseBytes`, `decompress`, `maxRedirects` and more were read again in the middle of a
+  call, so that a digest challenge could be answered with the credentials that were meant for
+  the next request. A call now keeps the settings and the middleware it began with. Over
+  HTTP/2 on the async clients, `decompress` for a `stream()` was that of whoever had opened the
+  connection (#646).
 - **The cache keeps several variants of a URL.** With `Vary` there was room for one, so that
   requests which alternate between, say, two `Accept-Language` values never got a hit. Up to
   16 are kept now, within the limits of the store, and an unsafe request drops them all (#648).

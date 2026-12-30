@@ -68,6 +68,7 @@ type
                              ## request (`maxResponseBytes` is live configuration, and
                              ## clients configured differently share a connection, #466);
                              ## -1 for the connection's default
+    decompress: bool         ## decode content-encoding in `readChunk`; as for `cap`
     decoder: CappedDecoder   ## `sink` only, from the first chunk on (`decoding`)
     decoding: bool
     unacked: int             ## `sink` only: bytes in the decoder, which are given back to
@@ -93,7 +94,7 @@ type
     pumping: bool            ## the pump runs, or has failed and will not run again
     sends: seq[SendWait]
     wrote: Future[void]      ## the reader, waiting for the pump to get on
-    decompress: bool         ## decode content-encoding in `readChunk`
+    decompress: bool         ## default for `H2Stream.decompress`
     cap: int                 ## default for `H2Stream.cap`: `maxResponseBytes` of whoever
                              ## opened the connection
     alive: bool
@@ -656,13 +657,18 @@ proc start(mux: H2Mux, headers: seq[(string, string)], body: string,
   ## MAX_CONCURRENT_STREAMS allows, so a burst of requests is queued, not refused.
   throwIfCancelled(abort)
   if not mux.takesRequests: raise mux.notSent()
-  result = H2Stream(head: headers, streamed: streamed, sink: sink, cap: cap)
+  result = H2Stream(head: headers, streamed: streamed, sink: sink, cap: cap,
+                    decompress: mux.decompress)
   if not streamed:
     result.body = body
     result.trailers = trailers
   mux.waiting.addLast result
   mux.idleSince = getMonoTime()
   mux.kick()
+
+proc decode*(st: H2Stream, on: bool) = st.decompress = on
+  ## Whether `readChunk` decodes, if that is not to be up to who opened the connection.
+  ## Before the first chunk.
 
 proc armAbort(mux: H2Mux, st: H2Stream, abort: CancelToken): int =
   if not abort.isNil:
@@ -860,7 +866,7 @@ proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
         mux.drainSpent += raw.len
         if not st.decoding:
           st.decoding = true
-          st.decoder = initCappedDecoder(mux.decompress,
+          st.decoder = initCappedDecoder(st.decompress,
                                          if st.cap >= 0: st.cap else: mux.cap)
         st.unacked += raw.len
         st.decoder.feed(raw, st.resp.headers.contentEncoding)

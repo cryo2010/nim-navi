@@ -1280,7 +1280,7 @@ client that *issued* it, not from the connection, so the stream reads unbounded 
 your own `stream()` and `get()` on that connection still stop at your cap.
 
 Everything else is the client's live configuration, with one exception:
-`tls`, `http` and `decompress` are bound when a connection is opened (as for
+`tls` and `http` are bound when a connection is opened (as for
 any navi request), so a stream that reuses one of the caller's connections gets what
 that connection was opened with. A sync `SseStream` also shares mutable
 state with its client (the pool, the cookie jar, the h3 connection table), so the two
@@ -1486,7 +1486,9 @@ surface is otherwise the same.
 
 ### Auth and proxy
 
-`auth` and `proxy` can be changed on a live client and apply from the next request on. A
+`auth` and `proxy` can be changed on a live client and apply from the next request on. One
+that is under way goes on as it began, with its retries and redirects: the settings of the
+client at the start of a call are those of the whole call, middleware included. A
 connection is only reused for the proxy it was opened through. An invalid `proxy` raises
 `ValueError` in `newNavi`, or from the request if it was set later. The environment
 variables are read when the client is created and when `proxy` changes.

@@ -34,7 +34,8 @@ from navi/core/url import parseWsUrl
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/[digest, redirect, retry]
 import navi/core/[sinkgate, exchange]
-from navi/core/request import attach, exchangeOf, noteStart, noteRedirect, noteAnswer,
+from navi/core/request import attach, settings, callSettings, CallSettings, exchangeOf,
+                              noteStart, noteRedirect, noteAnswer,
                               raiseHttpError
 import navi/backend/js
 import navi/backend/[jserrors, jsscope]
@@ -61,6 +62,8 @@ type
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call)
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
     exchange: Exchange       ## for navi's own middleware
+    chain: seq[NaviMiddleware]  ## `config.middleware` as it was when the call began, and
+    settings: CallSettings   ## the other settings; `req` is the middleware's to replace
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.closure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -187,13 +190,13 @@ proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetch
     if fetched.redirected: noteRedirect(req, fetched.url)        # by the browser
     # Only the origin that the credentials were configured for gets an answer.
     if answer.len == 0 and originKey(req.url) == origin and not fetched.redirected:
-      answer = digestAnswer(client.config.auth, req, head)
+      answer = digestAnswer(req.settings.auth, req, head)
       if answer.len > 0:
         fetched.abort()
         continue
     let location = head.headers.get("location")
     if client.jar.isNil or
-       not shouldFollowRedirect(head.status, hops, client.config.redirectLimit, location):
+       not shouldFollowRedirect(head.status, hops, req.settings.redirectLimit, location):
       return fetched
     fetched.abort()
     let target = runtimeUrl(location, req.url)
@@ -222,7 +225,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   checkUnsupported(client.config)      # it may have been changed since `newNavi` (#587)
   var resp: Response
   var attempt = 0
-  let policy = client.config.retry
+  let policy = req.settings.retry
   if gate != nil:
     # js uploads are buffered (fetch cannot stream), so a js request body is always
     # replayable. The mirrors of redirects and digest stay inert: `exchange`
@@ -230,15 +233,15 @@ proc runCore(client: Navi, req: Request, scope: Scope,
     gate.retryReplayable = true
     gate.retryVerb = req.verb
     gate.policy = policy
-    gate.wantsThrow = client.config.wantsThrow
-    gate.http = client.config.http
+    gate.wantsThrow = req.settings.wantsThrow
+    gate.http = req.settings.http
   while true:
     if gate != nil: gate.attempt = attempt
     var failed = false
-    let trying = scope.within(client.config.attemptMs)      # (#375)
+    let trying = scope.within(req.settings.attemptMs)      # (#375)
     try:
       resp = await trying.run(proc (): Future[Response] {.async.} =
-        let fetched = await client.exchange(req, trying, client.config.maxResponseBytes)
+        let fetched = await client.exchange(req, trying, req.settings.maxResponseBytes)
         return await fetched.receive(userSink, gate))
     except CatchableError as e:
       # (The end of the call is no failure to retry: it cuts the backoff short.)
@@ -260,9 +263,9 @@ proc runCore(client: Navi, req: Request, scope: Scope,
     let backoff = backoffWithinDeadline(scope.deadline, backoffMs(attempt, resp, policy))
     if backoff < 0:
       if not failed: break
-      raiseTotalTimeout(client.config)
+      raiseTotalTimeout(req.settings)
     await scope.sleep(backoff)
-  if client.config.wantsThrow and not resp.ok:
+  if req.settings.wantsThrow and not resp.ok:
     raiseHttpError(req, resp)     # HttpError carries the buffered body
   # Delivery-rule fallback: deliver a surfaced final body that was buffered (a gate
   # miss, e.g. a retry-budget-exhausted final with throwHttpErrors off) to the sink in
@@ -289,14 +292,14 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## A middleware may call it again, to retry for one: the same rest runs once more.
   ## Not before the first call has ended, though: there is one `ctx` for all of them.
   ctx.scope.check()            # a middleware may have taken its time
-  let mws = ctx.clientv.config.middleware
-  if ctx.idx >= mws.len:
+  if ctx.idx >= ctx.chain.len:
     ctx.req.attach ctx.exchange
+    ctx.req.attach ctx.settings
     ctx.res = await runCore(ctx.clientv, ctx.req, ctx.scope, ctx.userSink, ctx.gate)
   else:
     let at = ctx.idx
     inc ctx.idx
-    try: await mws[at](ctx)
+    try: await ctx.chain[at](ctx)
     finally: ctx.idx = at
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
@@ -325,31 +328,32 @@ proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
     gate.fed = true
     await s(data)
 
-proc bufferBody(body: ResolvedBody, asyncStream: AsyncBodyProducer, scope: Scope):
-    Future[ResolvedBody] {.async.} =
-  ## `body` with a producer drained into a full string, since `fetch` cannot reliably
+proc buffered(req: Request, asyncStream: AsyncBodyProducer, scope: Scope):
+    Future[Request] {.async.} =
+  ## `req` with a producer drained into a full string, since `fetch` cannot reliably
   ## stream an upload.
-  var resolved = body
+  var req = req
   if asyncStream != nil:
     # Async producer: drain it (awaiting each chunk) into a buffered body. fetch
     # cannot stream an upload, so this is the js analog of the native awaited send.
-    var buffered = ""
+    var body = ""
     while true:
       let chunk = await asyncStream()
       scope.check()
       if chunk.len == 0: break
-      buffered.add chunk
-    resolved = ResolvedBody(typed: true, content: buffered)
-  elif resolved.stream != nil:
-    var buffered = ""
-    let stream = resolved.stream
+      body.add chunk
+    req.body = body
+  elif req.bodyStream != nil:
+    var body = ""
+    let stream = req.bodyStream
     while true:
       let chunk = stream()
       if chunk.len == 0: break
-      buffered.add chunk
-    resolved.content = buffered
-    resolved.stream = nil
-  return resolved
+      body.add chunk
+    req.body = body
+    req.bodyStream = nil
+    req.hasStreamedBody = false
+  return req
 
 proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      headers: Headers, body: ResolvedBody,
@@ -372,12 +376,15 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
   let scope = newScope(cancel, client.closing, client.config.totalMs)
   try:
     result = await scope.run(proc (): Future[Response] {.async.} =
-      let resolved = await bufferBody(body, asyncStream, scope)
-      let req = buildRequest(client.config, verb, target, headers, resolved,
-                             form, params)
-      if client.config.middleware.len == 0:
+      let chain = client.config.middleware
+      # Before the producer is drained, which may take long: the config of now applies.
+      let req = await buildRequest(client.config, verb, target, headers, body,
+                                   if asyncStream == nil: form else: @[],
+                                   params).buffered(asyncStream, scope)
+      if chain.len == 0:
         return await runCore(client, req, scope, userSink, gate)
-      return await runChain(NaviContext(req: req, clientv: client, scope: scope,
+      return await runChain(NaviContext(req: req, clientv: client, scope: scope, chain: chain,
+                                        settings: req.callSettings,
                                         userSink: userSink, gate: gate,
                                         exchange: newExchange(nil, not userSink.isNil))))
   finally:
@@ -502,10 +509,9 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                        client.config.streamMs)
   try:
     let fetched = await scope.run(proc (): Future[Fetched] {.async.} =
-      let resolved = await bufferBody(body, asyncStream, scope)
-      return await client.exchange(buildRequest(client.config, verb, target, headers,
-                                                resolved, params = params), scope,
-                                   client.config.maxResponseBytes))
+      let req = await buildRequest(client.config, verb, target, headers, body,
+                                   params = params).buffered(asyncStream, scope)
+      return await client.exchange(req, scope, req.settings.maxResponseBytes))
     result = StreamResponse(resp: fetched.head, client: client, fetched: fetched,
                             scope: scope)
     scope.handOver(cancel, client.closing)

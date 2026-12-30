@@ -379,6 +379,7 @@ proc h2OpenDuplex(mux: H2Mux, req: Request, up: StreamUpload,
   let stream =
     if up == nil or up.onMux: mux.openRequest(h2HeaderList(req), req.body, h2TrailerList(req), cap = cap)
     else: mux.openRequest(h2HeaderList(req), "", produced = true, cap = cap)
+  stream.decode(req.settings.wantsDecompress)
   if up != nil:
     up.stream = stream
     up.launch(h2Upload(mux, up))

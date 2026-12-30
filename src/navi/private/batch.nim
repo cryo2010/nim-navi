@@ -206,8 +206,9 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   let deadline = initRetryDeadline(client.config.totalMs)
   if client.config.middleware.len > 0:
     for i, target in targets:
-      let ctx = NaviContext(req: buildRequest(client.config, GET, target),
-                        clientv: client, deadline: deadline,
+      let req = buildRequest(client.config, GET, target)
+      let ctx = NaviContext(req: req, clientv: client, deadline: deadline,
+                        chain: client.config.middleware, settings: req.callSettings,
                         exchange: newExchange(nil))
       try:
         ctx.next()

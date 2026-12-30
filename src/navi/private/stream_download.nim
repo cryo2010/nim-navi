@@ -105,12 +105,12 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
     up = newUpload(req0, trailersAtEnd, cancel)
     up
   proc replayable(): bool = up == nil or isReplayable(req0) or not up.pulled
-  let proxy = resolveProxy(client.config, rq.url)
+  let proxy = resolveProxy(rq.settings, rq.url)
   rq.applyProxy(proxy)
-  let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
+  let alpn = if rq.settings.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
   let key = connKey(rq.url, proxy)
-  let decompress = client.config.wantsDecompress
-  let cap = client.config.maxResponseBytes
+  let decompress = rq.settings.wantsDecompress
+  let cap = rq.settings.maxResponseBytes
   # What the hops before this one, and then a failed h3 attempt, have left of the budget.
   var totalMs = if bounded: max(1, remainingMs(deadline)) else: 0
 
@@ -125,7 +125,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
     # (raised by `awaitHeaders` once the stream is on the wire) only falls back when
     # the request is replayable and idempotent; otherwise a submitted-then-reset POST
     # would be silently re-sent.
-    if client.config.wantsH3 and rq.url.isTls and client.altSvc != nil and
+    if rq.settings.wantsH3 and rq.url.isTls and client.altSvc != nil and
        client.config.tls.h3TlsUsable and not proxy.isSet:   # see `allowsH3`
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
       if ep.isSome:
@@ -136,10 +136,10 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
           let conn = client.altSvc.openH3Tracked(rq.url.host, rq.url.port, ep.get,
             h3Open(ep.get.host, ep.get.port, sni = rq.url.host,
                    tls = client.config.tls,
-                   connectMs = h3ConnectMs(client.config.connectMs, totalMs),
+                   connectMs = h3ConnectMs(rq.settings.connectMs, totalMs),
                    authority = rq.url.authority))
           conn.endpoint = ep.get
-          conn.limitReads(client.config.readMs,
+          conn.limitReads(rq.settings.readMs,
                           if totalMs > 0: max(1, remainingMs(deadline)) else: 0)
           let fwd = h3HeaderList(rq)
           let hasBody = req0.bodyStream != nil or trailersAtEnd != nil or
@@ -206,7 +206,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
     # the caller opened would inherit the caller's read timeout where the stream wants
     # its own idle bound, and the caller's next streamed request on a connection the
     # SSE stream pooled would inherit the stream's (45 s by default, total off).
-    rearm(pc.transport, client.config.readMs, totalMs)
+    rearm(pc.transport, rq.settings.readMs, totalMs)
     let deadline = initRetryDeadline(totalMs)
     try: return openOn(pc)
     except CatchableError as e:            # pooled connection was stale
@@ -222,7 +222,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       totalMs = deadline.nextHopMs
 
   let transport = connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls,
-                          proxy, alpn, client.config.connectMs, client.config.readMs,
+                          proxy, alpn, rq.settings.connectMs, rq.settings.readMs,
                           totalMs)
   var npc = PooledConn[Conn](transport: transport)
   if transport.protocol == "h2":
@@ -255,7 +255,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   let digestOrigin = originKey(rreq.url)   # digest creds only for this origin
   var answered = false          # this hop's Authorization answers a digest challenge
   var hops = 0
-  let limit = client.config.redirectLimit
+  let limit = rreq.settings.redirectLimit
   while true:
     throwIfCancelled(cancel)
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
@@ -301,7 +301,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
     # digest would bypass that protection.
     let mayResend = handle.up == nil or isReplayable(rreq) or not handle.up.pulled
     if mayResend and originKey(rreq.url) == digestOrigin:
-      let auth = digestAnswer(client.config.auth, rreq, handle.resp)
+      let auth = digestAnswer(rreq.settings.auth, rreq, handle.resp)
       if auth.len > 0:
         handle.close()
         rreq.headers["authorization"] = auth

@@ -12,7 +12,7 @@ import navi/core/[engine, pool, session, proxy, h2glue, sinkgate, exchange]
 import navi/core/[redirect, cookies, digest, cancel, retry, response, url]
 import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 from navi/core/headers import contentEncoding
-from navi/core/request import attach
+from navi/core/request import attach, settings, callSettings, CallSettings
 from navi/core/response import oneReadErr
 import navi/proto/h1
 import navi/proto/ws

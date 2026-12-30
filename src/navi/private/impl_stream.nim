@@ -17,6 +17,7 @@ type
     key: string                ## origin key, for returning an h1 connection to the pool
     decompress: bool
     cap: int
+    readMs: int
     cancel: CancelToken
     deadline: MonoTime         ## absolute whole-exchange deadline (from totalMs),
                                ## persisted across body reads for sync parity; see
@@ -110,17 +111,18 @@ when defined(naviHttp3):
 proc openH1(client: Navi, conn: Conn, req: Request, up: StreamUpload,
             origin: string): Future[StreamResponse] {.async.} =
   ## Run the open phase on an http/1.1 connection, which it closes on any failure.
-  let decompress = client.config.wantsDecompress
-  let cap = client.config.maxResponseBytes
+  let decompress = req.settings.wantsDecompress
+  let cap = req.settings.maxResponseBytes
   let hook = onAbort(req.abort, (stop(up); shutdownConn(conn)))
   defer: req.abort.disarmHook(hook)
   try:
     throwIfCancelled(req.abort)
-    let parser = await h1OpenDuplex(conn, req, up, client.config.readMs, true)
+    let parser = await h1OpenDuplex(conn, req, up, req.settings.readMs, true)
     return StreamResponse(kind: skH1, transport: conn, parser: parser,
       guard: connGuard(conn, up),
       resp: parser.toResponse(), client: client, key: origin, up: up,
-      decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
+      decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap),
+      readMs: req.settings.readMs)
   except CatchableError as e:
     stop(up)
     await closeExchange(conn, up)          # nothing else knows of it
@@ -131,8 +133,8 @@ proc openH1(client: Navi, conn: Conn, req: Request, up: StreamUpload,
 proc openH2(client: Navi, mux: H2Mux, req: Request, up: StreamUpload,
             origin: string): Future[StreamResponse] {.async.} =
   ## Run the open phase on a stream of a shared h2 connection.
-  let decompress = client.config.wantsDecompress
-  let cap = client.config.maxResponseBytes
+  let decompress = req.settings.wantsDecompress
+  let cap = req.settings.maxResponseBytes
   let stream = await mux.h2OpenDuplex(req, up, cap)
   return StreamResponse(kind: skH2, mux: mux, stream: stream,
     guard: muxGuard(mux, stream, up),
@@ -162,7 +164,7 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
   proc replayable(up: StreamUpload): bool =
     up == nil or isReplayable(req) or not up.pulled
   let h1Duplex = h1NeedsUpload(req, produced)
-  let wantH2 = client.config.wantsH2 and req.url.isTls
+  let wantH2 = req.settings.wantsH2 and req.url.isTls
   client.pruneDeadMuxes()          # evict muxes that died since the last request (#312)
 
   when defined(naviHttp3):
@@ -174,8 +176,8 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
     # while a `QuicSubmittedError` (raised by `awaitHeaders` once the stream is on
     # the wire) only falls back when the request is replayable and idempotent --
     # otherwise a submitted-then-reset POST would be silently re-sent over h2/h1.
-    if client.config.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
-       client.config.allowsH3(req.url):
+    if req.settings.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
+       req.settings.allowsH3(req.url):
       if client.altSvc.h3Endpoint("https", req.url.host, req.url.port).isSome:
         let up = upload(produced or req.body.len > 0 or req.trailers.len > 0)
         let since = getMonoTime()
@@ -186,7 +188,7 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
             if up == nil:
               qc.submitStream($req.verb, req.url.requestTarget, fwd, "")
             else: qc.submitUpload($req.verb, req.url.requestTarget, fwd)
-          qc.limitReads(sid, client.config.readMs)
+          qc.limitReads(sid, req.settings.readMs)
           if sid >= 0:
             let hook = onAbort(req.abort, (stop(up); qc.freeStream(sid)))
             defer: req.abort.disarmHook(hook)
@@ -198,10 +200,10 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
                 guard: quicGuard(qc, sid, up),
                 resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
                 client: client, key: origin, up: up,
-                decompress: client.config.wantsDecompress,
-                cap: client.config.maxResponseBytes,
-                capped: initCappedDecoder(client.config.wantsDecompress,
-                                          client.config.maxResponseBytes))
+                decompress: req.settings.wantsDecompress,
+                cap: req.settings.maxResponseBytes,
+                capped: initCappedDecoder(req.settings.wantsDecompress,
+                                          req.settings.maxResponseBytes))
             except CatchableError as e:            # header wait failed or was cancelled
               if up == nil or up.failure == nil: client.reportH3(qc, req, since, e)
               stop(up)                             # (e.g. timeout): free the submitted
@@ -259,7 +261,7 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
     # round, the caller's next streamed request on a connection the SSE stream pooled
     # would inherit the stream's. The whole-request deadline is enforced by `stream`'s
     # own `guard`/`deadline`, so only `readMs` is re-armed.
-    rearm(pc.transport, client.config.readMs)
+    rearm(pc.transport, req.settings.readMs)
     let up = upload(h1Duplex)
     try:
       return await client.openH1(pc.transport, req, up, origin)
@@ -300,14 +302,14 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
   let digestOrigin = originKey(rreq.url)   # digest creds only for this origin
   var answered = false          # this hop's Authorization answers a digest challenge
   var hops = 0
-  let limit = client.config.redirectLimit
+  let limit = rreq.settings.redirectLimit
   while true:
     throwIfCancelled(source.cancel)
     if req.deadlineMs > 0: rreq.deadlineMs = max(1, remainingMs(ends))   # for this hop
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
     let ownCookie = rreq.headers.contains("cookie")    # not the jar's
     applyCookies(client.jar, rreq)
-    let proxy = resolveProxy(client.config, rreq.url)
+    let proxy = resolveProxy(rreq.settings, rreq.url)
     rreq.applyProxy(proxy)
     let handle = await openStreamConn(client, rreq, proxy, source)
     handle.cancel = source.cancel
@@ -327,7 +329,7 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
     # so without it the "no authorization header" test would pass and digest would
     # bypass that protection); mirrors the buffered path's maybeDigest.
     if mayResend and originKey(rreq.url) == digestOrigin:
-      let auth = digestAnswer(client.config.auth, rreq, handle.resp)
+      let auth = digestAnswer(rreq.settings.auth, rreq, handle.resp)
       if auth.len > 0:
         await handle.close()
         rreq.headers["authorization"] = auth
@@ -460,7 +462,7 @@ proc checkUpload(sr: StreamResponse) =
   if sr.up.failure != nil: raise sr.up.failure.again
 
 proc h1Side(sr: StreamResponse): H1Side =
-  H1Side(conn: sr.transport, up: sr.up, readMs: sr.client.config.readMs)
+  H1Side(conn: sr.transport, up: sr.up, readMs: sr.readMs)
 
 proc cutOff(sr: StreamResponse) =
   ## End the exchange on the wire at once, under a read that nobody waits for any more.

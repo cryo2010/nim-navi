@@ -36,6 +36,8 @@ type
                              ## middleware's to replace
     givenUp: GiveUp          ## when the request counts as given up
     exchange: Exchange       ## for navi's own middleware
+    chain: seq[NaviMiddleware]  ## `config.middleware` as it was when the call began, and
+    settings: CallSettings   ## the other settings; `req` is the middleware's to replace
     deadline: RetryDeadline  ## `timeouts.total`, to see what still fits in: a wait, or a
                              ## retry. The guard around the request enforces it
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.naviMwClosure.}
@@ -572,13 +574,13 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
     # handle's own h2OpenDuplex, not muxRequest), so this buffers into r.body.
     let r = await mux.request(h2HeaderList(req), req.body, req.bodyStream,
                               h2TrailerList(req), asyncStream,
-                              client.config.maxResponseBytes, req.abort)
+                              req.settings.maxResponseBytes, req.abort)
     return reply(toResponse(move r[]))
   let up =
     if asyncStream != nil or req.bodyStream != nil:
       newUpload(req, StreamSource(producer: asyncStream, cancel: req.abort))
     else: nil
-  let stream = await mux.h2OpenDuplex(req, up, client.config.maxResponseBytes)
+  let stream = await mux.h2OpenDuplex(req, up, req.settings.maxResponseBytes)
   let hook = onAbort(req.abort, (stop(up); mux.dropStream(stream)))
   defer: req.abort.disarmHook(hook)
   defer: stop(up)                      # the response has ended, and the request with it
@@ -625,18 +627,18 @@ proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
     if h1NeedsUpload(req, produced):
       newUpload(req, StreamSource(producer: asyncStream, cancel: req.abort, coalesce: true))
     else: nil
-  let side = H1Side(conn: conn, up: up, readMs: client.config.readMs)
+  let side = H1Side(conn: conn, up: up, readMs: req.settings.readMs)
   var keep = false
   let hook = onAbort(req.abort, (stop(up); shutdownConn(conn)))
   try:
     var parser = await h1OpenDuplex(conn, req, up, side.readMs, sink != nil or gated)
     if gated:
       result = reply(h1GatedFinish(side, parser, userSink, gate, keep,
-                                   client.config.wantsDecompress,
-                                   client.config.maxResponseBytes))
+                                   req.settings.wantsDecompress,
+                                   req.settings.maxResponseBytes))
     else:
       h1DrainBody(side, parser, sink, keep,
-                  client.config.wantsDecompress, client.config.maxResponseBytes)
+                  req.settings.wantsDecompress, req.settings.maxResponseBytes)
       result = reply(parser.takeResponse())
     if up.failure != nil: raise up.failure.again   # it shut the connection down, which a
                                              # response without a length takes for its end
@@ -695,7 +697,7 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
   try:
     let conn = await connect(rq.url.host, rq.url.port, rq.url.isTls,
                              client.config.tls, proxy, @["h2", "http/1.1"],
-                             client.config.connectMs, client.config.readMs,
+                             rq.settings.connectMs, rq.settings.readMs,
                              abort = sc.stop)
     if conn.protocol == "h2":
       let mux = await newH2Mux(conn, client.sharedConnCap,
@@ -798,7 +800,7 @@ proc openFreshConn(client: Navi, rq: Request, proxyTarget: ProxyTarget, origin: 
   if not wantH2:
     let conn = await connect(rq.url.host, rq.url.port, rq.url.isTls,
                              client.config.tls, proxyTarget, @[],
-                             client.config.connectMs, client.config.readMs,
+                             rq.settings.connectMs, rq.settings.readMs,
                              abort = rq.abort)
     return (conn, H2Mux(nil))
   # A concurrent racer may already have a connect in flight for this origin -- e.g. N
@@ -825,7 +827,7 @@ proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySi
   ## `userSink`/`gate` (when set) stream the FINAL response body to the caller's gated
   ## sink (the buffered `request()` sink path). `applyProxy` must have run on `req` for `proxy`.
   let origin = connKey(req.url, proxy)
-  let wantH2 = client.config.wantsH2 and req.url.isTls
+  let wantH2 = req.settings.wantsH2 and req.url.isTls
   client.pruneDeadMuxes()          # evict muxes that died since the last request (#312)
 
   if wantH2:
@@ -870,7 +872,7 @@ proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySi
     # A pooled connection adopts the CURRENT config read timeout, not the one it was
     # opened with, honoring navi's live-config contract (issue #360). The whole-request
     # deadline is enforced by the async entry's `guard`, so only `readMs` is re-armed.
-    rearm(pc.transport, client.config.readMs)
+    rearm(pc.transport, req.settings.readMs)
     try:
       return await client.h1OnConn(pc.transport, origin, req, sink, asyncStream,
                                    userSink, gate)
@@ -969,8 +971,8 @@ when defined(naviHttp3):
         # on the same dead QUIC path again (#432). Shared with the sync openers (#453).
         let qc = client.altSvc.openH3Tracked(req.url.host, req.url.port, ep.get,
           await openQuicConn(ep.get.host, ep.get.port, req.url.host, client.config.tls,
-                             h3ConnectMs(client.config.connectMs,
-                                         totalMsFor(client.config, req)), 0,
+                             h3ConnectMs(req.settings.connectMs,
+                                         totalMsFor(req.settings, req)), 0,
                              req.url.authority))
         qc.endpoint = ep.get
         # A dead-but-uncleaned prior conn can occupy this slot: the loop above only
@@ -1018,7 +1020,7 @@ when defined(naviHttp3):
     var cancelled = e != nil and req.abort.cancelled or e of RequestCancelledError
     when declared(CancelledError): cancelled = cancelled or e of CancelledError
     if cancelled:
-      let limit = totalMsFor(client.config, req)
+      let limit = totalMsFor(req.settings, req)
       failed = limit > 0 and (getMonoTime() - since).inMilliseconds >= limit div 2
     if failed or e == nil:
       qc.report(client.altSvc, req.url.host, req.url.port, failed)
@@ -1040,8 +1042,8 @@ when defined(naviHttp3):
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
                                      req.bodyStream, fwdTrl, req.abort,
-                                     client.config.readMs,
-                                     max(0, client.config.maxResponseBytes))
+                                     req.settings.readMs,
+                                     max(0, req.settings.maxResponseBytes))
       result = reply(initResponse(r.status, "", "HTTP/3", initHeaders(r.headers),
                                   move r.body))
       result.trailers = initHeaders(r.trailers)
@@ -1071,8 +1073,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   rq.setOnExpiry(nil)              # not that of an earlier hop
   var producer = asyncStream
   when defined(naviHttp3):
-    if client.config.wantsH3 and rq.url.isTls and client.config.tls.h3TlsUsable and
-       client.config.allowsH3(rq.url):
+    if rq.settings.wantsH3 and rq.url.isTls and client.config.tls.h3TlsUsable and
+       rq.settings.allowsH3(rq.url):
       # buffered or streamed body
       if client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port).isSome:
         # The h3 request body is pulled by a synchronous C callback (h3PullThunk),
@@ -1116,12 +1118,12 @@ proc transport(client: Navi, req: Request, sink: BodySink,
                                    e of UnprocessedError): raise
           # fall through to h2/h1 below (rq is buffered by now)
         if answered:
-          drainBuffered(result[], userSink, gate, client.config.wantsDecompress,
-                        client.config.maxResponseBytes, fairYield())
+          drainBuffered(result[], userSink, gate, rq.settings.wantsDecompress,
+                        rq.settings.maxResponseBytes, fairYield())
           return
   # Here, ahead of the pooled, the shared and the fresh connection alike: a request on
   # a reused connection to an http proxy needs the absolute form just as much (#483).
-  let proxy = resolveProxy(client.config, rq.url)
+  let proxy = resolveProxy(rq.settings, rq.url)
   rq.applyProxy(proxy)
   result = await transportInner(client, rq, proxy, sink, producer, userSink, gate)
   when defined(naviHttp3):
@@ -1149,7 +1151,7 @@ proc within(producer: AsyncBodyProducer, g: GiveUp): AsyncBodyProducer =
 proc trip(t: CancelToken) = t.cancel()
   ## For `guardedAttempt`, where `cancel` is the name of a parameter.
 
-proc isAttemptCap(client: Navi, ms: int): bool = ms == client.config.attemptMs
+proc isAttemptCap(req: Request, ms: int): bool = ms == req.settings.attemptMs
   ## Likewise: whether `ms` is `timeouts.attempt`, and not what is left of the total.
 
 template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
@@ -1176,7 +1178,7 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
     # Those that are under way may finish, and all that come now share one new connection.
     # Not when only `timeouts.total` ran out, which may be short on purpose, nor when a
     # producer may have been what took the time.
-    if client.isAttemptCap(attemptMs) and isReplayable(startReq): tryReq.armExpiry()
+    if startReq.isAttemptCap(attemptMs) and isReplayable(startReq): tryReq.armExpiry()
     let source = asyncStream.within(givenUp)
     if gate != nil: gate.abort = ending
     proc attemptOnce(): Future[Reply] {.async.} =
@@ -1222,11 +1224,11 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
   ## A middleware may call it again, to retry for one: the same rest runs once more.
   ## Not before the first call has ended, though: there is one `ctx` for all of them.
-  let mws = ctx.clientv.config.middleware
   throwIfCancelled(ctx.abort)
-  if ctx.idx >= mws.len:
+  if ctx.idx >= ctx.chain.len:
     ctx.req.abort = ctx.abort
     ctx.req.attach ctx.exchange
+    ctx.req.attach ctx.settings
     ctx.res = move((await doRequest(ctx.clientv, ctx.req, ctx.givenUp, ctx.asyncStream,
                                     ctx.userSink, ctx.gate, ctx.deadline))[])
   else:
@@ -1238,7 +1240,7 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
     # which we assert here to satisfy chronos's strict effect tracking.
     try:
       {.cast(raises: [CatchableError]).}:
-        await mws[at](ctx)
+        await ctx.chain[at](ctx)
     finally: ctx.idx = at
 
 proc runChain(ctx: NaviContext): Future[Reply] {.async.} =
@@ -1310,6 +1312,7 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                         cancel, abort)
     return move(r[])
   let ctx = NaviContext(req: req, clientv: client, asyncStream: asyncStream,
+                        chain: client.config.middleware, settings: req.callSettings,
                         userSink: userSink, gate: gate, abort: abort, givenUp: givenUp,
                         exchange: newExchange(abort, not userSink.isNil),
                         deadline: initRetryDeadline(client.config.totalMs))

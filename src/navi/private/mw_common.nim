@@ -30,10 +30,10 @@ proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch, hasBody: bool) =
   ## Store what the network (or an inner middleware) answered.
   let ex = ctx.exchange
   let sent = ctx.req.asSent(ctx.client.jar, ex)
-  let who = identity(ctx.client.config, sent)
+  let who = identity(ctx.settings[], sent)
   if ex.redirected:
     # It is the answer of another URL, and what the redirect said about caching is gone.
-    store.drop(entryKey(ctx.req, identity(ctx.client.config, ctx.req)))
+    store.drop(entryKey(ctx.req, identity(ctx.settings[], ctx.req)))
   elif store.overtaken(fetch):
     discard
   elif not hasBody:
@@ -65,8 +65,8 @@ proc settleUnsafe(store: CacheStore, ctx: NaviContext, target: Url) =
 
 proc checkServed(ctx: NaviContext) =
   ## For a response from the store, what the engine does for one from the network.
-  enforceMaxResponse(ctx.res, ctx.client.config.maxResponseBytes)
-  if ctx.client.config.wantsThrow and not ctx.res.ok:
+  enforceMaxResponse(ctx.res, ctx.settings[].maxResponseBytes)
+  if ctx.settings[].wantsThrow and not ctx.res.ok:
     ctx.req.attach ctx.exchange
     raiseHttpError(ctx.req, ctx.res)
 
@@ -96,7 +96,7 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
     var key: string
     if cacheable:
       let asked = ctx.req.asSent(ctx.client.jar, ex)
-      let who = identity(ctx.client.config, asked)
+      let who = identity(ctx.settings[], asked)
       key = entryKey(asked, who)
       lk = store.lookup(asked, who)
     if lk.kind == fFresh:
@@ -133,7 +133,7 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
         if lk.kind != fStale or ctx.res.status != 304: break
         let sent = ctx.req.asSent(ctx.client.jar, ex)
         if not ex.redirected and lk.matches(sent) and
-           entryKey(sent, identity(ctx.client.config, sent)) == key:
+           entryKey(sent, identity(ctx.settings[], sent)) == key:
           ctx.res = lk.refreshed(ctx.res)
           confirmed = true
           failure = nil

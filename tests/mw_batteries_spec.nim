@@ -81,7 +81,42 @@ proc late(ms: int): NaviMiddleware =
   else:
     result = proc(ctx: NaviContext) {.async.} = (await sleep(ms); await ctx.next())
 
+proc spoil(api: Navi) =
+  ## Change every setting that something looks at after a request has begun.
+  api.config.auth = digestAuth("v", "p")
+  api.config.maxResponseBytes = 1
+  api.config.decompress = false
+  api.config.maxRedirects = 0
+  api.config.retry = RetryPolicy()
+  api.config.throwHttpErrors = true
+  api.config.timeouts.attempt = 1
+  api.config.http = {H2}
+  api.config.middleware.setLen 0
+
+proc spoils(): NaviMiddleware =
+  when mwBackendName == "sync":
+    result = proc(ctx: NaviContext) = (spoil(ctx.client); ctx.next())
+  else:
+    result = proc(ctx: NaviContext) {.async.} = (spoil(ctx.client); await ctx.next())
+
+const challenge = ("WWW-Authenticate", "Digest realm=\"r\", nonce=\"n\"")
+
 suite "next (" & mwBackendName & ")":
+  test "what a middleware changes in the config applies from the next request on (#646)":
+    let s = startScript(answer(401, [challenge]), answer(302, [("Location", "/there")]),
+                        answer(503, [], "busy"), answer(404, [], "a long body"),
+                        answer(200, [], "another"))
+    let api = withMw(spoils(), upper())
+    api.config.auth = digestAuth("u", "p")
+    api.config.retry.maxDelay = 1
+    check api.body(s.url) == "A LONG BODY"
+    api.config.timeouts.attempt = 0
+    api.config.http = {}
+    expect ResponseTooLargeError: discard api.body(s.url)
+    let heads = s.stop()
+    check heads.len == 5
+    check "username=\"u\"" in heads[1]
+
   test "a second call runs the same middleware again":
     let s = startScript(answer(200, [fresh60], "one"))
     let runs = new int
@@ -400,6 +435,36 @@ suite "cache middleware (" & mwBackendName & ", end to end)":
     for fields in [{"Cache-Control": "no-cache"}.initHeaders, initHeaders()]:
       expect HttpError: discard waitFor api.get(s.url, fields)
     check s.stop().len == 2
+
+when mwBackendName != "sync":
+  suite "a config that changes while a request is under way (" & mwBackendName & ", #646)":
+    proc script(): ScriptSrv =
+      startScript(answer(401, [challenge]), answer(302, [("Location", "/there")]),
+                  answer(200, [], "a long body"))
+    proc live(): Navi =
+      result = withMw()
+      result.config.auth = digestAuth("u", "p")
+
+    test "request()":
+      let s = script()
+      let api = live()
+      let res = api.get(s.url)
+      spoil(api)
+      check (waitFor res).body == "a long body"
+      check "username=\"u\"" in s.stop()[1]
+
+    test "stream(), and its body":
+      proc run(api: Navi, url: string): Future[string] {.async.} =
+        let opening = api.stream(GET, url)
+        spoil(api)
+        let res = await opening
+        while true:
+          let chunk = await res.readChunk()
+          if chunk.len == 0: return
+          result.add chunk
+      let s = script()
+      check waitFor(run(live(), s.url)) == "a long body"
+      check "username=\"u\"" in s.stop()[1]
 
 suite mwBackendName & " factory instantiation":
   test "every factory builds a NaviMiddleware":
