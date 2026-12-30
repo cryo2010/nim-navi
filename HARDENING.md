@@ -447,12 +447,14 @@ packet from the server; a forged one cannot break a connection after that.
 An h3 endpoint whose handshake fails before anything is submitted, or whose certificate a
 pin or the verify callback refuses, is marked broken for a doubling backoff window
 (RFC 7838 2.4), so a network that drops UDP/443 costs one stalled handshake rather than
-one per request. The same goes for an endpoint that completes the handshake, but then
-closes the connection or lets a request run into its timeout before it has answered or
-refused a request. One that has answered before is forgiven the first such connection,
-and an answer ends the backoff. A refused pin or callback is still an error for the
-request that met it, never a silent fallback; later requests go over TCP, where the pins
-are checked again.
+one per request. The same goes for an endpoint that completes the handshake, but whose
+connection has not answered anything by the time a request on it fails: the connection
+ended, the request ran into its timeout, or the server reset it, whatever the error code,
+or declined it with a GOAWAY. All that fail on one connection count once, and those on a
+connection that has answered another request do not count. An endpoint that has answered
+before is forgiven the first such connection, and an answer ends the backoff. A refused
+pin or callback is still an error for the request that met it, never a silent fallback;
+later requests go over TCP, where the pins are checked again.
 
 ### Failed requests and the Nim version
 

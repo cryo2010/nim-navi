@@ -450,8 +450,8 @@ proc testNotProcessed() =
     let sent = seen("tcp POST " & path)
     let api = client()
     template answered() =
-      ## A refused request shows that the endpoint works, but /drop ends the connection.
-      if path == "/0/drop": doAssert (now api.get(twoWay & "/0/ok")).httpVersion == "HTTP/3"
+      ## An endpoint that only ever refuses is left alone.
+      doAssert (now api.get(twoWay & "/0/ok")).httpVersion == "HTTP/3"
     answered()
     let r = now api.post(twoWay & path, body = "x")
     doAssert (r.httpVersion, r.body) == ("HTTP/1.1", "tcp"), r.httpVersion

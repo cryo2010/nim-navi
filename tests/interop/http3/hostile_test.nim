@@ -658,6 +658,30 @@ proc testUnanswered() =
     now api.close()
   echo "an endpoint that did not answer was left alone"
 
+proc testRefusals() =
+  ## Nor does an endpoint work that resets every request, for whatever reason, unlike one
+  ## that answers others on the same connection.
+  for (code, outcome) in [("102", "lost"), ("10b", "HTTP/1.1")]:    # an error, not processed
+    let path = "/reset/" & code
+    proc ask(api: Navi, path: string): string =
+      try: result = (now api.post(twoWay & path, body = "b")).httpVersion
+      except QuicSubmittedError: result = "lost"
+    block:
+      let api = client()
+      let before = seen("open " & path)
+      doAssert api.ask(path) == outcome
+      for _ in 1 .. 3: doAssert api.ask(path) == "HTTP/1.1"
+      doAssert api.ask("/ok") == "HTTP/1.1"
+      doAssert seen("open " & path) == before + 1
+      now api.close()
+    block:
+      let api = client()
+      for _ in 1 .. 4:
+        doAssert api.ask("/ok") == "HTTP/3"
+        doAssert api.ask(path) == outcome
+      now api.close()
+  echo "an endpoint that refused everything was left alone"
+
 proc testProducerNotBlamed() =
   ## The endpoint is not at fault if the body was, but still is for what comes later.
   for streamed in [false, true]:
@@ -817,6 +841,7 @@ run testLateError
 run testIdle
 when not isSync: run testBlockedLoop
 run testUnanswered
+run testRefusals
 run testProducerNotBlamed
 run testAltSvc
 run testSilentWebSocket

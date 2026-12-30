@@ -17,6 +17,7 @@ not, and logs what it gets.
                   that also has the "answer", or the headers and a part of the "body"
     /die          closes the connection instead of answering
     /tardy        answers "ok" 300 ms after the request, and has it acknowledged
+    /reset/<code> resets the stream instead of answering
     /clear        answers "ok" and withdraws h3 (Alt-Svc)
     /moved/<port> answers "ok" and says that h3 is on <port> from now on
 
@@ -195,6 +196,9 @@ class Origin(QuicConnectionProtocol):
             self.close(0x100)
         elif what == "tardy":
             after(0.3, self.answer, sid)
+        elif what == "reset":
+            self._quic.reset_stream(sid, int(arg, 16))
+            self.transmit()
         elif what == "clear":
             self.answer(sid, more=[(b"alt-svc", b"clear")])
         elif what == "moved":
