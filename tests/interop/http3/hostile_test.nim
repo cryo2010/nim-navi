@@ -1080,6 +1080,39 @@ when not isSync:
     doAssert seen("joined") == 81
     echo "new connections saw their first request"
 
+when not isSync and not defined(useChronos):
+  proc testNestedLoop() =
+    ## As testSlowHandshake: std/asyncdispatch runs its timers only between two rounds of
+    ## callbacks, unless a callback runs the event loop itself, as any `waitFor` does.
+    var done = false
+    var depth = 0
+    proc turn() {.gcsafe.} =
+      {.cast(gcsafe).}:
+        if done or depth >= 40: return
+        inc depth
+        os.sleep(30)                  # the next look for idle connections is due
+        callSoon(turn)
+        try: poll(0)
+        except ValueError: discard
+        dec depth
+    proc hog() {.async.} =
+      while not done:
+        callSoon(turn)
+        await sleepAsync(1)
+    for i in 0 ..< 5:
+      done = false
+      let api = client(idle = 1)
+      let busy = now api.stream(GET, twoWay & "/drip")
+      let hogging = hog()
+      let r = now api.get(origin & "/ok")
+      done = true
+      doAssert r.httpVersion == "HTTP/3", $i & " " & r.httpVersion
+      now hogging
+      now busy.close()
+      now api.close()
+    doAssert seen("joined") == 10, $seen("joined")
+    echo "nested loops saw their first request"
+
 let all = commandLineParams()
 template run(name: untyped) =
   if all == ["--list"]: echo astToStr(name)
@@ -1123,3 +1156,4 @@ run testFork
 run testExpiry
 run testDropped
 when not isSync: run testSlowHandshake
+when not isSync and not defined(useChronos): run testNestedLoop

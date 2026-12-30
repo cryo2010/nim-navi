@@ -392,6 +392,9 @@ HOSTILE = [
      ["", "              newException(CatchableError, \"\"))\n"], ["testUnanswered"]),
     ("a WebSocket whose handshake times out ends with another error", QUIC,
      "l.timeoutError() else: e\n", "e else: e\n", ["testSilentWebSocket"]),
+    ("a new connection counts as idle before its first request", ASYNC_CLIENT,
+     "        qc.handOut()\n        client.h3conns", "        client.h3conns",
+     {"asyncdispatch": ["testNestedLoop"]}),
     ("a child process waits for its parent's threads", QUIC,
      "    discard pthreadAtfork(nil, nil, forked)\n", "", {"sync": ["testFork"]}),
 ]
