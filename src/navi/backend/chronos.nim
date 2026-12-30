@@ -13,7 +13,7 @@ import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
 import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./chronos_timers, ./unsent,
-  ./chronos_idle
+  ./chronos_idle, ./unixpath
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
 import ../core/socks
@@ -166,6 +166,12 @@ proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
     inc i
   if result.len > heMaxAddresses: result.setLen(heMaxAddresses)
 
+proc unixTAddress(path: string): TransportAddress =
+  ## Not `initTAddress`, which cuts a long path short, and so dials another socket.
+  checkUnixPath(path)
+  result = TransportAddress(family: AddressFamily.Unix, port: Port(1))
+  if path.len > 0: copyMem(addr result.address_un[0], unsafeAddr path[0], path.len)
+
 proc discardLoser(f: Future[StreamTransport]) {.async.} =
   ## Cancel a losing Happy Eyeballs attempt; if it had already connected, close the
   ## transport so a late winner-loser tie does not leak it.
@@ -260,9 +266,9 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
 
   proc establish() {.async.} =
     if proxy.kind == pkUnix:
-      # A Unix path (leading '/') builds a Unix TransportAddress; chronos dials it
-      # like any StreamTransport. TLS still layers over it using the URL host.
-      let transport = await connect(initTAddress(proxy.host))
+      # chronos dials it like any StreamTransport. TLS still layers over it using the
+      # URL host.
+      let transport = await connect(unixTAddress(proxy.host))
       conn.transport = transport
       if tls:
         when defined(ssl):

@@ -12,14 +12,14 @@
 import std/[asyncdispatch, deques, nativesockets, oserrors, strutils, tables, monotimes,
             times, base64]
 import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness,
-  ./unsent, ./readiness
+  ./unsent, ./readiness, ./unixpath
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
 import ../core/socks
 when defined(ssl):
   import std/openssl
 when defined(posix):
-  from std/posix import Sockaddr_un, TSa_Family, EINPROGRESS, EAGAIN,
+  from std/posix import EINPROGRESS, EAGAIN,
     EWOULDBLOCK, EINTR, MSG_NOSIGNAL, errno
   proc cConnect(fd: SocketHandle, sa: ptr SockAddr, sl: SockLen): cint
     {.importc: "connect", header: "<sys/socket.h>".}
@@ -749,17 +749,9 @@ proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.
 proc unixConnect(path: string): Future[AsyncFD] {.async.} =
   ## Connect a non-blocking AF_UNIX/SOCK_STREAM socket to `path`, awaiting
   ## writability on EINPROGRESS just like the TCP async connect.
-  when not defined(posix):
-    raise newException(ValueError,
-      "navi: Unix domain sockets are only supported on POSIX")
+  when not defined(posix): checkUnixPath(path)      # raises
   else:
-    var sa: Sockaddr_un
-    if path.len >= sizeof(sa.sun_path):
-      raise newException(ValueError,
-        "navi: Unix socket path exceeds " & $(sizeof(sa.sun_path) - 1) &
-        " bytes: " & path)
-    sa.sun_family = TSa_Family(toInt(nativesockets.AF_UNIX))
-    for i in 0 ..< path.len: sa.sun_path[i] = path[i]
+    var sa = unixAddr(path)
     let sh = createNativeSocket(nativesockets.AF_UNIX, nativesockets.SOCK_STREAM,
                                 nativesockets.IPPROTO_IP)  # protocol 0
     if sh == osInvalidSocket:

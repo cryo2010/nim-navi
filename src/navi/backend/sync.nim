@@ -9,13 +9,11 @@
 
 import std/[os, strutils, nativesockets, monotimes, times, base64]
 import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./unsent,
-  ./readiness
+  ./readiness, ./unixpath
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 when defined(ssl):
   import std/openssl
-when defined(posix):
-  from std/posix import Sockaddr_un, TSa_Family
 
 export api, tls_store
 export lifetime.closeLifetime
@@ -304,17 +302,9 @@ when defined(ssl):
 proc unixConnect(path: string, connectMs = 0): SocketHandle =
   ## Connect a blocking AF_UNIX/SOCK_STREAM socket to `path`, honoring `connectMs`
   ## (non-blocking connect + poll) exactly as `tcpConnect` does for TCP.
-  when not defined(posix):
-    raise newException(ValueError,
-      "navi: Unix domain sockets are only supported on POSIX")
+  when not defined(posix): checkUnixPath(path)      # raises
   else:
-    var sa: Sockaddr_un
-    if path.len >= sizeof(sa.sun_path):
-      raise newException(ValueError,
-        "navi: Unix socket path exceeds " & $(sizeof(sa.sun_path) - 1) &
-        " bytes: " & path)
-    sa.sun_family = TSa_Family(toInt(nativesockets.AF_UNIX))
-    for i in 0 ..< path.len: sa.sun_path[i] = path[i]
+    var sa = unixAddr(path)
     let fd = createNativeSocket(nativesockets.AF_UNIX, nativesockets.SOCK_STREAM,
                                 nativesockets.IPPROTO_IP)  # protocol 0
     if fd == osInvalidSocket:

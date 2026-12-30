@@ -116,6 +116,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **A Unix socket path may be as long as the system allows.** On Linux the sync and
+  asyncdispatch clients refused the longest one, of 107 bytes. On chronos a path that is
+  too long was cut short, so navi dialled another socket; it now raises `ValueError`, as
+  on the other two (#515).
 - **A `verifyCallback` with a bug rejects the certificate.** An index out of bounds in it,
   which a server's certificate may provoke, ended the program on the sync and chronos
   clients. On asyncdispatch the request never ended: it connected again and again until
