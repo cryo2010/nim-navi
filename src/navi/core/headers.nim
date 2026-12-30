@@ -70,6 +70,24 @@ proc parseHeaderLine*(line: string): tuple[name, value: string, ok: bool] =
   else:
     ("", "", false)
 
+proc addFieldLine*(fields: var Headers, held: var string, line: string) =
+  ## Take one line of an HTTP/1.x header or trailer section; "" ends the section. A line
+  ## goes into `fields` once the next one is there: `held` keeps it until then, as that one
+  ## may continue it. Such a fold (obs-fold, RFC 9112 5.2) becomes a blank in the value.
+  ## Taken by itself it would be a field of its own, one the sender did not write.
+  const blanks = {' ', '\t'}
+  if line.len > 0 and line[0] in blanks:
+    if held.len == 0:
+      raise newException(ValueError, "h1: the first header line is a continuation")
+    held.setLen(held.strip(leading = false, chars = blanks).len)
+    held.add ' '
+    held.add line.strip(chars = blanks)
+    return
+  if held.len > 0:
+    let (name, value, ok) = parseHeaderLine(held)
+    if ok: fields.add(name, value)
+  held = line
+
 proc splitParam*(part: string): tuple[key, value: string, hasValue: bool] =
   ## Split one delimited `key=value` token at its FIRST `=`, returning the raw
   ## (unstripped, unlowered) key and value so each caller can apply its own

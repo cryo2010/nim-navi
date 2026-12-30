@@ -202,6 +202,7 @@ type
                             ## consumed (status line + header fields, one chunk-size
                             ## line, or the trailer section). Bounded by
                             ## `maxHeaderListBytes`; reset when the section ends.
+    heldLine: string        ## the last header or trailer line: see `addFieldLine`
     bodyMode: H1BodyMode
     remaining: int          ## bytes left in current length-delimited span
     status: int
@@ -477,12 +478,8 @@ proc step(p: var H1Parser): bool =
   of stHeaders:
     var line: string
     if not p.takeLine(line): return false
-    if line.len == 0:
-      p.finishHeaders()
-    else:
-      let (name, value, ok) = parseHeaderLine(line)
-      if ok:
-        p.headers.add(name, value)
+    p.headers.addFieldLine(p.heldLine, line)
+    if line.len == 0: p.finishHeaders()
     true
   of stBody:
     let avail = p.buf.len - p.pos
@@ -549,12 +546,8 @@ proc step(p: var H1Parser): bool =
   of stTrailers:
     var line: string
     if not p.takeLine(line): return false
-    if line.len == 0:
-      p.state = stDone
-    else:
-      let (name, value, ok) = parseHeaderLine(line)
-      if ok:
-        p.trailers.add(name, value)
+    p.trailers.addFieldLine(p.heldLine, line)
+    if line.len == 0: p.state = stDone
     true
   of stDone:
     false

@@ -560,9 +560,8 @@ proc parseHandshake*(responseHead: string): tuple[status: int, headers: Headers]
   if words.len >= 2:
     try: result.status = parseInt(words[1])
     except ValueError: discard
-  for line in lines[1 .. ^1]:
-    let (name, value, ok) = parseHeaderLine(line)
-    if ok: result.headers.add(name, value)
+  var held = ""
+  for line in lines[1 .. ^1]: result.headers.addFieldLine(held, line)
 
 proc validate101*(responseHead, key: string): bool =
   ## True when `responseHead` (the status line + headers) completes the opening
@@ -574,15 +573,12 @@ proc validate101*(responseHead, key: string): bool =
   ## The Upgrade/Connection tokens are not decoration: without them a proxy or
   ## origin that answers 101 for some other protocol (or replays a cached
   ## response) would hand the client a stream it then parses as WebSocket frames.
-  let lines = responseHead.splitLines
-  if lines.len == 0 or not lines[0].startsWith("HTTP/1.1 101"): return false
+  if not responseHead.startsWith("HTTP/1.1 101"): return false
   var accepts = 0
   var acceptOk = false
   var upgradeOk = false
   var connectionOk = false
-  for line in lines[1 .. ^1]:
-    let (name, value, ok) = parseHeaderLine(line)
-    if not ok: continue
+  for (name, value) in parseHandshake(responseHead).headers.pairs:
     if cmpIgnoreCase(name, "sec-websocket-accept") == 0:
       # More than one accept field is a response-splitting tell: an intermediary
       # (or a header-injecting origin) can prepend a matching copy to a response

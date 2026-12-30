@@ -86,6 +86,12 @@ suite "websocket handshake response validation (RFC 6455 4.1)":
       "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n" &
       "sec-websocket-accept: " & acceptFor(clientKey) & "\r\n"), clientKey)
 
+  test "a folded line should not count as a field of the handshake (#520)":
+    let head = head101("X-Echo: a\r\n Connection: Upgrade\r\nUpgrade: websocket\r\n" &
+      "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n")
+    check not validate101(head, clientKey)
+    check parseHandshake(head).headers.get("x-echo") == "a Connection: Upgrade"
+
   test "validate101 should reject a non-101 status":
     check not validate101("HTTP/1.1 200 OK\r\nUpgrade: websocket\r\n" &
       "Connection: Upgrade\r\nSec-WebSocket-Accept: " & acceptFor(clientKey) &

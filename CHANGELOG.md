@@ -114,6 +114,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   ignored: the coded bytes, or the chunk framing, came back as the body of a good response,
   and an empty first line went around the check that refuses `chunked` beside a
   `Content-Length` (#519).
+- **A folded HTTP/1.1 header line continues its field.** navi took it for a field of its own, so
+  that text a server echoes in a header could set a cookie or cut the body short, or it
+  dropped the line. It becomes a blank in the value now, also in trailers and in the
+  answer to a WebSocket handshake (#520).
 
 ### Fixed
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**

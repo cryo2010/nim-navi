@@ -418,6 +418,25 @@ suite "h1 parse":
       expect ValueError:
         p.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" & bad & "\r\n\r\n")
 
+  test "the h1 parser should join a folded line to its field (#520)":
+    # Taken by itself, the second line was a field of its own, or was lost.
+    let r = parseAll("HTTP/1.1 200 OK\r\nX-Echo: a\r\n Content-Length: 1\r\n" &
+      "X-Sid: b \t\r\n\t  Set-Cookie: sid=evil \r\n  \r\nContent-Length: 5\r\n\r\nhello")
+    check r.body == "hello"
+    check r.headers.get("x-echo") == "a Content-Length: 1"
+    check r.headers.get("x-sid") == "b Set-Cookie: sid=evil"
+    check r.headers.len == 3
+    let t = parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" &
+                     "X: a,\r\n b: c\r\n\r\n")
+    check t.trailers.get("x") == "a, b: c"
+    check t.trailers.len == 1
+
+  test "the h1 parser should reject a continuation of nothing (#520)":
+    expect ValueError:
+      discard parseAll("HTTP/1.1 200 OK\r\n X: a\r\nContent-Length: 0\r\n\r\n")
+    expect ValueError:
+      discard parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n X: a\r\n\r\n")
+
   test "the h1 parser should reject a status that is not three digits":
     for bad in ["+20", "2_0", "20", "2000", "-20"]:
       checkpoint bad
