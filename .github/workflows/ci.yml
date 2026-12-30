@@ -1011,3 +1011,7 @@ jobs:
 
       - name: Run the h3 interop suite
         run: docker run --rm navi-h3
+
+      # Here because it needs the same image.
+      - name: Run the WebSocket over h3 interop
+        run: docker run --rm --entrypoint bash navi-h3 tests/interop/ws_h3/run.sh

@@ -3,7 +3,8 @@
 #
 #   1. an aioquic h3 server that advertises SETTINGS_ENABLE_CONNECT_PROTOCOL and
 #      echoes WebSocket frames -- the normal path, driven by the navi async, chronos
-#      and sync clients with config.http = {H3};
+#      and sync clients with config.http = {H3}, then what they refuse and how they
+#      report a tunnel that ends without a close frame (ends.inc);
 #   2. a second aioquic server on the next port whose SETTINGS does NOT enable the
 #      Extended CONNECT protocol -- navi must refuse to open the tunnel, fast and
 #      with a ProtocolError naming the missing setting (issue #393), on all three;
@@ -11,11 +12,9 @@
 #      waits for room, bounded by the timeouts (backpressure.nim), on all three.
 #
 # Needs the -d:naviHttp3 toolchain (OpenSSL 3.5 + ngtcp2 + nghttp3), python3 +
-# aioquic, and openssl; run it in the h3 Docker image (tests/stress/Dockerfile.h3).
-# Example:
-#   docker run --rm --entrypoint bash -v "$PWD":/src:ro -w /work navi-stress-h3 \
-#     -c 'cp -r /src/* /work/; pip3 install --break-system-packages aioquic; \
-#         bash tests/interop/ws_h3/run.sh'
+# aioquic, and openssl; run it in the image of the h3 interop suite, as CI does:
+#   docker build -f tests/interop/http3/Dockerfile -t navi-h3 .
+#   docker run --rm --entrypoint bash navi-h3 tests/interop/ws_h3/run.sh
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../../.." && pwd)
