@@ -3,7 +3,7 @@
 ## strict gcsafe/raises checking the shared mux body has to satisfy.
 import unittest
 import pkg/chronos
-import std/[times, strutils]
+import std/[importutils, random, tables, times, strutils]
 import navi/backend/chronos as be
 import navi/backend/h2mux_chronos
 import navi/backend/api            # TlsConfig / ProxyTarget

@@ -8,13 +8,15 @@
 ## For async, import `navi/asyncdispatch` or `navi/chronos` instead (exactly
 ## one entry module per program).
 
-import std/[tables, options]
+import std/[tables, options, sequtils]
 import navi/private/[entryguard, streamguard, remembered]
 import navi/proto/sse
 import navi/core/public
 import navi/core/[engine, pool, session, decompress, redirect, retry, proxy, h2glue]
 import navi/core/[cookies, digest, cancel, url, sinkgate, exchange]
+from navi/core/headers import contentEncoding
 from navi/core/request import attach
+from navi/core/response import oneReadErr
 import navi/proto/h1
 import navi/proto/h2/conn
 from navi/proto/h2/frame import dataFrameLens
@@ -29,22 +31,6 @@ from std/strutils import startsWith, find, splitLines, strip, cmpIgnoreCase,
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic
-  from std/times import epochTime
-
-  type H3Cached = object
-    ## One pooled HTTP/3 connection, keyed by origin (see `NaviObj.h3conns`).
-    conn: QuicConn
-    lastUse: float          ## epochTime() when its last request finished
-
-  const h3MaxIdleSec = 20.0
-    ## Reuse a pooled h3 connection only if it went idle less than this long ago.
-    ## The sync backend runs no background pump, so an idle connection sends no
-    ## keep-alive PINGs and the peer silently reclaims it once its idle timer fires
-    ## (the client advertises 30 s, the effective timeout is the minimum of the two).
-    ## Reusing it past that point would submit a request onto a connection that is
-    ## already gone -- an indeterminate, non-replayable failure for a POST. Below the
-    ## threshold, re-open pre-emptively instead: a cold connect is provably
-    ## pre-submit, so every method stays safe.
 export sse.SseEvent, sse.defaultSseMinRetryMs
 
 claimEntry("navi")
@@ -91,11 +77,11 @@ type
                                ## handle borrows its connections from. A view owns
                                ## nothing, so neither `close` nor the guard below may
                                ## tear anything down through it (#466).
-    idleGuard: StreamGuard     ## closes what is pooled if the client is dropped; nil on
+    idleGuard: StreamGuard     ## releases what the client holds if it is dropped; nil on
                                ## a `sharedView` (see `armIdleGuard`)
     when defined(naviHttp3):
       altSvc: AltSvcCache      ## per-origin h3 discovery cache (HTTP/3 builds)
-      h3conns: TableRef[string, H3Cached]
+      h3conns: TableRef[string, QuicConn]
         ## Live per-origin HTTP/3 connections, the QUIC twin of `pool`. Requests to
         ## the same origin reuse one connection (new h3 stream each) instead of
         ## paying a fresh QUIC handshake -- and, far worse, leaving the server a
@@ -107,13 +93,13 @@ type
 proc closeIdle(pool: Pool[PooledConn[Conn]]) =
   ## Close every idle pooled connection, freeing each one's OpenSSL context.
   ## Shared by `close` and the destructor leak-guard; safe to call twice, since
-  ## `drain` empties the pool. Guarded so it never raises out of a destructor.
-  for pc in pool.drain():
+  ## it empties the pool. Guarded so it never raises out of a destructor.
+  for pc in pool.drainInPlace():
     try: pc.transport.close()
     except CatchableError: discard
 
 when defined(naviHttp3):
-  proc closeH3Conns(conns: TableRef[string, H3Cached]) =
+  proc closeH3Conns(conns: TableRef[string, QuicConn]) =
     ## Close and forget every pooled h3 connection (each owns a UDP socket plus
     ## ngtcp2/nghttp3/OpenSSL state, and its `close` sends the peer a
     ## CONNECTION_CLOSE so the server drops its half immediately). Shared by
@@ -123,19 +109,18 @@ when defined(naviHttp3):
     ## zeroed temporary), and a `TableRef` deref would crash there (#466, nit 6).
     if conns == nil: return
     for e in conns.mvalues:
-      try: e.conn.close()
+      try: e.close()
       except CatchableError: discard
     conns.clear()
 
 proc armIdleGuard(client: Navi) =
-  ## Leak-guard: a client collected without an explicit `close` still gets its idle
-  ## pooled connections closed (each holds an ~85 KB OpenSSL context, so they add up
-  ## under connection churn). Best-effort and synchronous, so it does not touch the
-  ## shared TLS session store (freeing that belongs to the deterministic `close`, and
-  ## doing it here could double-free). No-op after `close`, which has already drained
-  ## the pool. `close` remains the recommended shutdown. Not for a `sharedView`, which
-  ## borrows the owner's connections (#466).
+  ## Leak-guard: a client collected without an explicit `close` still gives back all that
+  ## `close` would: its idle connections, TLS sessions and TLS contexts. A stream or a
+  ## WebSocket that outlives it has its own hold on the context (see `TlsContextStore`).
+  ## No-op after `close`, which remains the recommended shutdown. Not for a `sharedView`,
+  ## which borrows all of it from the owner (#466).
   let pool = client.pool
+  let (sessions, contexts) = (client.config.tls.sessionCache, client.config.tls.contextStore)
   when defined(naviHttp3):
     let h3conns = client.h3conns
   client.idleGuard = newStreamGuard(proc() {.gcsafe, raises: [].} =
@@ -143,6 +128,7 @@ proc armIdleGuard(client: Navi) =
       try:
         closeIdle(pool)
         when defined(naviHttp3): closeH3Conns(h3conns)
+        releaseTls(sessions, contexts)
       except Exception: discard)
 
 proc initNaviConfig*(): NaviConfig =
@@ -181,7 +167,7 @@ proc newNavi*(config = initNaviConfig()): Navi =
     jar: newCookieJar())
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
-    result.h3conns = newTable[string, H3Cached]()
+    result.h3conns = newTable[string, QuicConn]()
   result.armIdleGuard()
 
 proc extend*(client: Navi, config: NaviConfig): Navi =
@@ -201,7 +187,7 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
     jar: (if client.jar == nil: nil else: newCookieJar()))
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
-    result.h3conns = newTable[string, H3Cached]()
+    result.h3conns = newTable[string, QuicConn]()
   result.armIdleGuard()
 
 proc sharedView(client: Navi, config: NaviConfig): Navi =
@@ -270,11 +256,7 @@ proc close*(client: Navi) =
   closeLifetime(client.config.tls.contextStore)
   closeIdle(client.pool)
   when defined(naviHttp3): closeH3Conns(client.h3conns)
-  closeTlsStore(client.config.tls.sessionCache)
-  closeTlsCtxStore(client.config.tls.contextStore)
-  # The h3 driver caches its own SSL_CTX per policy (#454); this is that cache's
-  # half of closing the context store, and follows the h3 connections being closed.
-  when defined(naviHttp3): h3ReleaseTlsContexts(client.config.tls.contextStore)
+  releaseTls(client.config.tls.sessionCache, client.config.tls.contextStore)
 
 proc clearTlsSecrets*(client: Navi) =
   ## Zero the TLS key material navi is holding for this client: `tls.password`,
@@ -323,29 +305,69 @@ proc clearTlsSecrets*(client: Navi) =
   prebuildTlsContexts(client.config.tls)     # nothing may need it after the wipe
   clearTlsSecrets(client.config.tls)
 
+proc reapIdle(client: Navi) =
+  ## Close what has been idle for too long, or was found not quiet or used up, whichever
+  ## origin it belongs to (#313). Nothing runs between the requests of a sync client, so
+  ## each begins with this.
+  for dead in reapExpired(client.pool):
+    try: dead.transport.close()
+    except CatchableError: discard
+  when defined(naviHttp3):
+    let limit = client.pool.idleTimeoutMs
+    for origin in toSeq(client.h3conns.keys):
+      let conn = client.h3conns[origin]
+      # (Busy: with a request whose body producer makes this one.)
+      if not conn.busy and (limit > 0 and conn.idleMs >= limit or not conn.accepts):
+        client.h3conns.del(origin)
+        try: conn.close()
+        except CatchableError: discard
+
+proc takeIdle(client: Navi, key: string): (bool, PooledConn[Conn]) =
+  ## A pooled connection for `key`, if there is one that can be used.
+  result = popIdle(client.pool, key)
+  client.reapIdle()
+
 when defined(naviHttp3):
   proc evictH3(client: Navi, origin: string, conn: QuicConn) =
     ## Drop `conn` from the pool (if it is still the entry for `origin`) and close it,
     ## which also sends the peer a CONNECTION_CLOSE so it releases its state at once.
     client.h3conns[].withValue(origin, e):
-      if e.conn == conn: client.h3conns.del(origin)
+      if e[] == conn: client.h3conns.del(origin)
     try: conn.close()
     except CatchableError: discard
 
   proc liveH3Conn(client: Navi, origin: string): QuicConn =
     ## The pooled connection for `origin` when it is free and still usable, else nil
-    ## (having closed and dropped an unusable one). "Usable" is `alive` -- the handle is open
-    ## and the peer has not closed it or sent a GOAWAY -- plus recently used: see `h3MaxIdleSec` for why
-    ## a long-idle connection is retired rather than probed.
+    ## (having closed and dropped an unusable one, see `alive`).
     client.h3conns[].withValue(origin, e):
-      if e.conn.busy: return nil     # by a request whose body producer asks for this one
-      if e.conn.alive and epochTime() - e.lastUse < h3MaxIdleSec:
-        return e.conn
-      let dead = e.conn
+      if e[].busy: return nil     # by a request whose body producer asks for this one
+      if e[].alive: return e[]
+      let dead = e[]
       client.h3conns.del(origin)
       try: dead.close()
       except CatchableError: discard
     nil
+
+  proc recordAltSvc(client: Navi, req: Request, resp: Response) =
+    ## Learn from `resp`, over whichever version it came, where the origin offers h3, or
+    ## that it does no more, which ends a connection to where it was before. `recordFrom`
+    ## ignores what did not come over TLS (#434); the cache is keyed on the https origin
+    ## either way.
+    let alt = resp.headers.get("alt-svc")
+    if alt.len > 0: client.altSvc.recordFrom(req.url, alt)
+    let origin = originKey(req.url)
+    if origin in client.h3conns:
+      let pooled = client.h3conns[origin]
+      # (Busy: the producer of a request's body got `resp`. That request looks here as well,
+      # at its end.)
+      if not pooled.busy and client.altSvc.h3Advertised(
+          "https", req.url.host, req.url.port) != some(pooled.endpoint):
+        client.evictH3(origin, pooled)
+
+  proc reportH3(client: Navi, conn: QuicConn, url: Url, e: ref CatchableError = nil) =
+    ## Tell the Alt-Svc cache how a request on `conn` went.
+    if e == nil or e.blames:
+      conn.report(client.altSvc, url.host, url.port, failed = e != nil)
 
   proc h3Transport(client: Navi, req: Request, ep: AltSvcEndpoint): Response =
     ## Send `req` (any verb with a buffered body) over HTTP/3 to a discovered
@@ -356,10 +378,7 @@ when defined(naviHttp3):
     ## expires mid-request, which propagates like any other navi timeout (no
     ## fallback: a timed-out request must not silently burn a second budget
     ## re-running over TCP).
-    var fwd: seq[(string, string)]
-    for k, v in req.headers:
-      let lk = k.toLowerAscii
-      if lk notin h3SkipHeaders: fwd.add((lk, v))
+    let fwd = h3HeaderList(req)
     var fwdTrl: seq[(string, string)]
     for k, v in req.trailers:
       let lk = k.toLowerAscii
@@ -388,27 +407,27 @@ when defined(naviHttp3):
         reused = false
         # RFC 7838 2.4: an alternative that fails to connect is marked broken, so
         # the next request goes straight to TCP instead of paying the same stalled
-        # QUIC handshake again until the advertisement's `ma` expires (#432). The
-        # mark-broken/mark-working pair is shared with the other h3 openers (#453).
-        conn = client.altSvc.openH3Tracked(req.url.host, req.url.port,
+        # QUIC handshake again until the advertisement's `ma` expires (#432). Shared
+        # with the other h3 openers (#453).
+        conn = client.altSvc.openH3Tracked(req.url.host, req.url.port, ep,
           h3Open(ep.host, ep.port, sni = req.url.host,
                  tls = client.config.tls,
                  connectMs = h3ConnectMs(client.config.connectMs, leftMs()),
                  authority = req.url.authority))
+        conn.endpoint = ep
         spare = origin in client.h3conns    # (that one is busy)
         if not spare:
-          client.h3conns[origin] = H3Cached(conn: conn, lastUse: epochTime())
+          client.h3conns[origin] = conn
       defer:
         if spare: conn.close()
       try:
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,
                              req.bodyStream, fwdTrl, deadlineMs = leftMs(),
                              readMs = client.config.readMs,
-                             maxBody = uint64(max(0, client.config.maxResponseBytes)))
-        client.h3conns[].withValue(origin, e):
-          if e.conn == conn: e.lastUse = epochTime()
+                             maxBody = max(0, client.config.maxResponseBytes))
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
         result.trailers = initHeaders(r.trailers)
+        client.reportH3(conn, req.url)
         return
       except QuicError, UnprocessedError:
         let e = getCurrentException()
@@ -419,17 +438,19 @@ when defined(naviHttp3):
         # the request may be re-sent -- otherwise this pool would turn a recoverable
         # stale-connection race into a hard failure (the same discipline the h1/h2
         # pool applies to a stale keep-alive socket).
+        client.reportH3(conn, req.url, (ref CatchableError)(e))
         client.evictH3(origin, conn)
         if reused and not retried and
            mayFallBackFromH3(req, e of QuicSubmittedError, e of UnprocessedError):
           retried = true
           continue
         raise
-      except CatchableError:
+      except CatchableError as e:
         # TimeoutError / ResponseTooLargeError / a body-length mismatch: the stream is
         # gone but the peer may still be transmitting on it, so the connection is not
         # safe to reuse either. No retry -- these are the caller's own limits, not a
         # transport race.
+        client.reportH3(conn, req.url, e)
         client.evictH3(origin, conn)
         raise
 
@@ -449,20 +470,26 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   ## `asyncStream` is accepted for signature parity with the async backends' wider
   ## `run` form but is always nil here (the sync backend has no event loop). `userSink`
   ## / `gate` (when set) stream the FINAL response body to the caller's gated sink; the
-  ## h3 leg stays buffered (the performRequest fallback delivers its final body).
+  ## h3 leg reads it whole first (`drainBuffered`).
   if asyncStream != nil: discard   # accepted for parity; never set on the sync path
   var fallbackMs = 0                 # what a failed h3 attempt left of the budget
   when defined(naviHttp3):
     # Any verb may use h3, whether its body is buffered or streamed (bodyStream is
-    # pulled over the h3 request stream, just like h2). The h3 body is buffered here;
-    # the gated sink is fed by the performRequest fallback, not this leg.
+    # pulled over the h3 request stream, just like h2). The h3 body is buffered here,
+    # and then handed to the gated sink.
     if client.config.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
        client.config.allowsH3(req.url):
       let ep = client.altSvc.h3Endpoint("https", req.url.host, req.url.port)
       if ep.isSome:
         let budgetMs = totalMsFor(client.config, req)
         let deadline = deadlineAfter(budgetMs)
-        try: return h3Transport(client, req, ep.get)
+        client.reapIdle()
+        let limits = initGiveUp(budgetMs, req.abort)
+        var answered = false
+        try:
+          result = h3Transport(client, req, ep.get)
+          client.recordAltSvc(req, result)
+          answered = true
         except QuicError, UnprocessedError:
           let e = getCurrentException()
           # Same fall-back discipline as the h1/h2 fall-through (#378): a bare
@@ -476,18 +503,17 @@ proc transport(client: Navi, req: Request, sink: BodySink,
                                    e of UnprocessedError): raise
           # fall through to the h2/h1 transport below, with what is left of the budget
           if budgetMs > 0: fallbackMs = max(1, remainingMs(deadline))
+        if answered:
+          drainBuffered(result, userSink, gate, client.config.wantsDecompress,
+                        client.config.maxResponseBytes, limits.check())
+          return
   result =
     if fallbackMs > 0:
       var rq = req                     # copied only here: the body may be large
       rq.deadlineMs = fallbackMs
       poolTransport(client, rq, sink, userSink, gate)
     else: poolTransport(client, req, sink, userSink, gate)
-  when defined(naviHttp3):
-    let alt = result.headers.get("alt-svc")
-    if alt.len > 0:
-      # `recordFrom` drops the advertisement unless this response came over TLS
-      # (#434); the cache is keyed on the https origin either way.
-      client.altSvc.recordFrom(req.url, alt)
+  when defined(naviHttp3): client.recordAltSvc(req, result)
 
 proc runCore(client: Navi, req0: Request, cancel: CancelToken,
              userSink: BodySink, gate: SinkGate,
@@ -496,6 +522,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   ## / `gate` (when set) stream the final response body to the caller's gated sink.
   ## `deadline` is that of the whole call, whichever `next` this is.
   var req = req0
+  req.abort = cancel
   # It may be a middleware's own by now.
   req.bodyStream = req.bodyStream.within(initGiveUp(deadline.attemptBudgetMs, cancel))
   performRequest(client, req, cancel, nil, userSink, gate, deadline)

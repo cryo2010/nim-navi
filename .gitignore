@@ -116,3 +116,6 @@ __pycache__/
 docs/node_modules/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
+tests/test_streamed
+tests/test_streamed_async
+tests/test_streamed_chronos

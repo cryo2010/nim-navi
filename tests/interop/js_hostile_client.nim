@@ -481,14 +481,19 @@ globalThis.asked = [];""".}
   let api = newNavi()
   setNext("/")
   discard await api.get("http://good.test/start")
-  discard await api.get("http://evil.test\\.good.test/")
-  doAssert last("host") == "evil.test" and last("cookie") == ""
-  discard failure(IOError): discard await api.sse("http://evil.test\\.good.test/")
-  doAssert last("host") == "evil.test" and last("cookie") == "planted=1"    # its own
+  let before = count()
+  discard failure(UrlError): discard await api.get("http://evil.test\\.good.test/")
+  discard failure(UrlError): discard await api.sse("http://evil.test\\.good.test/")
+  doAssert count() == before                 # refused, as on the native clients
+  const wide = "://\xEF\xBD\x87ood.test/"    # a host that the runtime rewrites
+  discard await api.get("http" & wide)
+  doAssert last("host") == "good.test" and "secret=1" in $last("cookie")
+  discard failure(IOError): discard await api.sse("http" & wide)
+  doAssert last("host") == "good.test" and "secret=1" in $last("cookie")
   {.emit: """globalThis.RealSocket = globalThis.WebSocket;
 globalThis.WebSocket = class { constructor(url) { asked.push({host: url}); throw new Error('no'); } };""".}
-  discard failure(ValueError): discard await api.websocket("ws://u:p@evil.test\\.good.test/#x")
-  doAssert last("host") == "ws://evil.test/.good.test/", $last("host")
+  discard failure(ValueError): discard await api.websocket("ws://u:p@" & wide[3 .. ^1] & "#x")
+  doAssert last("host") == "ws://good.test/", $last("host")
   {.emit: "globalThis.fetch = realFetch; globalThis.WebSocket = RealSocket;".}
 
   # And once with the real one: the hop goes to 127.0.0.1, not to localhost.

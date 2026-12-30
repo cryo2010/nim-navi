@@ -26,6 +26,32 @@ proc portOf(s: string): int =
   result = parsePort(s)
   if result == 0: badPort(s)
 
+proc isIpv6Address(s: string): bool =
+  ## Whether `s` is an IPv6 address, with or without a zone (`fe80::1%en0`). Not std/net's
+  ## parser, which navi/js cannot use.
+  let zone = s.find('%')
+  let address = if zone < 0: s else: s[0 ..< zone]
+  if zone >= 0 and (zone == s.high or
+      not s[zone + 1 .. ^1].allCharsInSet(Letters + Digits + {'.', '_', '~', '-', '%'})):
+    return false
+  let halves = address.split("::")
+  if halves.len > 2: return false
+  var groups = 0
+  for h, half in halves:
+    if half.len == 0 and halves.len == 2: continue
+    let parts = half.split(':')
+    for i, part in parts:
+      if '.' in part and h == halves.high and i == parts.high:      # `::ffff:1.2.3.4`
+        let v4 = part.split('.')
+        if v4.len != 4: return false
+        for n in v4:
+          if n.len notin 1 .. 3 or not n.allCharsInSet(Digits) or parseInt(n) > 255:
+            return false
+        groups += 2
+      elif part.len in 1 .. 4 and part.allCharsInSet(HexDigits): inc groups
+      else: return false
+  if halves.len == 2: groups <= 7 else: groups == 8
+
 proc parseChecked(s: string): Uri =
   ## `parseUri`, which never fails: it strings the pieces of `h:73:00` together to the port
   ## 7300, and drops brackets wherever they are. What it would read into a malformed
@@ -38,20 +64,38 @@ proc parseChecked(s: string): Uri =
   let stop = s.find({'/', '?', '#'}, start)
   let authority = s[start ..< (if stop < 0: s.len else: stop)]
   let hostPort = authority[authority.rfind('@') + 1 .. ^1]
-  let v6 = hostPort.startsWith("[")
-  var colon = if v6: hostPort.find("]:") else: hostPort.find(':')
-  if v6 and colon >= 0: inc colon
-  let host = if colon < 0: hostPort else: hostPort[0 ..< colon]
-  let bare = if v6 and host.endsWith("]"): host[1 .. ^2] else: host
-  if bare.contains({'[', ']'}):
-    raise newException(UrlError, "navi: malformed URL host '" & hostPort & "'")
-  if colon >= 0 and colon < hostPort.high: discard portOf(hostPort[colon + 1 .. ^1])
+  let host = if result.isIpv6: "[" & result.hostname & "]" else: result.hostname
+  let read = if result.port.len > 0: host & ":" & result.port else: host
+  if hostPort != read and (result.port.len > 0 or hostPort != read & ":") or
+      result.isIpv6 and not result.hostname.isIpv6Address:
+    raise newException(UrlError, "navi: malformed URL host or port '" & hostPort & "'")
+  if authority[0 ..< authority.len - hostPort.len].contains({'[', ']'}):
+    raise newException(UrlError, "navi: '[' or ']' in the user name or password of the " &
+      "URL for " & hostPort & "; write %5B or %5D")
+  if result.port.len > 0: discard portOf(result.port)
 
 proc parseUrl*(s: string): Url =
   ## Raises `UrlError` for a malformed host or port.
   Url(raw: parseChecked(s))
 
-proc `$`*(u: Url): string = $u.raw
+const notInTarget = {'\x01' .. ' ', '\x7F' .. '\xFF'} - {'\r', '\n'}
+  ## What a request target cannot carry (RFC 9112 3.2) and is sent as `%XX`. As curl does,
+  ## `"`, `<` and `>` are left alone, and so are the bytes that would end the request line:
+  ## `validateRequest` refuses CR, LF and NUL.
+
+proc encoded(part: string): string =
+  ## A path or query in the form that is sent. Existing escapes stay as they are, so a
+  ## second pass changes nothing.
+  if not part.contains(notInTarget): return part
+  for c in part:
+    if c in notInTarget: result.add '%' & toHex(c.ord, 2)
+    else: result.add c
+
+proc `$`*(u: Url): string =
+  var raw = u.raw
+  raw.path = encoded(raw.path)
+  raw.query = encoded(raw.query)
+  $raw
 
 proc scheme*(u: Url): string = u.raw.scheme
 proc host*(u: Url): string = u.raw.hostname
@@ -71,6 +115,24 @@ proc port*(u: Url): int =
   if u.raw.port.len > 0: return portOf(u.raw.port)
   if u.isTls: 443 else: 80
 
+const notInHost = {'\0' .. ' ', '\x7F', '"', '#', '%', '/', ':', '<', '>', '?', '@', '[', '\\',
+                   ']', '^', '`', '{', '|', '}'}
+  ## Neither RFC 3986 nor a browser has these in a host, except in an IPv6 address. Some can
+  ## only come from a middleware that sets the host. Other programs read such a URL
+  ## differently: `evil.test\.good.test` is one host here, to which cookies of good.test
+  ## would go, but `evil.test` to a browser and to some proxies. Bytes over 0x7F pass, and
+  ## the resolver gets a UTF-8 name as it is.
+
+proc requireHost(u: Url) =
+  let h = u.host
+  let bare = if h.len > 2 and h[0] == '[' and h[^1] == ']': h[1 .. ^2] else: h
+  if h.contains(notInHost) and not bare.isIpv6Address:
+    raise newException(UrlError, "navi: invalid character in URL host " & u.host.escape)
+  # `http://evil.test\@good.test/`: `fetch` would go to evil.test.
+  if '\\' in u.raw.username or '\\' in u.raw.password:
+    raise newException(UrlError, "navi: '\\' in the user name or password of the URL for " &
+      u.host.escape)
+
 proc requireHttp*(u: Url, relativeOk = false) =
   ## Raise `UrlError` unless `u` is an `http` or `https` URL with a host. Everything that
   ## opens a connection reads "not https" as "cleartext", so a `wss:` or `ftp:` URL that
@@ -83,10 +145,13 @@ proc requireHttp*(u: Url, relativeOk = false) =
   ## meant no SNI and no certificate identity check, so any chain-valid certificate was
   ## accepted (#435).
   ##
-  ## Applied to the caller's target by `buildRequest`, to a redirect's by
-  ## `redirectRequest`, and to every dispatch by `validateRequest`, since a middleware can
-  ## change the URL in between. `relativeOk` lets a target without a scheme
-  ## pass: a middleware may answer such a request, or complete its URL, before it is sent.
+  ## A host that is not one is refused as well, with or without a scheme.
+  ##
+  ## Applied to the caller's target by `buildRequest`, and to every dispatch by
+  ## `validateRequest`: a redirect leads to another URL, and a middleware can change it.
+  ## `relativeOk` lets a target without a scheme pass: a middleware may answer such a
+  ## request, or complete its URL, before it is sent.
+  u.requireHost()
   let scheme = u.raw.scheme.toLowerAscii
   if scheme.len == 0:
     if relativeOk: return
@@ -127,16 +192,17 @@ proc originKey*(u: Url): string =
   originKey((if u.isTls: "https" else: "http"), u.host, u.port)
 
 proc path*(u: Url): string =
-  if u.raw.path.len == 0: "/" else: u.raw.path
+  ## The path in the form that is sent.
+  if u.raw.path.len == 0: "/" else: encoded(u.raw.path)
 
 proc requestTarget*(u: Url): string =
   ## The origin-form target sent on the request line: path plus query. It always starts
   ## with a slash, since `absoluteTarget` puts it right after the host.
-  result = u.raw.path
+  result = u.path
   if not result.startsWith('/'): result.insert("/", 0)
   if u.raw.query.len > 0:
     result.add('?')
-    result.add(u.raw.query)
+    result.add(encoded(u.raw.query))
 
 proc authority*(u: Url): string =
   ## The request authority: the host, bracketed if it is an IPv6 literal, plus the port

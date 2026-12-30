@@ -23,7 +23,7 @@ proc runPeer*(arg: PeerArg) {.thread.} =
   let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)                        # inherits the listener's unbuffered mode
-  client.send(encodeSettings([]))                # empty SETTINGS: a real h2 peer, then dark
+  client.say(encodeSettings([]))                # empty SETTINGS: a real h2 peer, then dark
   var rest: string                               # unparsed bytes after the preface
   var prefaceDropped = false
   while true:
@@ -43,7 +43,7 @@ proc runPeer*(arg: PeerArg) {.thread.} =
       elif ftype == 0x3: discard resetsSeen.fetchAdd(1)
       rest = rest[9 + length .. ^1]
       if arg.answerPings and ftype == 0x6 and (flags and 0x1) == 0:  # a PING, not an ACK
-        client.send(encodePing(payload, ack = true))
+        client.say(encodePing(payload, ack = true))
   client.close()
   listener.close()
 

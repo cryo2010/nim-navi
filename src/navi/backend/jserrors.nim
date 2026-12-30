@@ -83,3 +83,9 @@ template refuse*(what: string, call: untyped) =
   try: call
   except:  # noqa: bare - see the module comment
     fail(ValueError, "navi: " & what & ": " & getCurrentExceptionMsg())
+
+template checked*(call: untyped) =
+  ## Run a check of the shared code, whose `raise` has to be in a `try` to be a Nim
+  ## exception; see `rethrow`.
+  try: call
+  except CatchableError as e: rethrow e

@@ -357,6 +357,7 @@ proc testReadTimeout() =
   let connections = seen("joined")
   let gone = seen("gone /silent")
   template mustTimeOut(what: string, body: untyped) =
+    api.served("/0/ok")          # an endpoint that never does is left alone
     var failed = ""
     let ms = timed:
       try: body
@@ -448,13 +449,19 @@ proc testNotProcessed() =
   for path in ["/0/reject", "/0/drop"]:
     let sent = seen("tcp POST " & path)
     let api = client()
+    template answered() =
+      ## An endpoint that only ever refuses is left alone.
+      doAssert (now api.get(twoWay & "/0/ok")).httpVersion == "HTTP/3"
+    answered()
     let r = now api.post(twoWay & path, body = "x")
     doAssert (r.httpVersion, r.body) == ("HTTP/1.1", "tcp"), r.httpVersion
+    answered()
     let s = now api.stream(POST, twoWay & path, body = "x")
     doAssert (s.httpVersion, now s.readChunk()) == ("HTTP/1.1", "tcp"), s.httpVersion
     now s.close()
     doAssert seen("tcp POST " & path) == sent + 2
     template mustRaise(what: string, body: untyped) =
+      answered()
       var why = "it succeeded"
       try: body
       except UnprocessedError: why = ""
@@ -472,7 +479,7 @@ proc testNotProcessed() =
   try:
     discard now api.post(twoWay & "/0/belie", body = "x")
     doAssert false, "it succeeded"
-  except QuicSubmittedError: discard
+  except IOError: discard       # not `QuicSubmittedError`, which may be sent again
   doAssert seen("tcp POST /0/belie") == 0
   now api.close()
   echo "a request that was not processed was sent again"

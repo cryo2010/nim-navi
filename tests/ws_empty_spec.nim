@@ -63,3 +63,14 @@ suite "empty frames in a streamed message, " & backendName:
           check longest < 200
         await ws.abort()
       joinThread(th)
+
+suite "frames that arrive with the handshake, " & backendName:
+  test "they should be received, whatever bytes they have":
+    var th: Thread[WsSrv]
+    var port: int
+    startWsEarly(th, port)
+    scenario:
+      let ws = await newNavi().websocket("ws://127.0.0.1:" & $port & "/")
+      for text in wsEarlyTexts: check (await ws.receive()).data == text
+      await ws.close()
+    joinThread(th)

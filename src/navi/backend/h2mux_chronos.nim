@@ -2,14 +2,17 @@
 ## `h2mux_common.nim` include; only what the async runtimes do not have in common is
 ## written per backend. See `h2mux_common.nim` for the design.
 
-import std/[deques, sequtils, tables]
+import std/[deques, monotimes, sequtils, tables]
+from std/times import inMilliseconds
 import pkg/chronos
 import ../proto/h2/conn
 import ./fairness                # sliceRestart after a real park (#462)
 from ../proto/h2/frame import encodePing   # keepalive PING (a non-stream control frame)
+from ../core/headers import contentEncoding
 import ../core/response          # for ResponseTooLargeError
 import ../core/request           # for BodyProducer
 import ./lifetime                # closedError
+from ./timing import deadlineAfter, handoutMs
 from ./unsent import QuietStep, quietInterval
 import ../core/cancel            # for giving a request up
 import ../core/decompress        # for streaming response decompression

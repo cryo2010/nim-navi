@@ -12,6 +12,7 @@
 ##        silent -- what an SSE stream between events looks like on the wire, and
 ##        what an uncapped stream delivers its body in here.
 ##   'f'  FAST: the whole response immediately.
+##   'o'  OPEN: all of `events`, `quietMs` apart, and no end.
 ##   't'  TUNNEL: `:status: 200` for an Extended CONNECT, then `body` as a run of
 ##        512-byte DATA frames and END_STREAM. A WebSocket tunnel's inbound frames,
 ##        which no response-body cap may bound (#470). With `encoding` set, the 2xx
@@ -33,11 +34,12 @@ from navi/proto/h2/frame import encodeSettings, encodeHeaders, encodeData,
 
 type
   CapPeerArg* = object
-    script*: string    ## one letter ('q'/'f'/'t') per client stream, in arrival order
+    script*: string    ## one letter ('q'/'f'/'o'/'t') per client stream, in arrival order
     quietMs*: int      ## the silent gap in the middle of a 'q' stream
     body*: string      ## the body an 'f' stream answers with ('t': the tunnel bytes)
-    events*: seq[string]  ## the two chunks a 'q' stream delivers (before/after the gap)
-    encoding*: string  ## 't' only: a `content-encoding` for the CONNECT 2xx ("" = none)
+    events*: seq[string]  ## the two chunks a 'q' stream delivers (before/after the gap),
+                       ## or all of an 'o' stream
+    encoding*: string  ## a `content-encoding` for the 2xx ("" = none)
   Action = object
     due: MonoTime
     sid: uint32
@@ -52,7 +54,7 @@ proc runCapPeer*(arg: CapPeerArg) {.thread.} =
   let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)                        # inherits the unbuffered mode
-  client.send(encodeSettings({settingsEnableConnectProtocol: 1'u32}))  # mandatory first frame
+  client.say(encodeSettings({settingsEnableConnectProtocol: 1'u32}))  # mandatory first frame
   var
     rest: string                                 # unparsed bytes after the preface
     prefaceDropped = false
@@ -65,9 +67,7 @@ proc runCapPeer*(arg: CapPeerArg) {.thread.} =
     let now = getMonoTime()
     var still: seq[Action]
     for a in queue:
-      if a.due <= now:
-        try: client.send(a.bytes)
-        except CatchableError: eof = true        # the client is gone
+      if a.due <= now: client.say(a.bytes)
       else: still.add a
     queue = still
     # 2. poll the socket briefly, then read only when it is actually readable, so the
@@ -101,7 +101,11 @@ proc runCapPeer*(arg: CapPeerArg) {.thread.} =
       elif ftype == 0x1 and sid != 0:             # HEADERS: a new request
         let role = if streams < arg.script.len: arg.script[streams] else: 'f'
         inc streams
-        let head = encodeHeaders(sid, status200Block,
+        # HPACK literal without indexing, name = static index 26 (content-encoding):
+        # 0x0f 0x0b, then a plain (non-Huffman) value.
+        let coding = if arg.encoding.len == 0: ""
+                     else: "\x0f\x0b" & chr(arg.encoding.len) & arg.encoding
+        let head = encodeHeaders(sid, status200Block & coding,
                                  endStream = false, endHeaders = true)
         case role
         of 'q':
@@ -110,14 +114,13 @@ proc runCapPeer*(arg: CapPeerArg) {.thread.} =
           queue.add Action(due: now + initDuration(milliseconds = arg.quietMs), sid: sid,
                            bytes: encodeData(sid, ev[1], false) &
                                   encodeData(sid, "", true))
+        of 'o':
+          queue.add Action(due: now, sid: sid, bytes: head)
+          for i, ev in arg.events:
+            queue.add Action(due: now + initDuration(milliseconds = i * arg.quietMs),
+                             sid: sid, bytes: encodeData(sid, ev, false))
         of 't':
           var frames = head
-          if arg.encoding.len > 0:
-            # HPACK literal without indexing, name = static index 26
-            # (content-encoding): 0x0f 0x0b, then a plain (non-Huffman) value.
-            frames = encodeHeaders(sid, status200Block & "\x0f\x0b" &
-                                   chr(arg.encoding.len) & arg.encoding,
-                                   endStream = false, endHeaders = true)
           var off = 0
           while off < arg.body.len:
             let n = min(512, arg.body.len - off)

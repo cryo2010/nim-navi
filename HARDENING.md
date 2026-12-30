@@ -303,19 +303,14 @@ consequences worth knowing when you set a cap:
   content-decoded (a `content-encoding` on the handshake's 2xx is ignored), so there
   is no decompression bomb for the cap to guard against there. Bound a WebSocket with
   `maxMessageBytes` on `websocket()` (a larger message closes with 1009 and raises
-  `WsMessageTooLarge`), and set it for untrusted servers, since it defaults to
-  unlimited.
-* **HTTP/3 buffered responses are capped per connection, not per request.** The h3
-  driver enforces the cap while it buffers a whole response in C memory, and a shared
-  h3 connection carries the cap of whichever client opened it. navi hands it the cap
-  of the client that *owns* the connection, never an `sse()` view's, so a cap you set
-  is never silently dropped by a stream that happened to open the connection. h3
-  **streamed** reads (`stream()`, and so every SSE stream) are submitted with that
-  connection-wide enforcement switched off, because the body is drained incrementally
-  and nothing accumulates: they are capped navi-side per request instead, from the
-  `maxResponseBytes` of the client that issued the read, and a breach raises the same
-  `ResponseTooLargeError`. So an SSE stream reads unbounded over a connection your
-  capped requests share, and your own `stream()` on it still stops at your cap.
+  `WsMessageTooLarge`), and set it for untrusted servers, since by default only a
+  single frame is limited, to 64 MiB.
+* **HTTP/3 responses are capped per request too**, whatever else shares the connection.
+  The h3 driver, which buffers a whole response in C memory, gets the cap with each
+  request. `stream()` reads are drained as they come, and navi counts them itself. Either
+  way a breach raises `ResponseTooLargeError`. So an SSE stream reads unbounded over a
+  connection your capped requests share, and your own `stream()` on it still stops at
+  your cap.
 
 ### Response cache (`mw.cache`)
 
@@ -351,7 +346,7 @@ does follow to the new host: use `0` if the server might send you elsewhere.
 ### Timeouts
 
 ```nim
-config.timeouts.connect = 5_000    # TCP connect + TLS handshake
+config.timeouts.connect = 5_000    # name lookup + TCP connect + TLS handshake
 config.timeouts.read    = 15_000   # per-read idle (a stalled chunk)
 config.timeouts.total   = 60_000   # whole request, incl. retries/redirects
 ```
@@ -361,6 +356,13 @@ is enforced on all four backends; `connect`/`read` on the native ones. A request
 times out or is cancelled closes its connection (or resets its h2 stream) and sends
 nothing more, but a server may act on what it had received by then: retry a `POST` only
 if it is safe to repeat.
+
+A name lookup that is given up cannot be stopped, only left to end by itself, on a thread
+of its own. Per process, at most 64 lookups that somebody waits for run at a time, a name
+has at most three, and there are at most 512 threads. An application that takes host names
+from untrusted input should limit how many it tries: 512 names whose servers stay silent
+hold up every later lookup until the system gives up on the first of them, which takes up
+to half a minute. The threads end once they are idle, all but four.
 
 ### Retries
 
@@ -454,7 +456,9 @@ raced 250 ms apart, so a dead one does not use up the budget. The bound is
 half of what `timeouts.attempt` and `timeouts.total` leave, so that a network that drops
 UDP still has time for the h2/h1 fallback; with none of them set it is 30 s.
 `timeouts.read` does not bound the handshake, as it does not bound a TCP connect. A
-WebSocket over h3 has no fallback, so its open gets all of `connect`, else `total`.
+WebSocket over h3 has no fallback, so its open, with the server's answer, gets all of
+`connect` or `total`, whichever is less, else 30 s. `read` also bounds each wait for the
+server there, and alone replaces the 30 s once the handshake is done.
 
 At most 16 addresses of an endpoint are tried, each with one UDP socket, since an origin
 chooses them through Alt-Svc and DNS. Once one of them has presented a certificate navi
@@ -465,8 +469,16 @@ packet from the server; a forged one cannot break a connection after that.
 An h3 endpoint whose handshake fails before anything is submitted, or whose certificate a
 pin or the verify callback refuses, is marked broken for a doubling backoff window
 (RFC 7838 2.4), so a network that drops UDP/443 costs one stalled handshake rather than
-one per request. A refused pin or callback is still an error for the request that met it,
-never a silent fallback; later requests go over TCP, where the pins are checked again.
+one per request. The same goes for an endpoint that completes the handshake, but whose
+connection has not answered anything by the time a request on it fails: the connection
+ended, the request ran into its timeout, or the server reset it, whatever the error code,
+or declined it with a GOAWAY. All that fail on one connection count once. On a connection
+that has answered another request they count only from the third in a row without an answer
+in between; the async clients then also stop using it. An endpoint that has answered
+before is forgiven the first such connection, and an answer ends the backoff. Only
+connections to the endpoint that the origin offers now count. A refused pin or callback is
+still an error for the request that met it, never a silent fallback; later requests go over
+TCP, where the pins are checked again.
 
 ### Failed requests and the Nim version
 

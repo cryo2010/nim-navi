@@ -16,7 +16,7 @@ const maxCachedAge = 315_360_000
   ## arithmetic, which is a Defect.
 
 const
-  brokenBackoffSecs* = 60      ## First backoff after an h3 endpoint fails to connect.
+  brokenBackoffSecs* = 60      ## First backoff after an h3 endpoint fails.
   brokenBackoffMaxSecs* = 960  ## Ceiling for the doubling (16 minutes).
 
 type
@@ -37,7 +37,8 @@ type
     endpoint: AltSvcEndpoint
     expires: MonoTime
     brokenUntil: MonoTime  ## while in the future, the endpoint is suppressed
-    failures: int          ## consecutive connect failures, for the doubling backoff
+    failures: int          ## consecutive failures, for the doubling backoff; -1 once it has
+                           ## answered, which forgives it the next connection that does not
 
   AltSvcCache* = ref object
     ## Per-client origin -> h3-endpoint cache, keyed by `scheme://host:port`.
@@ -109,7 +110,9 @@ proc record*(c: AltSvcCache, scheme, host: string, port: int, header: string) =
     c.entries.del(key)
     return
   var ep = a.endpoint
-  if ep.host.len == 0: ep.host = host   # ":443" means same host as the origin
+  # ":443" means same host as the origin. The case, which may be that of the caller's URL,
+  # is none of what makes two endpoints differ.
+  ep.host = toLowerAscii(if ep.host.len == 0: host else: ep.host)
   # A re-advertisement of the SAME endpoint must not clear an active backoff: an
   # origin repeats its Alt-Svc header on every TCP response, so resetting here would
   # put the client straight back on the UDP path it just failed to reach (#432). A
@@ -145,29 +148,47 @@ proc recordFrom*(c: AltSvcCache, url: Url, header: string) =
   if not url.isTls: return
   c.record("https", url.host, url.port, header)
 
-proc markBroken*(c: AltSvcCache, scheme, host: string, port: int) =
+# Each mark is about the `endpoint` that a connection was made to, and says nothing of the
+# one that the origin offers by now, if that is another.
+
+proc markBroken*(c: AltSvcCache, scheme, host: string, port: int, endpoint: AltSvcEndpoint) =
   ## Note the origin's h3 alternative as broken (RFC 7838 2.4): the QUIC handshake
-  ## failed before anything was submitted, so `h3Endpoint` suppresses it for a
-  ## backoff window and requests go straight to h2/h1. The window doubles from
-  ## `brokenBackoffSecs` with each consecutive failure, up to `brokenBackoffMaxSecs`,
-  ## so a permanently UDP-blocked network stops paying a handshake per request. A
-  ## no-op when the origin has no cached advertisement.
+  ## failed before anything was submitted (or see `markUnanswered`), so `h3Endpoint`
+  ## suppresses it for a backoff window and requests go straight to h2/h1. The window
+  ## doubles from `brokenBackoffSecs` with each consecutive failure, up to
+  ## `brokenBackoffMaxSecs`, so a permanently UDP-blocked network stops paying a
+  ## handshake per request. A no-op when the origin has no cached advertisement.
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
-    e.failures = min(e.failures + 1, 16)      # clamped so the shift below cannot overflow
+    if e.endpoint != endpoint: return
+    e.failures = min(max(e.failures, 0) + 1, 16)      # clamped so the shift below cannot overflow
     let secs = min(brokenBackoffSecs shl (e.failures - 1), brokenBackoffMaxSecs)
     e.brokenUntil = getMonoTime() + initDuration(seconds = secs)
 
-proc markWorking*(c: AltSvcCache, scheme, host: string, port: int) =
-  ## Clear an origin's h3 backoff after a successful QUIC connection, so a network
-  ## that recovers is used again immediately instead of serving out the window.
+proc markWorking*(c: AltSvcCache, scheme, host: string, port: int, endpoint: AltSvcEndpoint) =
+  ## The origin's h3 alternative has answered a request. That clears the backoff, so an
+  ## alternative that recovers is used again immediately instead of serving out the
+  ## window. A QUIC handshake alone does not: it proves nothing about what is behind it.
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
-    if e.failures > 0:
-      e.failures = 0
-      e.brokenUntil = default(MonoTime)
+    if e.endpoint != endpoint: return
+    e.failures = -1
+    e.brokenUntil = default(MonoTime)
+
+proc markUnanswered*(c: AltSvcCache, scheme, host: string, port: int,
+                     endpoint: AltSvcEndpoint) =
+  ## A connection to the origin's h3 alternative was made, but ended, or let a request
+  ## run into a timeout, before it had answered anything. That is as good as no
+  ## connection, except once for an alternative that has answered before: any connection
+  ## can be lost.
+  if c == nil: return
+  let key = originKey(scheme, host, port)
+  c.entries.withValue(key, e):
+    if e.endpoint != endpoint: return
+    if e.failures < 0: e.failures = 0
+    else: c.markBroken(scheme, host, port, endpoint)
 
 proc h3ConnectMs*(connectMs, budgetMs: int): int =
   ## The bound on the QUIC handshake with an alternative, for a request that has
@@ -182,13 +203,13 @@ proc h3ConnectMs*(connectMs, budgetMs: int): int =
   else: max(1, budgetMs div 2)
 
 template openH3Tracked*(cache: AltSvcCache, host: string, port: int,
-                        openExpr: untyped): untyped =
-  ## Open an h3 connection through `openExpr`, keeping the origin's RFC 7838 2.4
+                        endpoint: AltSvcEndpoint, openExpr: untyped): untyped =
+  ## Open an h3 connection to `endpoint` through `openExpr`, keeping the origin's RFC 7838 2.4
   ## bookkeeping in one place: an error out of the open that is the alternative's
   ## fault (`isH3EndpointFailure`: a `QuicError`, or a refused SPKI pin or verify
   ## callback, which is a `ValueError`) marks the alternative broken and is re-raised
-  ## unchanged, while a successful open clears any active backoff. The next request
-  ## then goes straight to TCP instead of paying the same QUIC handshake again. That
+  ## unchanged. The next request then goes straight to TCP instead of paying the same QUIC
+  ## handshake again. What becomes of the connection is for `H3Standing` to report. That
   ## does not forgive a refused pin: the caller got the error, whether it may fall back
   ## is decided elsewhere, and the TCP connection checks the pins itself.
   ##
@@ -208,14 +229,13 @@ template openH3Tracked*(cache: AltSvcCache, host: string, port: int,
   block:
     let trackedHost = host
     let trackedPort = port
-    let trackedConn = try:
-        openExpr
-      except CatchableError as e:
-        if isH3EndpointFailure(e):
-          cache.markBroken("https", trackedHost, trackedPort)
-        raise
-    cache.markWorking("https", trackedHost, trackedPort)
-    trackedConn
+    let trackedEndpoint = endpoint
+    try:
+      openExpr
+    except CatchableError as e:
+      if isH3EndpointFailure(e):
+        cache.markBroken("https", trackedHost, trackedPort, trackedEndpoint)
+      raise
 
 proc h3Endpoint*(c: AltSvcCache, scheme, host: string, port: int): Option[AltSvcEndpoint] =
   ## The cached, unexpired h3 endpoint for an origin, or `none`. Expired entries
@@ -231,14 +251,13 @@ proc h3Endpoint*(c: AltSvcCache, scheme, host: string, port: int): Option[AltSvc
   if now < entry.brokenUntil: return    # in the RFC 7838 2.4 backoff: stay on h2/h1
   some(entry.endpoint)
 
+proc h3Advertised*(c: AltSvcCache, scheme, host: string, port: int): Option[AltSvcEndpoint] =
+  ## Where the origin offers h3 as far as is known, which `h3Endpoint` keeps to itself
+  ## during a backoff.
+  if c == nil: return
+  let entry = c.entries.getOrDefault(originKey(scheme, host, port))
+  if entry.endpoint.port != 0 and getMonoTime() < entry.expires: return some(entry.endpoint)
+
 proc clear*(c: AltSvcCache) =
   ## Drop all cached advertisements (e.g. on client close).
   if c != nil: c.entries.clear()
-
-const h3SkipHeaders* = ["host", "connection", "keep-alive", "proxy-connection",
-                        "proxy-authorization", "transfer-encoding", "upgrade", "content-length"]
-  ## Request fields that must not cross to HTTP/3: pseudo-header sources and
-  ## connection-specific fields (RFC 9114). accept-encoding IS forwarded, so the
-  ## response is compressed on the wire; the policy layer's decodeBody decompresses
-  ## it (keyed on the content-encoding header the h3 response carries), exactly as
-  ## for h1/h2.

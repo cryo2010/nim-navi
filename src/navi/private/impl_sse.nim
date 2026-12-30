@@ -20,6 +20,7 @@ type
     body: string
     params: seq[(string, string)]
     cancel: CancelToken
+    stop: CancelToken     ## tripped by whatever ends the stream, for a reconnect
     reconnect: bool
     baseRetryMs: int
     retryMs: int
@@ -33,6 +34,7 @@ type
                           ## `next` says nothing about the server
     handle: StreamResponse
     reading: Future[string]     ## the read that is under way on `handle`; see `next`
+    opening: Future[void]       ## the reconnect that is under way; see `reopen`
     failed: ref CatchableError  ## what ended the stream, if it was an error
     parser: SseParser
     started: bool
@@ -41,8 +43,9 @@ type
     collectCtr: int       ## yield batches since the last flood cycle-collect (see `next`)
   SseStream* = ref SseStreamObj
 
-proc openConn(s: SseStream): Future[void] {.async.} =
-  ## (Re)open the underlying stream and require a 200 text/event-stream response.
+proc openConn(s: SseStream, abort: CancelToken): Future[void] {.async.} =
+  ## (Re)open the underlying stream and require a 200 text/event-stream response. `abort`
+  ## gives it up.
   s.parser.reset()
   var h = s.headers
   let lid = s.parser.lastEventId()
@@ -50,13 +53,18 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   # `idleTimeoutMs` bounds the open: the view has no total timeout.
   let handle =
     try: await s.client.openWithin(s.idleTimeoutMs, s.verb, s.target, h, s.params,
-                                   s.cancel, toBody(s.body))
+                                   abort, toBody(s.body))
     except TimeoutError:
       raise newException(IOError, "navi: SSE connect timed out after " &
                          $s.idleTimeoutMs & " ms")
+  handle.cancel = s.cancel         # what ends the reads
   if s.closed:                     # while it was opening
     await handle.close()
     raise newException(IOError, "navi: SSE stream closed")
+  if s.started and handle.status == 204:   # how a server says not to come back
+    s.closed = true
+    await handle.close()
+    return
   if handle.status != 200:
     await handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
@@ -152,12 +160,12 @@ proc sse*(client: Navi, target: string, verb = GET,
   if not h.contains("cache-control"): h["cache-control"] = "no-cache"
   let s = SseStream(
     client: client.sharedView(cfg), verb: verb, target: target, headers: h, body: body,
-    params: params, cancel: cancel, reconnect: reconnect,
+    params: params, cancel: cancel, stop: newCancelToken(), reconnect: reconnect,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
     idleTimeoutMs: budgetMs(idleTimeoutMs), parser: initSseParser(lastEventId))
-  await s.openConn()
+  await s.openConn(cancel)
   s.started = true
   return s
 
@@ -172,8 +180,11 @@ proc close*(s: SseStream): Future[void] {.async.} =
   ## usable -- including for another `sse()` on the very connection this stream used.
   ## Closing the CLIENT is what disposes those, as for any other request (its `close`
   ## reaps the SSE h2 connections too).
+  ##
+  ## A `next` that is pending meanwhile, on a read or on a reconnect, returns none.
   if s.closed: return
   s.closed = true
+  s.stop.cancel()
   if s.handle != nil:
     await s.handle.close()
     s.handle = nil
@@ -273,6 +284,32 @@ proc giveUp(s: SseStream, e: ref CatchableError) {.async.} =
     except CatchableError: discard
     s.handle = nil
 
+proc reopen(s: SseStream) {.async.} =
+  ## Wait for the reconnect delay and open the next connection, or note in `s` why there
+  ## will be none. Every `next` waits for the same one, and it goes on without them. What
+  ## ends it early is the stream's `close`, its `cancel` token, or the client's `close`.
+  let store = s.client.config.tls.contextStore
+  let woken = newFuture[void]("navi.sse")
+  proc trip() {.gcsafe, raises: [].} = s.stop.cancel()
+  let wake = armCancelHook(s.stop, woken)
+  let byCaller = s.cancel.armHook(trip)
+  let byClient = onClose(store, trip)
+  try:
+    let delay = max(1, sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
+    if not store.isClosed and not await settlesWithin(woken, delay):
+      await s.openConn(s.stop)
+  except CatchableError:
+    s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
+  finally:
+    forget(store, byClient)
+    s.cancel.disarmHook(byCaller)
+    s.stop.disarmHook(wake)
+    if not woken.finished: woken.complete()
+  if s.handle != nil or s.closed: return
+  if store.isClosed: s.closed = true           # it can never connect again
+  elif s.cancel.cancelled:
+    await s.giveUp(newException(RequestCancelledError, "navi: request cancelled"))
+
 proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## The next event, or none once the stream ends. Reconnects transparently on a
   ## drop when enabled, resending Last-Event-ID.
@@ -282,7 +319,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## `RequestCancelledError` once the stream's `cancel` token is tripped.
   ##
   ## On chronos a `next` that is cancelled takes no event with it: the one after it goes on
-  ## where it was. Have only one `next` pending at a time.
+  ## where it was. Have only one `next` pending at a time. `close` ends one that is.
   while true:
     if s.failed != nil: raise s.failed.again
     if s.closed: return none(SseEvent)   # also catches a close during a parked read
@@ -324,19 +361,11 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       return ev
     if s.handle == nil:
       if not s.reconnect: return none(SseEvent)
-      await sleepAsync(msOf(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs)))
-      if s.closed: return none(SseEvent)    # closed during the backoff: do not reconnect
-      try:
-        await s.openConn()
-      except RequestCancelledError as e:
-        await s.giveUp(e)
-        raise e
-      except CatchableError as e:
-        raiseCancellation(e)
-        if e of ClientClosedError: s.closed = true   # it can never connect again
-        if s.closed: return none(SseEvent)
-        s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
-        continue
+      if s.opening == nil or s.opening.finished: s.opening = s.reopen()
+      let opening = s.opening
+      await opening.sharedWait()
+      if s.opening == opening: s.opening = nil
+      continue
     # The read outlives this `next` if that is cancelled (`reading`), since what a
     # cancelled read had taken from the connection would be missing from the stream.
     #
@@ -360,17 +389,17 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       # `s.handle = nil` left the sid in the mux's sinkStreams, the orphaned read
       # acking to nobody, and a stream window + slot leaking per reconnect (#267).
       # Closing wakes the parked read; drain it so the future does not dangle.
-      try: await s.handle.close()
-      except CatchableError: discard
+      s.reading = nil
+      let handle = s.handle
+      if s.reconnect: s.dropConn()
+      elif not s.closed:
+        await s.giveUp(newException(TimeoutError, "navi: SSE read timed out after " &
+                                                  $s.idleTimeoutMs & " ms"))
+      if handle != nil:
+        try: await handle.close()
+        except CatchableError: discard
       try: discard await readFut
       except CatchableError: discard
-      s.reading = nil
-      if not s.reconnect:
-        let e = newException(TimeoutError, "navi: SSE read timed out after " &
-                                           $s.idleTimeoutMs & " ms")
-        await s.giveUp(e)
-        raise e
-      s.dropConn()
       continue
     if s.reading != readFut: continue   # another `next` has taken it, against the rules
     s.reading = nil                     # (from here on without a wait, up to the parser)
@@ -404,8 +433,9 @@ template each*(s: SseStream; ev, body: untyped): untyped =
   ## loop (over the awaited `next`), so break/continue/return work:
   ##   let s = await api.sse(url)
   ##   s.each(ev): await handle(ev)
+  let stream = s                    # not evaluated anew for each event
   while true:
-    let evOpt = await s.next()
+    let evOpt = await stream.next()
     if evOpt.isNone: break
     let ev = evOpt.get
     body

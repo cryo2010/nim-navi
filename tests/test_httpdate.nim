@@ -138,5 +138,11 @@ suite "hostile text reaches no Defect":
       total:
         var p = initSseParser()
         p.feed(s)
-      total: discard parseHandshake(s)
-      total: discard validate101(s, "k")
+      total: discard validate101(parseHandshake(s), "k")
+      total:
+        let answer = WsHandshake(version: "HTTP/1.1", status: 101, headers: initHeaders({
+          "upgrade": s, "connection": s, "sec-websocket-accept": s}))
+        discard validate101(answer, "k")
+      total: checkNegotiated(initHeaders({"sec-websocket-protocol": "chat"}), 101,
+                             initHeaders({"sec-websocket-protocol": s,
+                                          "sec-websocket-extensions": rng.mutate()}))

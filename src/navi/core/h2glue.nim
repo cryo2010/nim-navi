@@ -4,35 +4,32 @@ import std/strutils
 import ./headers, ./url, ./request, ./response
 import ../proto/h2/[conn, hpack]
 
-proc appendMappedHeaders(result: var seq[HeaderPair], headers: Headers,
-                         dropContentLength = false) =
-  ## Append user headers lowercased, dropping everything that must not cross to h2
-  ## (RFC 9113 8.2.2): the connection-specific fields, any field a `Connection` header
-  ## nominates, a user pseudo-header (name starting ':', which would land after the
+proc appendMappedHeaders(result: var seq[HeaderPair], headers: Headers) =
+  ## Append user headers lowercased, dropping everything that must not cross to h2 or h3
+  ## (RFC 9113 8.2.2, RFC 9114 4.2): the connection-specific fields, any field a
+  ## `Connection` header nominates, a user pseudo-header (name starting ':', which would land after the
   ## regular fields and be malformed), and a `TE` that is not exactly "trailers".
   ##
-  ## `dropContentLength` additionally strips a caller-supplied `content-length`: on a
-  ## streamed upload the DATA frames are produced chunk by chunk and their total is
-  ## unknown, so forwarding the caller's length would make the message malformed when
-  ## it disagrees with the bytes sent (RFC 9113 8.1.2.6). Stripping matches h3, which
-  ## drops it via h3SkipHeaders, and h1, which drops it on the chunked path (#294).
+  ## A caller's `content-length` is dropped too: `appendRequestFields` adds the right one.
   var nominated: seq[string]
   for (name, value) in headers.pairs:
     if name.toLowerAscii == "connection":
       for tok in value.split(','):
-        let t = tok.strip.toLowerAscii
+        let t = tok.strip(chars = {' ', '\t'}).toLowerAscii
         if t.len > 0: nominated.add t
   for (name, value) in headers.pairs:
     let lower = name.toLowerAscii
     if lower.len == 0 or lower[0] == ':': continue
-    # proxy-authorization: h2 is only spoken to the origin, never to a proxy (#483).
-    if lower in ["host", "connection", "keep-alive", "proxy-connection",
-                 "proxy-authorization", "transfer-encoding", "upgrade"]:
-      continue
+    # proxy-authorization: neither is spoken to a proxy, only to the origin (#483).
+    if lower in connectionFields or
+       lower in ["host", "proxy-authorization", "content-length"]: continue
     if lower in nominated: continue
-    if lower == "te" and value.strip.toLowerAscii != "trailers": continue
-    if dropContentLength and lower == "content-length": continue
+    if lower == "te" and value.strip(chars = {' ', '\t'}).toLowerAscii != "trailers": continue
     result.add((lower, value))
+
+proc appendRequestFields(result: var seq[HeaderPair], req: Request) =
+  result.appendMappedHeaders(req.headers)
+  if req.contentLength >= 0: result.add(("content-length", $req.contentLength))
 
 proc h2HeaderList*(req: Request): seq[HeaderPair] =
   ## Pseudo-headers first, then regular headers (lowercased, connection-specific and
@@ -41,12 +38,11 @@ proc h2HeaderList*(req: Request): seq[HeaderPair] =
   result.add((":scheme", if req.url.isTls: "https" else: "http"))
   result.add((":path", req.url.requestTarget))
   result.add((":authority", req.url.authority))
-  # A streamed body (`bodyStream`, or an async producer flagged by `hasStreamedBody`)
-  # is framed as DATA the sender produces chunk by chunk, so a caller-supplied
-  # content-length cannot be trusted and is dropped (#294). A buffered body keeps
-  # whatever the caller set.
-  result.appendMappedHeaders(req.headers,
-    dropContentLength = req.bodyStream != nil or req.hasStreamedBody)
+  result.appendRequestFields(req)
+
+proc h3HeaderList*(req: Request): seq[HeaderPair] =
+  ## The regular headers for h3, whose client adds the pseudo-headers itself.
+  result.appendRequestFields(req)
 
 proc h2ConnectHeaderList*(url: Url, protocol: string, extra: Headers): seq[HeaderPair] =
   ## Pseudo-headers for an Extended CONNECT (RFC 8441): `:method` is CONNECT with a
@@ -72,11 +68,12 @@ proc h2TrailerList*(trailers: Headers): seq[HeaderPair] =
 
 proc h2TrailerList*(req: Request): seq[HeaderPair] = h2TrailerList(req.trailers)
 
-proc toResponse*(r: H2Response): Response =
+proc toResponse*(r: sink H2Response): Response =
+  var r = r
   var headers: Headers
   for (name, value) in r.headers:
     headers.add(name, value)
-  result = initResponse(r.status, "", "HTTP/2", headers, r.body)
+  result = initResponse(r.status, "", "HTTP/2", headers, move r.body)
   for (name, value) in r.trailers:
     result.trailers.add(name, value)
 

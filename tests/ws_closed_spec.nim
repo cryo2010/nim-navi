@@ -35,7 +35,7 @@ suite "a WebSocket that the caller has closed, " & backendName:
         # be delivered or answered any more.
         var th: Thread[WsSrv]
         var port: int
-        var sent = ""
+        var sent: SharedText
         startWsBurst(th, port, sent, cert, key)
         scenario:
           let ws = await newNavi(config(ca)).websocket(
@@ -63,7 +63,7 @@ suite "a WebSocket that the caller has closed, " & backendName:
           check heirs.strayBytes == 0
         joinThread(th)
         # (the ping before "two" was answered)
-        check sent.opcodes == (case how
+        check sent.take().opcodes == (case how
                                of "close": @[opClose]
                                of "abort": newSeq[Opcode]()
                                else: @[opPong, opClose])

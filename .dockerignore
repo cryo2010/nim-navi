@@ -2,6 +2,7 @@ nimcache/
 .git/
 tests/test_*
 !tests/test_duplex*
+!tests/test_streamed*
 tests/leak
 tests/leak_sanitize
 .claude/

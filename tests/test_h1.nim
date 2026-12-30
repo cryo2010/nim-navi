@@ -27,7 +27,7 @@ suite "h1 serialize":
   test "a caller-supplied Content-Length should be dropped on the chunked path (#294)":
     # Emitting it next to Transfer-Encoding: chunked is the CL.TE smuggling ambiguity,
     # and the length is wrong anyway (the real body is the producer's). navi strips it,
-    # matching h3 (h3SkipHeaders) and h2.
+    # matching h2 and h3.
     var req = Request(verb: POST, url: parseUrl("http://h/"))
     req.headers = initHeaders()
     req.headers["Content-Length"] = "5"
@@ -71,13 +71,32 @@ suite "h1 serialize":
     bare.headers["expect"] = "  100-CONTINUE  "   # case and padding insensitive
     check bare.sendsExpectContinue()
 
-  test "a caller-supplied Content-Length should survive on the buffered path":
-    var req = Request(verb: POST, url: parseUrl("http://h/"), body: "hello")
-    req.headers = initHeaders()
-    req.headers["Content-Length"] = "5"
-    let wire = serializeRequest(req)
-    check "Content-Length: 5\r\n" in wire
-    check "Transfer-Encoding" notin wire
+  test "a caller's Content-Length should never differ from the body (#517)":
+    # Any other value makes the server read the body as a request, or a request as body.
+    for (verb, body, value, sent) in [
+        (POST, "hello", "5", 5), (POST, "hello", "3", 5), (POST, "hello", "30", 5),
+        (GET, "hello", "3", 5), (POST, "", "30", 0), (GET, "", "0", 0), (HEAD, "", "0", 0),
+        (GET, "", "30", -1), (HEAD, "", "30", -1), (DELETE, "", "x", -1)]:
+      checkpoint $verb & " " & body & " " & value
+      var req = Request(verb: verb, url: parseUrl("http://h/"), body: body)
+      req.headers.add("Content-Length", value)
+      req.headers.add("content-length", value)
+      let head = serializeHead(req).toLowerAscii
+      check head.count("content-length") == ord(sent >= 0)
+      if sent >= 0: check "\r\ncontent-length: " & $sent & "\r\n" in head
+
+  test "the request serializer should not let Connection name the framing fields":
+    # A proxy removes what it names, and the body would be the next request.
+    for (value, sent) in {"Content-Length": "", "transfer-encoding ,\tHOST": "",
+                          "close": "close", "X-A, content-length, X-B": "X-A, X-B",
+                          "Content-Length, keep-alive": "keep-alive"}:
+      checkpoint value
+      var req = Request(verb: POST, url: parseUrl("http://h/"), body: "hello")
+      req.headers.add("Connection", value)
+      let head = serializeHead(req)
+      check head.count("Connection") == ord(sent.len > 0)
+      if sent.len > 0: check "\r\nConnection: " & sent & "\r\n" in head
+      check "\r\nContent-Length: 5\r\n" in head
 
   test "the request serializer should reject a manually-set Transfer-Encoding on a buffered body (#273)":
     var req = Request(verb: POST, url: parseUrl("http://h/"), body: "hello")
@@ -111,6 +130,16 @@ suite "h1 serialize":
     buf.addChunk("abc")
     buf.addChunk(repeat('y', 26))
     check buf == "head:3\r\nabc\r\n1A\r\n" & repeat('y', 26) & "\r\n"
+
+  test "validateRequest should reject a header or trailer name that is not a token (#525)":
+    for name in ["", "Q ", "Q:Q", ":path", "a/b", "\xe9"]:
+      checkpoint name
+      var req = Request(verb: GET, url: parseUrl("http://h/"))
+      req.headers.add(name, "a")
+      expect ValueError: validateRequest(req)
+      req.headers = initHeaders()
+      req.trailers.add(name, "a")
+      expect ValueError: validateRequest(req)
 
   test "validateRequest should reject CR/LF in the request path (#274)":
     var req = Request(verb: GET, url: parseUrl("http://h/a"))
@@ -344,6 +373,18 @@ suite "h1 parse":
     except ValueError as e: msg = e.msg
     check "chunk size" in msg
 
+  test "the h1 parser should take a chunk size for what it says, or refuse it (#518)":
+    # Each was read as a size: the first two wrapped around, to 5 and to the last chunk.
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    for size in ["10000000000000005", "10000000000000000", "0x5", "#5", "0_5", "5_",
+                 "+5", "-5", " 5", "5 5", "", ";a=b"]:
+      checkpoint size
+      expect ValueError:
+        discard parseAll(head & size & "\r\nhello\r\n0\r\n\r\n")
+    for size in ["5", "00000000000000000005", "5 ", "5;a=b", "5 \t;a"]:
+      checkpoint size
+      check parseAll(head & size & "\r\nhello\r\n0\r\n\r\n").body == "hello"
+
   test "the h1 parser should reject chunk data not terminated by CRLF (#244)":
     # The two bytes after chunk-data must be CRLF (RFC 9112 7.1). A missing CRLF is
     # a framing desync: without the check it is silently consumed, a corrupted body
@@ -406,11 +447,89 @@ suite "h1 parse":
       expect ValueError:
         p.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" & bad & "\r\n\r\n")
 
+  test "the h1 parser should join a folded line to its field (#520)":
+    # Taken by itself, the second line was a field of its own, or was lost.
+    let r = parseAll("HTTP/1.1 200 OK\r\nX-Echo: a\r\n Content-Length: 1\r\n" &
+      "X-Sid: b \t\r\n\t  Set-Cookie: sid=evil \r\n  \r\nContent-Length: 5\r\n\r\nhello")
+    check r.body == "hello"
+    check r.headers.get("x-echo") == "a Content-Length: 1"
+    check r.headers.get("x-sid") == "b Set-Cookie: sid=evil"
+    check r.headers.len == 3
+    let t = parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" &
+                     "X: a,\r\n b: c\r\n\r\n")
+    check t.trailers.get("x") == "a, b: c"
+    check t.trailers.len == 1
+
+  test "the h1 parser should reject a continuation of nothing (#520)":
+    expect ValueError:
+      discard parseAll("HTTP/1.1 200 OK\r\n X: a\r\nContent-Length: 0\r\n\r\n")
+    expect ValueError:
+      discard parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n X: a\r\n\r\n")
+
   test "the h1 parser should reject a status that is not three digits":
     for bad in ["+20", "2_0", "20", "2000", "-20"]:
       checkpoint bad
       var p = initH1Parser()
       expect ValueError: p.feed("HTTP/1.1 " & bad & " OK\r\n\r\n")
+
+  test "the h1 parser should reject what is not a status line (#525)":
+    for bad in ["foo 200 OK", "HTTP/9.9 200 OK", "HTTP/1. 200 OK", "HTTP/1.x 200 OK",
+                "http/1.1 200 OK", "HTTP/1.1 000 OK", "HTTP/1.1 099 OK", "HTTP/1.1 200OK",
+                "HTTP/1.1  200 OK", "HTTP/1.1\t200 OK", "HTTP/1.1 200\tOK", "HTTP/1.1", ""]:
+      checkpoint bad
+      expect ValueError: discard parseAll(bad & "\r\nContent-Length: 0\r\n\r\n")
+    for (line, reason) in {"HTTP/1.1 200": "", "HTTP/1.0 200 ": "", "HTTP/1.1 999 a  b": "a  b"}:
+      checkpoint line
+      check parseAll(line & "\r\nContent-Length: 0\r\n\r\n").reason == reason
+
+  test "the h1 parser should reject a malformed header or trailer line (#525)":
+    for bad in ["no colon", ": no name", "a b: c", "X : a", "\x0bX: a", "\xe9: a", "X@: a"]:
+      checkpoint bad
+      expect ValueError:
+        discard parseAll("HTTP/1.1 200 OK\r\n" & bad & "\r\nContent-Length: 0\r\n\r\n")
+      expect ValueError:
+        discard parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" &
+                         bad & "\r\n\r\n")
+    # Only SP and HTAB may surround a value.
+    expect ValueError: discard parseAll("HTTP/1.1 200 OK\r\nContent-Length: \x0b5\r\n\r\nhello")
+    let r = parseAll("HTTP/1.1 200 OK\r\n!#$%&'*+-.^_`|~9: \t\x0ca \t\r\nEmpty:\r\n" &
+                     "Content-Length: 0\r\n\r\n")
+    check r.headers.get("!#$%&'*+-.^_`|~9") == "\x0ca"
+    check r.headers.contains("empty")
+
+  test "bytes that cannot be an HTTP/1 response should fail at once (#525)":
+    # None of these ends a line, or ends it with a CR as well: the parser waited for more.
+    for bad in ["\0\0\x12\x04\0\0\0\0\0", "SSH-2.0-x", "HTTP/2", "<html>",
+                "HTTP/1.1 200 OK\n", "HTTP/1.1 200 OK\nContent-Length: 0\n\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\n"]:
+      checkpoint escape(bad)
+      expect ValueError:
+        var p = initH1Parser()
+        p.feed(bad)
+      expect ValueError:
+        var p = initH1Parser()
+        for c in bad: p.feed($c)
+      expect IOError:                  # the reader of the WebSocket handshake
+        var start, scanned = 0
+        discard finalHeadEnd(bad, start, scanned)
+      expect IOError:
+        var start, scanned = 0
+        discard finalHeadEnd("HTTP/1.1 103 Early Hints\r\n\r\n" & bad, start, scanned)
+    # Nor is what follows the head: these are the first WebSocket frames.
+    for split in [false, true]:
+      const head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"
+      var buf = ""
+      var scanned = 0
+      if split:
+        buf = head[0 .. ^3]
+        check scanHeadEnd(buf, scanned) == -1
+      buf = head & "\x81\x0a0123456789\n\n"
+      check scanHeadEnd(buf, scanned) == head.len - 4
+    # Split anywhere, a good head is no error.
+    var p = initH1Parser()
+    for c in "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n":
+      p.feed($c)
+    check p.finished
 
   test "the h1 parser should reject conflicting Content-Length values (#271)":
     var p = initH1Parser()
@@ -424,6 +543,13 @@ suite "h1 parse":
     let r = parseAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc")
     check r.body == "abc"
 
+  test "the h1 parser should refuse an empty Content-Length, whatever stands beside it":
+    # Another recipient may take the response for one without a length.
+    for lines in ["\r\n", "\r\nContent-Length: 5\r\n", " 5\r\nContent-Length:\r\n"]:
+      checkpoint escape(lines)
+      expect ValueError:
+        discard parseAll("HTTP/1.1 200 OK\r\nContent-Length:" & lines & "\r\nhello")
+
   test "the h1 parser should reject a signed Content-Length (#271)":
     var p = initH1Parser()
     var msg = ""
@@ -432,16 +558,96 @@ suite "h1 parse":
     except ValueError as e: msg = e.msg
     check "Content-Length" in msg
 
-  test "the h1 parser should not treat a substring 'chunked' as chunked framing (#271)":
-    # "not-chunked" is a single (unknown) coding, not the chunked framing: RFC 9112
-    # 6.3 says read until close, so the whole remainder is the body, not a chunk size.
-    let r = parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: not-chunked\r\n\r\n5\r\nhello")
-    check r.body == "5\r\nhello"
-    check not parseKA("HTTP/1.1 200 OK\r\nTransfer-Encoding: not-chunked\r\n\r\n5\r\nhello")
+  test "the h1 parser should refuse a transfer coding other than chunked (#271, #519)":
+    # Each of these was a good 200, with the coded bytes or the chunk framing as its body.
+    for te in ["not-chunked", "chunked, gzip", "gzip, chunked", "foo", "chunked, chunked",
+               "chunked;q=1", "gzip\r\nTransfer-Encoding: chunked",
+               "chunked\r\nTransfer-Encoding: gzip", "chunked\r\nTransfer-Encoding: chunked",
+               "\x0Bchunked", "identity, chunked\x0C"]:
+      checkpoint escape(te)
+      var msg = ""
+      try:
+        discard parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: " & te &
+                         "\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+      except ValueError as e: msg = e.msg
+      check "unsupported Transfer-Encoding" in msg
 
-  test "the h1 parser should read until close when chunked is not the final coding (#271)":
-    let r = parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\nrawbytes")
-    check r.body == "rawbytes"
+  test "the h1 parser should read every Transfer-Encoding line (#519)":
+    const chunks = "\r\n5\r\nhello\r\n0\r\n\r\n"
+    for te in ["\r\nTransfer-Encoding: chunked", ", Chunked ,", "identity, chunked"]:
+      checkpoint escape(te)
+      check parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: " & te & "\r\n" &
+                     chunks).body == "hello"
+    expect ValueError:         # an empty first line hid the ambiguity from the check
+      discard parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n" &
+        "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n" & chunks)
+    check parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n" &
+      "Content-Length: 5\r\n\r\nhello").body == "hello"
+    # A response without content is not framed at all.
+    check parseAll("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip\r\n\r\n").status == 304
+
+  test "a response should count as begun from its first byte on (#526)":
+    var p = initH1Parser()
+    check not p.responseBegan
+    p.feed("H")
+    check p.responseBegan
+    check not p.answered               # an Expect: 100-continue waits for all of a head
+    p.feed("TTP/1.1 100 Continue\r\n")
+    check p.responseBegan and not p.answered
+    p.feed("\r\n")
+    check p.responseBegan and p.answered and not p.headersReady
+
+  test "limitBody should end a body as soon as it is over the limit (#516)":
+    const length = "HTTP/1.1 200 OK\r\nContent-Length: "
+    for (head, chunk) in {"HTTP/1.1 200 OK\r\n\r\n": "0123456789",
+                          "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n":
+                            "a\r\n0123456789\r\n"}:
+      checkpoint escape(head)
+      var p = initH1Parser()
+      p.feed(head)
+      p.limitBody(100)
+      for i in 0 ..< 10: p.feed(chunk)
+      expect ResponseTooLargeError: p.feed(chunk)
+    var p = initH1Parser()                     # no byte of it needs to arrive
+    p.feed(length & "101\r\n\r\n")
+    expect ResponseTooLargeError: p.limitBody(100)
+    p = initH1Parser()                         # what came with the headers counts too
+    p.feed("HTTP/1.1 200 OK\r\n\r\n" & 'x'.repeat(101))
+    expect ResponseTooLargeError: p.limitBody(100)
+
+  test "limitBody should leave room for an encoded body that decodes to less (#516)":
+    const head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
+    for framing in ["Content-Length: 1023\r\n", ""]:
+      var p = initH1Parser()                   # 1000 bytes that do not compress
+      p.feed(head & framing & "\r\n")
+      p.limitBody(1000)
+      p.feed('x'.repeat(1023))
+      check p.toResponse.body.len == 1023
+      p = initH1Parser()                       # no limit stays none
+      p.feed(head & framing & "\r\n")
+      p.limitBody(0)
+    var p = initH1Parser()
+    p.feed(head & "\r\n")
+    p.limitBody(1000)
+    p.feed('x'.repeat(wireCap(1000)))
+    expect ResponseTooLargeError: p.feed("x")
+    p = initH1Parser()
+    p.feed(head & "Content-Length: " & $(wireCap(1000) + 1) & "\r\n\r\n")
+    expect ResponseTooLargeError: p.limitBody(1000)
+    check wireCap(int.high) == int.high
+
+  test "limitBody should allow a body up to the limit, and any length without a body (#516)":
+    for (head, isHead) in {"200 OK": true, "304 Not Modified": false, "204 No Content": false}:
+      var p = initH1Parser(headRequest = isHead)
+      p.feed("HTTP/1.1 " & head & "\r\nContent-Length: 1000\r\n\r\n")
+      p.limitBody(100)
+      check p.finished
+    for limit in [100, 0]:
+      var p = initH1Parser()
+      p.feed("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" & 'x'.repeat(50))
+      p.limitBody(limit)
+      p.feed('x'.repeat(50))
+      check p.toResponse().body.len == 100
 
   test "untilCloseBody should mark only a body delimited by the close itself (#426)":
     # The engine keys the unclean-EOF rejection off this: a body with no framing of
@@ -498,6 +704,7 @@ suite "h1 header-size cap and incremental line scan (#406)":
 
   test "an unterminated status line past the cap should raise HeaderTooLargeError":
     var p = initH1Parser()
+    p.feed("HTTP/1.1 ")
     expect HeaderTooLargeError:
       for _ in 0 ..< floods: p.feed(repeat('H', blob))
 
@@ -588,7 +795,7 @@ suite "h1 head scan (#406)":
     check buf.len == idx + 4           # stopped on the blank line, no byte over-read
 
   test "scanHeadEnd should cap an endless head with no blank line":
-    var buf = ""
+    var buf = "HTTP/1.1 101 "
     var scanned = 0
     var msg = ""
     try:
@@ -598,6 +805,30 @@ suite "h1 head scan (#406)":
     except HeaderTooLargeError as e: msg = e.msg
     check "maxHeaderListBytes" in msg
     check buf.len <= maxHeaderListBytes + 8192   # it stopped, it did not grow on
+
+  test "finalHeadEnd should pass over interim heads, but not over a 101":
+    const interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\na: b\r\n\r\n"
+    for final in ["HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+                  "HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.0 403 No\r\n\r\n"]:
+      for step in [1, 7, 1000]:
+        checkpoint final.escape & " " & $step
+        let wire = interim & final & "FRAMES"
+        var buf = ""
+        var start, scanned = 0
+        var idx = -1
+        while idx < 0:
+          buf.add wire[buf.len ..< min(buf.len + step, wire.len)]
+          idx = finalHeadEnd(buf, start, scanned)
+        check start == interim.len
+        check buf[start ..< idx + 4] == final
+
+  test "finalHeadEnd should cap interim heads that never end":
+    var buf = ""
+    var start, scanned = 0
+    expect HeaderTooLargeError:
+      while buf.len <= maxHeaderListBytes + 8192:
+        buf.add repeat("HTTP/1.1 103 Early Hints\r\n\r\n", 200)
+        discard finalHeadEnd(buf, start, scanned)
 
 suite "url port parsing":
   test "an explicit port and the scheme defaults parse":

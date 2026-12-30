@@ -1,14 +1,15 @@
 ## The asyncdispatch client after its own close: ws_closed_spec.nim.
 import unittest
-import std/[monotimes, os, strutils]
+import std/[monotimes, os, sequtils, strutils]
 from std/times import inMilliseconds
 import std/asyncdispatch
 import navi/asyncdispatch
 from navi/core/response import nil
-from navi/proto/ws import Opcode
+from navi/proto/ws import Opcode, encodeFrame, closePayload, maxFramePayload
 import ./support_heirs
 import ./support_tls
 import ./support_ws
+import ./support_wspeer
 
 const backendName = "asyncdispatch"
 template ms(n: int): untyped = n
@@ -24,3 +25,4 @@ template scenario(body: untyped) =
 
 include ./ws_closed_spec
 include ./ws_empty_spec
+include ./ws_wire_spec

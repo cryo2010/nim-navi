@@ -13,7 +13,7 @@ api.config.timeouts.total = 5_000   # the whole request, retries included
 
 | Field | Bounds | Clients |
 | --- | --- | --- |
-| `timeouts.connect` | TCP connect and TLS handshake | native |
+| `timeouts.connect` | Name lookup, TCP connect and TLS handshake | native |
 | `timeouts.read` | Waiting for the next response chunk, or for the peer to take more data | native |
 | `timeouts.attempt` | One attempt, with its redirect hops | all |
 | `timeouts.total` | The whole request, with retries, backoff and redirects | all |
@@ -52,11 +52,21 @@ A `stream()` is a single attempt, from the connect to the end of its body, and i
 just as `total` does: leave both off, or set them on a client of their own, for downloads that may take long. An
 [SSE stream](/guide/server-sent-events#limits-and-timeouts) ignores both.
 
+## Name lookups
+
+A host name is looked up on a thread, so a name server that does not answer cannot outlast your timeouts or
+hold up the event loop. The lookup itself cannot be stopped: it ends in the background, and later requests for
+the same name share it. A program built with `--threads:off` has no such threads. There a lookup blocks until
+the system gives up, whatever the timeouts are.
+
 ## What a timed-out request leaves behind
 
 On the async clients the operation in flight ends: the HTTP/1.1 connection is closed or the HTTP/2 stream
 reset, and nothing more of the request is sent. The server may still act on what it had received by then.
 If several requests to one origin are waiting for the same connect, it goes on for the others.
+
+After an `attempt` timeout, new requests, the retry included, no longer use that HTTP/2 or HTTP/3
+connection, since its server may be stuck. What others have under way on it can finish.
 
 ## Read timeouts in detail
 
@@ -68,7 +78,8 @@ are doing:
   and macOS; elsewhere the wait starts with the last write.
 - **HTTP/2.** It is one bound per *connection*, taken from the config that opened it. A whole `read`
   without an inbound byte means the peer has gone dark, so navi retires the connection and replays its
-  requests on a fresh one. A peer that answers PINGs but never the request is caught by `total` or `attempt`.
+  requests on a fresh one. The sync client, which has one request at a time on a connection, raises
+  `TimeoutError`. A peer that answers PINGs but never the request is caught by `total` or `attempt`.
 - **HTTP/3.** It bounds each request by itself.
 - **WebSockets.** It ends a `receive` when nothing has arrived for that long, however much you send in the
   meantime. Nothing is lost and the socket stays open: the next `receive` goes on where this one stopped.
@@ -86,6 +97,9 @@ one step and answer.
 `timeouts.connect` bounds the QUIC handshake. If it is not set, the handshake may take half of what
 `attempt` and `total` leave, so that on a network that drops UDP the request can still fall back to HTTP/2
 or HTTP/1.1 in time. With none of the three set, the limit is 30 seconds.
+
+The open of a WebSocket over HTTP/3, with the server's answer, gets `connect` or `total`, whichever is less.
+`read` bounds each wait for the server after the handshake.
 
 ::: info
 Every timeout is cut to about 24 days, so a very large number means "practically never"; a negative one is

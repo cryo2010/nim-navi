@@ -1,11 +1,9 @@
 ## Happy Eyeballs (RFC 8305) address helpers shared by the connecting backends.
 ##
-## The address resolution and family interleaving are framework-agnostic (plain
+## The family interleaving and the choice of an error are framework-agnostic (plain
 ## numeric-address strings), so the sync, asyncdispatch, and chronos backends
 ## share them; each backend then races the attempts with its own connect
 ## primitive (blocking select, async fd, or chronos transport).
-
-import std/nativesockets
 
 const heAttemptDelayMs* = 250   ## RFC 8305 Connection Attempt Delay
 const heMaxAddresses* = 16
@@ -29,25 +27,6 @@ proc interleaveFamilies*(ips: seq[string]): seq[string] =
     if i < b.len: result.add b[i]
     inc i
   if result.len > heMaxAddresses: result.setLen(heMaxAddresses)
-
-proc resolveAddrs*(host: string, port: int): seq[string] =
-  ## Numeric addresses for `host` in the resolver's order (RFC 6724), interleaved
-  ## by family for Happy Eyeballs. We resolve ourselves so the racer can iterate
-  ## them one at a time.
-  var ai = getAddrInfo(host, Port(port), AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP)
-  defer: freeAddrInfo(ai)   # freed even if getAddrString raises mid-walk
-  var it = ai
-  var raw: seq[string]
-  while it != nil:
-    # Into a buffer of our own. The overload that returns the string formats IPv4 with
-    # `inet_ntoa`, whose static buffer all threads share on macOS and musl: another
-    # thread at it (any `accept` does) garbled the address, or put its own there, and
-    # the connection went to that one.
-    var ip = newString(46)
-    getAddrString(it.ai_addr, ip)
-    raw.add ip
-    it = it.ai_next
-  interleaveFamilies(raw)
 
 # --- which failure to report when every address failed ------------------
 #

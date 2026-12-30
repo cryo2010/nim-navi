@@ -84,7 +84,7 @@ Pin a backup key as well, so that a routine key rotation does not lock you out.
 ## Your own checks
 
 `verifyCallback` gets the server's leaf certificate in DER form after the standard checks. Return `false` to reject
-the connection.
+the connection. An error in it, a `Defect` such as an index out of bounds included, rejects it as well.
 
 ```nim
 config.tls.verifyCallback = proc(leafDer: string): bool =

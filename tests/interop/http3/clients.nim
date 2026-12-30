@@ -39,7 +39,7 @@ template waitUntil(cond: untyped, ms = 5000): bool =
       pause(10)
     ok
 
-proc client(total = 0, http = {H1, H2, H3}, read = 0, via = port): Navi =
+proc client(total = 0, http = {H1, H2, H3}, read = 0, via = port, idle = 0): Navi =
   ## One that knows the origin's h3 endpoint, `via` which port it is to be reached. Nothing
   ## listens on the TCP port of `origin`, so that falling back to h2 shows as an error.
   var cfg = initNaviConfig()
@@ -49,6 +49,7 @@ proc client(total = 0, http = {H1, H2, H3}, read = 0, via = port): Navi =
   cfg.timeouts = default(typeof(cfg.timeouts))
   cfg.timeouts.total = total
   cfg.timeouts.read = read
+  cfg.idleConnTimeout = idle
   result = newNavi(cfg)
   privateAccess(typeof(result[]))
   for p in [port, port + 1]:

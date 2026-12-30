@@ -8,6 +8,9 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$DIR/../../.." && pwd)"
 WORK=/work
 mkdir -p "$WORK"
+# The memory of a thread is to go when the thread ends, as it may elsewhere: glibc keeps some
+# stacks, with the heap that Nim has there, which hides a block that is freed too late.
+export GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
 
 # Self-signed cert for Caddy (SAN localhost/127.0.0.1). OPENSSL_CONF=/dev/null
 # because `make install_sw` does not install openssl.cnf (none is needed here).
@@ -70,6 +73,10 @@ nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/iphost_async_te
 echo ">>> building and running the h3 IP-literal origin test (chronos client)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/iphost_chronos_test "$DIR/iphost_chronos_test.nim"
 /tmp/iphost_chronos_test
+
+echo ">>> building and running the h3 test of a name server that does not answer (#510)"
+nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/dns_test "$DIR/dns_test.nim"
+/tmp/dns_test
 
 echo ">>> building and running the h3 ALPN gate test (#445)"
 # The peer this probe needs is a QUIC listener that completes the handshake and then
@@ -177,6 +184,27 @@ for client in sync async chronos; do
 done
 NAVI_DUPLEX_H3=https://127.0.0.1:4435 /tmp/last_words_sync gone   # (stops the origin)
 kill "$DUPLEX_PID" 2>/dev/null || true
+trap - EXIT
+
+# What navi makes of a response body (codings, limits, closed handles, event streams): the
+# unit suite's streamed spec, against an aioquic origin that answers the same paths.
+python3 "$DIR/streamed_server.py" "$WORK/cert.pem" "$WORK/key.pem" 4439 \
+  >/tmp/streamed.log 2>&1 &
+STREAMED_PID=$!
+trap 'kill "$STREAMED_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 100); do
+  if grep -q listening /tmp/streamed.log; then break; fi
+  sleep 0.1
+done
+if ! grep -q listening /tmp/streamed.log; then
+  echo "the streamed h3 origin failed to start"; cat /tmp/streamed.log; exit 1
+fi
+for client in test_streamed test_streamed_async test_streamed_chronos; do
+  echo ">>> building and running the h3 streamed-response test ($client)"
+  nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:"/tmp/$client" "$ROOT/tests/$client.nim"
+  NAVI_STREAMED_H3=https://127.0.0.1:4439 "/tmp/$client"
+done
+kill "$STREAMED_PID" 2>/dev/null || true
 trap - EXIT
 
 echo ">>> building and running the SSE-over-h3 test (#466, sync client)"

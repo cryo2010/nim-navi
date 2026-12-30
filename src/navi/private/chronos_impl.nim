@@ -2,21 +2,24 @@
 # targets. Kept separate so the entry can fall back to navi/js under `nim js`
 # without pulling in the chronos package (which has no JavaScript backend).
 
-import std/[options, tables]
+import std/[options, sequtils, tables]
 import navi/private/[entryguard, streamguard, guard_common, remembered]
 import navi/proto/sse
 import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs
+from navi/core/request import armExpiry, setOnExpiry, expireAttempt
 import navi/core/[engine, pool, session, proxy, h2glue, sinkgate, exchange]
-import navi/core/[redirect, cookies, digest, cancel, retry, response]
+import navi/core/[redirect, cookies, digest, cancel, retry, response, url]
 import navi/core/decompress   # StreamDecoder, for the readChunk decode state
+from navi/core/headers import contentEncoding
 from navi/core/request import attach
+from navi/core/response import oneReadErr
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[chronos, chronos_timers, h2mux_chronos]
 from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
   budgetMs, naviTimerSliceMs
-from navi/backend/lifetime import isClosed
+from navi/backend/lifetime import isClosed, onClose, forget
 from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
 from std/monotimes import getMonoTime, MonoTime, ticks, `+`, `-`, `<`  # stream whole-exchange

@@ -93,9 +93,9 @@ suite "closing a client during a connect, " & backendName:
     check gate.finish().gone
 
   test "no further address should be dialled":
-    if not (hasIpv6Loopback() and resolveAddrs("localhost", 1).len >= 2): skip()
+    if not (hasIpv6Loopback() and lookUp("localhost").ips.len >= 2): skip()
     else:
-      let first = if ':' in resolveAddrs("localhost", 1)[0]: Domain.AF_INET6
+      let first = if ':' in lookUp("localhost").ips[0]: Domain.AF_INET6
                   else: Domain.AF_INET
       let second = startPeerBesideStall(otherFamily(first), "valid")
       let cfg = trusting()
@@ -170,6 +170,29 @@ suite "a closed client, " & backendName:
     check request.refused
     check ws.refused
     check peer.accepts == 2
+    peer.stop()
+
+  test "a verify callback with a bug should fail the requests, not repeat the connect":
+    # Its `Defect` ended nothing on asyncdispatch: the request connected again and again,
+    # and each time left a socket and a TLS session behind (#506).
+    let peer = startPeer(pkTls, "valid")
+    let api = client()
+    api.config.retry.limit = 0
+    api.config.tls.verifyCallback = proc(leafDer: string): bool =
+      let at = leafDer.len + 1
+      leafDer[at] == 'x'
+    let url = "https://127.0.0.1:" & $peer.port & "/"
+    let first = api.get(url)
+    let early = first.finished               # so that there was nothing to share any more
+    let requests = @[first, api.get(url)]
+    for request in requests:
+      var got = "nothing within " & $promptMs & " ms"
+      if within(request, promptMs):
+        try: discard waitFor request
+        except CatchableError as e: got = e.msg
+      check "the verify callback failed: index" in got
+    check peer.accepts == (if early: 2 else: 1)
+    waitFor api.close()
     peer.stop()
 
   test "requests that share a connect should all end, and none connect again":

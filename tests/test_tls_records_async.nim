@@ -33,17 +33,18 @@ type
 
 proc servePeer(ctx: PeerCtx) {.thread.} =
   {.cast(gcsafe).}:
+    # Before the port is known: a test that ends early takes the files with it.
+    let tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert, keyFile = ctx.key)
     let listener = listenAnywhere()
     var client: Socket
     listener.accept(client)
     listener.close()
     client.setSockOpt(OptNoDelay, true, level = IPPROTO_TCP.cint)   # or the last ones wait
-    let tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert, keyFile = ctx.key)
     try:
       tls.wrapConnectedSocket(client, handshakeAsServer)
       var hello = ""
       discard client.recv(hello, 1)
-      for _ in 1 .. records: client.send(record)      # one record each
+      for _ in 1 .. records: client.send(record, flags = {})      # one record each
       case ctx.ending
       of enOpen: discard
       of enNotify: discard SSL_shutdown(client.sslHandle)

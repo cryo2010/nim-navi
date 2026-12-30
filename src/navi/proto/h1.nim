@@ -21,8 +21,17 @@ proc sendsExpectContinue*(req: Request): bool =
   var present = false
   for v in req.headers.getAll("expect"):
     present = true
-    if cmpIgnoreCase(v.strip(), "100-continue") == 0: return true
+    if cmpIgnoreCase(v.strip(chars = {' ', '\t'}), "100-continue") == 0: return true
   not present
+
+proc withoutFraming(options: string): string =
+  ## A `Connection` value less the fields that a proxy must not remove as hop-by-hop,
+  ## since the next server would then find other requests in this one.
+  for option in options.split(','):
+    if option.strip(chars = {' ', '\t'}).toLowerAscii in
+       ["content-length", "transfer-encoding", "host"]: continue
+    if result.len > 0: result.add ','
+    result.add option
 
 proc serializeHead*(req: Request, chunked = false, expectContinue = false,
                     proxyAuth = ""): string =
@@ -55,28 +64,29 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false,
     let codings = req.headers.getAll("transfer-encoding").join(",").split(',')
     for i, coding in codings:
       if codings.len == 1 and coding.len == 0: break          # not set
-      if (cmpIgnoreCase(coding.strip, "chunked") == 0) != (i == codings.high):
+      if (cmpIgnoreCase(coding.strip(chars = {' ', '\t'}), "chunked") == 0) != (i == codings.high):
         raise newException(ValueError,
           "navi: a streamed body is sent chunked; the Transfer-Encoding request header '" &
           codings.join(",") & "' does not say so")
-  # navi owns the length too: on the chunked path a caller-supplied Content-Length is
-  # dropped rather than emitted next to Transfer-Encoding: chunked. Both framing
-  # headers on one request is the CL.TE smuggling ambiguity (RFC 9112 6.1 tells a
-  # recipient to ignore the length, but intermediaries disagree in practice), and the
-  # length is wrong anyway: the real body is the producer's, whose size is unknown
-  # here. Stripping matches h3, which already drops it via h3SkipHeaders (#294).
+  # navi owns the length too (`contentLength`). On the chunked path there is none: both
+  # framing headers on one request is the CL.TE smuggling ambiguity (RFC 9112 6.1 tells a
+  # recipient to ignore the length, but intermediaries disagree in practice) (#294).
   let target = if req.absoluteForm: req.url.absoluteTarget else: req.url.requestTarget
   result = $req.verb & " " & target & " HTTP/1.1\r\n"
   if not req.headers.contains("host"):
     result.add("Host: " & req.url.authority & "\r\n")
   var callerProxyAuth = false
   for (k, v) in req.headers.pairs:
-    if chunked and cmpIgnoreCase(k, "content-length") == 0: continue
+    if cmpIgnoreCase(k, "content-length") == 0: continue
     if cmpIgnoreCase(k, "proxy-authorization") == 0:
       # Credentials for a proxy. Without absolute form the reader is the origin
       # (direct, or inside a CONNECT or SOCKS5 tunnel), which must not see them (#483).
       if not req.absoluteForm: continue
       callerProxyAuth = true
+    if cmpIgnoreCase(k, "connection") == 0:
+      let options = v.withoutFraming
+      if options.len > 0: result.add(k & ": " & options.strip & "\r\n")
+      continue
     result.add(k & ": " & v & "\r\n")
   if req.absoluteForm and proxyAuth.len > 0 and not callerProxyAuth:
     result.add("Proxy-Authorization: " & proxyAuth & "\r\n")
@@ -94,14 +104,8 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false,
         if not isForbiddenTrailer(k): names.add(k)
       if names.len > 0:
         result.add("Trailer: " & names.join(", ") & "\r\n")
-  elif not req.headers.contains("content-length"):
-    if req.body.len > 0:
-      result.add("Content-Length: " & $req.body.len & "\r\n")
-    elif req.verb in {POST, PUT, PATCH}:
-      # An empty body for a method that normally carries one: send an explicit
-      # Content-Length: 0 so servers/WAFs that require a length don't stall or 411 on
-      # a bodyless POST/PUT/PATCH (#274). GET/HEAD/etc. carry no length by default.
-      result.add("Content-Length: 0\r\n")
+  elif req.contentLength >= 0:
+    result.add("Content-Length: " & $req.contentLength & "\r\n")
   # The caller's own Expect, if any, was already emitted by the header loop above;
   # adding a second one would send two expectations for one request.
   if expectContinue and not req.headers.contains("expect"):
@@ -202,6 +206,7 @@ type
                             ## consumed (status line + header fields, one chunk-size
                             ## line, or the trailer section). Bounded by
                             ## `maxHeaderListBytes`; reset when the section ends.
+    heldLine: string        ## the last header or trailer line: see `addFieldLine`
     bodyMode: H1BodyMode
     remaining: int          ## bytes left in current length-delimited span
     status: int
@@ -212,6 +217,7 @@ type
     body: string
     streaming: bool         ## when set, body bytes accumulate in `pending` for
                             ## the engine to drain and hand to a sink, not `body`
+    maxBody: int            ## most bytes `body` may take, 0 for no limit: see `limitBody`
     pending: string         ## streaming body received since the last `takeBody`
     headRequest: bool       ## response is to a HEAD request -> never has a body
     sawInterim: bool        ## a 1xx interim response (100 Continue / 103 Early Hints)
@@ -256,6 +262,7 @@ proc emitBody(p: var H1Parser, first, n: int) =
   if p.streaming:
     p.pending.addRange(p.buf, first, n)
   else:
+    enforceMaxResponse(p.body.len + n, p.maxBody)
     p.body.addRange(p.buf, first, n)
 
 proc setStreaming*(p: var H1Parser, streaming: bool) =
@@ -281,7 +288,7 @@ proc takeBody*(p: var H1Parser): string =
 proc contentEncoding*(p: H1Parser): string =
   ## The response's Content-Encoding (once headers are parsed); "" if absent. The
   ## engine uses it to build a streaming decoder for the body it drains.
-  p.headers.get("content-encoding")
+  p.headers.contentEncoding
 
 proc finished*(p: H1Parser): bool {.inline.} = p.state == stDone
 
@@ -291,19 +298,32 @@ proc untilCloseBody*(p: H1Parser): bool {.inline.} =
   ## so the engine has to decide whether the close that ended it was trustworthy.
   p.bodyMode == bmUntilClose
 
+proc limitBody*(p: var H1Parser, maxBody: int) =
+  ## Raise `ResponseTooLargeError` as soon as a buffered body takes more than `maxBody`
+  ## bytes (0: no limit), and now if its Content-Length says that it will. A server need
+  ## not end the body, so its size cannot be left to be checked at the end. For after the
+  ## headers. The limit is for the decoded body, which is checked once there is one: an
+  ## encoded body may take a bit more (`wireCap`).
+  p.maxBody = if maxBody <= 0 or p.contentEncoding.len == 0: maxBody else: wireCap(maxBody)
+  let expected = if p.state == stBody and p.bodyMode == bmLength: p.remaining else: 0
+  enforceMaxResponse(p.body.len + expected, p.maxBody)
+
 proc headersReady*(p: H1Parser): bool {.inline.} =
   ## True once the status line and all headers are parsed (the body may still be
   ## pending). Lets a streaming caller inspect status/headers, via `toResponse`,
   ## before it starts draining the body.
   p.state notin {stStatusLine, stHeaders}
 
-proc responseBegan*(p: H1Parser): bool {.inline.} =
-  ## True once the peer has sent ANY response -- a 1xx interim (100/103/...) or the
-  ## final headers. Mirrors the h2 `responseBegan`: used to classify a connection drop.
-  ## A close after the final headers is truncation (`headersReady` alone catches that),
-  ## but a close after ONLY a 1xx interim (which the parser discards) must also count as
-  ## "the peer began responding," so it is not misread as a safe keep-alive race.
+proc answered*(p: H1Parser): bool {.inline.} =
+  ## Whether a response head has arrived in full: a 1xx interim (which the parser
+  ## discards) or the final one.
   p.sawInterim or p.headersReady
+
+proc responseBegan*(p: H1Parser): bool {.inline.} =
+  ## True once the peer has sent ANY byte of a response. Used to classify a connection
+  ## drop, like the h2 `responseBegan`: after that it is a truncation and no safe
+  ## keep-alive race, as the server has the request.
+  p.answered or p.state == stHeaders or p.pos < p.buf.len
 
 proc markBodySkipped*(p: var H1Parser) =
   ## Record that the request body was withheld (an expect-gated upload the server
@@ -322,6 +342,22 @@ proc lineSectionCap(p: H1Parser, extra: int) =
       "navi: h1 header section exceeds maxHeaderListBytes (" &
       $maxHeaderListBytes & " bytes)")
 
+const notHttp1Err = "h1: the server's answer is not HTTP/1"
+
+proc mayBeHttp1(buf: string, first: int): bool =
+  ## Whether a status line can begin at `first`, as far as the bytes are there. Another
+  ## protocol may never send the line end that would show it.
+  const prefix = "HTTP/1."
+  for i in 0 ..< min(prefix.len, buf.len - first):
+    if buf[first + i] != prefix[i]: return false
+  true
+
+proc hasBareLf(buf: string, first, stop: int): bool =
+  ## Whether a line in `buf[first ..< stop]` ends without a CR. Such a head may never get
+  ## the CRLF that the caller waits for.
+  for i in first ..< stop:
+    if buf[i] == '\n' and (i == 0 or buf[i - 1] != '\r'): return true
+
 proc takeLine(p: var H1Parser, line: var string): bool =
   ## Pop one CRLF-terminated line from the buffer, if a full line is present.
   ## Consuming only advances `pos` (no memmove).
@@ -334,6 +370,8 @@ proc takeLine(p: var H1Parser, line: var string): bool =
   let start = max(p.pos, p.scanned - 1)
   let idx = p.buf.find("\r\n", start = start)
   if idx < 0:
+    if p.buf.hasBareLf(start, p.buf.len):
+      raise newException(ValueError, "h1: line ended by a bare LF")
     p.scanned = p.buf.len            # everything present has now been looked at
     p.lineSectionCap(p.buf.len - p.pos)
     return false
@@ -355,30 +393,35 @@ proc scanHeadEnd*(buf: string, scanned: var int): int =
   ## is scanned once rather than re-scanned whole per read. The resume point backs up
   ## three bytes, the most of the four-byte terminator that a previous read can hold.
   ##
-  ## Raises `HeaderTooLargeError` once an unterminated head passes `maxHeaderListBytes`.
-  ## Shared by the sync and async WebSocket handshake readers, which read the `101`
-  ## response head by hand rather than through `H1Parser` (#406).
+  ## Raises `HeaderTooLargeError` once an unterminated head passes `maxHeaderListBytes`,
+  ## and an `IOError` for a line that ends in a bare LF.
+  ## See `finalHeadEnd`.
   let start = max(0, scanned - 3)
   result = buf.find("\r\n\r\n", start = start)
+  # What follows the head is not text: the first WebSocket frames may come with it.
+  if buf.hasBareLf(scanned, if result < 0: buf.len else: result):
+    raise newException(IOError, "h1: line ended by a bare LF")
   scanned = buf.len
   if result < 0 and buf.len > maxHeaderListBytes:
     raise newException(HeaderTooLargeError,
       "navi: h1 head exceeds maxHeaderListBytes (" & $maxHeaderListBytes &
       " bytes) with no terminating blank line")
 
-proc parseStatusLine(p: var H1Parser, line: string) =
-  # e.g. "HTTP/1.1 200 OK"
-  let sp1 = line.find(' ')
-  if sp1 < 0: raise newException(ValueError, "malformed status line: " & line)
-  p.version = line[0 ..< sp1]
-  let rest = line[sp1 + 1 .. ^1]
-  let sp2 = rest.find(' ')
-  let code = if sp2 < 0: rest.strip() else: rest[0 ..< sp2]
-  if code.len != 3 or not code.allCharsInSet(Digits):
-    raise newException(ValueError, "malformed status line: " & line)
-  p.status = parseInt(code)
-  p.reason = if sp2 < 0: "" else: rest[sp2 + 1 .. ^1]
-  p.state = stHeaders
+proc finalHeadEnd*(buf: string, start, scanned: var int): int =
+  ## `scanHeadEnd` for the first head that is not an interim one (1xx, but for the 101
+  ## that a handshake asks for), which begins at `start`: seed that with 0 too. The
+  ## interim heads stay in `buf`, so all of them together are held to the limit.
+  ##
+  ## Shared by the sync and async WebSocket handshake readers, which read the `101`
+  ## response head by hand rather than through `H1Parser` (#406).
+  while true:
+    if not buf.mayBeHttp1(start):
+      raise newException(IOError, notHttp1Err)
+    result = scanHeadEnd(buf, scanned)
+    if result < 0 or not buf.continuesWith("HTTP/1.", start) or
+       not buf.continuesWith(" 1", start + 8) or buf.continuesWith(" 101", start + 8): return
+    start = result + 4
+    scanned = start + 3                    # (where `scanHeadEnd` begins, plus three)
 
 proc finishHeaders(p: var H1Parser) =
   p.lineBytes = 0          # the header section ended; an interim restarts the count
@@ -402,37 +445,34 @@ proc finishHeaders(p: var H1Parser) =
     p.bodyMode = bmLength     # self-delimited (zero length): stays keep-alive reusable
     p.state = stDone
     return
-  let te = p.headers.get("transfer-encoding")
   let hasCl = p.headers.contains("content-length")
-  if te.len > 0:
-    # RFC 9112 6.1: chunked must be the *final* transfer coding. A value that merely
-    # contains "chunked" as a substring, or where chunked is not last, is not chunk-
-    # framed -- treating it as chunked (the old substring test) would misframe the
-    # body. Tokenize and only trust chunked when it is the final coding.
-    var codings: seq[string]
-    for tok in te.toLowerAscii.split(','): codings.add tok.strip()
-    if codings.len > 0 and codings[^1] == "chunked":
-      # RFC 9112 6.1/6.3: chunked framing together with a Content-Length is the
-      # classic request-smuggling ambiguity. Reject rather than silently prefer one
-      # and pool a possibly-poisoned connection.
-      if hasCl:
-        raise newException(ValueError, "h1: both Transfer-Encoding: chunked and Content-Length")
-      p.bodyMode = bmChunked
-      p.state = stChunkSize
-    else:
-      # Transfer-Encoding present but chunked is not final: RFC 9112 6.3 says the body
-      # runs until the connection closes (Transfer-Encoding overrides Content-Length),
-      # and such a connection is not reusable (keepAliveAfter rejects bmUntilClose).
-      p.bodyMode = bmUntilClose
-      p.state = stBody
+  # All fields of the name make one list (RFC 9110 5.3). `identity` is from RFC 2616 and
+  # stands for no coding.
+  var codings: seq[string]
+  for v in p.headers.getAll("transfer-encoding"):
+    for coding in v.split(','):
+      let name = coding.strip(chars = {' ', '\t'}).toLowerAscii    # not VT or FF
+      if name.len > 0 and name != "identity": codings.add name
+  if codings.len > 0:
+    # navi sends no TE, so chunked, once, is all a server may use (RFC 9112 6.1, 7.4). A
+    # body under any other coding is not the one that the headers describe.
+    if codings != ["chunked"]:
+      raise newException(ValueError,
+        "h1: unsupported Transfer-Encoding: " & codings.join(", "))
+    # RFC 9112 6.1/6.3: chunked framing together with a Content-Length is the classic
+    # request-smuggling ambiguity. Reject rather than silently prefer one and pool a
+    # possibly-poisoned connection.
+    if hasCl:
+      raise newException(ValueError, "h1: both Transfer-Encoding: chunked and Content-Length")
+    p.bodyMode = bmChunked
+    p.state = stChunkSize
   elif hasCl:
     # RFC 9112 6.3: multiple Content-Length values must agree (a conflict is a framing
     # error / smuggling vector); collapse duplicates, reject a conflict.
-    var clVal = ""
-    for v in p.headers.getAll("content-length"):
-      let s = v.strip()
-      if clVal.len == 0: clVal = s
-      elif s != clVal:
+    let lengths = p.headers.getAll("content-length")
+    let clVal = lengths[0]
+    for v in lengths:
+      if v != clVal:
         raise newException(ValueError, "h1: conflicting Content-Length values")
     # RFC 9112 6.3: Content-Length is 1*DIGIT. parseInt would accept a leading '+' (a
     # smuggling differential) and the old negative guard only caught '-'. Require pure
@@ -446,23 +486,44 @@ proc finishHeaders(p: var H1Parser) =
     p.bodyMode = bmUntilClose
     p.state = stBody
 
+proc parseChunkSize(line: string): int =
+  ## The size in a chunk-size line, without its extensions (RFC 9112 7.1): hex digits and
+  ## nothing else, unlike `parseHexInt`, which takes `0x5`, `#5` and `0_5` as well and
+  ## wraps around. A size that another recipient reads differently desynchronises the
+  ## connection. Some servers pad the digits with blanks on the right.
+  const maxChunkSize = min(1'i64 shl 40, high(int).int64 - 2)
+    ## Far above any real chunk; `remaining + 2` must not overflow (#274).
+  let semi = line.find(';')
+  let hex = (if semi < 0: line else: line[0 ..< semi]).strip(leading = false,
+                                                             chars = {' ', '\t'})
+  var size = 0'i64
+  for c in hex:
+    let digit = case c
+      of '0' .. '9': ord(c) - ord('0')
+      of 'a' .. 'f': ord(c) - ord('a') + 10
+      of 'A' .. 'F': ord(c) - ord('A') + 10
+      else: raise newException(ValueError, "h1: invalid chunk size")
+    size = size shl 4 or digit
+    if size > maxChunkSize: raise newException(ValueError, "h1: invalid chunk size")
+  if hex.len == 0: raise newException(ValueError, "h1: invalid chunk size")
+  size.int
+
 proc step(p: var H1Parser): bool =
   ## Advance one unit of work; returns false when it needs more bytes.
   case p.state
   of stStatusLine:
+    if not p.buf.mayBeHttp1(p.pos):
+      raise newException(ValueError, notHttp1Err)
     var line: string
     if not p.takeLine(line): return false
-    p.parseStatusLine(line)
+    (p.version, p.status, p.reason) = parseStatusLine(line)
+    p.state = stHeaders
     true
   of stHeaders:
     var line: string
     if not p.takeLine(line): return false
-    if line.len == 0:
-      p.finishHeaders()
-    else:
-      let (name, value, ok) = parseHeaderLine(line)
-      if ok:
-        p.headers.add(name, value)
+    p.headers.addFieldLine(p.heldLine, line)
+    if line.len == 0: p.finishHeaders()
     true
   of stBody:
     let avail = p.buf.len - p.pos
@@ -484,17 +545,7 @@ proc step(p: var H1Parser): bool =
   of stChunkSize:
     var line: string
     if not p.takeLine(line): return false
-    let semi = line.find(';')
-    let hex = (if semi < 0: line else: line[0 ..< semi]).strip()
-    p.remaining = parseHexInt(hex)
-    # parseHexInt wraps on overflow; a negative or absurd size would slice out
-    # of bounds (RangeDefect) or overflow `remaining + 2`. Reject it as a
-    # catchable error (fuzz-found). The bound is far above any real chunk; use an
-    # int64 literal so it is valid on a 32-bit `int` build too (`1 shl 40` overflows
-    # a 32-bit int) (#274).
-    const maxChunkSize = 1'i64 shl 40
-    if p.remaining < 0 or p.remaining.int64 > maxChunkSize:
-      raise newException(ValueError, "h1: invalid chunk size")
+    p.remaining = parseChunkSize(line)
     p.lineBytes = 0   # each chunk-size line is capped on its own, and the trailer
                       # section that a zero-size chunk opens starts a fresh count
     p.state = if p.remaining == 0: stTrailers else: stChunkData
@@ -539,12 +590,8 @@ proc step(p: var H1Parser): bool =
   of stTrailers:
     var line: string
     if not p.takeLine(line): return false
-    if line.len == 0:
-      p.state = stDone
-    else:
-      let (name, value, ok) = parseHeaderLine(line)
-      if ok:
-        p.trailers.add(name, value)
+    p.trailers.addFieldLine(p.heldLine, line)
+    if line.len == 0: p.state = stDone
     true
   of stDone:
     false
@@ -617,3 +664,9 @@ proc toResponse*(p: H1Parser): Response =
   # override a real header (e.g. a smuggled Content-Length in a trailer is inert) (#274).
   result = initResponse(p.status, p.reason, p.version, p.headers, p.body)
   result.trailers = p.trailers
+
+proc takeResponse*(p: var H1Parser): Response =
+  ## `toResponse` of a response that has ended, with the body moved out of the parser.
+  let body = move p.body
+  result = p.toResponse()
+  result.body = body

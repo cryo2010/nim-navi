@@ -120,6 +120,8 @@ proc runtimeUrl*(url: Url): Url =
   ## resolve it against, such as a page; elsewhere it raises `UrlError`, as does every URL
   ## that the native clients refuse.
   url.requireHttp(relativeOk = hasBaseUrl())
+  if hasCtlChars(url.requestTarget):               # `new URL` would drop them
+    fail(UrlError, "navi: invalid request target (path or query contains CR, LF, or NUL)")
   asRuntime(if url.scheme.len == 0: $url else: url.absoluteTarget, "")
 
 proc runtimeUrl*(location: string, base: Url): Url = asRuntime(location, base.absoluteTarget)

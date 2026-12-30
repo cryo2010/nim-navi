@@ -21,6 +21,7 @@ type
     cancel: CancelToken
     phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
                                ## spClosed (disposed without draining); see StreamPhase
+    reading: bool              ## a read is under way (its producer may call back)
     failed: ref CatchableError ## the error that ended the exchange; see `fail`
     guard: StreamGuard         ## closes the connection if the handle is dropped
                                ## before drain/close (see navi/private/streamguard)
@@ -52,15 +53,21 @@ proc noteSent(sr: StreamResponse) =
   elif sr.kind == skH3:
     when defined(naviHttp3): sr.sentAll = sr.qc.uploadSent(sr.h3sid)
 
+proc endExchange(sr: StreamResponse) =
+  ## Close the connection, and let go of the closures that made the request body.
+  closeNow(sr.guard)
+  if sr.up != nil: sr.up.release()
+
 proc close*(sr: StreamResponse) =
   ## Dispose a streaming handle whose body will not be fully drained: closes the
   ## underlying connection (a partially-read response cannot be safely pooled).
   ## A request body not fully sent is cut short, which the server sees. Idempotent, and
   ## a no-op once the body has been drained.
-  if sr.phase != spOpen: return
-  sr.noteSent()
+  if sr == nil or sr.phase != spOpen: return    # nil: by a body producer that was asked
+  sr.noteSent()                                 # before `stream` returned
   sr.phase = spClosed
-  closeNow(sr.guard)
+  if sr.reading: sr.up.stopped = true    # by the body producer, under a read: that one
+  else: sr.endExchange()                 # still needs the connection, and closes it
 
 proc status*(sr: StreamResponse): int = sr.resp.status
   ## The response status code, available before the body is drained.
@@ -122,20 +129,19 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
        client.config.tls.h3TlsUsable and not proxy.isSet:   # see `allowsH3`
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
       if ep.isSome:
+        client.reapIdle()
         try:
-          # RFC 7838 2.4: stop dialling an alternative that will not connect (#432);
-          # the mark-broken/mark-working pair is shared with the other h3 openers (#453).
-          let conn = client.altSvc.openH3Tracked(rq.url.host, rq.url.port,
+          # RFC 7838 2.4: stop dialling an alternative that will not connect (#432).
+          # Shared with the other h3 openers (#453).
+          let conn = client.altSvc.openH3Tracked(rq.url.host, rq.url.port, ep.get,
             h3Open(ep.get.host, ep.get.port, sni = rq.url.host,
                    tls = client.config.tls,
                    connectMs = h3ConnectMs(client.config.connectMs, totalMs),
                    authority = rq.url.authority))
+          conn.endpoint = ep.get
           conn.limitReads(client.config.readMs,
                           if totalMs > 0: max(1, remainingMs(deadline)) else: 0)
-          var fwd: seq[(string, string)]
-          for k, v in rq.headers:
-            let lk = k.toLowerAscii
-            if lk notin h3SkipHeaders: fwd.add((lk, v))
+          let fwd = h3HeaderList(rq)
           let hasBody = req0.bodyStream != nil or trailersAtEnd != nil or
                         req0.body.len > 0 or req0.trailers.len > 0
           up = if hasBody: freshUpload() else: nil
@@ -143,16 +149,19 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
             if up == nil: conn.submitStream($rq.verb, rq.url.requestTarget, fwd)
             else: conn.submitUpload($rq.verb, rq.url.requestTarget, fwd)
           if sid < 0:
+            conn.report(client.altSvc, rq.url.host, rq.url.port, failed = true)
             conn.close()
             raise newException(QuicError, "navi HTTP/3: the server allows no stream")
           try:
             let turn = conn.h3Turn(sid, up, cancel, deadline, bounded)
             let (status, hdrs) = conn.awaitHeaders(sid, turn)
+            client.reportH3(conn, rq.url)
             return StreamResponse(kind: skH3, qc: conn, h3sid: sid, turn: turn, up: up,
               resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
               client: client, key: key, decompress: decompress, cap: cap,
               capped: initCappedDecoder(decompress, cap))
-          except CatchableError:
+          except CatchableError as e:
+            client.reportH3(conn, rq.url, e)
             conn.freeStream(sid); conn.close(); raise
         except QuicError, UnprocessedError:
           let e = getCurrentException()
@@ -188,9 +197,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       except CatchableError: discard
       raise
 
-  var (found, pc) = popIdle(client.pool, key)
-  for dead in reapExpired(client.pool):    # what popIdle found too old or not quiet
-    try: dead.transport.close() except CatchableError: discard
+  var (found, pc) = client.takeIdle(key)
   if found:
     # A pooled connection adopts the CURRENT config's read timeout and per-attempt
     # deadline, not the ones it was opened with (issue #360, which fixed only the
@@ -212,7 +219,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       # openStream has no outer retry loop, so this in-place fall-through is the only
       # replay (previously it replayed unconditionally, unlike the buffered path).
       if not (replayable() and replayableAfterError(req0, e)): raise
-      totalMs = deadline.freshConnMs(e)
+      totalMs = deadline.nextHopMs
 
   let transport = connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls,
                           proxy, alpn, client.config.connectMs, client.config.readMs,
@@ -260,12 +267,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
     when defined(naviHttp3):
       # Learn h3 from a streamed response too, so a later stream (or SSE stream, which
       # shares this cache) can be opened on h3 straight away.
-      if client.altSvc != nil:
-        let alt = handle.resp.headers.get("alt-svc")
-        if alt.len > 0:
-          # Gated on `rreq.url.isTls` inside `recordFrom`: an Alt-Svc header from a
-          # cleartext stream must not name the https origin's h3 endpoint (#434).
-          client.altSvc.recordFrom(rreq.url, alt)
+      client.recordAltSvc(rreq, handle.resp)
     # Arm the leak-guard: if the handle is dropped without drain/close, close its
     # connection. Captures only the connection essentials (not `handle`, which cycles).
     case handle.kind
@@ -372,7 +374,7 @@ proc fail(sr: StreamResponse, e: ref CatchableError) =
     sr.noteSent()
     sr.phase = spDrained
   if sr.phase != spClosed: sr.failed = e
-  closeNow(sr.guard)
+  sr.endExchange()
 
 proc readChunk*(sr: StreamResponse): string =
   ## Pull the next decoded body chunk, or "" once the body is fully read. At end the
@@ -387,6 +389,12 @@ proc readChunk*(sr: StreamResponse): string =
   if sr.phase != spOpen:
     if sr.failed != nil: raise sr.failed.again
     return ""
+  if sr.reading: raise newException(IOError, oneReadErr)
+  sr.reading = true
+  GC_ref(sr)             # the body producer may drop the last reference of the caller
+  defer:
+    sr.reading = false
+    GC_unref(sr)
   try:
     throwIfCancelled(sr.cancel)
     case sr.kind
@@ -417,6 +425,11 @@ proc readChunk*(sr: StreamResponse): string =
         # close the per-stream connection at EOF (a reset surfaces as an error). The
         # guard does freeStream + close, so closeNow both frees and tears down.
         while true:
+          if sr.capped.pending:
+            if sr.capped.expanding: discard sr.turn()    # raises if it is given up
+            let decoded = sr.capped.step()
+            if decoded.len > 0: return decoded
+            continue
           let raw = sr.qc.readStreamBody(sr.h3sid, sr.turn)
           if raw.len == 0:                       # EOF
             sr.noteSent()
@@ -435,13 +448,11 @@ proc readChunk*(sr: StreamResponse): string =
               raise newException(IOError, truncatedBodyErr)
             sr.resp.trailers = initHeaders(trailers)
             return ""
-          let decoded = sr.capped.feed(raw,
-            if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
-          if decoded.len == 0: continue          # decoder buffered input; pull more
-          return decoded
+          sr.capped.feed(raw, sr.resp.headers.contentEncoding)
       else: discard
   except CatchableError as e:
     sr.fail(e)
+    if sr.phase == spClosed: return ""         # by the body producer
     raise
 
 proc drain*(sr: StreamResponse, sink: BodySink) =
@@ -454,6 +465,8 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
   ## or close), and error handling for h1/h2/h3 alike, so drain is one loop over it
   ## for every transport (as the h3 arm always was) rather than a per-protocol ladder.
   if sr.phase != spOpen: raise sr.unreadable
+  GC_ref(sr)                       # as in `readChunk`, for the sink too
+  defer: GC_unref(sr)
   while true:
     let c = sr.readChunk()
     if c.len == 0:

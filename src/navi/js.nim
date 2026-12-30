@@ -28,7 +28,9 @@ import std/[asyncjs, jsffi, options]
 from std/strutils import startsWith, toLowerAscii
 import navi/private/entryguard
 import navi/proto/sse
+from navi/proto/ws import checkHandshake
 import navi/core/public
+from navi/core/url import parseWsUrl
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/[digest, redirect, retry]
 import navi/core/[sinkgate, exchange]
@@ -42,8 +44,8 @@ claimEntry("navi/js")
 export public, asyncjs
 export jsws.WebSocket, jsws.WsMessage, jsws.WsMessageKind,
        jsws.send, jsws.receive, jsws.close, jsws.closeNormal, jsws.closeGoingAway,
-       jsws.closeProtocolError, jsws.closeMessageTooBig, jsws.closeNoStatus,
-       jsws.closeAbnormal, jsws.WsMessageTooLarge,
+       jsws.closeProtocolError, jsws.closeInvalidPayload, jsws.closeMessageTooBig,
+       jsws.closeNoStatus, jsws.closeAbnormal, jsws.WsMessageTooLarge,
        jsws.WsReader, jsws.WsWriter, jsws.stream, jsws.streamBinary, jsws.each,
        jsws.readChunk, jsws.drain, jsws.write
 
@@ -159,7 +161,7 @@ proc openReplayed(client: Navi, req: Request, scope: Scope, cap: int): Future[Fe
       # dead socket, so mirror it: one immediate replay when it is safe
       # (`replayableAfterError`: an idempotent method or an Idempotency-Key; RFC 9110
       # 9.2.2). js request bodies are always buffered, hence replayable.
-      if replayed or not isReplayClassError(e) or not replayableAfterError(req, e):
+      if replayed or not replayableAfterError(req, e):
         rethrow e
       replayed = true
 
@@ -217,6 +219,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   ## jar, redirects, retries with backoff, size cap, throw-on-non-2xx). Decoding is the
   ## runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
   ## the caller's gated sink.
+  checkUnsupported(client.config)      # it may have been changed since `newNavi` (#587)
   var resp: Response
   var attempt = 0
   let policy = client.config.retry
@@ -468,8 +471,8 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
   ## Dispose a streaming handle whose body will not be drained: aborts the fetch
   ## body stream so the runtime frees the connection. Idempotent; a no-op once the
   ## body has been drained. Async for parity with the native backends' `close`.
-  if sr.phase != spOpen: return
-  sr.phase = spClosed
+  if sr == nil or sr.phase != spOpen: return    # nil: by a body producer that was asked
+  sr.phase = spClosed                           # before `stream` returned
   sr.scope.done()
   sr.fetched.abort()
 
@@ -493,6 +496,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                     asyncStream: AsyncBodyProducer = nil): Future[StreamResponse]
                     {.async.} =
   ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
+  checkUnsupported(client.config)
   if hasTrailers:
     fail(ValueError,
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
@@ -635,8 +639,12 @@ proc release(s: SseStream) =
   if s.conn != nil: s.conn.abort()
   s.conn = nil
 
-proc openConn(s: SseStream): Future[void] {.async.} =
-  ## (Re)open the fetch stream and require a 200 text/event-stream response.
+proc close*(s: SseStream)
+
+proc openConn(s: SseStream, again = false): Future[void] {.async.} =
+  ## Open the fetch stream, `again` after a drop, and require a 200 text/event-stream
+  ## response. A 204 to a reconnect closes `s`.
+  checkUnsupported(s.client.config)
   s.parser.reset()
   var req = s.req
   let lid = s.parser.lastEventId()
@@ -647,6 +655,9 @@ proc openConn(s: SseStream): Future[void] {.async.} =
     s.conn = await s.client.exchange(req, s.connScope, cap = 0)
     s.connScope.stopTimer()
     let head = s.conn.head
+    if again and head.status == 204:       # how a server says not to come back
+      s.close()
+      return
     if head.status != 200:
       fail(IOError, "navi: SSE got status " & $head.status & " (expected 200)")
     let ct = head.headers.get("content-type")
@@ -763,7 +774,8 @@ proc arrival(s: SseStream): Future[Option[SseEvent]] {.async.} =
       if not s.reconnect: break
       try:
         await s.scope.sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
-        await s.openConn()
+        await s.openConn(again = true)
+        if s.over: break
       except CatchableError as e:
         if s.scope.why != nil:
           if s.over: break
@@ -813,8 +825,9 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
 template each*(s: SseStream; ev, body: untyped): untyped =
   ## Consume events until the stream ends, binding `ev` to each `SseEvent`. A real
   ## loop (over the awaited `next`), so break/continue/return work.
+  let stream = s                    # not evaluated anew for each event
   while true:
-    let evOpt = await s.next()
+    let evOpt = await stream.next()
     if evOpt.isNone: break
     let ev = evOpt.get
     body
@@ -838,9 +851,13 @@ proc websocket*(client: Navi, url: string,
   ## clients rather than leaving the runtime to reject it (#435, #507).
   ## `timeouts.total` bounds the opening.
   discard keepAlive
+  checkUnsupported(client.config)
   let scope = newScope(nil, client.closing, client.config.totalMs)
   try:
-    let u = runtimeUrl(parseWsUrl(url))  # http(s) for ws(s), as the native clients dial it
+    # http(s) for ws(s), as the native clients dial it
+    let target = parseWsUrl($join(client.config.prefixUrl, url))
+    checkHandshake(target, headers)
+    let u = runtimeUrl(target)
     result = await openWebSocket("ws" & ($u)["http".len .. ^1], maxMessageBytes, scope)
   finally: scope.done()
 

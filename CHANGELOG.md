@@ -15,8 +15,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   the rest. On `navi/js` a target without a scheme, such as `/items`, went to the host
   `items`; it is now relative to the page, and an error where there is no page (#507).
 - **A malformed port or host is refused instead of guessed at.** `http://h:73:00/` went to
-  port 7300, as did `h:+7300`. The error is now a `UrlError`, and comes before the dial
-  also for the `Location` of a redirect, which is not retried.
+  port 7300, as did `h:+7300`, and `http://evil.test\.good.test/` counted as a host in
+  `good.test`, so the cookies of that domain went out for it, to `evil.test` if a proxy
+  reads the `\` as a `/`. A host with a `\`, a `%`, a blank or the like now raises
+  `UrlError`, and so do brackets around anything but an IPv6 address, a `\` or a bracket
+  before the `@`, and CR, LF or NUL in the target. That happens before the dial, also for
+  the `Location` of a redirect and a host that a middleware sets, and is not retried.
 - **An `https://` proxy is now spoken to over TLS.** navi used to read `https://` as
   "an HTTP proxy" and connect to it in cleartext, on port 80 by default, so the proxy
   credentials, the target's name and every http request could be read on the way. The
@@ -141,9 +145,38 @@ onward (pre-1.0, minor versions may include breaking changes).
   your own `close` still worked through what had arrived before, and answered a ping among
   it. The pong went to the closed descriptor, which may have been another socket of the
   program by then, or into a freed TLS session or h3 connection.
+- **A line break in the content type of a multipart part raises a `ValueError`.** It was sent
+  as it is, so whoever chose the content type of an upload could add header fields to the
+  part, or replace its content. The same goes for a NUL there and in a name (#560).
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
+- **An HTTP/1.1 chunk size is read as it is, or refused.** One over 64 bits wrapped around, so
+  that `10000000000000005` counted as 5, and `0x5`, `#5` and `0_5` were sizes too. Behind a
+  proxy that reads them otherwise, a server could make navi take part of one response for
+  the next (#518).
+- **An HTTP/1.1 response with a transfer coding that navi cannot undo is refused.** Of several
+  `Transfer-Encoding` lines only the first counted, and any coding but `chunked` was
+  ignored: the coded bytes, or the chunk framing, came back as the body of a good response,
+  and an empty first line went around the check that refuses `chunked` beside a
+  `Content-Length`. `chunked` named twice, on one line or two, is refused as well: such a body
+  may be chunked once or twice, and nothing tells which (#519).
+- **A folded HTTP/1.1 header line continues its field.** navi took it for a field of its own, so
+  that text a server echoes in a header could set a cookie or cut the body short, or it
+  dropped the line. It becomes a blank in the value now, also in trailers and in the
+  answer to a WebSocket handshake (#520).
+- **navi sends the length of the body it sends.** A `Content-Length` set by the caller went out
+  as it was, so that with a proxy or middleware that forwards headers and changes the body
+  the rest of a body could be read as another request, or the next request as a body. It is
+  ignored now, except for a 0 without a body, and a buffered body has its length over h2 and
+  h3 as well. A WebSocket handshake sends neither
+  `Content-Length` nor `Transfer-Encoding`. Nor can a caller's `Connection` name these two
+  or `Host`, which a proxy would then remove (#517).
+- **`maxResponseBytes` ends a buffered HTTP/1.1 response at once.** The body was read to its
+  end first, so a server that never ended it, or sent a very large one, could take the
+  process out of memory. The request now ends as soon as the cap is passed, or at the
+  headers if the `Content-Length` says so, and is not sent again: a second answer would be
+  no smaller (#516).
 - **`mw.cache` has a memory limit.** It kept every response for good. `newCacheStore` now
   takes `maxBytes` (64 MiB) and `maxEntries` (10,000), drops the least recently used
   responses beyond that, and does not store one over a quarter of `maxBytes` (#545).
@@ -157,8 +190,122 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`mw.cache` no longer stores the answer of a redirect's target under the original URL.**
   A single `302`, `no-store` or not, could replace the page for as long as its target
   liked. The answer to a redirected request is not stored at all now (#544).
+- **`websocket()` refuses CR, LF and NUL in headers and URLs over h2 and h3 too.** Only the
+  http/1.1 handshake did. Over the others a value like `b\r\nX-Evil: 1` reached the server,
+  which is header injection behind a gateway that translates to http/1.1. A header now raises
+  `ValueError` and a URL `UrlError` before anything is dialled, on every protocol.
+- **`maxMessageBytes` ends a WebSocket message before it is stored.** navi used to receive a
+  whole frame before it looked at its size, so with a limit of 1000 bytes a server could still
+  have some 230 MB of memory taken per socket, by one frame of 60 MB. `receive` now closes with
+  1009 and raises `WsMessageTooLarge` as soon as a frame's header tells that the message will
+  not fit. A large frame also takes about one and a half times its size of memory with the sync
+  client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
+  came together with a response, or a part of one, was forgotten, and the next read or
+  request waited for good if there was no timeout. The server may have executed that
+  request. Every later use now raises the error, or goes out on a new connection. On all
+  three native clients this includes a server that closes a stream HTTP/3 cannot do without
+  (#548).
+- **HTTP/3: a request no longer goes out on a connection that the server has dropped for
+  being idle.** It failed after 10 s, and a POST could not be sent again. navi now looks at
+  the idle timeout that both sides agreed on before it uses a connection again (#549).
+- **The open of a WebSocket over HTTP/3 always ends.** A server that never answered it held
+  the call for good on asyncdispatch and chronos if only `timeouts.connect` or
+  `timeouts.read` was set, and on the sync client with only `read`. The limit is `connect`
+  or `total`, whichever is less, 30 s without any, and `read` bounds each wait for the
+  server. It raises a `TimeoutError`, no longer a `QuicError`, and the sync client no longer
+  ignores a `total` below `connect` (#550).
+- **An HTTP/3 endpoint that takes connections but never answers is left alone for a while**,
+  like one that cannot be reached, and requests go over h2 or h1. Each request used to try
+  it again and fail. That includes one that resets or refuses every request. An endpoint
+  that has answered before is forgiven one lost connection, and one that no longer
+  answers is given up after a few requests (#551).
+- **`Alt-Svc` is heeded on responses over HTTP/3.** `request()` ignored it there, so that a
+  server could not withdraw or move HTTP/3; `stream()` did not. A connection that is open
+  is given up as well: requests under way finish on it, new ones go elsewhere (#552).
+- **sync: a WebSocket over HTTP/3 no longer hangs when its connection fails while it is
+  opened.** A `receive` without a timeout waited for good (#568).
+- **sync: opening one WebSocket over HTTP/3 after the other no longer costs memory each
+  time.** Nim keeps the memory of a thread that has ended, about 85 KB for each socket. The
+  threads are used again now, so there are as many as WebSockets were ever open at once.
+  Messages that nobody received are freed as well. Closing such a WebSocket could also
+  crash, on Windows in particular, as it freed memory of the thread that had just ended:
+  the threads share none of Nim's memory any more. A child process after a `fork` starts
+  threads of its own (#569).
+- **A client that is dropped without `close()` no longer leaks.** Its TLS contexts, about
+  900 KB for one that has made a request with the system's trust store, and its cached TLS
+  sessions were never freed on any native client, and the asyncdispatch and chronos
+  clients also left their idle connections open, http/1.1, h2 and h3. All of it now goes
+  with the client, one from `extend` or in a reference cycle included. A stream or
+  WebSocket that is still in use carries on. What is left for `close()`: the connections
+  of an async client that is dropped in a thread whose event loop never runs again, or
+  with `--mm:refc` (#589).
+- **`--mm:refc`: a dropped client, stream or WebSocket no longer corrupts the heap.** The
+  destructor allocated memory while the collector was freeing a reference cycle. On sync
+  the connections are still closed. On asyncdispatch and chronos only `close` does that
+  now with `--mm:refc`.
+- **asyncdispatch, chronos: `idleConnTimeout` closes connections on time.** They were closed
+  when the next request came, so a client that went quiet kept its sockets, and the
+  server's, for good. It now also holds for the shared h2 and h3 connections, which it did
+  not cover at all. The sync client still closes them with the next request, to whichever
+  origin, and no longer reuses an h3 connection beyond the limit either (#590).
+- **asyncdispatch, chronos: what arrives over HTTP/2 together with a reset is no longer
+  lost.** When a server sent the last of its data and an RST_STREAM in one flight, the data
+  was thrown away, and `stream()`, `sse()` or `websocket()` could raise although the
+  response had begun. The data is now handed out first and the error raised after it, as on
+  the sync client, over h1 and over h3 (#591).
+- **A WebSocket refuses to send what the server has to refuse.** `send` and `write` raise
+  `ValueError` for text that is not UTF-8 (send it with `binary = true`), `close` for a reason
+  that is over 123 bytes or not UTF-8 and for every code but 1000 to 1003, 1007 to 1014 and
+  3000 to 4999, and `ping` for more than 125 bytes. All of that went out, and the server ended
+  the connection.
+- **Text from the server that is not UTF-8 closes a WebSocket with 1007**
+  (`closeInvalidPayload`), no longer with 1002.
+- **A streamed WebSocket message that is cut off raises.** When the connection was lost or
+  closed between two fragments, `reader.each` ended as if the message were complete, so half a
+  file was stored without an error. `each` and `readChunk` now raise `IOError`, and
+  `reader.closeCode` still has the code.
+- **async: a WebSocket over h2 or h3 ends like one over http/1.1.** A connection that was lost
+  or reset raised an `IOError` that named an h2 or QUIC detail, where `receive` now returns
+  `wmClose` with code 1006. When `timeouts.read` had passed over h2 it raised an `IOError` as
+  well, now `TimeoutError`.
+- **Two WebSocket messages no longer mix.** A `send` while a `ws.stream(writer)` block was
+  open put a whole message between two fragments of another. Both calls reported success, and
+  the server failed the connection with 1002. `send` and a second `stream(writer)` now raise
+  `WsBusyError`, an `IOError`, until the block ends, from inside it and from other tasks. Two
+  `write`s that were not awaited one by one also started a message each.
+- **`return` and `break` in a `ws.stream(writer)` block finish the message.** It was left
+  open, so the next `send` broke the connection, and `navi/js` did not send it at all. If the
+  message cannot be finished the connection is closed, and the next `send` or `receive` raises.
+- `closeCode` of a `ws.stream()` reader is 1002 after a new message in the middle of another
+  too, where it stayed 0.
+- `navi/js`: a `write` after its `ws.stream(writer)` block raises `IOError`. It was lost.
+- **`ws.stream(writer):` compiles whatever the WebSocket is called.** With a variable of any
+  other name than `ws` it was an error about an undeclared field, on all four clients, and
+  so was `streamBinary`.
+- **The WebSocket handshake over http/1.1 passes over a 100 or 103**, which it took for the
+  server's refusal. Over h2 and h3 it always has.
+- **A WebSocket handshake that selects what you did not offer fails**, as RFC 6455 demands:
+  an extension or subprotocol that is not in your headers, or two subprotocols. It raises
+  `WsHandshakeError`.
+- **`websocket()` resolves a relative URL against `prefixUrl`**, on all four clients.
+- **sync: a WebSocket over h2 whose handshake answer also ends the tunnel no longer hangs.**
+  `receive` waited for good for an end that had already come. It now reports 1006 at once,
+  as the async clients do.
+- **async: a WebSocket `send` over h2 no longer fails because the server resets the stream
+  behind it.** It raised an `IOError` if the reset was seen before the end of its own write,
+  though all of the message went out. What had arrived ahead of the reset was dropped as
+  well; `receive` now returns it, and then 1006.
+- **sync: a WebSocket `send` over h2 that the server's reset cuts off raises `IOError`.** It
+  returned as if the message had been sent, and so did every later `send`.
+- **A WebSocket frame over 64 MiB can be received.** It used to fail the connection whatever
+  `maxMessageBytes` was, and `ws.stream()` as well, while the documentation called the default
+  unlimited. A `maxMessageBytes` above 64 MiB now holds for a single frame too, and
+  `ws.stream()` takes frames of any size: one over 64 KiB comes in chunks of at most that, as
+  it arrives, and is no longer held in memory. Without `maxMessageBytes`, `receive` still
+  refuses such a frame, now with `WsMessageTooLarge`.
 - **A redirect that drops the request body drops its header fields as well.** A 303, or a
   301 or 302 to a `POST`, went on as a `GET` with the `Content-Type` of the body, and with
   the `Content-Length` if the caller had set one, so the server waited for a body.
@@ -216,12 +363,107 @@ onward (pre-1.0, minor versions may include breaking changes).
   request whose connection broke before an answer was still sent up to three times. Now
   no error leads to another try, neither a broken connection nor an expired
   `timeouts.attempt`. Statuses are retried up to `retry.limit` as before (#538).
+- **`api.config.proxy` and `api.config.unixSocket` set on a client take effect.** They were
+  read by `newNavi` only: set later, even before the first request, they were ignored and
+  the request went straight to the target. They now apply from the next request on, which
+  never reuses a connection opened by another route, and an invalid proxy raises
+  `ValueError` there. `navi/js` raises `ValueError` for either one, as `newNavi` does (#587).
+- **A name server that does not answer no longer holds up a client.** The lookup of a host
+  name blocked for up to half a minute whatever the timeouts, and on asyncdispatch and
+  chronos nothing else in the event loop ran meanwhile. Names are now looked up on threads,
+  for HTTP/3 and proxies too, and `timeouts`, a cancel token and `close` end the wait. The
+  README has the limits on their number. With `--threads:off` a lookup still blocks (#510).
+- **A name that cannot be resolved raises `IOError` with the resolver's reason** on all
+  native clients. The message used to start with an unrelated system error, such as
+  "Operation now in progress".
+- The sync client no longer connects for longer than `timeouts.total` when
+  `timeouts.connect` is the larger one.
+- **asyncdispatch: a connect that is given up closes its socket.** After a timeout, a
+  cancelled token or `close`, a connect to an address that does not answer kept its file
+  descriptor until the system gave up, for about two minutes. A client that kept trying
+  such a host could run out of them (#509).
+- **asyncdispatch on Linux: "no route to host" is a failed connect.** It was taken for
+  success, so the request spun for a second and then failed as if the server might have
+  acted on it, and the next address of the host had to wait for that (#508).
+- **A failed connect says why** on the sync client and for a Unix socket, instead of
+  "connection refused" for every reason.
+- **A Unix socket path may be as long as the system allows.** On Linux the sync and
+  asyncdispatch clients refused the longest one, of 107 bytes. On chronos a path that is
+  too long was cut short, so navi dialled another socket; it now raises `ValueError`, as
+  on the other two (#515).
+- **A `verifyCallback` with a bug rejects the certificate.** An index out of bounds in it,
+  which a server's certificate may provoke, ended the program on the sync and chronos
+  clients. On asyncdispatch the request never ended: it connected again and again until
+  there were no file descriptors left (#506).
+- **chronos: `clearTlsSecrets` can be called in an `{.async.}` proc.** It was declared to
+  raise any `Exception`, which chronos does not compile (#514).
+- **https to a host with a trailing dot works.** The dot of `https://example.com./` went
+  into SNI and was looked for in the certificate, so no server passed verification (#513).
+- **A proxy may send interim replies before it opens the tunnel.** A `100 Continue` or
+  another 1xx ahead of the 200 to a `CONNECT` was taken for a refusal (#512).
+- **A space or another byte that a request line cannot carry is escaped in the target.**
+  `/a b` went out as it was, and a server could read it as another path, or as the end of
+  the line. It is now `/a%20b` in the request, a digest `uri`, the cookie path match, the
+  HTTP cache and redirects. Existing `%XX` stay as they are (#511).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one
   event per turn. A read now takes up to 8 records that have already arrived. In the
   mixed h1 stress cell that is about 11,000 events/s instead of 1,500 to 2,000, while the
   uploads beside them get about 8% less.
+- **`res.text` is valid UTF-8 whatever the server sends.** A lone UTF-16 surrogate, malformed
+  UTF-8 and a non-ASCII byte in US-ASCII went through as they were; each is U+FFFD now, as
+  in a browser. A `charset=` inside the quoted value of another parameter is no longer
+  taken for the real one. A body in a charset that navi does not know is still returned as
+  it is (#563).
+- **SSE: an event from a server that ends its lines with CR arrives at once.** Each was held
+  back until the next byte came, and the last one before the connection ended was lost (#556).
+- **A raw `deflate` body no longer fails in `stream()` and sinks when its first byte arrives
+  alone.** The choice between zlib and raw was made on whatever the first read held; it now
+  waits for two bytes (#555).
+- **A compressed body is decoded in steps of 64 KiB, as `stream()`, a sink or `sse()` takes
+  it.** What one read brought in was expanded at once, so a few hundred bytes could take
+  gigabytes of memory and stop the event loop for seconds. A step ends after 64 KiB of input
+  as well, for a body that decodes to nothing. Limits and cancellation now apply
+  between the steps, for a buffered body as well. On the sync client a `CancelToken` that a
+  sink trips now ends the request, too. A sink gets a compressed HTTP/3 body in
+  pieces, too (#553).
+- **asyncdispatch, chronos: a buffered body is no longer copied on its way to the caller.** Each
+  layer that a response passed through copied it, up to eleven times. With 200 MB that took
+  several times the memory, and stopped the event loop for 50 ms to a second. What remains
+  is the growth of the one buffer: use `stream()` or a sink for a large body (#553).
+- **`stream()`, sinks and `sse()` undo every content coding of a response.** With a list, as
+  in `Content-Encoding: gzip, br`, they delivered the encoded bytes, while a buffered call
+  decoded them. Codings on header lines of their own were missed by both. More than five
+  raise a `ValueError` (#554).
+- **`maxResponseBytes` counts decoded bytes only, on every protocol.** HTTP/2 and HTTP/3
+  held the encoded size against it as well, so a small body that got larger by compression,
+  or a step of a stacked encoding, could fail there and pass on HTTP/1.1. A compressed body
+  that goes on without decoding to anything raises a `ValueError` after 16 MiB (#564).
+- **A `204` in answer to a reconnect ends an `sse()` stream**, as the standard has it:
+  `next()` returns `none` instead of asking again and again (#564).
+- **A second `readChunk()` while one is pending, or while a `drain()` runs, raises an
+  `IOError`.** On HTTP/2 it took the place of the first, which then never returned (#564).
+- **`close()` on an async `sse()` stream, its `cancel` token and `client.close()` end a
+  pending `next()` at once.** One that waited to reconnect came back only when the delay was
+  over, which the server chooses, up to `maxRetryMs` (#557).
+- **Closing an async stream while another task reads from it no longer crashes, or passes for
+  the end of the body.** `next()` crashed if `close()` came while it was reconnecting or
+  if another `next()` overlapped. A `drain()` over HTTP/1.1 whose handle was closed ended
+  without an error, as if the body were complete (#558).
+- **An exception of your own from an async body producer or `trailersAtEnd` arrives as it is
+  over HTTP/1.1.** It came out as an `IOError` there, so whether `except MyError` caught it
+  depended on the negotiated protocol (#562).
+- **Sync: a `stream()` handle may be closed or dropped by its own body producer, `trailersAtEnd`
+  or sink.** The producer runs inside `readChunk`, which then went on with a connection that
+  was gone and crashed over HTTP/2. After a close that read returns `""`. A handle that has
+  ended lets go of the producer and all that it refers to. `close()` of a handle that is
+  still `nil`, as in a producer that is asked before `stream()` has returned, does nothing
+  (#559).
+- **asyncdispatch: closing a connection under a read that waits for its turn no longer takes
+  the bytes of another connection.** The read went on with the number of the closed socket,
+  which the next connection of the process may have by then. That one lost the data and timed
+  out or failed. It now raises an `IOError`; a write on Windows has the same check (#602).
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends
@@ -375,9 +617,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   back. navi now takes every URL as the runtime reads it.
 - **js: a `stream()` or `sse()` handle that is dropped without a `close` is freed**, along
   with its connection. The client, and the `CancelToken`, held on to it.
-- **js: more of the runtime's errors arrive as documented.** `ws.close` with a reason that is
-  not UTF-8 raises a `ValueError` and leaves the WebSocket open. A `GET` or `HEAD` with a
-  body, which `fetch` cannot send, raises one too; it was retried as a failed connection.
+- **js: more of the runtime's errors arrive as documented.** A `GET` or `HEAD` with a body,
+  which `fetch` cannot send, raises a `ValueError`; it was retried as a failed connection.
   What a sink of `stream()` throws, a plain JavaScript error included, frees the connection.
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
@@ -682,6 +923,48 @@ onward (pre-1.0, minor versions may include breaking changes).
   nothing on macOS, so pre-handshake identity binding silently fell back to the
   post-handshake check and a PKCS#12 CA stack leaked once. Those builds now look
   them up in the process image (`loadLib()`).
+- **HTTP/1.1: the head of a response is checked as strictly as its framing.** The version has to
+  be `HTTP/1.x` and the status 100 to 999; a header line without a colon or with a name that
+  is no token is an error, and only blanks and tabs are trimmed from a value. What cannot be
+  an HTTP/1.1 response, such as a server that speaks HTTP/2 or ends its lines with a bare
+  LF, fails at once instead of hanging until a timeout.
+- **A request header, trailer or WebSocket header whose name is no token raises a
+  `ValueError`.** An empty name, `Q ` or `Q:Q` was sent as it was (#525).
+- **A request is not sent again behind the caller's back once its response has begun.** On a
+  pooled HTTP/1.1 connection a GET whose answer broke off in the middle, or after an interim
+  response, was sent a second time even with `retry.limit = 0`. Over HTTP/3 it went on to h2
+  or h1. It fails with the error now, and `retry.limit` alone decides on another attempt
+  (#526).
+- **A request that times out on a pooled HTTP/1.1 connection is not sent a second time.** After
+  `timeouts.read` a GET went out again on a new connection, even with `retry.limit = 0`, so
+  a slow server got twice the load and the caller waited twice as long. It raises
+  `TimeoutError` now, and `retry.limit` decides on another attempt. The same goes for the
+  sync client's HTTP/2 connections (#561).
+- **asyncdispatch, chronos: a malformed answer to `Expect: 100-continue` raises its error.** The
+  request hung for good, or until a timeout that hid the reason (#521).
+- **A cleartext response cut short by a reset is an error.** Without a `Content-Length` or
+  chunked framing it came back as a complete 200 with whatever had arrived. A plain close
+  still ends such a body, as HTTP/1.1 has it. A server that closes while part of the
+  request is unread resets the connection, so that is an `IOError` too (#522).
+- **sync, asyncdispatch: a pooled TLS connection that the server drops without a close_notify is a
+  stale one.** With OpenSSL 3 a request that met it failed with "TLS read failed", where it
+  is sent again if that is safe, and raises a `KeepAliveRaceError` otherwise (#524).
+- **`request()` leaves the headers of a response without content as they came.** A HEAD or a
+  304 for a compressed resource lost its `Content-Encoding` and had its `Content-Length` set
+  to 0 (#523).
+- **HTTP/2 works with a server that wants a smaller HPACK table.** One that sends a
+  `SETTINGS_HEADER_TABLE_SIZE` below 4096, 0 for example, could end the connection with a
+  COMPRESSION_ERROR at every second request, because navi did not confirm the size (#527).
+- **Content where a response can have none is ignored over HTTP/2.** What a server sent after a
+  HEAD, a 204 or a 304 was in `body` and went to the `sink`. (Over HTTP/3 it was an error
+  before, and still is.) (#529).
+- **asyncdispatch, chronos: after a `timeouts.attempt` the retry gets another HTTP/2 or HTTP/3
+  connection.** A server that still answered PINGs but no requests got every retry, and all
+  later requests to its origin. They share one new connection now, as the documentation said,
+  and what is under way on the old one can finish (#528).
+- **asyncdispatch, chronos: an HTTP/2 connection that its server retires leaves no memory
+  behind.** navi still wrote to it after hanging up, and Nim keeps the error of each such write,
+  some 100 bytes, or 2 KB with stack traces.
 - **Requests that give up while `mw.rateLimit` holds them no longer use up its budget**
   (#547). Under a `timeouts.total` shorter than the queue, nearly every later request timed
   out too. They now wait in order of arrival, and only a request that is sent takes a

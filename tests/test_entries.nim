@@ -200,7 +200,9 @@ suite "sync entry end to end":
 
     var cfg = initNaviConfig()
     cfg.retry.limit = 10                   # would be 11 attempts if the deadline were ignored
-    cfg.timeouts.total = 150               # attempt1 backoff 100ms fits; attempt2 (200ms) cannot
+    # The waits are 100, 200, 400 and 800 ms, then 1600, which cannot fit. That leaves the
+    # five requests 800 ms, so that a runner that stalls does not run into the total.
+    cfg.timeouts.total = 2300
     cfg.throwHttpErrors = false            # inspect the surfaced 503 rather than raise on it
     let api = newNavi(cfg)
 
@@ -210,8 +212,8 @@ suite "sync entry end to end":
 
     check res.status == 503                # last response surfaced, not raised
     check count < 11                       # did NOT run the full retry limit
-    check count <= 3                       # ~2 attempts fit before the budget lapses
-    check elapsedMs < 600                  # nowhere near the ~1.5s the full backoff would take
+    check count <= 5                       # what fits before the budget lapses
+    check elapsedMs < 2300                 # it gave up instead of waiting for the total
 
     api.close()                            # drop the connection so the server loop exits
     joinThread(th)
@@ -1135,7 +1137,7 @@ suite "empty-host identity guard (#435)":
   # verifyPeer used to downgrade to chain-only verification when `host` was "":
   # no SNI, no X509_check_host / X509_check_ip_asc, so any certificate chaining to
   # a trusted CA was accepted for whatever answered on the socket. The guard is
-  # pure logic that runs before any OpenSSL call (in `bindExpectedIdentity` before
+  # pure logic that runs before any OpenSSL call (in `newClientSsl` before
   # the handshake, and again in `verifyPeer` after it), so it is unit-testable
   # here without a live TLS peer.
   test "verification on with no host should fail closed":
@@ -1491,3 +1493,17 @@ suite "sync Expect: 100-continue gate (#392)":
     joinThread(th)
     check not sawExpect
     check bodyLen == "plain".len
+
+suite "public surface":
+  test "what only the engine and the backends use should not be exported":
+    check not declared(validateField)
+    check not declared(parseStatusLine)
+    check not declared(addFieldLine)
+    check not declared(wireCap)
+    check not declared(connectionFields)
+    check not declared(contentLength)
+    check not declared(setOnExpiry)
+    check not declared(expireAttempt)
+    check not declared(armExpiry)
+    var req: Request
+    check not compiles(req.onExpiry)

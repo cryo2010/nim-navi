@@ -22,7 +22,7 @@ proc runClosePeer*(arg: ClosePeerArg) {.thread.} =
   let listener = listenAnywhere()
   var client: Socket
   listener.accept(client)
-  client.send(encodeSettings([]))
+  client.say(encodeSettings([]))
   var rest: string
   var prefaceDropped = false
   var chunk = newString(16384)
@@ -44,16 +44,16 @@ proc runClosePeer*(arg: ClosePeerArg) {.thread.} =
                   (uint32(rest[7].uint8) shl 8) or uint32(rest[8].uint8)
         rest = rest[9 + length .. ^1]
         if ftype == 4 and (flags and 1) == 0:
-          client.send(encodeSettingsAck())
+          client.say(encodeSettingsAck())
         elif ftype == 1:
-          client.send(encodeHeaders(sid, "\x88", endStream = false, endHeaders = true))
+          client.say(encodeHeaders(sid, "\x88", endStream = false, endHeaders = true))
           var left = arg.bodyBytes
           while left > 0:
             let n = min(left, chunk.len)
             left -= n
-            client.send(encodeData(sid, chunk[0 ..< n],
-                                   endStream = arg.endStream and left == 0))
-          if arg.goaway: client.send(encodeGoAway(sid, 0))
+            client.say(encodeData(sid, chunk[0 ..< n],
+                                  endStream = arg.endStream and left == 0))
+          if arg.goaway: client.say(encodeGoAway(sid, 0))
           # Keep reading what the client sends meanwhile (its WINDOW_UPDATEs): a
           # close with unread bytes in the receive buffer sends an RST rather than a
           # FIN, and on Windows an RST discards whatever the client has not read

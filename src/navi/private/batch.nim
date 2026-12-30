@@ -29,10 +29,10 @@ type
 proc settle(h2: H2Conn, sid: uint32, outcome: var BatchOutcome) =
   ## Record how stream `sid` ended, by the same rules as for a single request.
   let terminal = h2Terminal(h2, sid)
-  let resp = h2.takeResponse(sid)
+  var resp = h2.takeResponse(sid)
   try:
     raiseH2Terminal(terminal)
-    outcome.resp = toResponse(resp)
+    outcome.resp = toResponse(move resp)
     outcome.arrived = true
   except CatchableError as e: outcome.error = e
 
@@ -105,7 +105,7 @@ proc runH1(client: Navi, conn: Conn, items: seq[BatchItem], members, open: seq[i
     except CatchableError as e:
       outcomes[k].error = e
       return (false, e)
-    outcomes[k].resp = parser.toResponse()
+    outcomes[k].resp = parser.takeResponse()
     outcomes[k].arrived = true
     if i < open.high and not (result.reusable and conn.quiet()):
       result.reusable = false
@@ -140,9 +140,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
     var fault: ref CatchableError
     let leftMs = if budgetMs > 0: remainingMs(deadline) else: 0
     if firstTry:
-      (pooled, pc) = popIdle(client.pool, key)
-      for dead in reapExpired(client.pool):    # what popIdle found too old or not quiet
-        try: dead.transport.close() except CatchableError: discard
+      (pooled, pc) = client.takeIdle(key)
       firstTry = false
     try:
       if budgetMs > 0 and leftMs <= 0:
@@ -265,7 +263,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
         if not raw[k].arrived:
           # Policy as in `performRequest`.
           let e = raw[k].error
-          if e of ClientClosedError or
+          if e.isFinal or
              not shouldRetryAfterError(item.attempt, isReplayable(item.req),
                                        replayableAnyMethod(item.req, e), item.req.verb,
                                        client.config.retry): raise e
@@ -275,7 +273,8 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
           retriers.add item
           continue
         var resp = move raw[k].resp
-        decodeBody(resp, client.config)
+        let limits = initGiveUp(deadline.attemptBudgetMs, nil)
+        decodeBody(resp, client.config): limits.check()
         storeCookies(client.jar, item.req.url, resp)
         let auth = if originKey(item.req.url) != item.origin: ""
                    else: digestAnswer(client.config.auth, item.req, resp)

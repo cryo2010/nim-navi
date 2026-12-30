@@ -13,22 +13,25 @@ const
   proxyConnectChunk = 1024
     ## Size of each read while pulling in the proxy CONNECT reply head.
   proxyConnectHeadMax = 16 * 1024
-    ## Cap on the accumulated CONNECT reply head. TCP is free to split the reply
-    ## across segments and a proxy may stack up Via/X-Cache headers, so the head
-    ## has to be read to its CRLFCRLF terminator; this bounds that loop.
+    ## Cap on the accumulated CONNECT reply head, interim (1xx) ones included. TCP is
+    ## free to split the reply across segments and a proxy may stack up Via/X-Cache
+    ## headers, so the head has to be read to its CRLFCRLF terminator; this bounds
+    ## that loop.
 
-proc proxyStatusOk(line: string): bool =
-  ## True when `line` is an "HTTP/1.x <2xx> ..." status line. RFC 9110 9.3.6 says
-  ## any 2xx on CONNECT means the tunnel is established, so the three-digit code
-  ## is parsed rather than prefix-matched against "200".
-  if line.len < 12 or not line.startsWith("HTTP/1."): return false
-  if not isDigit(line[7]) or line[8] != ' ': return false
+proc proxyStatus(line: string): int =
+  ## The code of an "HTTP/1.x <code> ..." status line, or 0 if `line` is not one.
+  if line.len < 12 or not line.startsWith("HTTP/1."): return 0
+  if not isDigit(line[7]) or line[8] != ' ': return 0
   for i in 9 .. 11:
-    if not isDigit(line[i]): return false
-  if line.len > 12 and line[12] != ' ': return false   # 4-digit code is not a status
-  let code = (ord(line[9]) - ord('0')) * 100 + (ord(line[10]) - ord('0')) * 10 +
-             (ord(line[11]) - ord('0'))
-  code >= 200 and code <= 299
+    if not isDigit(line[i]): return 0
+  if line.len > 12 and line[12] != ' ': return 0   # 4-digit code is not a status
+  (ord(line[9]) - ord('0')) * 100 + (ord(line[10]) - ord('0')) * 10 +
+    (ord(line[11]) - ord('0'))
+
+proc isInterim(status: int): bool =
+  ## Whether another reply follows this one (RFC 9110 15.2). None follows a 101, which a
+  ## CONNECT does not ask for.
+  status div 100 == 1 and status != 101
 
 proc printableLine*(line: string): string =
   ## A status line from the proxy as it may go into an error message: control bytes
@@ -58,20 +61,25 @@ template proxyConnectDriver*(conn, host, port, user, pass: typed) =
   # read, would otherwise leave proxy bytes on the socket for OpenSSL to parse as
   # the ServerHello (and a short first segment would look like a CONNECT failure).
   var resp = ""
-  var head = -1
+  var start, head = 0
+  var statusLine = ""
   while true:
+    head = resp.find("\r\n\r\n", start)
+    if head >= 0:
+      statusLine = resp[start ..< resp.find("\r\n", start)]
+      if not isInterim(proxyStatus(statusLine)): break
+      start = head + 4
+      continue
+    if resp.len >= proxyConnectHeadMax:
+      raise newException(ValueError, "navi: proxy CONNECT reply head exceeded " &
+        $proxyConnectHeadMax & " bytes without a final status")
     let chunk = await sockReadSome(conn, proxyConnectChunk)
     if chunk.len == 0:
       raise newException(IOError,
         "navi: proxy closed the connection before the CONNECT reply was complete")
     resp.add chunk
-    head = resp.find("\r\n\r\n")
-    if head >= 0: break
-    if resp.len >= proxyConnectHeadMax:
-      raise newException(ValueError, "navi: proxy CONNECT reply head exceeded " &
-        $proxyConnectHeadMax & " bytes without a blank line")
-  let statusLine = resp[0 ..< resp.find("\r\n")]
-  if not proxyStatusOk(statusLine):
+  # RFC 9110 9.3.6: any 2xx on CONNECT means that the tunnel is established.
+  if proxyStatus(statusLine) div 100 != 2:
     raise newException(ValueError,
       "navi: proxy CONNECT failed: " & printableLine(statusLine))
   # TLS clients speak first, so a conforming proxy sends nothing between the blank

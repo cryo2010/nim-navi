@@ -8,7 +8,7 @@ import unittest
 import std/[nativesockets, net, openssl, os, strutils]
 import navi/backend/sync as be
 import navi/backend/api
-import navi/backend/happyeyeballs
+import navi/backend/[happyeyeballs, resolver]
 import navi/backend/openssl_ctx
 import navi/core/response as naviresp
 import ./support_tls
@@ -105,17 +105,18 @@ suite "verifyPeer on its own":
 
 suite "recognising a refused certificate in the error queue":
   test "both packings of an OpenSSL error should be understood":
-    check isCertVerifyFailure(0x0A000086.culong, 0x30000000'u)       # OpenSSL 3.0
-    check isCertVerifyFailure(0x0A000086.culong, 0x40000000'u)       # OpenSSL 4
-    check isCertVerifyFailure(0x1416F086.culong, 0x1010107f'u)       # OpenSSL 1.1.1
-    check isCertVerifyFailure(0x14007086.culong, 0x20000000'u)       # LibreSSL
+    check isSslFailure(0x0A000086.culong, 0x30000000'u, SSL_R_CERTIFICATE_VERIFY_FAILED)       # OpenSSL 3.0
+    check isSslFailure(0x0A000086.culong, 0x40000000'u, SSL_R_CERTIFICATE_VERIFY_FAILED)       # OpenSSL 4
+    check isSslFailure(0x1416F086.culong, 0x1010107f'u, SSL_R_CERTIFICATE_VERIFY_FAILED)       # OpenSSL 1.1.1
+    check isSslFailure(0x14007086.culong, 0x20000000'u, SSL_R_CERTIFICATE_VERIFY_FAILED)       # LibreSSL
 
   test "other errors should not be taken for one":
-    check not isCertVerifyFailure(0x0A000126.culong, 0x30000000'u)   # unexpected eof
-    check not isCertVerifyFailure(0x05800086.culong, 0x30000000'u)   # not libssl's 134
-    check not isCertVerifyFailure(0x80000086.culong, 0x30000000'u)   # errno 134
-    check not isCertVerifyFailure(0x0B06F086.culong, 0x1010107f'u)
-    check not isCertVerifyFailure(0.culong, 0x30000000'u)
+    check not isSslFailure(0x0A000126.culong, 0x30000000'u, SSL_R_CERTIFICATE_VERIFY_FAILED)   # unexpected eof
+    check not isSslFailure(0x05800086.culong, 0x30000000'u, SSL_R_CERTIFICATE_VERIFY_FAILED)   # not libssl's 134
+    check not isSslFailure(0x80000086.culong, 0x30000000'u, SSL_R_CERTIFICATE_VERIFY_FAILED)   # errno 134
+    check not isSslFailure(0x0B06F086.culong, 0x1010107f'u, SSL_R_CERTIFICATE_VERIFY_FAILED)
+    check isSslFailure(0x0A000126.culong, 0x30000000'u, SSL_R_UNEXPECTED_EOF_WHILE_READING)
+    check not isSslFailure(0.culong, 0x30000000'u, SSL_R_CERTIFICATE_VERIFY_FAILED)
 
 suite "peers of a test that raised":
   test "they should be ended with their memory still intact":

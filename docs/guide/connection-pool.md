@@ -22,6 +22,10 @@ config.idleConnTimeout = 90_000   # close a connection after 90 s idle; 0 means 
 let api = newNavi(config)
 ```
 
+The async clients close an idle connection within a second after its time is up, shared HTTP/2 and HTTP/3
+connections included. The sync client has nothing that runs between requests: it never uses such a connection again,
+but closes it only when the next request is made, to whichever origin, or the client is closed.
+
 The pool gets its sizes when the client is created, so changing them on a live client has no effect.
 
 ## Closing a client
@@ -41,6 +45,13 @@ await api.close()
 
 :::
 
+A client that is dropped without `close()` gives back its connections and TLS state too, but only when the garbage
+collector gets to it. An async client leaves the connections to its event loop, so they stay open if that never runs
+again, as in a thread that ends: `close()` the client there.
+
+With `--mm:refc` a destructor cannot hand anything to the event loop. An async client that is dropped gives back only its
+TLS state there, and a dropped stream or WebSocket of one nothing, so `close()` them all.
+
 ## Stale connections
 
 A server may close an idle connection at any time. navi checks a connection before it uses it, and drops one that the
@@ -58,7 +69,8 @@ where every frame names its stream.
 
 **HTTP/2 and HTTP/3.** The server may send frames on an idle connection. The async clients read them as they come. The
 sync client takes them in before it uses the connection again: it answers pings and settings, and closes the connection
-if the server has closed it or sent a GOAWAY.
+if the server has closed it or sent a GOAWAY. An HTTP/3 connection whose negotiated idle timeout has passed, or is about
+to, is replaced on every client.
 :::
 
 ## HTTP/2 keepalive

@@ -185,16 +185,19 @@ suite "event-loop fairness (" & fairBackendName & ")":
       var downloadDone = false
       var reqsDone = false
       proc download() {.async.} =
-        let res = await api.stream.get(base & "/big")
-        res.each(chunk):
-          got += chunk.len
-          # A slow consumer keeps the connection checked out while the requests
-          # run; after that it drains at full speed (a 1 ms sleep is ~15.6 ms on
-          # Windows, which made 32 MiB of chunks take most of a minute there).
-          if not reqsDone: await sleep(1)
+        try:
+          let res = await api.stream.get(base & "/big")
+          res.each(chunk):
+            got += chunk.len
+            # A slow consumer keeps the connection checked out while the requests
+            # run; after that it drains at full speed (a 1 ms sleep is ~15.6 ms on
+            # Windows, which made 32 MiB of chunks take most of a minute there).
+            if not reqsDone: await sleep(1)
+        except CatchableError as e: echo "the download failed: ", e.msg   # `got` tells
         downloadDone = true
       let dl = download()
-      while got == 0: await sleep(1)       # the download holds its connection now
+      while got == 0 and not downloadDone: await sleep(1)
+      # The download holds its connection now.
       var reqs: seq[Future[Response]]
       for _ in 0 ..< 20: reqs.add api.get(base & "/small")
       var ok = 0

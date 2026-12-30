@@ -6,6 +6,7 @@ proc wake(qc: QuicConn)
 
 proc freeDriver(qc: QuicConn) =
   let c = qc.c
+  qc.standing.look(c)
   qc.c = nil
   qc.leftover.c = nil
   if c != nil: navi_h3_close(c)
@@ -18,10 +19,17 @@ proc ended(qc: QuicConn) =
   else: qc.leftover.c = qc.c
   if not qc.readerDone.finished: qc.readerDone.complete()
 
+proc started(qc: QuicConn, sid: int64) =
+  ## `sid` is open, and somebody waits for what comes on it.
+  qc.unread.incl sid
+  qc.idleSince = getMonoTime()
+
 proc wasRead(qc: QuicConn, sid: int64) =
   ## `sid` is read or abandoned. The last one on a dead connection frees the driver, and
   ## the last one on a connection that is being retired ends it.
   qc.unread.excl sid
+  # (Later if somebody has been handed the connection since `sid` started.)
+  if qc.unread.len == 0: qc.idleSince = max(qc.idleSince, getMonoTime())
   qc.limits.del sid
   if qc.alive and navi_h3_reset_waiting(qc.c) != 0:   # the server is to know at once
     {.cast(gcsafe).}:
@@ -57,7 +65,7 @@ proc checkReads(qc: QuicConn) =
     elif (now - l.since).inMilliseconds >= l.ms:
       l.expired = true
       # An acknowledgement takes one round trip. Without anything in flight there is none.
-      if navi_h3_in_flight(qc.c) != 0 and (now - qc.heardAt).inMilliseconds >= l.ms div 2:
+      if navi_h3_in_flight(qc.c) != 0 and navi_h3_silent_ms(qc.c) >= uint64(l.ms div 2):
         qc.silent = true
       for fut in [qc.waiters.getOrDefault(sid, nil), qc.recvReady.getOrDefault(sid, nil)]:
         if fut != nil and not fut.finished: fut.complete()

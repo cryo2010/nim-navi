@@ -5,6 +5,8 @@ not, and logs what it gets.
     /early/<status>  answers at once and completely, whatever comes of the request
     /stop         the same, and refuses the rest of the body (STOP_SENDING)
     /cut          the same, and resets its half of the stream 20 ms later
+    /begun/<what> resets its half of the stream 20 ms after an "interim" response, or after
+                  the "head" of the final one
     /hole         answers after 50 ms, and loses all that the client sends for 300 ms
     /refuse       refuses the body (STOP_SENDING) and never answers
     /give/<bytes> answers with a body of that size
@@ -12,6 +14,20 @@ not, and logs what it gets.
     /hints/<n>    <n> interim responses of 4 KB each, then the answer
     /fat/<where>  a section of 200 KB as the "head", an "interim" response, or the "tail"
     /fields/<n>   answers with <n> header fields that count 1037 bytes each, and "ok"
+    /short        promises 10 bytes, and 50 ms later sends 5 and the end of the stream
+    /fatal/<kind> does something a client must close the connection for, in the datagram
+                  that also has the "answer", or the headers and a part of the "body"
+    /die          closes the connection instead of answering
+    /tardy        answers "ok" 300 ms after the request, and has it acknowledged
+    /reset/<code> resets the stream instead of answering
+    /much         accepts a WebSocket and sends 4 MB of messages on it
+    /where        answers with its port
+    /clear        answers "ok" and withdraws h3 (Alt-Svc)
+    /moved/<port> answers "ok" and says that h3 is on <port> from now on
+
+A WebSocket (Extended CONNECT) is never answered on /never. On /broken it is accepted, and
+the same datagram has a message and a frame that a client must close the connection for. On
+/chat it is accepted, and gets a close frame at once.
 
 The log has `open <path>` for each request, then `complete <path> <bytes>` or
 `reset <path>`, and `foreign <path>` if a request body has a byte in it that is no "b".
@@ -23,10 +39,14 @@ what /hole wants lost) and <port> + 3 (every eighth, in both directions). The on
 + 5 loses nothing, but takes a millisecond for each datagram of the client. The origin on
 <port> + 4 sends a GOAWAY after each handshake. Those on <port> + 6 and + 7
 ignore that the client gives a request up. The first allows five on a connection, never more,
-the other as many as one likes. <port> + 1 is http/1.1 over TCP, which
-answers "tcp".
+the other as many as one likes. The one on <port> + 8 drops a connection that was idle for a
+second, and the one on <port> + 9 says nothing after the handshake. Nothing at all comes
+from <port> + 10. The origin on <port> + 11 allows no request, and that on <port> + 12 ends
+its control stream with the byte that says what it is. <port> + 1 is http/1.1 over TCP, which
+answers "tcp", but to /busy that it is, and that h3 is on <port> + 9.
 Usage: hostile_origin.py <port> <cert> <key>"""
 import asyncio
+import functools
 import os
 import random
 import socket
@@ -73,6 +93,7 @@ def fields(status, more):
 
 
 class Origin(QuicConnectionProtocol):
+    http = H3Connection
     h3 = None
     unwilling = False
 
@@ -85,7 +106,7 @@ class Origin(QuicConnectionProtocol):
 
     def quic_event_received(self, event):
         if isinstance(event, ProtocolNegotiated):
-            self.h3 = H3Connection(self._quic)
+            self.h3 = self.http(self._quic)
             if self.unwilling:
                 self.raw(self.h3._local_control_stream_id, 0x7, b"\0")    # GOAWAY
         elif isinstance(event, StreamReset) and \
@@ -101,24 +122,42 @@ class Origin(QuicConnectionProtocol):
             return
         for e in self.h3.handle_event(event):
             sid = e.stream_id
-            if isinstance(e, HeadersReceived) and b":path" in dict(e.headers):
+            if isinstance(e, HeadersReceived) and dict(e.headers).get(b":method") == b"CONNECT":
+                self.tunnel(sid, dict(e.headers)[b":path"].decode())
+            elif isinstance(e, HeadersReceived) and b":path" in dict(e.headers):
                 self.paths[sid] = dict(e.headers)[b":path"].decode()
                 self.got[sid] = 0
                 say("open", self.paths[sid])
                 self.start(sid, *self.paths[sid].split("/")[1:])
-            elif isinstance(e, DataReceived):
+            elif isinstance(e, DataReceived) and sid in self.paths:
                 if sid in self.got:
                     self.got[sid] += len(e.data)
                 if e.data.count(b"b") != len(e.data):
                     say("foreign", self.paths[sid])
-            if e.stream_ended and self.got.get(sid) is not None:
+            if getattr(e, "stream_ended", False) and self.got.get(sid) is not None:
                 say("complete", self.paths[sid], self.got.pop(sid))
                 if self.paths[sid] == "/ok":
                     self.answer(sid)
 
-    def answer(self, sid, status="200"):
-        self.h3.send_headers(sid, [(b":status", status.encode())])
-        self.h3.send_data(sid, b"ok", end_stream=True)
+    def tunnel(self, sid, path):
+        say("open", path)
+        if path == "/never":
+            return
+        self.h3.send_headers(sid, [(b":status", b"200")])
+        if path == "/broken":
+            self.h3.send_data(sid, b"\x81\x05hello", end_stream=False)
+            self.raw(sid, 0x1, fields(200, []), True)
+        elif path == "/much":
+            for _ in range(256):
+                self.h3.send_data(sid, b"\x82\x7e\x40\x00" + b"x" * 16384, end_stream=False)
+            self.transmit()
+        else:
+            self.h3.send_data(sid, b"\x88\x02\x03\xe8", end_stream=False)
+            self.transmit()
+
+    def answer(self, sid, status="200", more=(), body=b"ok"):
+        self.h3.send_headers(sid, [(b":status", status.encode()), *more])
+        self.h3.send_data(sid, body, end_stream=True)
         self.transmit()
 
     def start(self, sid, what, arg="200"):
@@ -134,6 +173,10 @@ class Origin(QuicConnectionProtocol):
                 after(0.02, self.cut, sid)
             self.transmit()
 
+        elif what == "begun":
+            arg = arg.split("?")[0]
+            self.raw(sid, 0x1, fields(103 if arg == "interim" else 200, [(b"x-a", b"b")]))
+            after(0.02, self.reset, sid)
         elif what == "refuse":
             self._quic.stop_stream(sid, 0x100)
             self.transmit()
@@ -156,6 +199,28 @@ class Origin(QuicConnectionProtocol):
             self.raw(sid, 0x1, fields(200, [(b"x-%03d" % i, b"f" * 1000)
                                             for i in range(int(arg))]))
             self.raw(sid, 0x0, b"ok", True)
+        elif what == "short":
+            self.h3.send_headers(sid, [(b":status", b"200"), (b"content-length", b"10")])
+            self.transmit()
+            after(0.05, self.raw, sid, 0x0, b"short", True)
+        elif what == "fatal":
+            self._quic.send_stream_data(self.h3._local_encoder_stream_id, b"", True)
+            self._quic.send_stream_data(sid, encode_frame(0x1, fields(200, [])) +
+                                        encode_frame(0x0, b"ok"), arg == "answer")
+            self.transmit()
+        elif what == "die":
+            self.close(0x100)
+        elif what == "tardy":
+            after(0.3, self.answer, sid)
+        elif what == "reset":
+            self._quic.reset_stream(sid, int(arg, 16))
+            self.transmit()
+        elif what == "where":
+            self.answer(sid, body=b"%d" % self._transport.get_extra_info("sockname")[1])
+        elif what == "clear":
+            self.answer(sid, more=[(b"alt-svc", b"clear")])
+        elif what == "moved":
+            self.answer(sid, more=[(b"alt-svc", b'h3=":%s"' % arg.encode())])
         elif what == "give":
             self.h3.send_headers(sid, [(b":status", b"200")])
             self.h3.send_data(sid, b"x" * int(arg), end_stream=True)
@@ -173,8 +238,10 @@ class Origin(QuicConnectionProtocol):
             after(0.02, self.drip, sid)
 
     def cut(self, sid):
-        if sid not in self.got:    # over already
-            return
+        if sid in self.got:        # else it is over already
+            self.reset(sid)
+
+    def reset(self, sid):
         self._quic.reset_stream(sid, 0x100)
         self.transmit()
 
@@ -182,6 +249,18 @@ class Origin(QuicConnectionProtocol):
 class Unwilling(Origin):
     """Wants no requests, and says so as soon as it can."""
     unwilling = True
+
+
+class Mute(QuicConnectionProtocol):
+    """Completes the handshake, and that is all."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        say("joined")
+
+    def quic_event_received(self, event):
+        if isinstance(event, ConnectionTerminated):
+            say("left")
 
 
 class Stingy(Origin):
@@ -195,6 +274,22 @@ class Stingy(Origin):
         limit.__class__ = type("Fixed", (type(limit),),
                                {"value": property(lambda _: self.allowed, lambda _, more: None)})
         self._quic.stingy = True
+
+
+class Full(Stingy):
+    """Allows no request at all."""
+    allowed = 0
+
+
+class Headless(Origin):
+    """Has a control stream that ends right behind its type (RFC 9114 6.2.1)."""
+
+    class http(H3Connection):
+        def _init_connection(self):
+            control = self._create_uni_stream(0)
+            self._quic.send_stream_data(control, b"", True)
+            self._local_encoder_stream_id = self._create_uni_stream(2)
+            self._local_decoder_stream_id = self._create_uni_stream(3)
 
 
 class Careless(Stingy):
@@ -274,11 +369,16 @@ class Relay(asyncio.DatagramProtocol):
             back.sendto(data)
 
 
-async def answer_tcp(reader, writer):
+async def answer_tcp(port, reader, writer):
     try:
         head = await reader.readuntil(b"\r\n\r\n")
-        say("tcp", *head.decode().split(" ", 2)[:2])
-        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntcp")
+        what = head.decode().split(" ", 2)[:2]
+        say("tcp", *what)
+        status = b"200 OK"
+        if what[1] == "/busy":
+            status = b'503 Busy\r\nRetry-After: 1\r\nAlt-Svc: h3=":%d"' % (port + 9)
+        writer.write(b"HTTP/1.1 " + status +
+                     b"\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntcp")
         await writer.drain()
         await reader.read()
     except (OSError, asyncio.IncompleteReadError):
@@ -298,11 +398,19 @@ async def main(port, cert, key):
     await serve("127.0.0.1", port + 4, configuration=config, create_protocol=Unwilling)
     await serve("127.0.0.1", port + 6, configuration=config, create_protocol=Stingy)
     await serve("127.0.0.1", port + 7, configuration=config, create_protocol=Careless)
+    hasty = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN, idle_timeout=1.0)
+    hasty.load_cert_chain(cert, key)
+    await serve("127.0.0.1", port + 8, configuration=hasty, create_protocol=Origin)
+    await serve("127.0.0.1", port + 9, configuration=config, create_protocol=Mute)
+    await loop.create_datagram_endpoint(asyncio.DatagramProtocol,
+                                        local_addr=("127.0.0.1", port + 10))
+    await serve("127.0.0.1", port + 11, configuration=config, create_protocol=Full)
+    await serve("127.0.0.1", port + 12, configuration=config, create_protocol=Headless)
     await loop.create_datagram_endpoint(lambda: SlowRelay(("127.0.0.1", port)),
                                         local_addr=("127.0.0.1", port + 5))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
-    await asyncio.start_server(answer_tcp, "127.0.0.1", port + 1, ssl=tls)
+    await asyncio.start_server(functools.partial(answer_tcp, port), "127.0.0.1", port + 1, ssl=tls)
     say("pid", os.getpid())
     say("listening")
     await asyncio.Event().wait()

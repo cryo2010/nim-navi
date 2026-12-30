@@ -9,7 +9,9 @@
 # with 200 if it arrives, so a client that ignores the setting is caught by the test
 # rather than masked by a server-side rejection.
 #
-# The paths under /send/ are for backpressure.nim. They answer each message with its
+# /pick and /extend select a subprotocol and an extension that the client did not offer.
+#
+# The paths under /send/ are for backpressure.nim, and three of them for ends.inc. They answer each message with its
 # length ("got <n>") instead of echoing it, and stop granting flow-control window when the
 # tunnel opens, so the client can send WS_WINDOW bytes and no more. What else happens:
 #
@@ -76,11 +78,11 @@ def parse_frames(buf):
             mask, p = buf[p:p + 4], p + 4
         if len(buf) < p + ln:
             break
-        payload = bytearray(buf[p:p + ln])
-        if masked:
-            for i in range(ln):
-                payload[i] ^= mask[i & 3]
-        frames.append((opcode, bytes(payload)))
+        payload = bytes(buf[p:p + ln])
+        if masked:           # in one go: byte by byte, 4 MB take longer than a client waits
+            key = (bytes(mask) * (ln // 4 + 1))[:ln]
+            payload = (int.from_bytes(payload, "big") ^ int.from_bytes(key, "big")).to_bytes(ln, "big")
+        frames.append((opcode, payload))
         off = p + ln
     return frames, buf[off:]
 
@@ -171,12 +173,15 @@ class WsH3Protocol(QuicConnectionProtocol):
             loop.call_later(0.2, time.sleep, 2)
         elif what == "count":
             count = iter(range(600))
+            began = loop.time()
 
             def tell():
-                n = next(count, None)
-                if n is not None:
+                # Those that are due, as the timer is late on a busy machine.
+                while (n := next(count, None)) is not None:
                     self._http.send_data(sid, encode_frame(1, b"%d" % n), False)
                     self.transmit()
+                    if began + 0.002 * (n + 1) > loop.time():
+                        break
             every(0.002, tell)
         elif what == "pings":
             self._http.send_data(sid, encode_frame(9, b"?" * 100) * 200_000, False)
@@ -190,6 +195,10 @@ class WsH3Protocol(QuicConnectionProtocol):
                     end_stream=True)
             elif hd.get(b":method") == b"CONNECT" and hd.get(b":protocol") == b"websocket":
                 answer = [(b":status", b"200"), (b"x-origin", b"interop")]
+                if hd[b":path"] == b"/pick":                # which the client did not offer
+                    answer.append((b"sec-websocket-protocol", b"chat"))
+                elif hd[b":path"] == b"/extend":
+                    answer.append((b"sec-websocket-extensions", b"permessage-deflate"))
                 if b"sec-websocket-protocol" in hd:
                     offered = hd[b"sec-websocket-protocol"].split(b",")
                     answer.append((b"sec-websocket-protocol", offered[-1].strip()))

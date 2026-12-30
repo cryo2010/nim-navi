@@ -9,11 +9,11 @@
 import std/[times, monotimes]
 
 proc establishMs*(connectMs, fallbackMs: int, defaultMs = 0): int =
-  ## The establishment budget for a connect: `connectMs` wins when set, then
-  ## `fallbackMs` (a total deadline caps establishment when no explicit connect
-  ## limit is given), then `defaultMs` (a backend-specific floor, e.g. quic's 30s
-  ## handshake default; 0 = no floor, meaning unbounded).
-  if connectMs > 0: connectMs
+  ## The establishment budget for a connect: the smaller of `connectMs` and `fallbackMs`
+  ## (a total deadline), of those that are set, else `defaultMs` (a backend-specific
+  ## floor, e.g. quic's 30s handshake default; 0 = no floor, meaning unbounded).
+  if connectMs > 0 and fallbackMs > 0: min(connectMs, fallbackMs)
+  elif connectMs > 0: connectMs
   elif fallbackMs > 0: fallbackMs
   else: defaultMs
 
@@ -28,6 +28,10 @@ proc budgetMs*(ms: int): int =
 const naviTimerSliceMs* = 1000
   ## The longest timer that a bounded wait of an async client sets. Neither event loop can
   ## drop a timer before it is due, so a longer limit is waited for in slices of this.
+
+const handoutMs* = 5000
+  ## What an async client allows whoever is given a shared connection to start the request,
+  ## before `idleConnTimeout` counts: on a busy event loop that takes a few turns.
 
 proc deadlineAfter*(ms: int): MonoTime =
   ## The moment `ms` from now, clamped by `budgetMs`.

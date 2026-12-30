@@ -14,6 +14,7 @@
 ##   /old-cookie     200 that sets the cookie n=0
 ##   /to-slow/N   a redirect to /slow/N
 ##   /slow-to-ok/N   a redirect to /ok after N ms
+##   /slow-to-name   a redirect to http://silent-hop.test/ after 1500 ms
 ##   /slow/N   200 after N ms
 ##   /seen     200 with the Authorization field, or "none"
 ##   /silent   no answer
@@ -55,6 +56,9 @@ proc serveConn(fd: SocketHandle) {.thread.} =
       elif path.startsWith("/slow-to-ok/"):
         sleep(parseInt(path[12 .. ^1]))
         c.reply("302 Found\r\nLocation: /ok")
+      elif path == "/slow-to-name":
+        sleep(1500)
+        c.reply("302 Found\r\nLocation: http://silent-hop.test/")
       elif path.startsWith("/busy/"):
         sleep(parseInt(path[6 .. ^1]))
         c.reply("503 Service Unavailable")

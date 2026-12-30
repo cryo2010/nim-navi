@@ -42,6 +42,7 @@ ALTSVC = "src/navi/core/altsvc.nim"
 SYNC_CLIENT = "src/navi.nim"
 ASYNC_WS = "src/navi/private/impl_ws.nim"
 SYNC_STREAM = "src/navi/private/stream_download.nim"
+ASYNC_STREAM = "src/navi/private/impl_stream.nim"
 UPLOAD = "src/navi/private/stream_upload.nim"
 ASYNC_CLIENT = "src/navi/private/impl_common.nim"
 COMMON = "src/navi/backend/quic_common.nim"
@@ -138,7 +139,6 @@ ALERT = "      c->close_tls_alert = verify_alert(vr);\n"
 STARTED = "  if not d.canStart or (inFlight > 0 and d.staggerMs > 0): return \"\"\n"
 IO_ERROR = "  if (c->peer_answered || transient(err)) return 0;\n"
 REFUSAL = "    result = h3Refusal(c, name, tls)  #"
-WS_CONNECTED = "    let h = h3Connect(dial, port, name, authority, tls)\n"
 LOSERS = "    for a in live: await a.abandon()\n"
 
 # (what is broken, file, text, replacement, the checks that must fail: on every backend,
@@ -243,13 +243,9 @@ MUTANTS = [
     ("a streamed read ignores timeouts.total", [QUIC, UPLOAD],
      ["  if c.bounded:\n", "      if bounded:\n"], ["  if false:\n", "      if false:\n"],
      {"sync": [STREAM["total"]]}),
-    ("a WebSocket gets a second budget after the handshake", QUIC, WS_CONNECTED,
-     WS_CONNECTED + "    dial.deadline = deadlineAfter(dial.budgetMs)\n",
+    ("a WebSocket gets a second budget after the handshake", QUIC,
+     "ends: deadlineAfter(budgetMs)", "ends: deadlineAfter(2 * budgetMs)",
      {"sync": [WS_BUDGET]}),
-    # chronos cancels the open itself.
-    ("a WebSocket that is given up keeps its connection", ASYNC_WS,
-     "onAbort(abort, client.trackOrphan(closeOrphanQuic(qc)))", "onAbort(CancelToken(nil), (discard))",
-     {"asyncdispatch": [WS_GIVEN_UP]}),
     ("a stream the server reset is waited for", CPP,
      "    cb.stream_reset = on_stream_reset;\n", "", {"sync": [WS_RESET]}),
     ("a closed connection is waited for", QUIC,
@@ -257,8 +253,11 @@ MUTANTS = [
     ("a closed client goes on connecting", LIFETIME,
      "not store.isNil and cast[ClientLifetime](store).closed", "false",
      where(CLOSED + [CLOSED_BY_CALLBACK], [], CLOSE_ENDS + [CLOSE_STOPS, CLOSE_RACE])),
-    ("a closed client looks the host up", QUIC,
-     "  requireOpen(tls.contextStore)\n  try:\n", "  try:\n", CLOSED[1:]),
+    ("a closed client looks the host up", [QUIC, ASYNC, CHRONOS],
+     ["  requireOpen(tls.contextStore)\n  dial.resolved(",
+      "      requireOpen(tls.contextStore)\n      let gaveUp",
+      "  requireOpen(tls.contextStore)\n  let looking"],
+     ["  dial.resolved(", "      let gaveUp", "  let looking"], CLOSED[1:]),
     ("a client closed by the verify callback uses the connection", QUIC,
      "  requireOpen(tls.contextStore)       #", "  #", {"sync": [CLOSED_BY_CALLBACK]}),
     ("a race goes on after the client is closed", QUIC,
@@ -304,13 +303,14 @@ HOSTILE = [
     ("a response that is too large is read to its end", CPP,
      "{ return s.done || s.too_large; }", "{ return s.done; }", ["testCappedDrip", "testCapChanges"]),
     ("a connection without a stream left is kept", CPP,
-     "|| used_up(c) ? 0 : 1;", "? 0 : 1;",
+     "|| used_up(c) ||\n         c->idled", "||\n         c->idled",
      where(["testUsedUp"], backends=("asyncdispatch", "chronos"))),
     ("abandoned requests count for nothing", CPP,
      "s.held = kStreamCost + s.head + s.req_body.size();", "s.held = s.req_body.size();",
      where(["testAbandoned"], backends=("asyncdispatch", "chronos"))),
     ("a connection is written to after a failure", CPP,
-     "  if (c->failed) return -1;\n", "", {"sync": ["testFailedWrite"]}),
+     "  if (c->failed) return fail(c);\n  struct Writing {", "  struct Writing {",
+     {"sync": ["testFailedWrite"]}),
     ("a header section that was cut off passes for a whole one", CPP,
      "    if (s.too_large != 2) s.headers_done = true;   // cut off: they are not all there\n",
      "    s.headers_done = true;\n", ["testFatFields"]),
@@ -346,6 +346,75 @@ HOSTILE = [
     ("a body whose trailers come after the deadline is ended", QUIC,
      "    let ms = remainingMs(c.deadline)\n", "    let ms = max(1, remainingMs(c.deadline))\n",
      {"sync": ["testProducerFails"]}),
+    ("a connection that was idle for too long is used", CPP,
+     "used_up(c) ||\n         c->idled || idled_out(c)", "used_up(c)",
+     where(["testIdle"], only_async=["testBlockedLoop"])),
+    ("a datagram that has waited for long is a sign of life", CPP,
+     "  c->idled = c->idled || idled_out(c);\n", "",
+     where(["testBlockedLoop"], backends=("asyncdispatch", "chronos"))),
+    ("an endpoint that does not answer is asked again", ALTSVC,
+     "    else: c.markBroken(scheme, host, port, endpoint)\n", "    else: discard\n",
+     ["testUnanswered", "testRefusals", "testProducerNotBlamed", "testUnwilling"]),
+    ("one lost connection puts a working endpoint aside", ALTSVC,
+     "    if e.failures < 0: e.failures = 0\n    else: c.mark", "    c.mark",
+     where(["testUnanswered"], only_sync=["testFailedWrite", "testProducerFails",
+                                          "testRefusals"])),
+    ("a refusal shows that an endpoint works", CPP,
+     "  end_stream(it->second, app_error_code);\n  return 0;\n",
+     "  c->answered = true;\n  end_stream(it->second, app_error_code);\n  return 0;\n",
+     where(["testRefusals"], only_async=["testProducerNotBlamed", "testUnanswered"])),
+    ("a connection stays where the endpoint was", [SYNC_CLIENT, ASYNC_CLIENT],
+     ["!= some(pooled.endpoint):\n        client.evictH3(", "and result != some(pooled.endpoint):"],
+     ["!= some(pooled.endpoint) and false:\n        client.evictH3(", "and false:"],
+     where(["testAltSvc"], only_sync=["testBusyProducer"])),
+    ("a connection in use is closed when the endpoint moves", SYNC_CLIENT,
+     "if not pooled.busy and client.", "if client.", {"sync": ["testBusyProducer"]}),
+    ("a connection that takes no requests is kept until its origin is asked", SYNC_CLIENT,
+     " or not conn.accepts)", ")", {"sync": ["testIdle"]}),
+    ("a new endpoint is blamed for the one before", ALTSVC,
+     ["    if e.endpoint != endpoint: return\n    e.failures = min",
+      "    if e.endpoint != endpoint: return\n    if e.failures < 0"],
+     ["    e.failures = min", "    if e.failures < 0"],
+     where(["testAltSvc"], backends=("asyncdispatch", "chronos"))),
+    ("one answer makes up for all later failures", QUIC,
+     "s.answered = s.failures < 3", "s.answered = true",
+     where(["testRefusals"], backends=("asyncdispatch", "chronos"))),
+    ("the endpoint is blamed for a body that fails", QUIC,
+     "    not (e.parent of BodyFailure)\n", "    true\n",
+     where(["testProducerNotBlamed"], only_sync=["testProducerFails"])),
+    ("the answer to a WebSocket is waited for without limit", QUIC,
+     "answerToo: connectMs > 0 or totalMs > 0 or readMs <= 0", "answerToo: false",
+     ["testSilentWebSocket"]),
+    ("each WebSocket has a thread of its own", QUIC,
+     "        p.worker = idleWorkers\n", "        p.worker = nil\n",
+     {"sync": ["testManyWebSockets"]}),
+    ("what nobody received stays in memory", QUIC,
+     "    while (let chunk = q.take(wait = false); chunk != nil): c_free(chunk)\n", "",
+     {"sync": ["testUnread"]}),
+    ("the end of a stream that comes with its type is overlooked", CPP,
+     "const bool apart = fin &&", "const bool apart = false &&", ["testLateError"]),
+    ("what fails together counts each time", QUIC, "    s.judged = true\n", "",
+     where(["testUnanswered"], backends=("asyncdispatch", "chronos"))),
+    ("what the caller gives up at once is blamed on the endpoint", ASYNC_CLIENT,
+     "inMilliseconds >= limit div 2", "inMilliseconds >= 0",
+     where(["testUnanswered"], backends=("asyncdispatch", "chronos"))),
+    ("an endpoint that allows no request is asked again", [SYNC_STREAM, ASYNC_STREAM],
+     ["            conn.report(client.altSvc, rq.url.host, rq.url.port, failed = true)\n",
+      "              newException(QuicError, \"navi HTTP/3: the server allows no stream\"))\n"],
+     ["", "              newException(CatchableError, \"\"))\n"], ["testUnanswered"]),
+    ("a WebSocket whose handshake times out ends with another error", QUIC,
+     "l.timeoutError() else: e\n", "e else: e\n", ["testSilentWebSocket"]),
+    ("a new connection counts as idle before its first request", ASYNC_CLIENT,
+     "        qc.handOut()\n        client.h3conns", "        client.h3conns",
+     {"asyncdispatch": ["testNestedLoop"]}),
+    ("a child process waits for its parent's threads", QUIC,
+     "    discard pthreadAtfork(nil, nil, forked)\n", "", {"sync": ["testFork"]}),
+    ("a child process takes the signals that its parent waits for", QUIC,
+     ["    p.checkOurs()\n    p.toNet.put(data)\n", "    if p.inherited: return\n    let ends"],
+     ["    p.toNet.put(data)\n", "    let ends"], {"sync": ["testFork"]}),
+    ("a child process receives from its parent's WebSocket", QUIC,
+     ["    p.checkOurs()\n    if p.readMs", "    p.checkOurs()\n    var left"],
+     ["    if p.readMs", "    var left"], {"sync": ["testFork"]}),
 ]
 SUITES = {"verify.sh": MUTANTS, "hostile.sh": HOSTILE}
 
@@ -375,7 +444,7 @@ if sys.argv[2:] == ["--check"]:
     sys.exit()
 
 if len(sys.argv) > 2:
-    SUITES = {suite: [m for m in mutants if sys.argv[2] in m[0]]
+    SUITES = {suite: [m for m in mutants if sys.argv[2] in m[0] or sys.argv[2] == suite]
               for suite, mutants in SUITES.items()}
     if not any(SUITES.values()):
         sys.exit("h3 sabotage: no mutant matches " + sys.argv[2])

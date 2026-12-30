@@ -116,7 +116,7 @@ without a body (`HEAD`, 204, 304) do not call the sink. Compressed bodies are de
 A response from middleware, such as a hit in `mw.cache`, reaches the sink in one call.
 
 ::: info
-Over HTTP/3 the sink gets the whole body in one call. HTTP/1.1 and HTTP/2 deliver it as it arrives.
+Over HTTP/3 the sink gets the whole body in one call, or, if it is compressed, in the pieces it decodes to. HTTP/1.1 and HTTP/2 deliver it as it arrives.
 :::
 
 ## Backpressure

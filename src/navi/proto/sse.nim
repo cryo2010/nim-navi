@@ -45,6 +45,8 @@ type
     lastId: string           ## persistent last event id (survives dispatch)
     retry: int               ## last `retry:` value seen, or -1
     atStart: bool            ## until the first byte, to strip a leading BOM
+    skipLf: bool             ## the text ended with a CR, which ended its line. An LF that
+                             ## comes next belongs to it
 
 proc initSseParser*(lastEventId = ""): SseParser =
   ## A fresh parser. `lastEventId` seeds the resume id (for a stream opened with a
@@ -159,16 +161,22 @@ proc feed*(p: var SseParser, text: string) =
     p.atStart = false
   var i = p.scanned                           # resume; earlier bytes had no terminator
   var lineStart = 0
+  if p.skipLf and p.buf.len > 0:              # (`buf` was empty when it was set)
+    p.skipLf = false
+    if p.buf[0] == '\n':
+      i = 1
+      lineStart = 1
   while i < p.buf.len:
     case p.buf[i]
     of '\n':
       p.processLine(lineStart, i)
       inc i; lineStart = i
     of '\r':
-      if i == p.buf.len - 1: break            # maybe a \r\n split across feeds: wait
-      p.processLine(lineStart, i)
-      if p.buf[i + 1] == '\n': inc i          # consume the \n of a \r\n terminator
-      inc i; lineStart = i
+      p.processLine(lineStart, i)             # at once: the next byte may be long in coming
+      inc i
+      if i == p.buf.len: p.skipLf = true      # maybe a \r\n split across feeds
+      elif p.buf[i] == '\n': inc i            # consume the \n of a \r\n terminator
+      lineStart = i
     else: inc i
   if lineStart > 0:
     # Drop the consumed prefix in place (no realloc): setLen(0) when a feed ends
@@ -231,3 +239,4 @@ proc reset*(p: var SseParser) =
   p.idBuf = p.lastId        # roll back an id from the discarded partial event
   p.ready.clear()
   p.atStart = true
+  p.skipLf = false

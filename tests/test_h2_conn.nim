@@ -322,6 +322,37 @@ suite "h2 max concurrent streams":
     discard c.feed(encodeSettings({settingsMaxConcurrentStreams: 3'u32}))
     check c.maxConcurrentStreams == 3
 
+suite "h2 SETTINGS_HEADER_TABLE_SIZE":
+  proc blockStart(c: H2Conn): uint8 =
+    let sid = c.openStream()
+    var d: FrameDecoder
+    d.feed(c.encodeRequest(sid, @[(":method", "GET"), (":scheme", "https"), (":path", "/"),
+                                  (":authority", "x")], body = ""))
+    var f: Frame
+    check d.next(f)
+    var dec = initHpackDecoder()
+    check dec.decode(f.payload).len == 4
+    uint8(f.payload[0])
+  const update = 0x20'u8                                    # to a size of 0
+
+  test "a lower limit should be answered once, by the next header block (#527)":
+    let c = newServerConn()
+    check c.blockStart != update
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 0'u32)]))
+    check c.blockStart == update
+    check c.blockStart != update
+
+  test "a limit that was lowered and raised again should be answered too":
+    let c = newServerConn()
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 100'u32),
+                                   (settingsHeaderTableSize, 4096'u32)]))
+    check c.blockStart == update
+
+  test "a limit that is not lower should not be answered":
+    let c = newServerConn()
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 65536'u32)]))
+    check c.blockStart != update
+
 suite "h2 CONTINUATION on send":
   test "the h2 client should split a large header block across HEADERS and CONTINUATION frames":
     let c = newServerConn()
@@ -590,6 +621,25 @@ suite "h2 interim responses and trailers":
     check resp.headers == @[("content-type", "text/plain")]  # grpc-status trailer dropped
 
 suite "h2 flow control on reset streams":
+  test "content that a response cannot have should count toward the connection window (#529)":
+    for isHead in [false, true]:
+      for ends in [false, true]:
+        checkpoint "HEAD: " & $isHead & ", END_STREAM: " & $ends
+        let c = newServerConn()
+        var got = ""
+        for _ in 0 ..< 270:                 # 4.32 MB, more than the client holds back
+          let id = c.openStream()
+          discard c.encodeRequest(id, @[(":method", if isHead: "HEAD" else: "GET"),
+            (":scheme", "https"), (":path", "/"), (":authority", "x")], body = "")
+          let answer = encodeHeaders(id, (HpackEncoder()).encode(
+            @[(":status", if isHead: "200" else: "204")]), endStream = false, endHeaders = true)
+          let sent = c.feed(answer & encodeData(id, repeat("x", 16000), endStream = ends))
+          check firstFrameOfType(sent, ftRstStream) == not ends     # it takes no more of it
+          check c.streamDone(id)
+          check c.takeResponse(id).body == ""
+          got.add sent
+        check hasConnWindowUpdate(got)
+
   test "the connection window should count DATA on a reset stream toward the connection window":
     # A tiny body cap makes the first DATA reset the stream; the server then keeps
     # sending DATA in-flight on that stream. It must still replenish the connection
@@ -961,6 +1011,15 @@ suite "h2 staged request bodies":
     check c.bodySent(sid) == high(int)
     check not c.sendable
 
+  test "what a reset cuts off does not count as sent":
+    let c = newServerConn()
+    let sid = c.opened("")
+    c.stage(sid, "abc")
+    discard c.released()
+    c.stage(sid, "de")
+    discard c.receive(encodeRstStream(sid, errCancel))
+    check c.bodySent(sid) == 3
+
   test "streams share what is released, and take turns when it is little":
     let c = newServerConn()
     discard c.receive(encodeWindowUpdate(0, 1_000_000) &
@@ -995,12 +1054,13 @@ suite "h2 incremental response body":
     encodeHeaders(sid, enc.encode(@[(":status", "200")] & extra),
                   endStream = false, endHeaders = true)
 
-  test "takeBody drains the body incrementally and respHeader reads a header":
+  test "takeBody drains the body incrementally and contentEncoding says how to decode it":
     let c = newServerConn()
     let sid = c.openStream()
     discard c.encodeRequest(sid, head, "")
-    discard c.feed(serverHeaders(sid, @[("content-encoding", "identity")]))
-    check c.respHeader(sid, "content-encoding") == "identity"
+    discard c.feed(serverHeaders(sid, @[("content-encoding", "gzip"),
+                                            ("content-encoding", "br")]))
+    check c.contentEncoding(sid) == "gzip, br"
     discard c.feed(encodeData(sid, "hello ", endStream = false))
     check c.takeBody(sid) == "hello "
     check c.takeBody(sid) == ""                      # nothing left until more arrives
@@ -1018,6 +1078,17 @@ suite "h2 incremental response body":
     check c.takeBody(sid).len == 8                  # drained; resp.body is now empty
     discard c.feed(encodeData(sid, repeat("x", 8), endStream = false))  # total 16 > 10
     check c.streamTooLarge(sid)                     # cap tracks the running total, not the buffer
+
+  test "the cap should leave room for what an encoded body decodes to (#564)":
+    let c = newServerConn(maxBody = 10)
+    let sid = c.openStream()
+    discard c.encodeRequest(sid, head, "")
+    discard c.feed(serverHeaders(sid, @[("content-encoding", "gzip")]))
+    let frame = repeat('x', 16384)
+    for _ in 1 .. 4: discard c.feed(encodeData(sid, frame, endStream = false))
+    check not c.streamTooLarge(sid)                 # whoever decodes it applies the cap
+    discard c.feed(encodeData(sid, frame, endStream = false))
+    check c.streamTooLarge(sid)                     # but nobody seems to
 
 proc hasStreamWindowUpdate(s: string, sid: uint32): bool =
   for f in allFrames(s):
@@ -1457,7 +1528,7 @@ suite "h2 frame validation (RFC 9113)":
     discard c.feed(encodeHeaders(id2, indexed(8) & indexed(62),
                                  endStream = true, endHeaders = true))
     check c.connError.len == 0
-    check c.respHeader(id2, "x-trace") == "abc"
+    check ("x-trace", "abc") in c.respSnapshot(id2).headers
 
 suite "h2 DATA decoded straight off the frame buffer (#400)":
   # The DATA payload is copied from the decoder buffer into the response body with

@@ -80,8 +80,19 @@ jobs:
       # `-d:ssl` and `--path:src` come from nim.cfg; the memory manager is matrixed
       # via --nimflags. Discovery and excludes (e.g. tests/interop) live in
       # .checkmate.toml.
+      # The tunable unmaps the stack of a thread as soon as it is joined, as Windows does,
+      # so whoever frees what such a thread allocated crashes here as well.
       - name: Run tests
+        env:
+          GLIBC_TUNABLES: glibc.pthread.stack_cache_size=0
         run: checkmate --loop=3 --loop-in-process --bail --nimflags:"--mm:${{ matrix.mm }}"
+
+      # refc runs a destructor in the middle of a collection, where it must not allocate.
+      - name: Run the tests of dropped clients with --mm:refc
+        if: matrix.mm == 'orc'
+        run: |
+          checkmate --bail --nimflags:"--mm:refc" tests/test_dropped.nim \
+            tests/test_dropped_async.nim tests/test_dropped_chronos.nim
 
   # macOS on Apple Silicon: Homebrew lives under /opt/homebrew, and
   # ossl_rpath.nim has to find OpenSSL 3 there with nothing in a consumer's
@@ -214,6 +225,15 @@ jobs:
               nim check --mm:${{ matrix.mm }} -d:ssl -d:naviHttp3 \
                         --threads:$threads --path:src --hints:off "src/$entry.nim"
             done
+          done
+
+      # The memory manager of older programs, which types a destructor differently (#592).
+      - name: Compile the h3 entries with --mm:refc
+        if: matrix.mm == 'orc'
+        run: |
+          for entry in navi navi/asyncdispatch navi/chronos; do
+            echo "== $entry (-d:naviHttp3 --mm:refc) =="
+            nim check --mm:refc -d:ssl -d:naviHttp3 --path:src --hints:off "src/$entry.nim"
           done
 
   compile-js:
@@ -1019,7 +1039,7 @@ jobs:
   http3:
     runs-on: ubuntu-latest
     name: HTTP/3 interop (Caddy h3 origin)
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -1050,3 +1070,7 @@ jobs:
 
       - name: Run the h3 interop suite
         run: docker run --rm navi-h3
+
+      # Here because it needs the same image.
+      - name: Run the WebSocket over h3 interop
+        run: docker run --rm --entrypoint bash navi-h3 tests/interop/ws_h3/run.sh

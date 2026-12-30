@@ -3,7 +3,7 @@
 ##
 ## The Nim-heap growth check (leak.nim) uses getOccupiedMem and so cannot see
 ## allocations made inside zlib / libbrotlidec / libzstd. This loops both the
-## buffered (`decodeBody`) and streaming (`newStreamDecoder`/`update`) decoders
+## buffered (`decodeBody`) and streaming (`CappedDecoder`) decoders
 ## for every encoding, so LeakSanitizer verifies each codec context is released:
 ## inflateEnd, BrotliDecoderDestroyInstance, ZSTD_freeDStream, and the
 ## StreamDecoder `=destroy`. A dropped `defer`/`=destroy` shows up as a definite
@@ -34,9 +34,11 @@ proc decodeBuffered(encoding, body: string) =
   doAssert r.body == want, "buffered " & encoding & " decoded wrong"
 
 proc decodeStreamed(encoding, body: string) =
-  let dec = newStreamDecoder(encoding)      # ref; its =destroy frees the codec
-  doAssert dec.update(body.toOpenArrayByte(0, body.high)) == want,
-    "streamed " & encoding & " decoded wrong"
+  var cd = initCappedDecoder(true, 0)       # its decoder's =destroy frees the codec
+  cd.feed(body, encoding)
+  var plain = ""
+  while cd.pending: plain.add cd.step()
+  doAssert plain == want, "streamed " & encoding & " decoded wrong"
 
 when isMainModule:
   for i in 0 ..< iters:

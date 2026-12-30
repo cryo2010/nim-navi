@@ -2,8 +2,8 @@
 ## checkmate's `t*.nim`, so the native unit runner skips it; CI compiles this
 ## with `nim js` and runs it under Node).
 ##
-## navi/js does not use proto/ws at runtime -- the browser or Node does the
-## handshake and framing inside its own `WebSocket` -- but the codec is portable
+## navi/js does not use the codec at runtime -- the browser or Node does the
+## handshake and framing inside its own `WebSocket` -- but it is portable
 ## Nim and js is navi's only 32-bit-`int` target, so the frame-length guards get
 ## checked here on a target where they can actually overflow. The unit suite runs
 ## on 64-bit hosts, where the #285 case cannot truncate at all.
@@ -95,17 +95,17 @@ proc decodeError(wire: string): string =
   d.feed(wire)
   try:
     discard d.next(f)
-  except ValueError as e:
+  except CatchableError as e:
     return e.msg
   ""
 
 # #285 on a real 32-bit target: 0x0000_0001_0000_0005 truncates to 5 when the
 # eight length bytes are shifted into a 32-bit `int`, which would let a 4 GiB
 # frame through as a 5-byte one. The uint64 accumulator must reject it.
-doAssert "invalid or exceeds" in
+doAssert "4294967301 bytes exceeds" in
   decodeError("\x82\x7f\x00\x00\x00\x01\x00\x00\x00\x05" & "hello")
 # A 64-bit length with the high bit set (RFC 6455 5.2 forbids it).
-doAssert "invalid or exceeds" in
+doAssert "length is invalid" in
   decodeError("\x82\x7f\x80\x00\x00\x00\x00\x00\x00\x00")
 # RSV bits and reserved opcodes still fail the connection.
 doAssert "reserved bit" in decodeError("\xc2\x00")

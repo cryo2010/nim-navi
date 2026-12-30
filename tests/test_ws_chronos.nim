@@ -210,7 +210,7 @@ suite "chronos websocket lifecycle guards (#289)":
     # reserved for local use, so the close echo must go out with an empty body.
     var th: Thread[WsSrv]
     var port: int
-    var echoed = "<unset>"
+    var echoed: SharedText
     startWsCodelessClose(th, port, echoed)
 
     proc run(): Future[string] {.async.} =
@@ -224,7 +224,7 @@ suite "chronos websocket lifecycle guards (#289)":
     let outcome = waitFor run()
     joinThread(th)
     check outcome == $wmClose & ":" & $closeNoStatus & ":"
-    check echoed == ""                         # empty body on the wire: no 1005 sent
+    check echoed.take() == "body:"             # empty body on the wire: no 1005 sent
 
   test "close should accept a reserved code once the socket is already closed":
     # `receive` reports 1006 on an abrupt EOF and 1005 for a codeless close, so a
@@ -243,8 +243,8 @@ suite "chronos websocket lifecycle guards (#289)":
       try:
         await ws.close(m.closeCode)            # idempotent teardown, not a raise
         result = "closed:" & $m.closeCode
-      except ValueError as e:
-        result = "raised:" & $e.name
+      except ValueError:
+        result = "raised:ValueError"
 
     let outcome = waitFor run()
     joinThread(th)
@@ -300,8 +300,8 @@ suite "chronos websocket protocol-error teardown (#281)":
       try:
         discard await ws.receive()
         result = "no error"
-      except ValueError as e:
-        result = "raised:" & $e.name
+      except ValueError:
+        result = "raised:ValueError"
       # deliberately no close(): the driver must have torn the transport down
       # itself, which is exactly what `sawEof` below proves.
 
@@ -323,8 +323,8 @@ suite "chronos websocket protocol-error teardown (#281)":
       try:
         discard await ws.receive()
         result = "no error"
-      except ValueError as e:
-        result = "raised:" & $e.name
+      except ValueError:
+        result = "raised:ValueError"
 
     let outcome = waitFor run()
     joinThread(th)
@@ -348,8 +348,8 @@ suite "chronos websocket streaming text validation (#282)":
       try:
         while (await r.readChunk()).len > 0: discard
         result = "no error"
-      except ValueError as e:
-        result = "raised:" & $e.name
+      except ValueError:
+        result = "raised:ValueError"
 
     let outcome = waitFor run()
     joinThread(th)
@@ -429,13 +429,13 @@ suite "chronos websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
   # body surfaced as a clean `wmClose` and was echoed back verbatim. It now runs
   # the same checks `receive` does, and a bad frame fails the connection with a
   # 1002 close of its own instead of mirroring the malformed one back (#283).
-  template badCloseAtOpen(trigger: string) =
+  template badCloseAtOpen(trigger: string, code = closeProtocolError) =
     ## Drive `stream()` straight onto the bad close `trigger` produces, and assert
-    ## the client answered 1002 and tore the transport down.
+    ## the client answered `code` and tore the transport down.
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false
-    var reply = ""
+    var reply: SharedText
     startWsMisbehaveClose(th, port, sawEof, reply)
 
     proc run(): Future[string] {.async.} =
@@ -445,21 +445,21 @@ suite "chronos websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
       try:
         discard await ws.stream()
         result = "no error"
-      except ValueError as e:
-        result = "raised:" & $e.name
+      except ValueError:
+        result = "raised:ValueError"
 
     let outcome = waitFor run()
     joinThread(th)
     check outcome == "raised:ValueError"
-    check reply == closePayload(closeProtocolError)   # 1002, not the frame echoed
+    check reply.take() == closePayload(code)          # not the frame echoed
     check sawEof                                      # torn down, not leaked
 
-  template badCloseMidMessage(trigger: string) =
+  template badCloseMidMessage(trigger: string, code = closeProtocolError) =
     ## The same, for a bad close that interrupts a message already being streamed.
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false
-    var reply = ""
+    var reply: SharedText
     startWsMisbehaveClose(th, port, sawEof, reply)
 
     proc run(): Future[string] {.async.} =
@@ -471,14 +471,14 @@ suite "chronos websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
       try:
         discard await r.readChunk()            # the bad close
         result.add "|no error"
-      except ValueError as e:
-        result.add "|raised:" & $e.name
+      except ValueError:
+        result.add "|raised:ValueError"
       result.add "|" & $r.closeCode            # what `receive` would report too
 
     let outcome = waitFor run()
     joinThread(th)
-    check outcome == "aa|raised:ValueError|" & $closeProtocolError
-    check reply == closePayload(closeProtocolError)
+    check outcome == "aa|raised:ValueError|" & $code
+    check reply.take() == closePayload(code)
     check sawEof
 
   test "stream() should answer a close code that may not be sent with 1002":
@@ -487,8 +487,8 @@ suite "chronos websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
   test "stream() should answer a 1-byte close payload with 1002":
     badCloseAtOpen("closeshort")
 
-  test "stream() should answer a close with an invalid-UTF-8 reason with 1002":
-    badCloseAtOpen("closeutf8")
+  test "stream() should answer a close with an invalid-UTF-8 reason with 1007":
+    badCloseAtOpen("closeutf8", closeInvalidPayload)
 
   test "stream() should answer a masked close frame with 1002":
     badCloseAtOpen("closemasked")              # RFC 6455 5.1: never masked
@@ -496,15 +496,15 @@ suite "chronos websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
   test "readChunk should answer an invalid close code mid-message with 1002":
     badCloseMidMessage("midclosebad")
 
-  test "readChunk should answer an invalid-UTF-8 close reason mid-message with 1002":
-    badCloseMidMessage("midcloseutf8")
+  test "readChunk should answer an invalid-UTF-8 close reason mid-message with 1007":
+    badCloseMidMessage("midcloseutf8", closeInvalidPayload)
 
   test "readChunk should answer a masked close mid-message with 1002":
     # Rejected a step earlier than the others (in `readDataFrame`, before the close
     # handling), so this pins that the reader still reports 1002 like the rest.
     badCloseMidMessage("midclosemasked")
 
-  test "a valid close mid-message should still end the stream with its code":
+  test "a valid close mid-message should cut the stream off with its code":
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false                         # not asserted here: nothing failed
@@ -516,12 +516,13 @@ suite "chronos websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
       await ws.send("midcloseok")
       let r = await ws.stream()
       result = await r.readChunk()
-      result.add "|" & $(await r.readChunk()).len    # the close truncates the message
+      try: result.add "|" & $(await r.readChunk()).len
+      except IOError: result.add "|cut"              # the message is not whole
       result.add "|" & $r.closeCode
 
     let outcome = waitFor run()
     joinThread(th)
-    check outcome == "aa|0|" & $closeGoingAway
+    check outcome == "aa|cut|" & $closeGoingAway
 
 suite "chronos websocket streamed-write guards":
   # `write`/`finishWrite` used to poke a torn-down transport and fail with whatever
@@ -584,7 +585,7 @@ suite "chronos websocket handshake response (vortex #432)":
   test "the selected subprotocol should be readable, and abort should send no close frame":
     var th: Thread[WsSrv]
     var port: int
-    var after: string
+    var after: SharedText
     startWsProtocol(th, port, after)
     proc run(): Future[string] {.async.} =
       let api = newNavi()
@@ -597,12 +598,13 @@ suite "chronos websocket handshake response (vortex #432)":
     let selected = waitFor run()
     joinThread(th)
     check selected == "json"
-    check after == ""
+    check after.take() == ""
 
   test "a refused handshake should raise the status and headers":
     var th: Thread[WsSrv]
     var port: int
-    var after, got: string
+    var after: SharedText
+    var got: string
     startWsProtocol(th, port, after)
     proc run(): Future[string] {.async.} =
       let api = newNavi()

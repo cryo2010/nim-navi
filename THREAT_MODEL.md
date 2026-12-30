@@ -53,7 +53,7 @@ Security controls that are **opt-in** (off until you set them):
 | Opt-in | Field / flag |
 |--------|--------------|
 | Response body cap (decompression-bomb guard) | `maxResponseBytes` (default `0`, unbounded) |
-| WebSocket message cap | `websocket(..., maxMessageBytes)` (default `0`, unbounded) |
+| WebSocket message cap | `websocket(..., maxMessageBytes)` (default `0`: 64 MiB for a frame, unbounded for a message) |
 | Per-phase timeouts | `timeouts.connect` / `.read` / `.total` (default `0`) |
 | TLS version floor/ceiling | `tls.minVersion` / `tls.maxVersion` |
 | TLS cipher restriction | `tls.ciphers` / `tls.cipherSuites` |
@@ -238,12 +238,14 @@ indefinitely, or spin.
   (`src/navi/backend/h3client.cpp`).
 - **Oversized chunks / framing.** The HTTP/1.1 chunk size is bounded and HTTP/2
   frame/padding violations raise, as under Tampering.
-- **WebSocket frames / messages.** A single WebSocket frame is capped at 64 MiB
-  (always on) and a reserved opcode or an out-of-range 64-bit length fails the
+- **WebSocket frames / messages.** A single WebSocket frame is capped at 64 MiB, or at a
+  larger `maxMessageBytes` (`ws.stream()` never holds more than 64 KiB of one), and a
+  reserved opcode or an out-of-range 64-bit length fails the
   connection (`src/navi/proto/ws.nim`). A *reassembled* message (across continuation
-  frames) is bounded by the **opt-in** `websocket(..., maxMessageBytes)`; past it navi
-  closes with 1009 and raises `WsMessageTooLarge`, so a peer cannot grow one message
-  without bound.
+  frames) is bounded by the **opt-in** `websocket(..., maxMessageBytes)`; once a frame's
+  header takes the message past it navi closes with 1009 and raises `WsMessageTooLarge`,
+  so a peer cannot grow one message without bound. Memory is taken as the payload arrives,
+  not on the word of the header.
 - **Cached responses.** The store of `mw.cache` is bounded in bytes and entries (64 MiB and
   10,000 by default) whatever `max-age` says, and evicts the least recently used
   (`src/navi/private/mw/httpcache.nim`).
@@ -262,6 +264,11 @@ indefinitely, or spin.
   taking what is sent), and the whole request. These are
   **opt-in**; `total` is enforced on all four backends, `connect`/`read` on the
   native ones.
+- **Silent name servers.** `getaddrinfo` cannot be interrupted, so it runs on threads that a
+  request can walk away from (`src/navi/backend/resolver.nim`). Lookups that were given up do
+  not count against the 64 that may run at a time, but there are at most 512 threads per
+  process, and three lookups per name. Whoever makes navi look up 512 silent names within
+  half a minute can still hold up other lookups. With `--threads:off` each one blocks.
 - **HTTP/2 flow control and push.** navi advertises a bounded flow-control window
   and keeps server push disabled (`src/navi/proto/h2/conn.nim`), so a server
   cannot push unsolicited responses at the client.
@@ -269,8 +276,8 @@ indefinitely, or spin.
 **Verified by:** `test_h2_hpack.nim` (decoded-list bomb), `test_h2_conn.nim` (DoS
 limits, flow control, padding), `test_entries.nim` and `test_stream_decompress.nim`
 (`maxResponseBytes`), `tests/interop/http3/hostile_test.nim` (HTTP/3), `test_ws.nim` (frame/message caps, reserved opcode, oversized
-length), `test_cookies.nim` (limits of the jar), `test_httpdate.nim` (mutated headers),
-`retry.nim` coverage in `test_async.nim`.
+length), `dns_spec.nim` (silent name servers), `test_cookies.nim` (limits of the jar),
+`test_httpdate.nim` (mutated headers), `retry.nim` coverage in `test_async.nim`.
 
 ### Elevation of Privilege
 

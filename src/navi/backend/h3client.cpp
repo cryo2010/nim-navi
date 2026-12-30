@@ -217,6 +217,8 @@ struct Stream {
   bool buffered = false;          // the response is taken as a whole. (A streaming read
                                   // drains it incrementally, and navi caps it.)
   unsigned long long max_body = 0;  // the most body to buffer for it (0 = unlimited)
+  unsigned long long max_encoded = 0;  // ... with a Content-Encoding; navi then caps what
+                                       // it decodes to
   int too_large = 0;              // 1: the body exceeded max_body,
                                   // 2: a header section exceeded kMaxFields. Nothing
                                   // more is taken in, nor waited for: navi raises
@@ -294,6 +296,7 @@ struct H3Conn {
   bool draining = false;    // peer closed the connection gracefully (CONNECTION_CLOSE /
                             // draining): a clean end, not a transport error
   bool goaway = false;      // the peer sent a GOAWAY: no new request may start on it
+  bool answered = false;    // a response has begun, be it an interim one
   int close_tls_alert = -1; // TLS alert to report in the CONNECTION_CLOSE written at
                             // teardown, as crypto_error(alert) instead of NO_ERROR:
                             // set when navi itself fails the connection over TLS
@@ -312,7 +315,14 @@ struct H3Conn {
   std::unordered_map<int64_t, Stream> streams;   // by id; see Stream for how long
   std::size_t held = 0;     // memory that is kept for released streams only
   std::uint64_t opened = 0;   // when the last stream was opened on it, 0 = none was
-  bool failed = false;      // send_step failed: see there
+  std::uint64_t heard = 0;    // when a datagram last came
+  std::uint64_t last_io = 0;  // when a datagram last went out or was taken in
+  bool idled = false;         // that was too long ago at some time (see idled_out)
+  // The first error on the connection (`fail`). It is of no use after that, though ngtcp2
+  // does not say so: it would go on waiting for a peer that has been told nothing.
+  bool failed = false;
+  int fail_code = 0;
+  char fail_msg[kErrMax] = "";
   bool writing = false;     // in send_step, where a body producer may call back into navi
   bool reset_waiting = false;   // a reset has not been written yet
   bool paused = false;          // some stream is
@@ -343,6 +353,9 @@ struct H3Conn {
     if (fd >= 0) ::close(fd);
   }
 };
+
+// The idle timeout we advertise (see navi_h3_new).
+constexpr std::uint64_t kMaxIdle = 30 * NGTCP2_SECONDS;
 
 // Released streams may keep this much of their requests before the connection gets no new
 // ones: a server that acknowledges nothing must not make a client hoard bodies.
@@ -509,6 +522,19 @@ int on_decrypt(std::uint8_t *dest, const ngtcp2_crypto_aead *aead,
   return rv;
 }
 
+// Hand nghttp3 what came on a stream: how much of it counts as taken in, <0 = error.
+// nghttp3 overlooks the end of a unidirectional stream that comes with the stream's type,
+// and the end of the control stream or a QPACK stream is an error (RFC 9114 6.2.1).
+nghttp3_ssize feed_h3(H3Conn *c, std::int64_t stream_id, const std::uint8_t *data,
+                      std::size_t datalen, bool fin) {
+  const bool apart = fin && datalen > 0 && !ngtcp2_is_bidi_stream(stream_id);
+  const nghttp3_ssize n =
+    nghttp3_conn_read_stream(c->h3, stream_id, data, datalen, fin && !apart);
+  if (n < 0 || !apart) return n;
+  const nghttp3_ssize rv = nghttp3_conn_read_stream(c->h3, stream_id, nullptr, 0, 1);
+  return rv < 0 ? rv : n;
+}
+
 int on_recv_stream_data(ngtcp2_conn *conn, std::uint32_t flags,
                         std::int64_t stream_id, std::uint64_t, const std::uint8_t *data,
                         std::size_t datalen, void *ud, void *) {
@@ -533,7 +559,7 @@ int on_recv_stream_data(ngtcp2_conn *conn, std::uint32_t flags,
     return 0;   // the flow-control offsets are extended when it is replayed
   }
   if (auto it = c->streams.find(stream_id); it != c->streams.end()) ++it->second.moved;
-  nghttp3_ssize n = nghttp3_conn_read_stream(c->h3, stream_id, data, datalen, fin);
+  nghttp3_ssize n = feed_h3(c, stream_id, data, datalen, fin != 0);
   if (n < 0) {
     // Recorded here, where the reason exists: all ngtcp2 passes back out is
     // NGTCP2_ERR_CALLBACK_FAILURE, and navi_h3_recv now keeps whatever this callback
@@ -659,6 +685,8 @@ int on_recv_header(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
         if (!vs.empty() && end && *end == '\0' && cl >= 0)
           s->content_length = cl;   // ignore a malformed value (stays -1)
       }
+      if (nm == "content-encoding" && s->status >= 200 && s->max_body > 0)
+        s->max_body = s->max_encoded;
     }
   } catch (...) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -700,7 +728,7 @@ int on_end_headers(nghttp3_conn *, std::int64_t stream_id, int, void *cud, void 
   auto it = c->streams.find(stream_id);
   if (it == c->streams.end()) return 0;
   Stream &s = it->second;
-  s.began = true;
+  s.began = c->answered = true;
   s.fields = 0;
   if (s.status >= 200) {
     if (s.too_large != 2) s.headers_done = true;   // cut off: they are not all there
@@ -734,7 +762,7 @@ int on_recv_data(nghttp3_conn *, std::int64_t stream_id, const std::uint8_t *dat
   } catch (...) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
   }
-  // nghttp3_conn_read_stream's return (extended in on_recv_stream_data) does NOT
+  // feed_h3's return (extended in on_recv_stream_data) does NOT
   // count the DATA payload delivered here. Credit the CONNECTION window now (so other
   // streams on the shared connection are never starved), but DEFER the per-stream
   // credit until navi_h3_read_body drains the bytes to the app. That deferral is the
@@ -1091,6 +1119,20 @@ int verify_alert(long verify_result) noexcept {
   }
 }
 
+// The connection is over, because of the error that has just been recorded. Kept, as the
+// caller may first look at what arrived ahead of it, and not learn of it until the next
+// call: every one that moves the connection then fails with the same reason.
+int fail(H3Conn *c) noexcept {
+  if (!c->failed) {
+    c->failed = true;
+    c->fail_code = g_err_code;
+    std::memcpy(c->fail_msg, g_err_msg, sizeof c->fail_msg);
+  } else {
+    set_error(c->fail_code, "%s", c->fail_msg);
+  }
+  return -1;
+}
+
 // Fill buf with the next datagram to send: its length, 0 = nothing, <0 = error.
 ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
   // What a producer calls in turn must not come back in here: nghttp3 and ngtcp2 are in the
@@ -1098,7 +1140,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
   if (c->writing) return 0;
   // Once this has failed, ngtcp2 may still have a packet in the making, in the `buf` of
   // that call. Another call would go on writing there.
-  if (c->failed) return -1;
+  if (c->failed) return fail(c);
   struct Writing {
     H3Conn *c;
     explicit Writing(H3Conn *conn) : c(conn) { c->writing = true; }
@@ -1116,8 +1158,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
       if (sveccnt < 0) {
         set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 writev_stream: %s",
                   nghttp3_strerror(static_cast<int>(sveccnt)));
-        c->failed = true;
-        return -1;
+        return fail(c);
       }
       flush_aborts(c);   // a producer has just raised: its reset goes out right here
     }
@@ -1167,8 +1208,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
     if (wrote < 0) {
       set_error(NAVI_H3_ERR_NETWORK, "ngtcp2 writev_stream: %s",
                 ngtcp2_strerror(static_cast<int>(wrote)));
-      c->failed = true;
-      return -1;
+      return fail(c);
     }
     if (ndatalen > 0)
       nghttp3_conn_add_write_offset(c->h3, stream_id, static_cast<std::size_t>(ndatalen));
@@ -1733,8 +1773,30 @@ int navi_h3_handshake_done(H3Conn *c) {
   return ngtcp2_conn_get_handshake_completed(c->conn);
 }
 
+// Whether the server has dropped the connection by now, without a word: it does so when the
+// lesser of the two idle timeouts has passed (RFC 9000 10.1). What we send needs time to
+// get there, so a little earlier too. ngtcp2 would not tell: its own idle timer starts anew
+// with a datagram that has been waiting in the socket all the while.
+static bool idled_out(H3Conn *c) {
+  std::uint64_t limit = kMaxIdle;
+  const auto *peer = ngtcp2_conn_get_remote_transport_params(c->conn);
+  if (peer && peer->max_idle_timeout > 0) limit = std::min(limit, peer->max_idle_timeout);
+  const std::uint64_t margin = std::min({3 * ngtcp2_conn_get_pto(c->conn),
+                                         std::uint64_t{NGTCP2_SECONDS}, limit / 2});
+  return now_ns() - c->last_io >= limit - margin;
+}
+
+// A datagram went out or was taken in. After a pause that was too long this is no sign of
+// life: an event loop that was blocked comes to it before anybody asks navi_h3_accepts.
+static void took_part(H3Conn *c) {
+  c->idled = c->idled || idled_out(c);
+  c->last_io = now_ns();
+}
+
 ngtcp2_ssize navi_h3_send(H3Conn *c, std::uint8_t *buf, std::size_t buflen) {
-  return send_step(c, {buf, buflen});
+  const ngtcp2_ssize n = send_step(c, {buf, buflen});
+  if (n > 0) took_part(c);
+  return n;
 }
 
 // Returns 0 on success, 1 if the peer closed the connection gracefully (a clean end,
@@ -1743,11 +1805,15 @@ ngtcp2_ssize navi_h3_send(H3Conn *c, std::uint8_t *buf, std::size_t buflen) {
 // instead of treating a normal server shutdown as an abnormal transport failure.
 int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
   clear_error();   // see navi_h3_new: never report a stale reason as this one
+  if (c->failed) return fail(c);
   ngtcp2_pkt_info pi{};
   g_authentic = false;
   int rv = ngtcp2_conn_read_pkt(c->conn, &c->path, &pi, pkt, len, now_ns());
   if (g_authentic) c->peer_answered = true;
-  if (rv == 0) return 0;
+  if (rv == 0) {
+    took_part(c);
+    return 0;
+  }
   // A received CONNECTION_CLOSE (closing/draining) or a drop-connection signal is the
   // peer ending the connection, not an I/O failure. Flag it and report it distinctly;
   // do not log it as an error.
@@ -1768,7 +1834,7 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
   if (rv == NGTCP2_ERR_CRYPTO)
     if (const int alert = ngtcp2_conn_get_tls_alert(c->conn); alert != 0)
       c->close_tls_alert = alert;
-  return -1;
+  return fail(c);
 }
 
 // 1 once the peer has gracefully closed the connection (see navi_h3_recv).
@@ -1785,10 +1851,19 @@ static bool used_up(H3Conn *c) {
 }
 
 // 1 if a new request may start, as far as is known: not closed, no GOAWAY, not too much
-// kept for old ones (kMaxHeld), and not used up.
+// kept for old ones (kMaxHeld), not used up, and not idle for too long. Ask before
+// navi_h3_service, which would take in what is no sign of life any more.
 int navi_h3_accepts(H3Conn *c) {
-  return c->draining || c->goaway || c->failed || c->held > kMaxHeld || used_up(c) ? 0 : 1;
+  return c->draining || c->goaway || c->failed || c->held > kMaxHeld || used_up(c) ||
+         c->idled || idled_out(c) ? 0 : 1;
 }
+
+// Milliseconds since a datagram last came; and when one last went out or was taken in.
+std::uint64_t navi_h3_silent_ms(H3Conn *c) { return (now_ns() - c->heard) / NGTCP2_MILLISECONDS; }
+std::uint64_t navi_h3_last_io(H3Conn *c) { return c->last_io; }
+
+// 1 once the server has begun to answer a request on the connection.
+int navi_h3_answered(H3Conn *c) { return c->answered ? 1 : 0; }
 
 // 1 if a stream was reset and navi_h3_flush has not been called since.
 int navi_h3_reset_waiting(H3Conn *c) { return c->reset_waiting ? 1 : 0; }
@@ -1809,6 +1884,7 @@ std::uint64_t navi_h3_timeout_ms(H3Conn *c) {
 }
 
 int navi_h3_handle_timeout(H3Conn *c) {
+  if (c->failed) return fail(c);
   if (c->paused) {
     c->paused = false;
     for (auto &[sid, s] : c->streams)
@@ -1822,7 +1898,7 @@ int navi_h3_handle_timeout(H3Conn *c) {
       set_error(NAVI_H3_ERR_NETWORK, "timed out");
     else
       set_error(NAVI_H3_ERR_NETWORK, "ngtcp2 handle_expiry: %s", ngtcp2_strerror(rv));
-    return -1;
+    return fail(c);
   }
   return 0;
 }
@@ -1863,13 +1939,12 @@ int navi_h3_flush(H3Conn *c) {
 // faster than we read, and would keep us from ever looking at a timeout again.
 constexpr int kMaxDatagrams = 256;
 
-int navi_h3_max_datagrams(void) { return kMaxDatagrams; }
-
 // Feed the datagrams that have already arrived to the connection, then run its timer if
 // that is due. Never waits and never sends. Returns 0, or -1 with the reason recorded.
 int navi_h3_service(H3Conn *c) {
   clear_error();   // see navi_h3_new
   if (c->writing) return 0;   // (see send_step)
+  if (c->failed) return fail(c);
   std::array<std::uint8_t, 1500> buf{};
   // As many as there are, not just one: a streamed upload otherwise advances one
   // MAX_STREAM_DATA per cycle and crawls. What is left makes the next wait a short one.
@@ -1877,6 +1952,7 @@ int navi_h3_service(H3Conn *c) {
     ssize_t r = recv(c->fd, buf.data(), buf.size(), 0);
     if (r < 0 && navi_h3_io_error(c, errno) != 0) return -1;
     if (r <= 0) break;
+    c->heard = now_ns();
     int rc = navi_h3_recv(c, buf.data(), static_cast<std::size_t>(r));
     if (rc < 0) return -1;
     if (rc > 0) return 0;   // peer closed gracefully; callers check navi_h3_draining
@@ -2062,9 +2138,8 @@ int navi_h3_bind(H3Conn *c) {
   // PendingStreamData), in arrival order, and only now extend the flow-control
   // offsets for it.
   for (const auto &p : c->prebind) {
-    nghttp3_ssize n = nghttp3_conn_read_stream(
-      c->h3, p.id, reinterpret_cast<const std::uint8_t *>(p.data.data()),
-      p.data.size(), p.fin ? 1 : 0);
+    nghttp3_ssize n = feed_h3(
+      c, p.id, reinterpret_cast<const std::uint8_t *>(p.data.data()), p.data.size(), p.fin);
     if (n < 0) {
       set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 read_stream while binding: %s",
                 nghttp3_strerror(static_cast<int>(n)));
@@ -2141,7 +2216,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
       return nullptr;
     }
     // Bind the identity the peer must prove before the handshake, the way the TCP
-    // backends' bindExpectedIdentity does: an IP-literal origin against the
+    // backends' nameTo does: an IP-literal origin against the
     // certificate's iPAddress SAN, every other host against its dNSName SANs (#451).
     std::string ip_host;
     const bool sni_is_ip = ip_literal(sni, ip_host);
@@ -2215,7 +2290,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
 
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
-    settings.initial_ts = now_ns();
+    settings.initial_ts = c->last_io = c->heard = now_ns();
     // Bound the QUIC handshake by navi's connect budget. ngtcp2 defaults this to
     // UINT64_MAX, so a black-holed UDP port used to stall until the 30s idle timer
     // fired no matter what connectMs said (#432); with it set, ngtcp2 fails the
@@ -2245,7 +2320,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
     // lost close datagram, a killed process) instead of leaving that entirely to the
     // server's policy. 30 s is comfortably above the 15 s keep-alive PING below, so a
     // pooled-but-idle connection is kept alive by the PINGs and never trips this.
-    params.max_idle_timeout = 30 * NGTCP2_SECONDS;
+    params.max_idle_timeout = kMaxIdle;
 
     ngtcp2_cid dcid, scid;
     dcid.datalen = 16;
@@ -2394,7 +2469,8 @@ std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
                             const char *req_headers, const char *body,
                             std::size_t body_len, NaviBodyPull pull, void *pull_env,
                             const char *req_trailers, int buffered,
-                            unsigned long long max_body) {
+                            unsigned long long max_body,
+                            unsigned long long max_encoded) {
   try {
     NewStream opened{c};
     const std::int64_t sid = opened.sid;
@@ -2403,6 +2479,7 @@ std::int64_t navi_h3_submit(H3Conn *c, const char *method, const char *path_,
     s.is_head = std::strcmp(method, "HEAD") == 0;   // its Content-Length has no body
     s.buffered = (buffered != 0);
     s.max_body = max_body;
+    s.max_encoded = max_encoded;
 
     if (pull) { s.pull = pull; s.pull_env = pull_env; }     // streamed body
     else if (body && body_len) s.req_body.assign(body, body_len);  // owned copy
@@ -2616,6 +2693,13 @@ int navi_h3_stream_reset(H3Conn *c, std::int64_t sid) {
 int navi_h3_stream_rejected(H3Conn *c, std::int64_t sid) {
   const Stream *s = find_stream(c, sid);
   return (s && s->rejected) ? 1 : 0;
+}
+
+// 1 once a header section of the response to stream `sid` has arrived, an interim one or
+// the final one: the server has the request.
+int navi_h3_stream_began(H3Conn *c, std::int64_t sid) {
+  const Stream *s = find_stream(c, sid);
+  return (s && s->began) ? 1 : 0;
 }
 
 // A number that changes whenever something arrives on stream `sid`, or the server takes,

@@ -40,6 +40,10 @@ proc openConn(s: SseStream) =
   let lid = s.parser.lastEventId()
   if lid.len > 0: h["last-event-id"] = lid
   let handle = s.client.stream(s.verb, s.target, h, s.params, s.cancel, s.body)
+  if s.started and handle.status == 204:   # how a server says not to come back
+    s.closed = true
+    handle.close()
+    return
   if handle.status != 200:
     handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
@@ -257,6 +261,7 @@ proc next*(s: SseStream): Option[SseEvent] =
       sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
       try:
         s.openConn()
+        if s.closed: return none(SseEvent)
       except RequestCancelledError as e:
         s.giveUp(e)
         raise
@@ -291,8 +296,9 @@ template each*(s: SseStream; ev, body: untyped): untyped =
   ## the stream() `each`, this is a real loop, so break/continue/return work:
   ##   let s = api.sse(url)
   ##   s.each(ev): echo ev.event, ": ", ev.data
+  let stream = s                    # not evaluated anew for each event
   while true:
-    let evOpt = s.next()
+    let evOpt = stream.next()
     if evOpt.isNone: break
     let ev = evOpt.get
     body

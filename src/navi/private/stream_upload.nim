@@ -50,6 +50,10 @@ proc newUpload(req: Request, trailersAtEnd: TrailerProducer = nil,
              bodyStream: req.bodyStream, body: req.body, trailers: req.trailers,
              trailersAtEnd: trailersAtEnd, cancel: cancel)
 
+proc checkStopped(up: UploadBody) =
+  ## Raise if the source, which was just called, has closed the handle of the response.
+  if up.stopped: raise newException(IOError, "navi: the upload was stopped")
+
 proc nextChunk(up: UploadBody): string =
   ## The next non-empty chunk, or "" at end of body.
   throwIfCancelled(up.cancel)
@@ -60,6 +64,7 @@ proc nextChunk(up: UploadBody): string =
     result = up.body.substr(up.off, up.off + uploadSliceSize - 1)   # (a slice copies
                                                                      # byte by byte)
     up.off += result.len
+  up.checkStopped()
   throwIfCancelled(up.cancel)          # not the end of the body, if the producer did it
 
 proc lastTrailers(up: UploadBody): Headers =
@@ -67,6 +72,7 @@ proc lastTrailers(up: UploadBody): Headers =
   result = up.trailers
   if up.trailersAtEnd == nil: return
   let late = up.trailersAtEnd()
+  up.checkStopped()
   validateTrailers(late)               # CR/LF injection: `validateRequest` ran long ago
   throwIfCancelled(up.cancel)
   for (k, v) in late.pairs: result.add(k, v)
@@ -191,6 +197,11 @@ proc recvSome(d: Duplex): string =
     if not moved and not d.broken: d.conn.waitEither(limit, write = d.pending)
   d.conn.recvSome()
 
+proc decodePause(d: Duplex) =
+  ## Between two steps of decoding, which can go on for long without a read.
+  d.conn.checkDeadline()
+  throwIfCancelled(d.up.cancel)
+
 proc closedCleanly(d: Duplex): bool = d.conn.closedCleanly()
 
 proc finish(d: Duplex): bool =
@@ -274,7 +285,10 @@ when defined(naviHttp3):
       if up == nil or up.ended or up.stopped: return
       let queued = qc.uploadPending(sid)
       if queued < 0 or queued >= h3UploadWindow: return
-      let chunk = up.nextChunk()
+      let chunk = try: up.nextChunk()
+                  except CatchableError as e:
+                    e.markBodyFailure()
+                    raise
       if chunk.len > 0: qc.uploadSend(sid, chunk)
       else:
         # (If the producer has run past the deadline, `pump` raises before this goes out.)

@@ -11,17 +11,15 @@
 when not defined(naviHttp3):
   {.error: "navi/backend/quic_async is a -d:naviHttp3-only module.".}
 
-import std/[asyncdispatch, monotimes, nativesockets, os, sets, strutils, tables]
+import std/[asyncdispatch, monotimes, nativesockets, sets, strutils, tables]
 from std/times import inMilliseconds
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ../core/cancel     # Request.abort
-import ./quic, ./lifetime, ./timing
+import ../core/altsvc     # the endpoint's standing, reported by quic_common
+from ../core/headers import wireCap
+import ./quic, ./lifetime, ./timing, ./resolve_async
+from ./asyncdispatch import withinMs
 export quic
-
-proc sockSend(fd: cint, buf: pointer, len: csize_t, flags: cint): int
-  {.importc: "send", header: "<sys/socket.h>".}
-proc sockRecv(fd: cint, buf: pointer, len: csize_t, flags: cint): int
-  {.importc: "recv", header: "<sys/socket.h>".}
 
 let invalidFd = osInvalidSocket.AsyncFD
 
@@ -50,9 +48,11 @@ type
     unread: HashSet[int64]            ## streams whose response is still wanted
     leftover: H3Leftover              ## `c` again, once only `unread` keeps it
     limits: Table[int64, H3ReadLimit] ## the streams with a `timeouts.read`
-    heardAt: MonoTime                 ## when the last datagram came
     silent: bool                      ## not even an acknowledgement came in time
     retiring: bool                    ## see `retire`
+    standing: H3Standing
+    endpoint*: AltSvcEndpoint         ## what the client's pool has it for
+    idleSince: MonoTime               ## since when nobody has used it (see `idleMs`)
   QuicConn = QuicConnAsync            ## the name the shared quic_common fragment uses
 
 include ./quic_end
@@ -67,13 +67,7 @@ proc wake(qc: QuicConn) =
 proc step(qc: QuicConn) {.async.} =
   ## One I/O cycle: drain outgoing datagrams, wait for readability / the QUIC
   ## timer / a wake, then feed incoming datagrams and run any due loss recovery.
-  var buf: array[1500, uint8]
-  var n = navi_h3_send(qc.c, addr buf[0], csize_t(buf.len))
-  while n > 0:
-    if sockSend(rawFd(qc.fd), addr buf[0], csize_t(n), 0) < 0:
-      h3CheckSocket(qc.c, osLastError())
-    n = navi_h3_send(qc.c, addr buf[0], csize_t(buf.len))
-  if n < 0:
+  if navi_h3_flush(qc.c) != 0:
     raise newException(QuicError, h3Reason("navi HTTP/3: send failed"))
   qc.wakeSenders()
 
@@ -97,20 +91,10 @@ proc step(qc: QuicConn) {.async.} =
   await signal
   qc.wakeup = nil
 
-  for _ in 1 .. navi_h3_max_datagrams():        # drain incoming datagrams
-    let r = sockRecv(rawFd(qc.fd), addr buf[0], csize_t(buf.len), 0)
-    if r < 0: h3CheckSocket(qc.c, osLastError())
-    if r <= 0: break
-    qc.heardAt = getMonoTime()
-    let rc = navi_h3_recv(qc.c, addr buf[0], csize_t(r))
-    if rc < 0:
-      raise newException(QuicError, h3Reason("navi HTTP/3: read_pkt failed"))
-    if rc > 0:                    # peer closed gracefully: stop reading and let the reader
-      qc.alive = false            # deliver completed streams, then tear down cleanly (#278)
-      break
-  if qc.alive and navi_h3_timeout_ms(qc.c) == 0:   # skip once a graceful close ended it (#278)
-    if navi_h3_handle_timeout(qc.c) != 0:
-      raise newException(QuicError, h3Reason("navi HTTP/3: handle_timeout failed"))
+  if navi_h3_service(qc.c) != 0:
+    raise newException(QuicError, h3Reason("navi HTTP/3: receive failed"))
+  if navi_h3_draining(qc.c) != 0:   # closed gracefully: the reader delivers what is complete
+    qc.alive = false                # and then tears it down (#278)
 
 proc stopIo(qc: QuicConn) =
   ## No datagram goes in or out any more. Idempotent.
@@ -222,17 +206,22 @@ proc abandon(a: Attempt) {.async.} =
   yield a.done
   a.qc.release()                      # it may have finished too, just later
 
-proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConfig,
-                          connectMs = 0, totalMs = 0,
-                          authority = ""): Future[QuicConnAsync] {.async.} =
-  ## `openConnAsync` to a host already resolved to the numeric addresses `ips`.
-  ## Exported for the interop tests; navi reaches it through `openConnAsync`.
-  let dial = initH3Dial(ips, connectMs, totalMs, tls)
+proc openConn(dial: H3Dial, host: string, port: int, sni: string, tls: TlsConfig,
+              authority: string): Future[QuicConnAsync] {.async.} =
+  ## Race the addresses of `dial`, or those of `host` unless that is "".
   var live: seq[Attempt]
   var winner: QuicConn
   let race = Race()
   let hook = onClose(tls.contextStore, race.closer)
   try:
+    if host.len > 0:
+      requireOpen(tls.contextStore)
+      let gaveUp = newFuture[void]("navi.h3.lookUp")
+      race.changed = gaveUp           # so that closing the client ends it
+      let looking = lookUpAsync(host, gaveUp)
+      discard await looking.withinMs(dial.lookUpMs)
+      if not gaveUp.finished: gaveUp.complete()
+      dial.resolved(host, await looking)
     while winner == nil:
       let c = dial.startNext(live.len, port, sni, authority, tls)
       if c != nil:
@@ -270,9 +259,16 @@ proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConf
   asyncCheck reader(winner)
   return winner
 
+proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConfig,
+                          connectMs = 0, totalMs = 0,
+                          authority = ""): Future[QuicConnAsync] =
+  ## `openConnAsync` to a host already resolved to the numeric addresses `ips`.
+  ## Exported for the interop tests; navi reaches it through `openConnAsync`.
+  openConn(initH3Dial(ips, connectMs, totalMs, tls), "", port, sni, tls, authority)
+
 proc openConnAsync*(host: string, port: int, sni: string, tls: TlsConfig,
                     connectMs = 0, totalMs = 0,
-                    authority = ""): Future[QuicConnAsync] {.async.} =
+                    authority = ""): Future[QuicConnAsync] =
   ## Open a QUIC connection, complete the handshake, bind the h3 session, and
   ## start the background reader. `tls` is navi's full TLS policy, honoured as in
   ## `h3Open` (trust store, client credential, cipher bounds, SPKI pins and verify
@@ -283,8 +279,7 @@ proc openConnAsync*(host: string, port: int, sni: string, tls: TlsConfig,
   ## failure -- `QuicTlsError`, carrying the driver's reason, when TLS refused the
   ## connection (#446) -- `ValueError` on a pin / callback rejection, and
   ## `ClientClosedError` if the client that `tls` belongs to is closed, even meanwhile.
-  return await openConnAcrossAsync(h3Addrs(host, port, tls), port,
-                                   (if sni.len > 0: sni else: host), tls,
-                                   connectMs, totalMs, authority)
+  openConn(initH3Dial(@[], connectMs, totalMs, tls), host, port,
+           (if sni.len > 0: sni else: host), tls, authority)
 
 include ./quic_common

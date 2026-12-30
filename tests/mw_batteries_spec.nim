@@ -52,6 +52,17 @@ proc twice(): NaviMiddleware =
   else:
     result = proc(ctx: NaviContext) {.async.} = (await ctx.next(); await ctx.next())
 
+proc rescues(body: string): NaviMiddleware =
+  ## Answers itself when the request times out.
+  when mwBackendName == "sync":
+    result = proc(ctx: NaviContext) =
+      try: ctx.next()
+      except TimeoutError: ctx.res = Response(status: 200, body: body)
+  else:
+    result = proc(ctx: NaviContext) {.async.} =
+      try: await ctx.next()
+      except TimeoutError: ctx.res = Response(status: 200, body: body)
+
 proc upper(runs = new int): NaviMiddleware =
   when mwBackendName == "sync":
     result = proc(ctx: NaviContext) =
@@ -397,3 +408,13 @@ suite mwBackendName & " factory instantiation":
       cache(), rateLimit(10), concurrencyLimit(4),
       bearer("t"), basic("u", "p")]
     check cfg.middleware.len == 5
+
+  test "a middleware's answer for an attempt that timed out reaches the sink":
+    let (deaf, url) = deafServer()
+    let api = withMw(rescues("stale"))
+    api.config.retry.limit = 0
+    api.config.timeouts.attempt = 150
+    let got = new string
+    let res = waitFor api.request(GET, url, initHeaders(), "", sinkTo(got))
+    check (res.status, res.body, got[]) == (200, "", "stale")
+    deaf.close()
