@@ -232,8 +232,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
       # The groups run one after the other: each gets what is left of the whole-batch
       # budget, capped by the per-attempt limit when set (issue #375).
       if deadline.remainingMs <= 0:
-        raise newException(TimeoutError,
-          "navi: request timed out after " & $client.config.totalMs & " ms")
+        raise timedOut(client.config.totalMs)
       for m in members:
         pending[m].req.deadlineMs =
           effectiveAttemptMs(deadline.attemptBudgetMs, client.config.attemptMs)
@@ -282,8 +281,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
     if sleepMs < 0:
       for item in retriers:
         if item.unanswered:
-          raise newException(TimeoutError,
-            "navi: request timed out after " & $client.config.totalMs & " ms")
+          raise timedOut(client.config.totalMs)
         result[item.idx] = item.lastResp
     else:
       if sleepMs > 0: sleep(sleepMs)

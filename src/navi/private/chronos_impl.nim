@@ -10,6 +10,7 @@ export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/[engine, pool, session, proxy, h2glue, sinkgate, exchange]
 import navi/core/[redirect, cookies, digest, cancel, retry, response]
 import navi/core/decompress   # StreamDecoder, for the readChunk decode state
+from navi/core/request import attach
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[chronos, chronos_timers, h2mux_chronos]

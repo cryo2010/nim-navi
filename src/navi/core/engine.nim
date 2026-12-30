@@ -27,11 +27,6 @@ const uncleanEofErr* =
   "navi: TLS connection closed without close_notify; response may be truncated"
   # bodyLengthErr is defined in proto/h2/conn (shared with the h2 muxes).
 
-proc raiseHttpError(req: Request, resp: Response) =
-  raise (ref HttpError)(
-    msg: $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason,
-    response: resp)
-
 template deliverRest*(ctx: typed) =
   ## Give the caller's sink a body that the middleware chain left in `ctx.res`: one from
   ## `mw.cache`, or from a middleware that did not call `next`. As with a body from the
@@ -47,25 +42,25 @@ template deliverRest*(ctx: typed) =
       ctx.res.bodyTruncated = true
 
 proc noteStart(req: Request) =
-  ## For `Request.exchange`: an attempt begins. A later digest answer or a redirect
+  ## For the `Exchange`: an attempt begins. A later digest answer or a redirect
   ## changes the header, so the caller's credentials are taken here.
-  let e = req.exchange
-  if e == nil or not e.recording: return
+  let e = req.exchangeOf
+  if e == nil: return
   e.redirected = false
   e.authorization = req.headers.getAll("authorization")
 
 proc noteRedirect(req: Request) =
-  ## For `Request.exchange`: `req` was answered with a redirect that is followed.
-  let e = req.exchange
-  if e == nil or not e.recording: return
+  ## For the `Exchange`: `req` was answered with a redirect that is followed.
+  let e = req.exchangeOf
+  if e == nil: return
   e.redirected = true
   if not req.verb.isSafe: e.changed.add req.url
 
 proc noteAnswer(req: var Request) =
-  ## For `Request.exchange`: `req`, as it was sent, has its response. Takes the header
+  ## For the `Exchange`: `req`, as it was sent, has its response. Takes the header
   ## fields out of `req`.
-  let e = req.exchange
-  if e == nil or not e.recording: return
+  let e = req.exchangeOf
+  if e == nil: return
   e.answered = true
   e.url = req.url
   e.headers = move req.headers
@@ -617,11 +612,11 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     # that aborts in-flight IO; the sync/batch paths have no such guard, so they carry
     # this cooperative deadline: it caps each backoff sleep and stops the retry loop
     # once the budget is spent, and threads the REMAINING budget into each attempt's
-    # connect deadline via `req.deadlineMs` (issue #359). Armed once, here, so it spans
+    # connect deadline via `req.deadlineMs` (issue #359). Armed once, here, with what
+    # `next` says the middleware left of the time (sync only), so it spans
     # every attempt. On the async backends `totalMsFor` (via `deadlineMs`) is ignored
     # at connect and `backoffWithinDeadline` only trims a sleep the guard would preempt
     # anyway, so behavior there is unchanged.
-    # `deadlineMs` is set already if middleware spent part of the time (sync only).
     var deadline = initRetryDeadline(totalMsFor(client.config, req))
     # A streamed request body (`bodyStream`) can't be rewound once its producer has
     # advanced, so replaying it would send a truncated body. Such a request is never
@@ -676,8 +671,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
       # matching the async guard's expiry (same TimeoutError/message).
       if backoff < 0:
         if gotResp: break
-        raise newException(TimeoutError,
-          "navi: request timed out after " & $client.config.totalMs & " ms")
+        raise timedOut(client.config.totalMs)
       await sleep(backoff)
     enforceMaxResponse(resp, client.config.maxResponseBytes)
     enforceProtocol(client.config, resp.httpVersion)  # strict: used proto in config.http

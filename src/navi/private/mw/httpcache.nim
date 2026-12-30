@@ -14,7 +14,7 @@
 ## The server picks what is stored and for how long, so the store is bounded in bytes and
 ## entries, and drops what was not used for the longest time.
 
-import std/[times, tables, strutils, hashes]
+import std/[times, tables, strutils, hashes, lists, sets]
 import ../../core/[request, response, headers, url, cookies, digest, exchange]
 
 type
@@ -33,27 +33,23 @@ type
     vary: seq[string]       ## request header names this entry varies on
     varyKey: string         ## hash of the values of those headers
 
-  Link = object
-    ## The neighbours in a ring of slots.
-    prev, next: int
-
   Slot = object
     key, uri: string
     entry: CacheEntry
     size: int
-    recent: Link            ## ring of all entries by last use, from slot 0
-    kin: Link               ## ring of the entries for the same URI
+
+  Recency = object
+    ## The entries by last use, the newest first.
+    list: DoublyLinkedList[Slot]
 
   CacheStore* = ref object
     ## In-memory response cache, captured by the `cache()` middleware factory. Bounded by
     ## `maxBytes` and `maxEntries`; the least recently used entry goes first.
     maxBytes, maxEntries: int
     bytes: int
-    slots: seq[Slot]        ## 0 is no entry but the start of the `recent` ring: next is
-                            ## the newest, prev the oldest
-    free: seq[int]          ## slots not in use
-    index: Table[string, int]       ## key -> slot
-    uris: Table[string, int]        ## URI -> one of its slots
+    recent: Recency
+    index: Table[string, DoublyLinkedNode[Slot]]
+    uris: Table[string, HashSet[string]]        ## URI -> its keys
     epochs: array[256, uint32]      ## counts invalidations, by hash of the URI
 
   Freshness* = enum fMiss, fFresh, fStale
@@ -71,6 +67,17 @@ type
     uri: string
     epoch: uint32
 
+when not defined(js):
+  proc `=destroy`(r: Recency) =
+    ## Take the list apart node by node. Left to itself, each node would free the next one
+    ## from within, and a store of many entries would run out of stack.
+    var node = r.list.head
+    while node != nil:
+      let after = node.next
+      node.next = nil
+      node = after
+    `=destroy`(r.list.head)
+
 proc newCacheStore*(maxBytes = 64 * 1024 * 1024, maxEntries = 10_000): CacheStore =
   ## A store for `cache()` that keeps at most `maxBytes` (bodies, headers, keys and an
   ## estimate of the overhead) in at most `maxEntries` responses, and drops the least
@@ -79,7 +86,7 @@ proc newCacheStore*(maxBytes = 64 * 1024 * 1024, maxEntries = 10_000): CacheStor
   if maxBytes <= 0 or maxEntries <= 0:
     raise newException(ValueError,
       "navi: newCacheStore needs a positive maxBytes and maxEntries")
-  CacheStore(maxBytes: maxBytes, maxEntries: maxEntries, slots: newSeq[Slot](1))
+  CacheStore(maxBytes: maxBytes, maxEntries: maxEntries)
 
 const
   cacheableStatuses = [200, 203, 204, 300, 301, 308, 404, 410]
@@ -92,54 +99,29 @@ const
 
 # --- the store ----------------------------------------------------------------
 
-template unlink(s: CacheStore, ring: untyped, i: int) =
-  let (before, after) = (s.slots[i].ring.prev, s.slots[i].ring.next)
-  s.slots[before].ring.next = after
-  s.slots[after].ring.prev = before
-
-template linkAfter(s: CacheStore, ring: untyped, at, i: int) =
-  let after = s.slots[at].ring.next
-  s.slots[i].ring = Link(prev: at, next: after)
-  s.slots[at].ring.next = i
-  s.slots[after].ring.prev = i
-
-proc touch(s: CacheStore, i: int) =
-  s.unlink(recent, i)
-  s.linkAfter(recent, 0, i)
-
-proc remove(s: CacheStore, i: int) =
-  s.unlink(recent, i)
-  if s.slots[i].kin.next == i:
-    s.uris.del s.slots[i].uri
-  else:
-    s.uris[s.slots[i].uri] = s.slots[i].kin.next
-    s.unlink(kin, i)
-  s.index.del s.slots[i].key
-  s.bytes -= s.slots[i].size
-  s.slots[i] = Slot()
-  s.free.add i
+proc drop*(s: CacheStore, key: string) =
+  var node: DoublyLinkedNode[Slot]
+  if not s.index.pop(key, node): return
+  s.recent.list.remove node
+  s.bytes -= node.value.size
+  s.uris.withValue(node.value.uri, keys):
+    keys[].excl key
+    if keys[].len == 0: s.uris.del node.value.uri
 
 proc insert(s: CacheStore, key, uri: string, e: CacheEntry) =
   ## `key` must not be in the store.
-  var size = slotOverhead + 2 * (key.len + uri.len) + e.body.len + e.varyKey.len +
+  var size = slotOverhead + 3 * (key.len + uri.len) + e.body.len + e.varyKey.len +
              e.reason.len + e.httpVersion.len + e.etag.len + e.lastModified.len
   for (name, value) in e.headers.pairs: size += fieldOverhead + name.len + value.len
   for name in e.vary: size += fieldOverhead + name.len
   if size > s.maxBytes div 4: return
   while s.index.len >= s.maxEntries or s.bytes > s.maxBytes - size:
-    s.remove(s.slots[0].recent.prev)
-  let i = if s.free.len > 0: s.free.pop()
-          else: (s.slots.setLen(s.slots.len + 1); s.slots.high)
-  s.slots[i] = Slot(key: key, uri: uri, entry: e, size: size)
+    s.drop(s.recent.list.tail.value.key)
+  let node = newDoublyLinkedNode(Slot(key: key, uri: uri, entry: e, size: size))
+  s.recent.list.prepend node
+  s.index[key] = node
+  s.uris.mgetOrPut(uri, initHashSet[string](2)).incl key
   s.bytes += size
-  s.index[key] = i
-  s.linkAfter(recent, 0, i)
-  let kin = s.uris.getOrDefault(uri)
-  if kin == 0:
-    s.slots[i].kin = Link(prev: i, next: i)
-    s.uris[uri] = i
-  else:
-    s.linkAfter(kin, kin, i)
 
 proc len*(s: CacheStore): int = s.index.len
   ## The number of stored responses.
@@ -319,11 +301,12 @@ proc lookup*(store: CacheStore, req: Request, who = "", now = getTime()): Lookup
   ## Find a stored entry for `req` and classify it fresh / stale / miss. A stale
   ## entry with a validator can be revalidated (see `revalidationHeaders`).
   if not isCacheableRequest(req): return Lookup(kind: fMiss)
-  let i = store.index.getOrDefault(entryKey(req, who))
-  if i == 0: return Lookup(kind: fMiss)
-  let e = store.slots[i].entry
+  let node = store.index.getOrDefault(entryKey(req, who))
+  if node.isNil: return Lookup(kind: fMiss)
+  let e = node.value.entry
   if varyKeyFor(req, e.vary) != e.varyKey: return Lookup(kind: fMiss)
-  store.touch(i)
+  store.recent.list.remove node
+  store.recent.list.prepend node
   let age = currentAge(e, now)
   if e.usable(requestControl(req.headers), age):
     Lookup(kind: fFresh, entry: e, age: age)
@@ -354,10 +337,6 @@ proc begin*(store: CacheStore, url: Url, now = getTime()): Fetch =
 
 proc overtaken*(store: CacheStore, f: Fetch): bool =
   store.epochs[hash(f.uri) and 255] != f.epoch
-
-proc drop*(store: CacheStore, key: string) =
-  let i = store.index.getOrDefault(key)
-  if i != 0: store.remove(i)
 
 proc storeResponse*(store: CacheStore, req: Request, resp: Response, who = "",
                     now = getTime(), began = now) =
@@ -401,10 +380,8 @@ proc invalidate*(store: CacheStore, url: Url) =
   ## Drop every entry for `url`: any verb, credentials and `Vary` (RFC 9111 4.4).
   let uri = uriKey(url)
   inc store.epochs[hash(uri) and 255]
-  while true:
-    let i = store.uris.getOrDefault(uri)
-    if i == 0: break
-    store.remove(i)
+  let keys = store.uris.getOrDefault(uri)
+  for key in keys: store.drop(key)
 
 proc invalidateNamed*(store: CacheStore, url: Url, resp: Response) =
   ## Drop the entries for what the response to an unsafe request for `url` names in

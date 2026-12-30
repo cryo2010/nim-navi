@@ -17,14 +17,13 @@ type
                                 ## be nil. On chronos the code is cancelled instead
     when defined(js): began: float
     else: began: MonoTime
-    recording*: bool            ## whether to fill in the fields below (`mw.cache` asks
-                                ## for it)
     answered*: bool             ## a response came from the network, and not from a
                                 ## middleware
     redirected*: bool           ## a redirect was followed on the way to it
     url*: Url                   ## the request that got the response
     headers*: Headers           ## its header fields as they were sent
     authorization*: seq[string] ## the caller's credentials, without a digest answer
+    error*: ref HttpError       ## what the response was raised as, if it was
     changed*: seq[Url]          ## targets of unsafe requests that led to a redirect
 
 when defined(js):

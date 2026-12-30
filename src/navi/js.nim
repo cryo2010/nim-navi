@@ -33,6 +33,7 @@ import navi/core/cancel          # armHook, disarmHook
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/retry
 import navi/core/[sinkgate, exchange]
+from navi/core/request import attach, raiseHttpError
 import navi/backend/js
 import navi/backend/jsws
 
@@ -56,7 +57,7 @@ type
     idx: int                 ## index of the next middleware to run
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call)
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
-    exchange*: Exchange      ## internal: for navi's own middleware
+    exchange: Exchange       ## for navi's own middleware
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.closure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -76,7 +77,7 @@ type
       ## the change applies from the next request on. (The runtime owns
       ## connections, so `tls` and `http` are handled by `fetch`, and a `proxy` is
       ## refused by `newNavi`.)
-    jar*: CookieJar         ## kept off-browser; nil in a browser (its store owns cookies)
+    jar: CookieJar          ## kept off-browser; nil in a browser (its store owns cookies)
 
 proc initNaviConfig*(): NaviConfig =
   ## The only way to build a config (`NaviConfig` requires every field). Safe
@@ -140,12 +141,6 @@ proc clearTlsSecrets*(client: Navi) =
   clearTlsSecrets(client.config.tls)
 
 # --- request core (wrapped by middleware in request/stream) ---
-proc maybeThrow(client: Navi, req: Request, resp: Response) =
-  if client.config.wantsThrow and not resp.ok:
-    raise (ref HttpError)(
-      msg: $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason,
-      response: resp)
-
 proc runCore(client: Navi, req0: Request, cancel: CancelToken,
              userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
   ## The innermost `next`: buffered request with the policy navi owns here (cookie
@@ -210,7 +205,8 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
     replayed = false
     await sleep(backoffMs(attempt, resp, policy))
   enforceMaxResponse(resp, client.config.maxResponseBytes)
-  client.maybeThrow(req, resp)      # HttpError carries the buffered body
+  if client.config.wantsThrow and not resp.ok:
+    raiseHttpError(req, resp)      # HttpError carries the buffered body
   # Delivery-rule fallback: deliver a surfaced final body that was buffered (a gate
   # miss, e.g. a retry-budget-exhausted final with throwHttpErrors off) to the sink in
   # one call, then clear it. Mirrors the native engine fallback. The buffered body came
@@ -242,7 +238,7 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
-    ctx.req.exchange = ctx.exchange
+    ctx.req.attach ctx.exchange
     # `timeouts.total` counts from the start of the call, the middleware included.
     ctx.req.deadlineMs = ctx.exchange.remainingMs(ctx.clientv.config.totalMs)
     ctx.res = await runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate)

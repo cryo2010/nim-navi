@@ -6,13 +6,15 @@
 #
 # Not a standalone module -- compiled as part of navi/mw.nim.
 
-import std/os
+import std/[importutils, os]
 import navi/core/exchange
 import navi/private/mw/ratelimit
 
 template mkMw(ctx, body: untyped) =
   result = (proc(ctx: NaviContext) = body)
 template chainNext(ctx: untyped) = ctx.next()
+
+privateAccess(NaviContext)
 
 proc concurrencyLimit*(maxInFlight: int): NaviMiddleware =
   ## No-op on the sync client: requests are already serial, so there is nothing to

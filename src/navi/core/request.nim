@@ -192,8 +192,9 @@ type
                                 ## means "use config.timeouts.total". The sync and batch
                                 ## retry loops set this to the REMAINING whole-request
                                 ## budget before each attempt so a retried attempt does
-                                ## not get a fresh `totalMs` (issue #359). The async
-                                ## backends ignore it (their outer `guard` bounds the
+                                ## not get a fresh `totalMs` (issue #359), and on sync and
+                                ## js `next` sets it to what the middleware left of
+                                ## `total`. The native async backends ignore it (their outer `guard` bounds the
                                 ## whole request); their connect already `discard`s the
                                 ## total deadline.
     abort*: CancelToken         ## asyncdispatch only, nil elsewhere: tripped when nobody
@@ -204,11 +205,25 @@ type
                                 ## stream) registers a hook here that takes it down, and
                                 ## no new step may begin. On the request because every
                                 ## step has that at hand; set by the engine.
-    exchange*: Exchange         ## what the middleware wants to know about the sending
-                                ## of this request; nil without middleware. Set by `next`.
+    exchange: Exchange          ## what the middleware wants to know about the sending of
+                                ## this request (see `exchangeOf`); set by `next`
 
 proc isSafe*(verb: HttpVerb): bool = verb in {GET, HEAD, OPTIONS}
   ## Whether the method is safe (RFC 9110 9.2.1), i.e. asks for no change on the server.
+
+proc exchangeOf*(req: Request): Exchange = req.exchange
+  ## nil without middleware.
+
+proc attach*(req: var Request, e: Exchange) = req.exchange = e
+
+proc raiseHttpError*(req: Request, resp: Response) =
+  ## `resp` is an error that the caller gets as an exception. The `Exchange` keeps it, so
+  ## that a middleware can tell it from the error of another request.
+  let e = (ref HttpError)(
+    msg: $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason,
+    response: resp)
+  if req.exchange != nil: req.exchange.error = e
+  raise e
 
 proc carriesBody*(req: Request): bool =
   ## Whether this request will put content on the wire: a buffered body, a sync
@@ -271,9 +286,9 @@ proc attemptMs*(opts: NaviConfigBase): int = min(opts.timeouts.attempt, maxBudge
 proc totalMsFor*(opts: NaviConfigBase, req: Request): int =
   ## The total/connect budget to use for this attempt: the request's per-attempt
   ## `deadlineMs` override when set (the remaining whole-request budget threaded by
-  ## the sync/batch retry loop, issue #359), else the config's `total`. Only the
-  ## sync backend acts on this at connect; the async backends bound the whole
-  ## request with their outer `guard` instead.
+  ## `next` and the sync/batch retry loop, issue #359), else the config's `total`. The
+  ## sync backend acts on this at connect and js for a `fetch`; the native async
+  ## backends bound the whole request with their outer `guard` instead.
   if req.deadlineMs > 0: req.deadlineMs else: opts.totalMs
 proc expectContinueMs*(opts: NaviConfigBase): int = min(opts.expectContinueMs, maxBudgetMs)
   ## How long to wait for an interim `100 Continue` before sending an HTTP/1.1

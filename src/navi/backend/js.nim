@@ -267,8 +267,8 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
     raise fetchRejected()
   finally:
     cancel.disarmHook(hook)
-  if req.exchange != nil and req.exchange.recording:
-    let e = req.exchange
+  let e = req.exchangeOf
+  if e != nil:
     e.answered = true
     e.redirected = res["redirected"].to(bool)
     e.url = if e.redirected: parseUrl($res["url"].to(cstring)) else: req.url

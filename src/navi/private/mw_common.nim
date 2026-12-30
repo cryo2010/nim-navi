@@ -16,8 +16,11 @@
 # as part of navi/mw.nim and each navi/<backend>/mw.nim.
 
 import std/base64
+from navi/core/request import attach, isSafe, raiseHttpError
 import navi/private/mw/httpcache
 export httpcache.CacheStore, httpcache.newCacheStore
+
+when defined(js): privateAccess(Navi)        # its cookie jar
 
 proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch, hasBody: bool) =
   ## Store what the network (or an inner middleware) answered.
@@ -51,9 +54,8 @@ proc checkServed(ctx: NaviContext) =
   ## For a response from the store, what the engine does for one from the network.
   enforceMaxResponse(ctx.res, ctx.client.config.maxResponseBytes)
   if ctx.client.config.wantsThrow and not ctx.res.ok:
-    raise (ref HttpError)(msg: $ctx.req.verb & " " & $ctx.req.url & " -> " &
-                               $ctx.res.status & " " & ctx.res.reason,
-                          response: ctx.res)
+    ctx.req.attach ctx.exchange
+    raiseHttpError(ctx.req, ctx.res)
 
 proc cache*(store = newCacheStore()): NaviMiddleware =
   ## Serve fresh responses from `store`, revalidate stale ones (If-None-Match /
@@ -66,7 +68,6 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
   ## a response from the network that went to one is not stored.
   mkMw(ctx):
     let ex = ctx.exchange
-    ex.recording = true
     ex.answered = false
     ex.changed.setLen 0
     let target = ctx.req.url

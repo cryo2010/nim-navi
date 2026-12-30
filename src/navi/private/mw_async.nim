@@ -8,7 +8,7 @@
 # Not a standalone module -- do not `nim check` this file directly; it is compiled
 # as part of each navi/<backend>/mw.nim.
 
-import std/lists
+import std/[importutils, lists]
 import navi/core/[cancel, exchange]
 import navi/private/mw/ratelimit
 when defined(js):
@@ -19,6 +19,8 @@ else:
 template mkMw(ctx, body: untyped) =
   result = (proc(ctx: NaviContext) {.async.} = body)
 template chainNext(ctx: untyped) = await ctx.next()
+
+privateAccess(NaviContext)
 
 # --- a queue for a limited number of places ------------------------------------
 
