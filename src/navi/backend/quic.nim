@@ -101,7 +101,8 @@ type
 
   H3Standing* = object
     ## What a connection has shown of its endpoint, for the backoff in core/altsvc.
-    answered*: bool        ## it has answered a request, as last seen
+    answered*: bool        ## it answers requests, as last seen
+    failures: int          ## of requests since the last one that was answered
     judged: bool           ## its failure to has been counted
 
   QuicConn* = ref object
@@ -115,7 +116,7 @@ type
     bounded: bool
     deadline: MonoTime
     standing: H3Standing
-    endpoint*: AltSvcEndpoint   ## what the client's pool has it for
+    endpoint*: AltSvcEndpoint   ## where it goes to, if the client looked that up
     idleSince: MonoTime         ## the end of its last `request`
 
 proc ngtcp2_version(least: cint): ptr Ngtcp2Info
@@ -713,6 +714,10 @@ proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
                       (if sni.len > 0: sni else: host), authority, tls)
   QuicConn(handle: h)
 
+proc accepts*(c: QuicConn): bool =
+  ## Whether the connection takes requests, going by what has been read from it so far.
+  c.handle != nil and navi_h3_accepts(c.handle) != 0
+
 proc alive*(c: QuicConn): bool =
   ## Whether the connection is still usable: the handle is open, and among what has
   ## arrived since the last request there was no error, CONNECTION_CLOSE or GOAWAY. The
@@ -721,28 +726,29 @@ proc alive*(c: QuicConn): bool =
   ## that has been idle for as long as the peer allows, or nearly, is over as well. Of any
   ## other that the peer dropped silently it cannot know: callers re-open on the
   ## `QuicError` that the next request then gets.
-  c.handle != nil and navi_h3_accepts(c.handle) != 0 and navi_h3_service(c.handle) == 0 and
-    navi_h3_accepts(c.handle) != 0 and navi_h3_flush(c.handle) == 0
+  c.accepts and navi_h3_service(c.handle) == 0 and c.accepts and navi_h3_flush(c.handle) == 0
 
 # A handshake does not show that an endpoint works: there may be nothing behind it, or a
 # path that drops larger packets. So the callers report how each request went.
 
 proc look*(s: var H3Standing, handle: pointer) =
-  ## To be called before `handle` is closed, too.
-  if handle != nil and navi_h3_answered(handle) != 0: s.answered = true
+  ## To be called before `handle` is closed, too. A connection that has answered can lose a
+  ## request to a reset or a timeout, but one that then answers nothing works no more.
+  if handle != nil and navi_h3_answered(handle) != 0: s.answered = s.failures < 3
 
 proc report*(s: var H3Standing, handle: pointer, cache: AltSvcCache, host: string,
-             port: int, failed: bool) =
+             port: int, endpoint: AltSvcEndpoint, failed: bool) =
   ## A request to the origin `host` and `port` was answered, or `failed` because of the
-  ## endpoint. All that fail with one connection count once.
+  ## `endpoint` that it went to. All that fail with one connection count once.
+  s.failures = if failed: s.failures + 1 else: 0
   s.look(handle)
-  if not failed: cache.markWorking("https", host, port)
+  if not failed: cache.markWorking("https", host, port, endpoint)
   elif not (s.answered or s.judged):
     s.judged = true
-    cache.markUnanswered("https", host, port)
+    cache.markUnanswered("https", host, port, endpoint)
 
 proc report*(c: QuicConn, cache: AltSvcCache, host: string, port: int, failed: bool) =
-  c.standing.report(c.handle, cache, host, port, failed)
+  c.standing.report(c.handle, cache, host, port, c.endpoint, failed)
 
 type H3Leftover* = object
   ## Frees the driver of a dead connection whose last reader was dropped, not finished.
@@ -823,8 +829,8 @@ proc close*(c: QuicConn) =
     c.handle = nil
 
 proc busy*(c: QuicConn): bool = c.busy
-proc idleMs*(c: QuicConn): int = int((getMonoTime() - c.idleSince).inMilliseconds)
   ## Whether a request is under way, as its body producer sees it.
+proc idleMs*(c: QuicConn): int = int((getMonoTime() - c.idleSince).inMilliseconds)
 
 proc sendResets(c: QuicConn) =
   ## Send the reset of a stream that was let go. There is no background task to do it, and
@@ -1526,10 +1532,19 @@ when compileOption("threads"):
     hbuf.setLen(int(hlen))
     (p, int(status), parseH3Fields(hbuf))
 
+  proc inherited(p: WsH3Pump): bool =
+    ## Whether `p` is from before a fork, and so the parent's: nothing drives it here. Its
+    ## pipes are shared, so a wait would take the signals that the parent waits for.
+    p.worker.forks != forks
+
+  proc checkOurs(p: WsH3Pump) =
+    if p.inherited: raise newException(IOError, tunnelClosedErr)
+
   proc wsSend*(p: WsH3Pump, data: string, control: bool, totalMs: int) =
     ## Send a frame and wait until it is written, which takes room in the peer's window: at
     ## most `totalMs`, and at most `readMs` without the peer taking anything. A `control`
     ## frame does not wait, within the limit of `ControlBacklog`.
+    p.checkOurs()
     p.toNet.put(data)
     p.sent += data.len
     navi_h3_wake(p.conn)
@@ -1555,6 +1570,7 @@ when compileOption("threads"):
 
   proc wsGoodbye*(p: WsH3Pump, ms: int) =
     ## Give what was sent `ms` to get out, before `wsClose` drops the connection.
+    if p.inherited: return
     let ends = deadlineAfter(ms)
     while not p.over.load() and p.written.load() < p.sent and remainingMs(ends) > 0:
       navi_h3_await(p.conn, cint(remainingMs(ends)))
@@ -1568,6 +1584,7 @@ when compileOption("threads"):
 
   proc wsDataWaiting*(p: WsH3Pump, ms: int): bool =
     ## True if an inbound chunk is queued within ~`ms` (coarse poll; for ws keepalive).
+    p.checkOurs()
     var left = ms
     while true:
       if p.toApp.len > 0: return true
@@ -1593,6 +1610,7 @@ when compileOption("threads"):
     ## to a deadline instead of parking on a blocking `recv()`, and raise navi's
     ## TimeoutError once it lapses with nothing delivered -- matching h1/h2, where each
     ## read is bounded by readMs. With `readMs` 0 this is the original blocking recv.
+    p.checkOurs()
     if p.readMs <= 0: return p.wsTake()
     if not p.wsDataWaiting(p.readMs):
       raise newException(response.TimeoutError, readTimeoutMsg(p.readMs))
@@ -1601,9 +1619,7 @@ when compileOption("threads"):
   proc wsClose*(p: WsH3Pump) =
     ## Stop the pump, wait for its end, then free the connection and shared state.
     ## Idempotent per WebSocket (the sync ws guards on `open`).
-    if p == nil: return
-    # One from before a fork is the parent's: here nothing drives it, nor ends it.
-    if p.worker.forks != forks: return
+    if p == nil or p.inherited: return
     p.stop.store(true)
     navi_h3_wake(p.conn)
     p.awaitPump()

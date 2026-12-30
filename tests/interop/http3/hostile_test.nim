@@ -5,7 +5,7 @@
 include ./clients
 from navi/core/headers as naviheaders import nil
 when isSync:
-  import std/locks
+  import std/[locks, tables]
   from std/posix import exitnow, fork, waitpid, SIGKILL, WNOHANG
   from navi/backend/quic {.all.} import idleLock, openWsH3, wsClose, wsRecv, wsSend, WsH3Pump
 
@@ -170,6 +170,21 @@ proc testBusyProducer() =
         "bbb"))
     except ClientClosedError: why = "closed"
     doAssert why == "closed" and asked == 1, why & " " & $asked
+    # The answer to what it asks may be that h3 is elsewhere. The connection that is in use
+    # then ends after the request, not in the middle of it.
+    for (path, then) in [("/moved/" & $hasty, $hasty), ("/clear", "tcp")]:
+      let api = client()
+      proc where(): string = api.get(twoWay & "/where").body
+      doAssert where() == $port
+      asked = 0
+      let r = api.post(twoWay & "/ok", body = BodyProducer(proc(): string =
+        inc asked
+        if asked == 1: discard api.get(twoWay & path)
+        if asked < 3: "bbb" else: ""))
+      doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok"), path
+      doAssert waitUntil(seen("left") == seen("joined")), path & ": the old one was left open"
+      doAssert where() == then, path
+      api.close()
   else:
     var inner: seq[Future[Response]]
     var asked = 0
@@ -491,12 +506,12 @@ proc testUsedUp() =
       api.config.timeouts.total = 0
       api.served("/ok")
       doAssert seen("joined") == connection
-      api.config.timeouts.total = 100
-      for _ in 1 .. 4:
+      for path in ["/never", "/never", "/ok", "/never"]:     # (after three h3 is left alone)
+        api.config.timeouts.total = if path == "/ok": 0 else: 100
         var why = ""
-        try: discard now api.get(origin & "/never")
+        try: discard now api.get(origin & path)
         except naviresp.TimeoutError: why = "timeout"
-        doAssert why == "timeout"
+        doAssert why == (if path == "/ok": "" else: "timeout")
     # Also while something else goes on there, which is left to finish.
     api.config.timeouts.total = 0
     let s = now api.stream.get(origin & "/drip")
@@ -564,8 +579,7 @@ proc testFailedSubmits() =
         try: discard api.send("/ok", body, 1)
         except CatchableError: failed = true
         doAssert failed and failingSubmits == 0, $body
-        pause(1)
-      api.served("/ok")
+        api.served("/ok")                       # (else h3 would be left alone)
     doAssert seen("joined") == 1
   now api.close()
   echo "failed requests gave their streams back"
@@ -645,6 +659,12 @@ proc testIdle() =
     doAssert ms < 1000, $ms
     doAssert seen("joined") == round
     os.sleep(if round == 1: 1100 else: 2000)        # the event loops sleep as well
+  when isSync:                 # Nor is it kept while the client is used for other origins.
+    privateAccess(typeof(api[]))
+    doAssert api.h3conns.len == 1
+    api.altSvc.record("https", "localhost", port + 1, "clear")
+    doAssert api.get(twoWay & "/").body == "tcp"
+    doAssert api.h3conns.len == 0
   now api.close()
   echo "a connection that was idle for too long was not used"
 
@@ -811,6 +831,9 @@ proc testRefusals() =
       for _ in 1 .. 4:
         doAssert api.ask("/ok") == "HTTP/3"
         doAssert api.ask(path) == outcome
+      # But not for good, though a few may fail.
+      for _ in 1 .. 3: discard api.ask(path)
+      doAssert not api.offered
       now api.close()
   echo "an endpoint that refused everything was left alone"
 
@@ -859,6 +882,16 @@ proc testAltSvc() =
     tell("/clear")
     doAssert waitUntil(seen("left") == seen("joined")), "left open, streamed=" & $streamed
     doAssert where() == "tcp"
+    now api.close()
+  when not isSync:             # What fails where it was says nothing of where it is now.
+    let api = client(read = 1000)
+    privateAccess(typeof(api[]))
+    let open = seen("open /never")
+    let request = api.get(twoWay & "/never")
+    doAssert waitUntil(seen("open /never") == open + 1)
+    api.altSvc.record("https", "localhost", port + 1, "h3=\":" & $hasty & "\"")
+    request.failure.must(naviresp.TimeoutError, "a request without an answer")
+    doAssert api.offered, "the new endpoint was blamed"
     now api.close()
   echo "Alt-Svc was heeded over h3"
 
@@ -991,17 +1024,36 @@ proc testFork() =
   ## A child process has none of its parent's threads, which a WebSocket of the sync client
   ## needs, nor whoever may have held a lock at the time.
   when isSync:
-    let api = client(http = {H3})
+    let api = client(http = {H3}, read = 5000)
     proc chat(api: Navi) =
       let socket = api.ws("/chat")
       doAssert socket.receive().closeCode == 1000
       socket.close()
     api.chat()
     let open = api.ws("/chat")                     # the parent's, whatever the child does
+    # What is to wake the parent, which waits for its own thread to send, wakes no child.
+    let busy = api.ws("/chat")
+    var children: seq[Pid]
+    for _ in 1 .. 4:
+      let child = fork()
+      if child == 0:
+        busy.close()
+        exitnow(0)
+      children.add child
+    var status: cint
+    for child in children:
+      while waitpid(child, status, WNOHANG) == 0:
+        let ms = timed: busy.send(repeat('x', 60_000))
+        doAssert ms < 500, "a send took " & $ms & " ms"
+    busy.close()
     acquire(quic.idleLock)
     let child = fork()
     if child == 0:
       try:
+        var why = ""
+        try: discard open.receive()
+        except IOError: why = "not ours"
+        if why.len == 0: exitnow(2)
         open.close()
         let own = client(http = {H3})
         for _ in 1 .. 2: own.chat()
@@ -1009,7 +1061,6 @@ proc testFork() =
         exitnow(0)
       except CatchableError: exitnow(1)
     release(quic.idleLock)
-    var status: cint
     if not waitUntil(waitpid(child, status, WNOHANG) == child, 20_000):
       discard kill(child, SIGKILL)
       discard waitpid(child, status, 0)

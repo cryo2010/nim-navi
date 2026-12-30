@@ -306,9 +306,9 @@ proc clearTlsSecrets*(client: Navi) =
   clearTlsSecrets(client.config.tls)
 
 proc reapIdle(client: Navi) =
-  ## Close what has been idle for too long, or was found not quiet, whichever origin it
-  ## belongs to (#313). Nothing runs between the requests of a sync client, so each begins
-  ## with this.
+  ## Close what has been idle for too long, or was found not quiet or used up, whichever
+  ## origin it belongs to (#313). Nothing runs between the requests of a sync client, so
+  ## each begins with this.
   for dead in reapExpired(client.pool):
     try: dead.transport.close()
     except CatchableError: discard
@@ -317,7 +317,7 @@ proc reapIdle(client: Navi) =
     for origin in toSeq(client.h3conns.keys):
       let conn = client.h3conns[origin]
       # (Busy: with a request whose body producer makes this one.)
-      if limit > 0 and not conn.busy and conn.idleMs >= limit:
+      if not conn.busy and (limit > 0 and conn.idleMs >= limit or not conn.accepts):
         client.h3conns.del(origin)
         try: conn.close()
         except CatchableError: discard
@@ -358,7 +358,10 @@ when defined(naviHttp3):
     let origin = originKey(req.url)
     if origin in client.h3conns:
       let pooled = client.h3conns[origin]
-      if client.altSvc.h3Advertised("https", req.url.host, req.url.port) != some(pooled.endpoint):
+      # (Busy: the producer of a request's body got `resp`. That request looks here as well,
+      # at its end.)
+      if not pooled.busy and client.altSvc.h3Advertised(
+          "https", req.url.host, req.url.port) != some(pooled.endpoint):
         client.evictH3(origin, pooled)
 
   proc reportH3(client: Navi, conn: QuicConn, url: Url, e: ref CatchableError = nil) =
@@ -406,14 +409,14 @@ when defined(naviHttp3):
         # the next request goes straight to TCP instead of paying the same stalled
         # QUIC handshake again until the advertisement's `ma` expires (#432). Shared
         # with the other h3 openers (#453).
-        conn = client.altSvc.openH3Tracked(req.url.host, req.url.port,
+        conn = client.altSvc.openH3Tracked(req.url.host, req.url.port, ep,
           h3Open(ep.host, ep.port, sni = req.url.host,
                  tls = client.config.tls,
                  connectMs = h3ConnectMs(client.config.connectMs, leftMs()),
                  authority = req.url.authority))
+        conn.endpoint = ep
         spare = origin in client.h3conns    # (that one is busy)
         if not spare:
-          conn.endpoint = ep
           client.h3conns[origin] = conn
       defer:
         if spare: conn.close()
