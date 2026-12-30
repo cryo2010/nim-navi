@@ -998,6 +998,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   Defect the half message was sent (#611).
 - `navi/js`: the `data` of a `wmClose` message is the reason that the peer gave. It was
   always empty (#612).
+- `navi/js`: an event stream whose server sends without a pause gives timers and other
+  requests their turn. They waited for up to 340 ms (#614).
 - `navi/js` in a page: `//host/path` goes to that host, and not to the page's own server, and
   `websocket()` takes a relative URL, as the other calls do (#615).
 

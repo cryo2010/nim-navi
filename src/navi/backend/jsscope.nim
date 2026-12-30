@@ -125,6 +125,29 @@ proc run*[T](s: Scope, work: proc (): Future[T]): Future[T] {.async.} =
   finally:
     s.forget(hook)
 
+proc nowMs(): float {.importjs: "performance.now(@)".}
+proc nextTurn(): Future[void] {.importjs: """(new Promise((done) => {
+  if (globalThis.setImmediate) return setImmediate(done);
+  const {port1, port2} = new MessageChannel();
+  port1.onmessage = () => { port1.close(); done(); };
+  port2.postMessage(0);
+}))@""".}
+  ## Resolved by the event loop, once it has seen to timers and the network. Not with
+  ## `setTimeout`, which makes a browser wait for 4 ms.
+
+const sliceMs = 2.0
+var sliceStart = 0.0
+
+template yieldSlice*() =
+  ## Give the event loop a turn if navi's reads have gone on for `sliceMs` without one: an
+  ## `await` of what has already arrived does not go back to it, so timers and other
+  ## requests would wait for as long as the peer keeps up. One slice for all reads, as on
+  ## the native clients (see `fairness`). After a pause it gives a turn too many, which
+  ## costs next to nothing.
+  if nowMs() - sliceStart >= sliceMs:
+    await nextTurn()
+    sliceStart = nowMs()
+
 proc sleep*(ms: int): Future[void] =
   ## A pause, resolved by the runtime's timer.
   newPromise(proc (resolve: proc ()) = discard setTimeout(resolve, ms))

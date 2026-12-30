@@ -815,11 +815,10 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## when it has returned: a `next` while another one is waiting raises `ValueError`.
   if s.failed != nil: rethrow s.failed
   if s.waiting: fail(ValueError, "navi: another next() of this event stream is waiting")
-  if s.over: return none(SseEvent)
-  let ready = s.parsed()
-  if ready.isSome: return ready
   s.waiting = true
-  try: result = await s.arrival()
+  try:
+    yieldSlice()                       # one read can bring thousands of events
+    result = await s.arrival()
   finally: s.waiting = false
 
 template each*(s: SseStream; ev, body: untyped): untyped =

@@ -69,6 +69,9 @@ const paths = {
   },
   '/events-id': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
     `retry: 1\nid: ${hits['/events-id']}\ndata: after ${r.headers['last-event-id']}\n\n`)),
+  // ?N events in one write, and the end
+  '/events-many': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
+    'data: x\n\n'.repeat(Number(r.query)))),
   '/events-once': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
     'retry: 20000\ndata: one\n\n')),
   // to?STATUS LOCATION, with a cookie that is set on the way

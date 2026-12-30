@@ -315,6 +315,20 @@ globalThis.setTimeout = (cb, ms) => { asked.push(ms); return realTimeout(cb, ms)
       let data = (await events.next()).get.data
       doAssert data == "after " & seen, data
     events.close()
+  block:                                     # many at once leave the event loop its turns (#614)
+    {.emit: """globalThis.turns = 0;
+const turn = () => { turns++; globalThis.turning = setImmediate(turn); };
+turn();""".}
+    proc turns(): int {.importjs: "turns@".}
+    let events = await api.sse(Base & "/events-many?20", reconnect = false)
+    discard await events.next()              # with this one, all have arrived
+    let before = turns()
+    for _ in 2 .. 20:
+      doAssert (await events.next()).isSome
+      let since = nowMs()
+      while nowMs() - since < 3: discard     # a caller that is busy
+    doAssert turns() - before >= 15, $(turns() - before) & " turns"
+    {.emit: "clearImmediate(turning);".}
   for path in ["/events", "/events-once"]:   # wake a read, and the wait for a reconnect
     for ending in Ending:
       let api = newNavi()

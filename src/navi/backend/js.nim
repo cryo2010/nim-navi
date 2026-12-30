@@ -220,6 +220,7 @@ proc pull(f: Fetched): Future[JsObject] {.async.} =
   ## cap counts after decoding, and raises before the first read if the head announces more.
   var chunk: JsObject
   while true:
+    yieldSlice()
     try:
       if f.reader.isNil:
         if f.cap > 0 and announcedBytes(f.res) > f.cap.float: tooLarge()
