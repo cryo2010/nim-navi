@@ -12,6 +12,7 @@ type
     attemptMs: int    ## what is left of `timeouts.attempt` for this attempt, all its
                       ## hops included; 0 at the start of one. It runs only while the
                       ## item's own group is served
+    jarCookie: bool   ## the Cookie header is the jar's, not one of the config
     lastResp: Response  ## the most recent response; returned in place of a retry that
                         ## the total-deadline budget no longer allows (issue #359)
     unanswered: bool    ## the last attempt ended in an error, so there is no `lastResp`
@@ -221,6 +222,9 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   while pending.len > 0:
     for pi in 0 ..< pending.len:
       validateRequest(pending[pi].req)       # CR/LF injection, also by a redirect
+      # For a retry the jar may know more by now than for the try before it.
+      if pending[pi].jarCookie: pending[pi].req.headers.del("cookie")
+      pending[pi].jarCookie = not pending[pi].req.headers.contains("cookie")
       applyCookies(client.jar, pending[pi].req)
       pending[pi].req.applyProxy(resolveProxy(client.config, pending[pi].req.url))
 

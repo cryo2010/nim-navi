@@ -56,3 +56,9 @@ suite "one deadline for all requests of a batch (#533)":
                           other & "/slow/300"])
     for i in 0 .. 3: check r[i].status == 200
     api.close()
+
+  test "a retry sends the cookies that the answer before it has set":
+    let api = newApi(limit = 1)
+    discard api.get(origin & "/old-cookie")
+    check api.parallel([origin & "/busy-cookie"])[0].body == "n=1"
+    api.close()
