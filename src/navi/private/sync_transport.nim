@@ -42,7 +42,7 @@ proc serveOnce(client: Navi, pc: var PooledConn[Conn], req: Request, sink: BodyS
       result = h1GatedFinish(d, parser, userSink, gate, keep, decompress, cap)
     else:
       h1DrainBody(d, parser, sink, keep, decompress, cap)
-      result = parser.toResponse()
+      result = parser.takeResponse()
     keep = d.finish() and d.sent and keep
   if not (keep and pushIdle(client.pool, key, pc)):
     pc.transport.close()

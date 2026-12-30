@@ -23,10 +23,10 @@ type
 proc settle(h2: H2Conn, sid: uint32, outcome: var BatchOutcome) =
   ## Record how stream `sid` ended, by the same rules as for a single request.
   let terminal = h2Terminal(h2, sid)
-  let resp = h2.takeResponse(sid)
+  var resp = h2.takeResponse(sid)
   try:
     raiseH2Terminal(terminal)
-    outcome.resp = toResponse(resp)
+    outcome.resp = toResponse(move resp)
     outcome.arrived = true
   except CatchableError as e: outcome.error = e
 
@@ -99,7 +99,7 @@ proc runH1(client: Navi, conn: Conn, items: seq[BatchItem], members, open: seq[i
     except CatchableError as e:
       outcomes[k].error = e
       return (false, e)
-    outcomes[k].resp = parser.toResponse()
+    outcomes[k].resp = parser.takeResponse()
     outcomes[k].arrived = true
     if i < open.high and not (result.reusable and conn.quiet()):
       result.reusable = false

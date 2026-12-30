@@ -617,3 +617,9 @@ proc toResponse*(p: H1Parser): Response =
   # override a real header (e.g. a smuggled Content-Length in a trailer is inert) (#274).
   result = initResponse(p.status, p.reason, p.version, p.headers, p.body)
   result.trailers = p.trailers
+
+proc takeResponse*(p: var H1Parser): Response =
+  ## `toResponse` of a response that has ended, with the body moved out of the parser.
+  let body = move p.body
+  result = p.toResponse()
+  result.body = body

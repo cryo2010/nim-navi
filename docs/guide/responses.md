@@ -81,6 +81,10 @@ On the native clients the cap counts decompressed bytes, so it also stops decomp
 body is checked chunk by chunk, and decoded in steps of 64 KiB, so that a few bytes which expand to gigabytes
 never do so at once.
 
+A body that is not streamed is held in a single buffer. Each time it outgrows that, it is moved to a larger
+one, which can stop the event loop for tens of milliseconds at 200 MB. For a body of that size, use
+[a sink or `stream()`](/guide/downloads).
+
 ::: warning Set a cap for servers you do not trust
 Without one, a server can send as much as it likes. The cap does not cover WebSockets, which have
 [`maxMessageBytes`](/guide/websockets#limits), or [event streams](/guide/server-sent-events), which are

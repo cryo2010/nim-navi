@@ -83,10 +83,10 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
                     producer: proc(): string {.closure, raises: [CatchableError].} = nil,
                     trailers: seq[(string, string)] = @[],
                     abort: CancelToken = nil, readMs = 0, maxBody = 0):
-                    Future[Http3Response] {.async.} =
+                    Future[ref Http3Response] {.async.} =
   ## Run one buffered HTTP/3 request on the shared connection, concurrently with
-  ## others. Awaits the whole response. The request body is buffered (`body`) or
-  ## streamed from `producer` (navi bodyStream); `trailers` are sent after the body.
+  ## others. Awaits the whole response, a `ref` because a future would copy the body. The
+  ## request body is buffered (`body`) or streamed from `producer` (navi bodyStream); `trailers` are sent after the body.
   ##
   ## Failure classification (issue #378): everything up to and including the submit
   ## raises a bare `QuicError` -- the request provably never reached the server and
@@ -192,15 +192,16 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
       raise newException(QuicSubmittedError, "navi HTTP/3 take_response failed")
     if int(blen) <= rbody.len and int(hlen) <= hbuf.len and int(tlen) <= tbuf.len:
       break
-    if int(blen) > rbody.len: rbody = newString(int(blen))
+    if int(blen) > rbody.len: rbody = newStringUninit(int(blen))
     if int(hlen) > hbuf.len: hbuf = newString(int(hlen))
     if int(tlen) > tbuf.len: tbuf = newString(int(tlen))
   consumed = true                          # take_response erased the C stream on success
   rbody.setLen(int(blen))
   hbuf.setLen(int(hlen))
   tbuf.setLen(int(tlen))
-  result = Http3Response(status: int(status), body: rbody,
-                         headers: parseH3Fields(hbuf), trailers: parseH3Fields(tbuf))
+  new result
+  result[] = Http3Response(status: int(status), body: move rbody,
+                           headers: parseH3Fields(hbuf), trailers: parseH3Fields(tbuf))
 
 # --- streaming API (for stream()/SSE over h3) ------------------------------
 # Unlike requestOnConn (which awaits the whole buffered response), these let the

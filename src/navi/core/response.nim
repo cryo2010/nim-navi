@@ -94,7 +94,7 @@ type
     ## silently downgrading. Narrow or widen `config.http` to control it.
 
 proc initResponse*(status: int; reason, httpVersion: string; headers: Headers;
-                   body: string): Response =
+                   body: sink string): Response =
   ## Build a Response with an allocated JSON cache slot. Used by the protocol
   ## layers so `data` caches instead of re-parsing.
   result = Response(status: status, reason: reason, httpVersion: httpVersion,

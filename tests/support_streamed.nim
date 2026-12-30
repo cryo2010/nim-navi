@@ -16,6 +16,16 @@ type Answer = object
                                ## be the end of the connection that ends it.)
 
 const bombSize* = 4 shl 20
+const largeSize* = 64 shl 20
+
+proc zstdZeros(size: int): string =
+  ## A zstd frame of `size` zeros, in blocks of 128 KiB that repeat one byte.
+  const blockSize = 128 shl 10
+  result = "\x28\xB5\x2F\xFD\x00\x38"            # with a window of 128 KiB
+  for i in 1 .. size div blockSize:
+    let head = blockSize shl 3 or 1 shl 1 or ord(i == size div blockSize)
+    for shift in [0, 8, 16]: result.add chr(head shr shift and 0xFF)
+    result.add '\0'
 
 let
   brBomb = hexToBytes("9bffff3ff82700e2b14020f7fe07")        # `bombSize` zeros
@@ -49,6 +59,7 @@ proc answerTo(path: string): Answer =
     Answer(status: 200)
   of "/bomb": encoded("br", brBomb)
   of "/huge": encoded("zstd, gzip", hugeBomb)
+  of "/large": encoded("zstd", zstdZeros(largeSize))
   of "/stacked": encoded("gzip, identity, br", stacked)
   of "/stacked-lines":
     Answer(status: 200, pieces: @[stacked],

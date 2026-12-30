@@ -65,6 +65,16 @@ template outcome(api: Navi, url: string, how: How, pieceMs = 0): string =
     got
 
 suite "streamed responses (" & streamedBackend & ")":
+  test "a buffered body should not be copied on its way to the caller (#553)":
+    # The first test, and one request, as each raises the peak. The buffer in which the body
+    # grows takes four times its size, with what it has outgrown. Copies made that six to
+    # seven on the async clients.
+    scenario:
+      let api = newApi()
+      check (await api.get(origins[^1] & "/large")).body.len == largeSize
+      check getMaxMem() < 5 * largeSize
+      await api.close()
+
   test "a small body that expands to a large one should arrive in small pieces (#553)":
     scenario:
       for origin in origins:

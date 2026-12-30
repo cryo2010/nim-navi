@@ -725,8 +725,9 @@ proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
               bodyStream: BodyProducer = nil,
               trailers: seq[(string, string)] = @[],
               asyncStream: be.AsyncBodyProducer = nil,
-              cap = -1, abort: CancelToken = nil): Future[H2Response] {.async.} =
-  ## Send a request and wait for the whole response. When `bodyStream` is set the body is
+              cap = -1, abort: CancelToken = nil): Future[ref H2Response] {.async.} =
+  ## Send a request and wait for the whole response, which is a `ref` because a future
+  ## would copy the body. When `bodyStream` is set the body is
   ## streamed chunk by chunk instead of `body`; `asyncStream` (awaited per chunk) outranks
   ## both. `cap` is the requesting client's `maxResponseBytes` (see `H2Stream.cap`).
   ## `abort` (`Request.abort`) gives the request up.
@@ -734,7 +735,8 @@ proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
                      sink = false, cap, abort)
   mux.carryOut(st, bodyStream, asyncStream, trailers, abort)
   if st.error != nil: raise st.error
-  return move st.resp
+  new result
+  result[] = move st.resp
 
 proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: string,
                          bodyStream: BodyProducer = nil,

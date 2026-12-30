@@ -133,6 +133,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   between the steps, for a buffered body as well. On the sync client a `CancelToken` that a
   sink trips now ends the request, too. A sink gets a compressed HTTP/3 body in
   pieces, too (#553).
+- **asyncdispatch, chronos: a buffered body is no longer copied on its way to the caller.** Each
+  layer that a response passed through copied it, up to eleven times. With 200 MB that took
+  several times the memory, and stopped the event loop for 50 ms to a second. What remains
+  is the growth of the one buffer: use `stream()` or a sink for a large body (#553).
 - **`stream()`, sinks and `sse()` undo every content coding of a response.** With a list, as
   in `Content-Encoding: gzip, br`, they delivered the encoded bytes, while a buffered call
   decoded them. Codings on header lines of their own were missed by both. More than five

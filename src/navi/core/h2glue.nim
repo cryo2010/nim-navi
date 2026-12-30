@@ -72,11 +72,12 @@ proc h2TrailerList*(trailers: Headers): seq[HeaderPair] =
 
 proc h2TrailerList*(req: Request): seq[HeaderPair] = h2TrailerList(req.trailers)
 
-proc toResponse*(r: H2Response): Response =
+proc toResponse*(r: sink H2Response): Response =
+  var r = r
   var headers: Headers
   for (name, value) in r.headers:
     headers.add(name, value)
-  result = initResponse(r.status, "", "HTTP/2", headers, r.body)
+  result = initResponse(r.status, "", "HTTP/2", headers, move r.body)
   for (name, value) in r.trailers:
     result.trailers.add(name, value)
 

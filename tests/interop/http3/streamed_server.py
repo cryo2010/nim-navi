@@ -29,6 +29,15 @@ STACKED = fixture("stacked")
 FIVE = fixture("five")
 
 
+def zstd_zeros(size):
+    """`zstdZeros` of the twin: blocks of 128 KiB that repeat one byte."""
+    count = size >> 17
+    heads = (1 << 20 | 1 << 1 | (i == count) for i in range(1, count + 1))
+    return bytes.fromhex("28b52ffd0038") + b"".join(
+        head.to_bytes(3, "little") + b"\0" for head in heads
+    )
+
+
 def encoded(body, *codings):
     return 200, [("content-encoding", c) for c in codings], [body]
 
@@ -39,6 +48,7 @@ def events(text):
 
 FIXED = {
     "/bomb": encoded(fixture("brBomb"), "br"),
+    "/large": encoded(zstd_zeros(64 << 20), "zstd"),
     "/huge": encoded(fixture("hugeBomb"), "zstd, gzip"),
     "/stacked": encoded(STACKED, "gzip, identity, br"),
     "/stacked-lines": encoded(STACKED, "gzip", "br"),

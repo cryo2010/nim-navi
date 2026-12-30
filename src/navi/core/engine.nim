@@ -392,7 +392,7 @@ template h2Finish*(transport, h2, sid, sink, gate, decompress, cap: typed): Resp
       r = toResponse(h2.takeResponse(sid))
       raiseH2Terminal(terminal)
     if not eff.isNil: r.body = ""        # delivered to the sink
-    r
+    move r
 
 template h1GatedFinish*(transport, parser, sink, gate, keep,
                         decompress, cap: typed): Response =
@@ -420,13 +420,18 @@ template h1GatedFinish*(transport, parser, sink, gate, keep,
       except SinkStopSignal:
         truncated = true
         keep = false                    # a stopped h1 body left bytes on the wire
-    var r = parser.toResponse()
+    var r = parser.takeResponse()
     if not eff.isNil: r.body = ""        # delivered (or partly delivered) to the sink
     if truncated:
       r.trailers = initHeaders()         # trailers are absent on an early stop, even
                                          # when they had already been parsed off the wire
     r.bodyTruncated = truncated
-    r
+    move r
+
+proc taken*(r: sink Response): Response = r
+proc taken*(r: ref Response): Response = move r[]
+  ## The response a transport hands over; by reference if it does so through a future, which
+  ## would copy the body.
 
 template run(client, req, sink: typed; asyncStream: typed = nil;
              userSink: typed = nil; gate: typed = nil): Response =
@@ -444,14 +449,14 @@ template run(client, req, sink: typed; asyncStream: typed = nil;
     validateRequest(rq)                # reject header/host CR-LF injection
     applyCookies(client.jar, rq)
     when compiles(transport(client, rq, sink, asyncStream, userSink, gate)):
-      var resp = await transport(client, rq, sink, asyncStream, userSink, gate)
+      var resp = taken(await transport(client, rq, sink, asyncStream, userSink, gate))
     elif compiles(transport(client, rq, sink, asyncStream)):
       var resp = await transport(client, rq, sink, asyncStream)
     else:
       var resp = await transport(client, rq, sink)
     throwIfCancelled(rq.abort)         # reported as timed out or cancelled already
     storeCookies(client.jar, rq.url, resp)
-    resp
+    move resp
 
 template maybeDigest(client, rreq, resp, digestOrigin: typed;
                      userSink: typed = nil; gate: typed = nil) =
@@ -690,4 +695,4 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         except SinkStopSignal:
           discard
         resp.body = ""
-    resp
+    move resp
