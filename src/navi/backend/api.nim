@@ -162,15 +162,17 @@ type
     port*: int               ## 0 for any
 
   ResolvedProxy* = ref object
-    ## The proxy configuration resolved ONCE at client construction (see
-    ## core/proxy.nim `buildResolvedProxy`), so per-request resolution is a cheap
-    ## NO_PROXY host match rather than repeated env reads and URL parsing. Held by
-    ## `ref` so copying a config by value shares the immutable cache. `unix` (when
+    ## The proxy configuration, resolved at client construction and again when
+    ## `config.proxy` or `config.unixSocket` has changed (see core/proxy.nim), so
+    ## per-request resolution is a cheap NO_PROXY host match rather than repeated env
+    ## reads and URL parsing. `proxy` and `unixSocket` are what it was made from.
+    ## `unix` (when
     ## its kind is `pkUnix`) short-circuits everything: a Unix socket bypasses
     ## proxies. Otherwise `httpTarget`/`httpsTarget` are the pre-parsed dial
     ## targets the request scheme selects between (identical when `proxy` is set,
     ## since an explicit proxy applies to both), and `noProxy` is the prepared
     ## exclusion list.
+    proxy*, unixSocket*: string
     unix*: ProxyTarget
     httpTarget*: ProxyTarget
     httpsTarget*: ProxyTarget

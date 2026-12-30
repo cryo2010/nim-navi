@@ -151,6 +151,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   ## jar, retries with backoff, size cap, throw-on-non-2xx). Redirects and decoding
   ## are the runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
   ## the caller's gated sink.
+  checkUnsupported(client.config)      # it may have been changed since `newNavi` (#587)
   var req = req0
   var resp: Response
   var attempt = 0
@@ -438,6 +439,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                     asyncStream: AsyncBodyProducer = nil): Future[StreamResponse]
                     {.async.} =
   ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
+  checkUnsupported(client.config)
   if hasTrailers:
     raise newException(ValueError,
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
@@ -582,6 +584,7 @@ type
 
 proc openConn(s: SseStream): Future[void] {.async.} =
   ## (Re)open the fetch stream and require a 200 text/event-stream response.
+  checkUnsupported(s.client.config)
   s.parser.reset()
   var req = s.req
   let lid = s.parser.lastEventId()
@@ -766,6 +769,7 @@ proc websocket*(client: Navi, url: string,
   ## Any other scheme, or no host (`wss:///path`), raises `UrlError`, matching the native
   ## clients rather than leaving the runtime to reject it (#435, #507).
   discard keepAlive
+  checkUnsupported(client.config)
   let u = $parseWsUrl(url)               # http(s), as the native clients dial it
   openWebSocket("ws" & u["http".len .. ^1], maxMessageBytes)
 

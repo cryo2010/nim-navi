@@ -7,10 +7,8 @@
 ## The env vars are read, the proxy URL is parsed, and NO_PROXY is split ONCE
 ## when the client is built (`buildResolvedProxy`, called from `newNavi`/`extend`),
 ## not on every request attempt. Per request only the cheap NO_PROXY host match
-## against the prepared list remains. Because `proxy` is documented as bound when
-## connections open (not live-reconfigurable), freezing this at construction is
-## consistent with navi's contract. An extended client with a different `proxy`
-## string gets its own cache: `newNavi`/`extend` rebuild it after `mergeBase`.
+## against the prepared list remains, unless `config.proxy` or `config.unixSocket` was
+## changed on the client: then all of it is done again (#587).
 
 import std/[os, strutils, hashes]
 from std/uri import decodeUrl
@@ -21,7 +19,9 @@ proc bad(source, why: string) {.noreturn.} =
   ## Refuse a proxy setting. `why` must never quote the URL: it may hold a password,
   ## and a malformed one can hold it anywhere (`http://user:pa/ss@host` parses to the
   ## host `user` with the port `pa`).
-  raise newException(ValueError, "navi: " & source & ": " & why)
+  ##
+  ## A `UrlError`, because the engine does not try that again.
+  raise newException(UrlError, "navi: " & source & ": " & why)
 
 proc parsePort(source, s: string, default: int): int =
   if s.len == 0: return default
@@ -191,16 +191,17 @@ proc envTarget(names: varargs[string]): ProxyTarget =
   direct()
 
 proc buildResolvedProxy*(opts: NaviConfigBase): ResolvedProxy =
-  ## Resolve the proxy configuration once, at client construction. Reads the env
+  ## Resolve the proxy configuration. Reads the env
   ## vars, parses the effective proxy URL, and prepares the NO_PROXY list up front
   ## so that per-request resolution is a cheap host match. A configured
   ## `unixSocket` takes precedence and bypasses proxies entirely (it is a local
   ## dial target, not a proxy). When `opts.proxy` is set it wins over the env for
   ## both http and https targets; otherwise the http/https env vars are parsed
   ## separately since the request scheme selects which applies.
-  new(result)
+  result = ResolvedProxy(proxy: opts.proxy, unixSocket: opts.unixSocket)
   if opts.unixSocket.len > 0:
-    result.unix = ProxyTarget(kind: pkUnix, host: opts.unixSocket)
+    result.unix = ProxyTarget(kind: pkUnix, host: opts.unixSocket,
+                              id: "unix:" & opts.unixSocket)
     return
   result.noProxy = prepareNoProxy()
   if opts.proxy.len > 0:
@@ -221,23 +222,23 @@ proc resolveFor(r: ResolvedProxy, url: Url): ProxyTarget =
 
 proc resolveProxy*(opts: NaviConfigBase, url: Url): ProxyTarget =
   ## The proxy to dial for `url`, or a direct target when none applies, using the
-  ## cache built at construction (`buildResolvedProxy`). Only the NO_PROXY host
-  ## match is done per call; env reads and URL parsing already happened once.
+  ## cache built at construction (`buildResolvedProxy`) for as long as the settings are
+  ## the same. Raises `ValueError` if they no longer make sense.
   let r = opts.resolvedProxy
   if r == nil:
     # Defensive: a config that skipped `newNavi`/`extend` (e.g. constructed by
     # hand in a test) still resolves correctly, just without the cache.
     return buildResolvedProxy(opts).resolveFor(url)
+  if r.proxy != opts.proxy or r.unixSocket != opts.unixSocket:
+    r[] = buildResolvedProxy(opts)[]
   r.resolveFor(url)
 
 proc connKey*(url: Url, proxy: ProxyTarget): string =
   ## The key a connection for `url` is pooled under: the origin, plus the proxy it is
-  ## dialled through, so a connection is only ever reused on the same route.
+  ## or the Unix socket it is dialled through, so a connection is only ever reused on the
+  ## same route.
   result = originKey(url)
-  if proxy.isSet and proxy.kind != pkUnix: result.add(" via " & proxy.id)
-
-proc connKey*(opts: NaviConfigBase, url: Url): string =
-  connKey(url, resolveProxy(opts, url))
+  if proxy.isSet: result.add(" via " & proxy.id)
 
 proc applyProxy*(rq: var Request, proxy: ProxyTarget) =
   ## Set how `rq` is written for the route it takes: absolute form when an HTTP proxy

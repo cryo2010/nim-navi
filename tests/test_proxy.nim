@@ -432,14 +432,16 @@ suite "proxy routing decisions (#483)":
                   "http://u:p@p.test:3128", "http://u:q@p.test:3128",
                   "socks5://p.test:3128"]
     var keys: seq[string]
-    for r in routes: keys.add resolved(proxy = r).connKey(secure)
-    when defined(ssl): keys.add resolved(proxy = "https://p.test:3128").connKey(secure)
+    for r in routes: keys.add secure.connKey(resolved(proxy = r).resolveProxy(secure))
+    when defined(ssl):
+      keys.add secure.connKey(resolved(proxy = "https://p.test:3128").resolveProxy(secure))
     check deduplicate(keys).len == keys.len
     check keys[0] == originKey(secure)       # a direct one keeps the plain origin key
-    check resolved(proxy = "http://P.test:3128").connKey(secure) == keys[1]
+    check secure.connKey(resolved(proxy = "http://P.test:3128").resolveProxy(secure)) == keys[1]
 
   test "the pool key never holds the password":
-    let key = resolved(proxy = "http://user:hunter2@p.test").connKey(secure)
+    let key =
+      secure.connKey(resolved(proxy = "http://user:hunter2@p.test").resolveProxy(secure))
     check "hunter2" notin key and "user" notin key
 
   test "http/3 is off for a target that has a proxy or a Unix socket":

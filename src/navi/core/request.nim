@@ -135,7 +135,7 @@ type
                                     ## default (1 GiB); 65535 to 2^31-1. Both windows
                                     ## apply to connections opened from then on.
     timeouts*: Timeouts             ## per-phase deadlines (connect/read/total)
-    resolvedProxy*: ResolvedProxy   ## proxy config resolved once at construction
+    resolvedProxy*: ResolvedProxy   ## see core/proxy.nim
                                     ## (env reads + URL parse + NO_PROXY split);
                                     ## nil until `newNavi`/`extend` build it. Set by
                                     ## the client, not the caller; see core/proxy.nim.

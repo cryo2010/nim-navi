@@ -116,6 +116,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **`api.config.proxy` and `api.config.unixSocket` set on a client take effect.** They were
+  read by `newNavi` only: set later, even before the first request, they were ignored and
+  the request went straight to the target. They now apply from the next request on, which
+  never reuses a connection opened by another route, and an invalid proxy raises
+  `ValueError` there. `navi/js` raises `ValueError` for either one, as `newNavi` does (#587).
 - **A name server that does not answer no longer holds up a client.** The lookup of a host
   name blocked for up to half a minute whatever the timeouts, and on asyncdispatch and
   chronos nothing else in the event loop ran meanwhile. Names are now looked up on threads,

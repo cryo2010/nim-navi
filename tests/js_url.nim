@@ -44,6 +44,23 @@ proc main() {.async.} =
   setPage("https://page.test/")                           # now there is a base URL
   discard await api.get("/x?q=1")
   doAssert asked() == "/x?q=1"
+
+  # Not only at `newNavi`: ignoring one would send the request around the proxy (#587).
+  for unix in [false, true]:
+    let late = newNavi()
+    if unix: late.config.unixSocket = "/x.sock"
+    else: late.config.proxy = "http://p.test:1"
+    template refuses(call: untyped) =
+      block:
+        var why = ""
+        try: discard await call
+        except ValueError as e: why = e.msg
+        doAssert "not supported on the js backend" in why, why
+        doAssert asked() == "", "the runtime was asked"
+    refuses late.get("http://h.test/")
+    refuses late.stream(GET, "http://h.test/")
+    refuses late.sse("http://h.test/")
+    refuses late.websocket("ws://h.test/")
   echo "all checks passed"
 
 proc onError(p: Future[void]) {.importjs: "#.catch(e => { console.error(e); process.exit(1) })".}

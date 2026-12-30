@@ -676,7 +676,7 @@ proc resolveReusableMux(client: Navi, origin: string,
     # else: that connect turned out http/1.1, or resolved dead -- fall through
   return nil
 
-proc openFreshConn(client: Navi, rq: Request, origin: string,
+proc openFreshConn(client: Navi, rq: Request, proxyTarget: ProxyTarget, origin: string,
                    wantH2: bool): Future[tuple[conn: Conn, mux: H2Mux]] {.async.} =
   ## Open a fresh connection to `rq`'s origin, coalescing concurrent cold connects
   ## to the same new origin through one `SharedConnect` so a burst still lands on
@@ -684,9 +684,9 @@ proc openFreshConn(client: Navi, rq: Request, origin: string,
   ## shared h2 connection (use `mux`); a nil `mux` means the origin negotiated http/1.1
   ## (use `conn`). Raises on connect/handshake failure, and so do the requests that
   ## joined. `applyProxy` must already have run on `rq` (it is what the caller sends
-  ## with). Shared by the buffered (transportInner) and streaming
+  ## with), for `proxyTarget`, and `origin` must be the key for it: the config may have
+  ## changed since. Shared by the buffered (transportInner) and streaming
   ## (openStreamConn) routers so the coalescing dance lives in one place.
-  let proxyTarget = resolveProxy(client.config, rq.url)
   if not wantH2:
     let conn = await connect(rq.url.host, rq.url.port, rq.url.isTls,
                              client.config.tls, proxyTarget, @[],
@@ -707,7 +707,7 @@ proc openFreshConn(client: Navi, rq: Request, origin: string,
     if got.hasConn: return (got.conn, H2Mux(nil))
     if got.mux != nil and (own or got.mux.canReuse): return (default(Conn), got.mux)
 
-proc transportInner(client: Navi, req: Request, sink: BodySink,
+proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySink,
                     asyncStream: AsyncBodyProducer = nil,
                     userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
   ## Multiplex over a shared h2 connection when available/negotiable; otherwise
@@ -715,8 +715,8 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
   ## cold burst still ends up on one h2 connection. `asyncStream` (when set) is an
   ## awaited pull-based upload producer, streamed up in place of a buffered body.
   ## `userSink`/`gate` (when set) stream the FINAL response body to the caller's gated
-  ## sink (the buffered `request()` sink path). `applyProxy` must have run on `req`.
-  let origin = connKey(client.config, req.url)
+  ## sink (the buffered `request()` sink path). `applyProxy` must have run on `req` for `proxy`.
+  let origin = connKey(req.url, proxy)
   let wantH2 = client.config.wantsH2 and req.url.isTls
   client.pruneDeadMuxes()          # evict muxes that died since the last request (#312)
 
@@ -782,7 +782,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
       # else fall through to a fresh connection below
 
   # 3. Open a fresh connection (coalescing concurrent cold h2 connects).
-  let (conn, mux) = await client.openFreshConn(req, origin, wantH2)
+  let (conn, mux) = await client.openFreshConn(req, proxy, origin, wantH2)
   if mux != nil:
     result = await client.muxRequest(mux, req, sink, asyncStream, userSink, gate)
   else:
@@ -970,8 +970,9 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           # fall through to h2/h1 below (rq is buffered by now)
   # Here, ahead of the pooled, the shared and the fresh connection alike: a request on
   # a reused connection to an http proxy needs the absolute form just as much (#483).
-  rq.applyProxy(resolveProxy(client.config, rq.url))
-  result = await transportInner(client, rq, sink, producer, userSink, gate)
+  let proxy = resolveProxy(client.config, rq.url)
+  rq.applyProxy(proxy)
+  result = await transportInner(client, rq, proxy, sink, producer, userSink, gate)
   when defined(naviHttp3):
     client.recordAltSvc(rq, result)
 
