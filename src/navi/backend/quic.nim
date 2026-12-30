@@ -696,7 +696,7 @@ type H3Leftover* = object
   c*: pointer
 
 proc `=copy`(a: var H3Leftover, b: H3Leftover) {.error.}
-proc `=destroy`(x: H3Leftover) =
+proc `=destroy`(x: var H3Leftover) =
   if x.c != nil: navi_h3_close(x.c)
 
 type H3ReadLimit* = object

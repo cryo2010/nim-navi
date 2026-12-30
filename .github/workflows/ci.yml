@@ -207,6 +207,15 @@ jobs:
             done
           done
 
+      # The memory manager of older programs, which types a destructor differently (#592).
+      - name: Compile the h3 entries with --mm:refc
+        if: matrix.mm == 'orc'
+        run: |
+          for entry in navi navi/asyncdispatch navi/chronos; do
+            echo "== $entry (-d:naviHttp3 --mm:refc) =="
+            nim check --mm:refc -d:ssl -d:naviHttp3 --path:src --hints:off "src/$entry.nim"
+          done
+
   compile-js:
     runs-on: ubuntu-latest
     name: compile navi/js (nim js)
