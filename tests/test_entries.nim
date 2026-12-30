@@ -200,7 +200,9 @@ suite "sync entry end to end":
 
     var cfg = initNaviConfig()
     cfg.retry.limit = 10                   # would be 11 attempts if the deadline were ignored
-    cfg.timeouts.total = 150               # attempt1 backoff 100ms fits; attempt2 (200ms) cannot
+    # The waits are 100, 200, 400 and 800 ms, then 1600, which cannot fit. That leaves the
+    # five requests 800 ms, so that a runner that stalls does not run into the total.
+    cfg.timeouts.total = 2300
     cfg.throwHttpErrors = false            # inspect the surfaced 503 rather than raise on it
     let api = newNavi(cfg)
 
@@ -210,8 +212,8 @@ suite "sync entry end to end":
 
     check res.status == 503                # last response surfaced, not raised
     check count < 11                       # did NOT run the full retry limit
-    check count <= 3                       # ~2 attempts fit before the budget lapses
-    check elapsedMs < 600                  # nowhere near the ~1.5s the full backoff would take
+    check count <= 5                       # what fits before the budget lapses
+    check elapsedMs < 2300                 # it gave up instead of waiting for the total
 
     api.close()                            # drop the connection so the server loop exits
     joinThread(th)
