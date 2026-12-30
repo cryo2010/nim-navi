@@ -94,6 +94,10 @@ proc causeMsg(e: JsObject): cstring {.importjs:
   "((e) => { const c = e && e.cause; return c ? String(c.message !== undefined ? c.message : c) : ''; })(#)".}
   ## `err.cause.message`, e.g. "other side closed"; "" if there is no cause.
 
+proc isTimeout(e: JsObject): bool {.importjs:
+  "((e) => !!e && e.name === 'TimeoutError')(#)".}
+  ## Whether it is the expiry of `abortAfter`.
+
 const raceCauseCodes = ["ECONNRESET", "EPIPE", "ECONNABORTED",
                         "UND_ERR_SOCKET", "UND_ERR_CLOSED"]
   ## Socket-level causes of a `fetch` rejection: the connection died after it was
@@ -103,9 +107,10 @@ const raceCauseCodes = ["ECONNRESET", "EPIPE", "ECONNABORTED",
 
 proc describeCaught(prefix: string): (string, string) =
   ## `prefix & message (code: cause message)` for the error being handled, and the
-  ## cause code. undici's `fetch` rejects with a bare TypeError("fetch failed") and
+  ## cause code. Raises a `TimeoutError` instead if that is what it is. undici's `fetch` rejects with a bare TypeError("fetch failed") and
   ## puts the real reason in `err.cause`; dropping it made a failure undiagnosable.
   let e = caughtJsError()
+  if isTimeout(e): raise newException(TimeoutError, "navi: request timed out")
   let code = $causeCode(e)
   let cmsg = $causeMsg(e)
   var msg = prefix & getCurrentExceptionMsg()

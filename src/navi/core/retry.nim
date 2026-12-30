@@ -1,6 +1,7 @@
 ## Retry policy: which requests may be retried, and how long to wait.
 
-import std/[strutils, times, monotimes]
+import std/[strutils, times]
+when not defined(js): import std/monotimes
 import ./headers, ./request, ./response, ./httpdate
 from ../backend/timing import maxBudgetMs
 
@@ -137,21 +138,26 @@ type RetryDeadline* = object
   ## budget is spent and cap each backoff sleep to what remains. An inactive
   ## deadline (`totalMs <= 0`) is unbounded.
   active: bool
-  at: MonoTime
+  at: float      ## by `clockMs`
+
+when defined(js):
+  # `getMonoTime` takes it from `window`, which Node, Deno, Bun and Workers do not have.
+  proc clockMs(): float {.importjs: "performance.now()".}
+else:
+  proc clockMs(): float = getMonoTime().ticks.float / 1e6
 
 proc initRetryDeadline*(totalMs: int): RetryDeadline =
   ## Arm a deadline `totalMs` from now, or an inactive (unbounded) one when
   ## `totalMs <= 0`. Called once at request start, before the first attempt.
   if totalMs > 0:
-    RetryDeadline(active: true, at: getMonoTime() + initDuration(
-      milliseconds = min(totalMs, high(int32).int)))      # no overflow
+    RetryDeadline(active: true, at: clockMs() + min(totalMs, maxBudgetMs).float)
   else:
     RetryDeadline(active: false)
 
 proc isActive*(d: RetryDeadline): bool = d.active
   ## Whether there is a limit at all.
 
-proc id*(d: RetryDeadline): string = (if d.active: "@" & $d.at.ticks else: "")
+proc id*(d: RetryDeadline): string = (if d.active: "@" & $d.at else: "")
   ## Tells deadlines apart; the same for copies of one, and "" for one without a limit.
 
 proc remainingMs*(d: RetryDeadline): int =
@@ -159,8 +165,7 @@ proc remainingMs*(d: RetryDeadline): int =
   ## 0 (a lapsed deadline reports 0, which callers treat as "no time for another
   ## attempt").
   if not d.active: return high(int)
-  let left = (d.at - getMonoTime()).inMilliseconds
-  if left <= 0: 0 else: int(left)
+  max(0, int(d.at - clockMs()))
 
 proc attemptBudgetMs*(d: RetryDeadline): int =
   ## The per-attempt connect/total budget to stamp on the next attempt's request

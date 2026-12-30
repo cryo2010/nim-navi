@@ -281,6 +281,11 @@ jobs:
       - name: navi/js end-of-stream runtime test
         run: bash tests/interop/js_end.sh
 
+      # Deadlines and retries under Node: `timeouts.total` spans a whole call and
+      # `timeouts.attempt` a stream, both as a TimeoutError; `retry.noReplay` sends once.
+      - name: navi/js deadline and retry policy runtime test
+        run: bash tests/interop/js_policy.sh
+
       # Keep-alive race replay under Node: a socket dropped before any response is
       # replayed for a GET or a keyed POST, not for an unkeyed POST, and every fetch
       # and body-read error carries undici's `err.cause`.

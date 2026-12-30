@@ -155,6 +155,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   and `total` now bounds it, from the connect to the end of the body. If you set `attempt`
   on a client that also streams long downloads, give those a client of their own. An SSE
   stream ignores `attempt`, as it does `total` (#534).
+- **js: `timeouts.total` bounds the whole call, and an expired timeout is a `TimeoutError`.**
+  `total` began again with each retry and each `next()` of a middleware, and an expiry was
+  an `IOError`, so `except TimeoutError` did not catch it.
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
   request whose connection broke before an answer was still sent up to three times. Now
   no error leads to another try, neither a broken connection nor an expired
