@@ -72,7 +72,8 @@ suite "streamed responses (" & streamedBackend & ")":
     scenario:
       let api = newApi()
       check (await api.get(origins[^1] & "/large")).body.len == largeSize
-      check getMaxMem() < 5 * largeSize
+      when not defined(useMalloc):           # which does not count what is in use
+        check getMaxMem() < 5 * largeSize
       await api.close()
 
   test "a small body that expands to a large one should arrive in small pieces (#553)":
