@@ -777,21 +777,52 @@ when defined(windows):
 
   proc unwatch(a: Attempt) = discard
 
+  proc start(a: Attempt, domain: Domain, sa: ptr SockAddr, size: cint) =
+    # Not std's `connect`: when that completes, it updates the socket whoever has its
+    # number by then, and an error of that leaves `poll`.
+    a.fd = createAsyncNativeSocket(domain, SOCK_STREAM, IPPROTO_TCP)
+    if a.fd == osInvalidSocket.AsyncFD: raiseOSError(osLastError())
+    let sock = a.fd.SocketHandle
+    setNoDelay(sock)
+    var own: Sockaddr_storage                 # ConnectEx wants a bound socket
+    own.ss_family = typeof(own.ss_family)(toInt(domain))
+    if bindAddr(sock, cast[ptr SockAddr](addr own), SockLen(size)) != 0:
+      raiseOSError(osLastError())
+    var
+      connectEx: WSAPROC_CONNECTEX
+      id = WSAID_CONNECTEX
+      got: DWORD
+    if WSAIoctl(sock, SIO_GET_EXTENSION_FUNCTION_POINTER, addr id, DWORD(sizeof(id)),
+                addr connectEx, DWORD(sizeof(connectEx)), addr got, nil, nil) != 0:
+      raiseOSError(osLastError())
+    var ol = newCustom()                      # the dispatcher's, until it has called `cb`
+    ol.data = CompletionData(fd: a.fd,
+      cb: proc(_: AsyncFD, _: DWORD, err: OSErrorCode) {.gcsafe.} =
+        # Comes for every connect, also after `drop`. The socket is closed then, and its
+        # number may be another's.
+        if a.fd == invalidFd: return
+        if err != OSErrorCode(-1): a.fail(newOSError(err))
+        else:
+          const SO_UPDATE_CONNECT_CONTEXT = 0x7010
+          try:
+            setSockOptInt(a.fd.SocketHandle, SOL_SOCKET.int, SO_UPDATE_CONNECT_CONTEXT, 1)
+            a.settle()
+          except CatchableError as e: a.fail(e))
+    if not connectEx(sock, sa, size, nil, 0, nil, cast[POVERLAPPED](ol)):
+      let err = osLastError()
+      if err.int32 != ERROR_IO_PENDING:
+        GC_unref(ol)
+        raiseOSError(err)
+
   proc dial(ip: string, port: int): Attempt =
     ## Start to connect to a numeric address.
-    let a = newAttempt()
-    let domain = if ':' in ip: Domain.AF_INET6 else: Domain.AF_INET
+    result = newAttempt()
     try:
-      a.fd = createAsyncNativeSocket(domain, SOCK_STREAM, IPPROTO_TCP)
-      if a.fd == osInvalidSocket.AsyncFD: raiseOSError(osLastError())
-      setNoDelay(a.fd.SocketHandle)
-      let connecting = connect(a.fd, ip, Port(port), domain)
-      connecting.addCallback(proc() {.gcsafe.} =
-        # Also after `drop`: the system reports the end of every connect.
-        if connecting.failed: a.fail(cast[ref CatchableError](connecting.error))
-        else: a.settle())
-    except CatchableError as e: a.fail(e)
-    a
+      let domain = if ':' in ip: Domain.AF_INET6 else: Domain.AF_INET
+      let ai = getAddrInfo(ip, Port(port), domain, SOCK_STREAM, IPPROTO_TCP)
+      defer: freeAddrInfo(ai)
+      result.start(domain, ai.ai_addr, cint(ai.ai_addrlen))
+    except CatchableError as e: result.fail(e)
 else:
   proc failure(a: Attempt): string =
     ## Of a settled attempt: why it did not connect, or "".
