@@ -24,7 +24,8 @@ when defined(posix):
   proc cConnect(fd: SocketHandle, sa: ptr SockAddr, sl: SockLen): cint
     {.importc: "connect", header: "<sys/socket.h>".}
 
-export api, asyncdispatch, tls_store
+export api except accepts, tlsName
+export asyncdispatch, tls_store
 export lifetime.closeLifetime
 
 type
@@ -1046,7 +1047,6 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
     let dialHost = if proxy.isSet: proxy.host else: host
     let dialPort = if proxy.isSet: proxy.port else: port
     let found = await lookUpAsync(dialHost, gaveUp)
-    if abandonedNow(): raise abandonedErr()
     if found.why.len > 0: raise unresolved(dialHost, found.why)
     var pool = found.ips
     var lastErr: ref CatchableError
