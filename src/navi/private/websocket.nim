@@ -440,6 +440,7 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## instead of blocking forever.
   let httpset = client.config.http
   let u = parseWsUrl(url)   # ws:// -> http://, wss:// -> https:// (#435)
+  checkHandshake(u, headers)
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport
     return client.websocketH1(u, headers, maxMessageBytes, keepAlive)
   elif H2 in httpset and u.isTls:                    # opt-in h2 (RFC 8441): config.http = {H2}

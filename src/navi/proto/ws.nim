@@ -148,6 +148,20 @@ proc wsExtraFields*(headers: Headers): seq[(string, string)] =
     result.add((lk, v))
   result.add(("sec-websocket-version", wsVersion))
 
+proc checkHandshake*(u: Url, headers: Headers) =
+  ## Refuse a CR, LF or NUL in the caller's fields or in the URL's target or host, which
+  ## would splice extra headers, or a whole second request, into the connection. Over
+  ## h2/h3 it would do so behind a gateway that translates to HTTP/1.1. The WebSocket path
+  ## never builds a `Request`, so the engine's `validateRequest` never sees these: every
+  ## opener has to call this before it dials, whatever the transport.
+  if hasCtlChars(u.requestTarget) or hasCtlChars(u.authority):
+    raise newException(ValueError,
+      "navi: invalid WebSocket URL (target or host contains CR, LF, or NUL)")
+  for (k, v) in headers.pairs:
+    if hasCtlChars(k) or hasCtlChars(v):
+      raise newException(ValueError,
+        "navi: invalid WebSocket header (name or value contains CR, LF, or NUL)")
+
 # --- frame codec ---
 
 proc applyMask(dst: var string, dstStart: int, src: string, srcStart, n: int,
@@ -571,17 +585,9 @@ const wsHandshakeFields = ["host", "connection", "upgrade", "sec-websocket-key",
   ## receive it. This mirrors what `wsExtraFields` drops for h2/h3.
 
 proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
-  ## The client's HTTP/1.1 Upgrade request for `u` with Sec-WebSocket-Key `key`.
-  ##
-  ## The WebSocket path never builds a `Request`, so the engine's
-  ## `validateRequest` never sees these fields: a CR, LF, or NUL in a
-  ## caller-supplied name or value (or in the URL's target or host) would splice
-  ## extra headers -- or a whole second request -- into the connection. Reject
-  ## them here instead, and drop any caller field that collides with the
-  ## handshake fields this builder emits.
-  if hasCtlChars(u.requestTarget) or hasCtlChars(u.authority):
-    raise newException(ValueError,
-      "navi: invalid WebSocket URL (target or host contains CR, LF, or NUL)")
+  ## The client's HTTP/1.1 Upgrade request for `u` with Sec-WebSocket-Key `key`. Any
+  ## caller field that collides with the handshake fields this builder emits is dropped.
+  checkHandshake(u, extra)
   # Not `result`, which Nim never frees when the proc then raises.
   var head = "GET " & u.requestTarget & " HTTP/1.1\r\n" &
              "Host: " & u.authority & "\r\n" &
@@ -589,9 +595,6 @@ proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
              "Sec-WebSocket-Key: " & key & "\r\n" &
              "Sec-WebSocket-Version: " & wsVersion & "\r\n"
   for (k, v) in extra.pairs:
-    if hasCtlChars(k) or hasCtlChars(v):
-      raise newException(ValueError,
-        "navi: invalid WebSocket header (name or value contains CR, LF, or NUL)")
     if k.toLowerAscii in wsHandshakeFields: continue
     head.add(k & ": " & v & "\r\n")
   head.add("\r\n")

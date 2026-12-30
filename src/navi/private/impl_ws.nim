@@ -446,6 +446,7 @@ proc doWebsocket(client: Navi, url: string,
                  headers: Headers, maxMessageBytes, keepAlive: int,
                  abort: CancelToken): Future[WebSocket] {.async.} =
   let u = parseWsUrl(url)   # ws:// -> http://, wss:// -> https:// (#435)
+  checkHandshake(u, headers)
   let httpset = client.config.http
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport
     return await client.doWebsocketH1(u, headers, maxMessageBytes, keepAlive, abort)

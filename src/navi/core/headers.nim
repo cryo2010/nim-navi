@@ -52,8 +52,8 @@ proc hasCtlChars*(s: string): bool =
   ## value (or in the request target or Host) splits an HTTP/1.1 message: the peer
   ## reads the bytes after the CRLF as further header lines, or as a whole
   ## smuggled request. `validateRequest` applies this to every request the engine
-  ## dispatches; the WebSocket opening handshake never builds a `Request`, so it
-  ## calls this directly on its own field set.
+  ## dispatches; the WebSocket opening handshake never builds a `Request`, so
+  ## `checkHandshake` applies it there.
   for c in s:
     if c in {'\r', '\n', '\0'}: return true
   false

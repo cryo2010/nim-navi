@@ -106,6 +106,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
 
+- **`websocket()` refuses CR, LF and NUL in headers and URLs over h2 and h3 too.** Only the
+  http/1.1 handshake did. Over the others a value like `b\r\nX-Evil: 1` reached the server,
+  which is header injection behind a gateway that translates to http/1.1. It now raises
+  `ValueError` before anything is dialled, on every protocol.
 - **`maxMessageBytes` ends a WebSocket message before it is stored.** navi used to receive a
   whole frame before it looked at its size, so with a limit of 1000 bytes a server could still
   have some 230 MB of memory taken per socket, by one frame of 60 MB. `receive` now closes with

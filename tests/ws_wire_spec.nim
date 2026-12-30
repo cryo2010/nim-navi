@@ -31,6 +31,20 @@ template errorOf(value: untyped): string =
     got
 
 suite "the wire of a WebSocket, " & backendName:
+  test "no line break or NUL should get into the handshake, on any protocol":
+    scenario:
+      for http in [{H1}, {H2}, {H3}]:
+        var cfg = initNaviConfig()
+        cfg.http = http
+        let client = newNavi(cfg)
+        for bad in ["\r\nx: y", "\n", "\r", "\0"]:
+          checkpoint $http & " " & bad.escape
+          # Nothing listens there: it is refused before it is dialled.
+          const url = "wss://127.0.0.1:1/"
+          for headers in [@[("x-a", "b" & bad)], @[("x-a" & bad, "b")],
+                          @[("sec-websocket-key", bad)]]:
+            check errorOf(await client.websocket(url, initHeaders(headers))) == "ValueError"
+          check errorOf(await client.websocket(url & "x" & bad)) == "ValueError"
   for h2 in [false, true]:
     let over = if h2: " (h2)" else: " (h1)"
 
