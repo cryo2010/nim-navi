@@ -118,6 +118,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   the idle timeout that both sides agreed on before it uses a connection again (#549).
 - **sync: a WebSocket over HTTP/3 no longer hangs when its connection fails while it is
   opened.** A `receive` without a timeout waited for good (#568).
+- **sync: opening one WebSocket over HTTP/3 after the other no longer costs memory each
+  time.** Nim keeps the memory of a thread that has ended, about 85 KB for each socket. The
+  threads are used again now, so there are as many as WebSockets were ever open at once.
+  Messages that nobody received are freed as well (#569).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one

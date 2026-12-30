@@ -591,6 +591,28 @@ proc testBrokenWebSocket() =
   now api.close()
   echo "a WebSocket saw the end of its connection"
 
+proc testManyWebSockets() =
+  ## The sync client's threads serve one WebSocket after the other: Nim keeps the memory of
+  ## one that has ended.
+  let api = client(http = {H3})
+  proc threads(): seq[string] =
+    when defined(linux):
+      for kind, path in walkDir("/proc/self/task"): result.add path
+  let before = threads()
+  proc open(n: int) =
+    var sockets: seq[typeof(api.ws(""))]
+    for _ in 1 .. n: sockets.add api.ws("/chat")
+    for socket in sockets:
+      doAssert (now socket.receive()).closeCode == 1000
+      now socket.close()
+  open(3)
+  let started = threads()
+  when isSync and defined(linux): doAssert started.len == before.len + 3
+  for _ in 1 .. 10: open(3)
+  doAssert threads() == started, "new threads"
+  now api.close()
+  echo "WebSockets shared their threads"
+
 let all = commandLineParams()
 template run(name: untyped) =
   if all == ["--list"]: echo astToStr(name)
@@ -617,3 +639,4 @@ run testRefusedBody
 run testLateError
 run testIdle
 run testBrokenWebSocket
+run testManyWebSockets

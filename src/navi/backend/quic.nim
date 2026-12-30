@@ -1119,7 +1119,7 @@ proc h3Get*(host: string, port: int, sni = "", path = "/", caFile = "",
 
 # --- WebSocket-over-h3, sync (a background pump thread) -----------------------
 # QUIC needs its timers serviced continuously or the connection idle-times-out, but
-# a sync app only calls in during send/receive. So a WebSocket owns a pump thread
+# a sync app only calls in during send/receive. So a WebSocket has a pump thread
 # that drives the connection for its whole life. The thread is the ONLY one that
 # touches the ngtcp2/nghttp3 state (it is not thread-safe); the app thread talks to
 # it through two channels + the wake pipe (navi_h3_wake only touches the pipe). The
@@ -1130,7 +1130,7 @@ proc h3Get*(host: string, port: int, sni = "", path = "/", caFile = "",
 # and raises a clear error otherwise, so a --threads:off -d:naviHttp3 build still
 # compiles and keeps h1/h2 WebSockets plus every h3 request path (#450).
 when compileOption("threads"):
-  import std/atomics   # only the pump needs it
+  import std/[atomics, locks]   # only the pump needs them
 
   type
     WsH3PumpObj = object
@@ -1145,8 +1145,18 @@ when compileOption("threads"):
       written: Atomic[int64]         ## how many of them are on the wire
       over: Atomic[bool]             ## no more will be: the tunnel or the pump has ended
       stop: Atomic[bool]             ## wsClose asks the pump to wind down
-      thr: Thread[ptr WsH3PumpObj]
+      worker: ptr PumpWorker         ## the thread that runs it
     WsH3Pump* = ptr WsH3PumpObj      ## shared (allocShared), not a GC ref: two threads touch it
+    PumpWorker = object
+      ## A pump thread. It is never ended, but serves one WebSocket after the other, since
+      ## Nim (as of 2.2.10) does not give the heap of a finished thread back: 84 KB each.
+      ## So there are as many as there were WebSockets open at one time, and those without
+      ## one sleep, which a process may end in.
+      lock: Lock
+      changed: Cond
+      job: WsH3Pump                  ## what it runs; nil once it is done with that
+      next: ptr PumpWorker           ## in `idleWorkers`
+      thr: Thread[ptr PumpWorker]
 
   const wsInboundHighWater = 256
     ## Cap on frames queued to the app: past it the pump stops draining inbound and
@@ -1203,13 +1213,71 @@ when compileOption("threads"):
     if not p.stop.load(): deliver(int.high)
     # Flush any still-queued outbound (e.g. the WS Close frame the app just sent) BEFORE
     # the stream FIN, so a normal close delivers the close code/reason, not a bare FIN.
-    # The app thread frees the conn (in wsClose, after join), so navi_h3_wake can never
+    # The app thread frees the conn (in wsClose, after the pump's end), so navi_h3_wake can never
     # race a freed connection.
     discard p.drainOutbound()
     discard navi_h3_tunnel_close(p.conn, p.sid)
     discard navi_h3_flush(p.conn)
     p.publish(ended = true)
     p.toApp.send("")                               # unblock a parked wsRecv with eof
+
+  var
+    idleWorkers: ptr PumpWorker                    # guarded by `idleLock`
+    idleLock: Lock
+  initLock(idleLock)
+
+  proc runJobs(w: ptr PumpWorker) {.thread.} =
+    while true:
+      acquire(w.lock)
+      while w.job == nil: wait(w.changed, w.lock)
+      let p = w.job
+      release(w.lock)
+      wsPumpLoop(p)
+      acquire(w.lock)
+      w.job = nil
+      signal(w.changed)
+      release(w.lock)
+
+  proc startPump(p: WsH3Pump) {.raises: [ResourceExhaustedError].} =
+    ## Have an idle worker run `p`, or a new one, which may fail.
+    {.cast(gcsafe).}:
+      withLock idleLock:
+        p.worker = idleWorkers
+        if p.worker != nil: idleWorkers = p.worker.next
+    if p.worker == nil:
+      let w = cast[ptr PumpWorker](allocShared0(sizeof(PumpWorker)))
+      initLock(w.lock)
+      initCond(w.changed)
+      try: createThread(w.thr, runJobs, w)
+      except ResourceExhaustedError:
+        deinitCond(w.changed)
+        deinitLock(w.lock)
+        deallocShared(w)
+        raise
+      p.worker = w
+    withLock p.worker.lock:
+      p.worker.job = p
+      signal(p.worker.changed)
+
+  proc awaitPump(p: WsH3Pump) =
+    ## Wait until `p` has ended, after which its worker is idle.
+    let w = p.worker
+    withLock w.lock:
+      while w.job != nil: wait(w.changed, w.lock)
+    {.cast(gcsafe).}:
+      withLock idleLock:
+        w.next = idleWorkers
+        idleWorkers = w
+
+  proc freePump(p: WsH3Pump) =
+    ## Free the connection and the shared state of a pump that does not run.
+    navi_h3_close(p.conn)
+    # What nobody took: closing a channel does not free it.
+    while p.toApp.tryRecv().dataAvailable: discard
+    while p.toNet.tryRecv().dataAvailable: discard
+    p.toApp.close()
+    p.toNet.close()
+    deallocShared(p)
 
   proc openWsH3*(host: string, port: int, sni: string, tls: TlsConfig,
                  path: string, headers: seq[(string, string)],
@@ -1287,12 +1355,9 @@ when compileOption("threads"):
     p.toApp.open()
     p.toNet.open()
     p.stop.store(false)
-    try:
-      createThread(p.thr, wsPumpLoop, p)           # the pump now owns the connection
+    try: p.startPump()                             # which now owns the connection
     except CatchableError:                         # thread exhaustion: do not leak
-      p.toApp.close(); p.toNet.close()
-      navi_h3_close(h)
-      deallocShared(p)
+      p.freePump()
       raise
     hbuf.setLen(int(hlen))
     (p, int(status), parseH3Fields(hbuf))
@@ -1367,13 +1432,10 @@ when compileOption("threads"):
     p.wsTake()
 
   proc wsClose*(p: WsH3Pump) =
-    ## Stop the pump, join it, then free the connection and shared state. Idempotent
-    ## per WebSocket (the sync ws guards on `open`).
+    ## Stop the pump, wait for its end, then free the connection and shared state.
+    ## Idempotent per WebSocket (the sync ws guards on `open`).
     if p == nil: return
     p.stop.store(true)
     navi_h3_wake(p.conn)
-    joinThread(p.thr)
-    navi_h3_close(p.conn)             # freed here, after the pump has exited
-    p.toApp.close()
-    p.toNet.close()
-    deallocShared(p)
+    p.awaitPump()
+    p.freePump()

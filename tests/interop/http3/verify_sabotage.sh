@@ -349,6 +349,9 @@ HOSTILE = [
      {"sync": ["testProducerFails"]}),
     ("a connection that was idle for too long is used", CPP,
      "used_up(c) ||\n         idled_out(c)", "used_up(c)", ["testIdle"]),
+    ("each WebSocket has a thread of its own", QUIC,
+     "        p.worker = idleWorkers\n", "        p.worker = nil\n",
+     {"sync": ["testManyWebSockets"]}),
 ]
 SUITES = {"verify.sh": MUTANTS, "hostile.sh": HOSTILE}
 
