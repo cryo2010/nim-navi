@@ -228,7 +228,7 @@ Two clients carry caveats:
 
 ### The browser client (`navi/js`)
 
-`import navi/js` compiles with `nim js` and runs over the runtime's `fetch`, so the platform handles TLS, HTTP-version negotiation, and decompression. navi keeps the request building, retries, throw-on-non-2xx, and (async) middleware. It has no connection pool, streaming uploads are unavailable, and `res.httpVersion` is empty because `fetch` does not expose it. Cookies persist automatically with no configuration: in a browser the store handles them, and on a runtime without one (Node, Deno, Bun, Workers) navi keeps its own jar. The same goes for redirects: a browser follows them out of sight, whatever `maxRedirects` says, and elsewhere navi does. Middleware is async, as on the other async clients.
+`import navi/js` compiles with `nim js` and runs over the runtime's `fetch`, so the platform handles TLS, HTTP-version negotiation, and decompression. navi keeps the request building, retries, throw-on-non-2xx, and (async) middleware. It has no connection pool, streaming uploads are unavailable, a `GET` or `HEAD` cannot have a body, and `res.httpVersion` is empty because `fetch` does not expose it. Cookies persist automatically with no configuration: in a browser the store handles them, and on a runtime without one (Node, Deno, Bun, Workers) navi keeps its own jar. The same goes for redirects: a browser follows them out of sight, whatever `maxRedirects` says, and elsewhere navi does. Middleware is async, as on the other async clients.
 
 ```nim
 import navi/js
