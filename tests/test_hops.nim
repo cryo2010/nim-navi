@@ -5,6 +5,7 @@ import std/[monotimes, times, options, os, strutils, atomics]
 import navi
 from navi/core/cookies import newCookieJar
 import ./support_hops
+import ./support_script
 
 const hopsBackend = "sync"
 
@@ -76,6 +77,43 @@ suite "one deadline for all requests of a batch (#533)":
     timesOut(1000, 2):
       discard api.parallel([origin & "/slow/700", origin & "/slow/700"])
     api.close()
+
+  for middleware in [false, true]:
+    let how = if middleware: " with middleware" else: ""
+    test "parallel() answers digest challenges" & how:
+      let api = newApi()
+      api.config.throwHttpErrors = false
+      api.config.auth = digestAuth("u", "p")
+      if middleware: api.config.middleware.add proc(ctx: NaviContext) = ctx.next()
+      let other = startHops()
+      let all = api.parallel([origin & "/digest/0", origin & "/digest-cookie", origin & "/ok",
+                              origin & "/digest-to/" & other.rsplit(':', 1)[1]])
+      for r in all: check r.status == 200
+      check "n=1" in all[1].body            # the challenge set it
+      check all[3].body == "none"           # no answer for another origin
+      api.close()
+
+    test "parallel(): the answer to a challenge shares the deadlines" & how:
+      for (total, attempt) in [(600, 0), (0, 600)]:
+        let api = newApi(total, attempt)
+        api.config.auth = digestAuth("u", "p")
+        if middleware: api.config.middleware.add proc(ctx: NaviContext) = ctx.next()
+        timesOut(600, 3): discard api.parallel([origin & "/auth"])
+        api.close()
+
+    test "parallel(): a retry gets a challenge of its own, and a refusal is final" & how:
+      let ask = answer(401, [("WWW-Authenticate", "Digest realm=\"r\", nonce=\"n\"")])
+      let s = startScript(ask, answer(503), ask, answer(200, [], "in"), ask, ask)
+      let api = newApi(limit = 1)
+      api.config.throwHttpErrors = false
+      api.config.auth = digestAuth("u", "p")
+      if middleware: api.config.middleware.add proc(ctx: NaviContext) = ctx.next()
+      check api.parallel([s.url])[0].body == "in"
+      check api.parallel([s.url])[0].status == 401
+      var answered: seq[bool]
+      for head in s.stop(): answered.add "authorization: digest" in head.toLowerAscii
+      check answered == @[false, true, false, true, false, true]
+      api.close()
 
   test "a retry sends the cookies that the answer before it has set":
     let api = newApi(limit = 1)

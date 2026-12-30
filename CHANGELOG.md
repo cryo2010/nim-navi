@@ -201,6 +201,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   nothing: the call went on through the remaining hops, past its limit.
 - **Digest: a cookie that the challenge sets goes with the answer.** `stream()` sent the
   cookies of the first try again, so a server that keeps its nonce in a session refused it.
+- **sync: `parallel()` answers digest challenges.** Without middleware it returned the 401,
+  though `config.auth` had the credentials.
 - **sync: a retry in `parallel()` sends the cookies of the answer before it.** It repeated
   the `Cookie` header of the first try.
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
