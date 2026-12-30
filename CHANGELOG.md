@@ -237,6 +237,12 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **sync: a WebSocket over h2 whose handshake answer also ends the tunnel no longer hangs.**
   `receive` waited for good for an end that had already come. It now reports 1006 at once,
   as the async clients do.
+- **async: a WebSocket `send` over h2 no longer fails because the server resets the stream
+  behind it.** It raised an `IOError` if the reset was seen before the end of its own write,
+  though all of the message went out. What had arrived ahead of the reset was dropped as
+  well; `receive` now returns it, and then 1006.
+- **sync: a WebSocket `send` over h2 that the server's reset cuts off raises `IOError`.** It
+  returned as if the message had been sent, and so did every later `send`.
 - **A WebSocket frame over 64 MiB can be received.** It used to fail the connection whatever
   `maxMessageBytes` was, and `ws.stream()` as well, while the documentation called the default
   unlimited. A `maxMessageBytes` above 64 MiB now holds for a single frame too, and

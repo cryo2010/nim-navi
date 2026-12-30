@@ -14,7 +14,7 @@ type
     peNoSettings  ## h2: not even send the SETTINGS that come before it
     peGarbage     ## h2: go on with bytes that are not TLS
     peNoTunnel    ## h2: the answer to the handshake ends the stream
-    peReset       ## h2: reset the stream when the client sends something in it
+    peReset       ## h2: when the client sends something, say "late" and reset the stream
     peGoAway      ## h2: GOAWAY, and close the connection
   WsPeerPart* = object
     ## What to do after the handshake: send `say`, and with `ack` (h1) wait until the client
@@ -92,6 +92,7 @@ proc serveH2(p: ptr PeerObj, c: Socket) =
   var dec = initHpackDecoder()
   var frames: FrameDecoder
   var preface = connectionPreface.len
+  var wasReset = false
   while true:
     let data = c.hear()
     if data.len == 0: break
@@ -104,7 +105,10 @@ proc serveH2(p: ptr PeerObj, c: Socket) =
         c.send(encodeSettingsAck(), {})
       elif f.typ == uint8(ftData):
         p.got.add f.payload
-        if p.plan.ends == peReset: c.send(encodeRstStream(f.streamId, errCancel), {})
+        if p.plan.ends == peReset and not wasReset:
+          wasReset = true
+          c.send(encodeData(f.streamId, encodeFrame(opText, "late", masked = false),
+                            endStream = false) & encodeRstStream(f.streamId, errCancel), {})
       elif f.typ == uint8(ftHeaders):
         let sid = f.streamId
         for (k, v) in dec.decode(f.payload): p.request.add k & ": " & v & "\r\n"
