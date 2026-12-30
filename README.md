@@ -827,6 +827,10 @@ api.config.middleware = @[
   shared `store` to reuse a cache across clients. `newCacheStore(maxBytes = 64 MiB,
   maxEntries = 10_000)` sets its limits: beyond them the least recently used responses are
   dropped, and one over a quarter of `maxBytes` is not stored.
+  A response is only reused for the `Authorization` it was fetched with, and `Vary` sees the
+  request as it is sent, jar cookies included. What else tells users apart (a client
+  certificate, or a cookie or API key header that the server does not name in `Vary`) is
+  not known to the cache: give such clients a store each.
 - **`rateLimit(perSec, burst = 0)`** — token bucket; over budget, a request waits
   its turn (async: awaits, in order of arrival; sync: blocks). The wait counts against
   `timeouts.total`, and a request that gives up while it waits uses up nothing of the
@@ -839,7 +843,8 @@ api.config.middleware = @[
 Because middleware wraps `request()` only (not `stream()`/`sse()`), the cache
 serves and stores buffered responses; streamed responses are not cached. Order
 matters (outermost first): put `cache` before `rateLimit` so cache hits are not
-counted against the budget.
+counted against the budget, and `bearer`, `basic` or a step of your own that sets
+credentials before `cache`, which has to know them.
 
 ### Decompression
 

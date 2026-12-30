@@ -1,10 +1,12 @@
 ## What a request's middleware and the code that sends the request tell each other.
 ##
 ## A middleware sees the request it hands on, and the response. That is too little for
-## `mw.rateLimit`, whose wait has to end with the request. One `Exchange` belongs to each `NaviContext`, and `next` puts it on the
+## `mw.cache`, which has to know the request as it was sent (the jar's cookies included),
+## and for `mw.rateLimit`, whose wait has to end with
+## the request. One `Exchange` belongs to each `NaviContext`, and `next` puts it on the
 ## `Request`. Without middleware there is none.
 
-import ./response, ./cancel
+import ./headers, ./url, ./response, ./cancel
 when not defined(js):
   import std/[monotimes, times]
 
@@ -14,6 +16,13 @@ type
                                 ## be nil. On chronos the code is cancelled instead
     when defined(js): began: float
     else: began: MonoTime
+    recording*: bool            ## whether to fill in the fields below (`mw.cache` asks
+                                ## for it)
+    answered*: bool             ## a response came from the network, and not from a
+                                ## middleware
+    url*: Url                   ## the request that got the response
+    headers*: Headers           ## its header fields as they were sent
+    authorization*: seq[string] ## the caller's credentials, without a digest answer
 
 when defined(js):
   # `std/monotimes` wants `window`, which Node does not have.

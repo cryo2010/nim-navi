@@ -330,6 +330,12 @@ for how long, so the limits, not `max-age`, bound the memory. Bodies, headers, k
 estimate of the overhead count; the least recently used responses are dropped first, and one
 over a quarter of `maxBytes` is not stored.
 
+A store may be shared by clients with different `Authorization`: a response is only reused
+for the credentials it was fetched with, of which the store keeps a hash. Do not share one
+between users that are told apart by something else (a client certificate, or a cookie or
+API key header that the server does not name in `Vary`), and put a middleware that sets
+credentials before `mw.cache`.
+
 ### Redirects
 
 ```nim

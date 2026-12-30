@@ -15,7 +15,7 @@
 import std/[monotimes, times]
 import ./headers, ./url, ./request, ./response, ./decompress, ./redirect,
        ./retry, ./cookies, ./h2glue, ./digest, ./cancel,
-       ./sinkgate
+       ./sinkgate, ./exchange
 import ../proto/h1
 import ../proto/h2/conn
 
@@ -31,6 +31,22 @@ proc raiseHttpError(req: Request, resp: Response) =
   raise (ref HttpError)(
     msg: $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason,
     response: resp)
+
+proc noteStart(req: Request) =
+  ## For `Request.exchange`: an attempt begins. A later digest answer or a redirect
+  ## changes the header, so the caller's credentials are taken here.
+  let e = req.exchange
+  if e == nil or not e.recording: return
+  e.authorization = req.headers.getAll("authorization")
+
+proc noteAnswer(req: var Request) =
+  ## For `Request.exchange`: `req`, as it was sent, has its response. Takes the header
+  ## fields out of `req`.
+  let e = req.exchange
+  if e == nil or not e.recording: return
+  e.answered = true
+  e.url = req.url
+  e.headers = move req.headers
 
 proc h1ExpectMs*(req: Request, produced: bool): int =
   ## How long to hold the body back for a `100 Continue` (#392), or 0. Three conditions,
@@ -441,6 +457,7 @@ template run(client, req, sink: typed; asyncStream: typed = nil;
       var resp = await transport(client, rq, sink)
     throwIfCancelled(rq.abort)         # reported as timed out or cancelled already
     storeCookies(client.jar, rq.url, resp)
+    noteAnswer(rq)
     resp
 
 template maybeDigest(client, rreq, resp, digestOrigin: typed;
@@ -499,6 +516,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
   # is immediately at EOF (a lone `0\r\n\r\n` body), which several intermediaries log
   # or reject. Sticky: once dropped, no later hop has a body to send either (#395).
   var bodyDropped = false
+  noteStart(rreq)
   while true:
     if gate != nil:
       gate.hops = hops

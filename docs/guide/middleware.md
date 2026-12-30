@@ -71,9 +71,13 @@ a quarter of the size is not stored. Set other limits on the store:
 mw.cache(newCacheStore(maxBytes = 16 * 1024 * 1024, maxEntries = 1000))
 ```
 
+Do not share a store between users that only a client certificate, or a cookie or header that the server does
+not name in `Vary`, tells apart.
+
 ::: tip Order matters
 The first step is the outermost. With `cache` before `rateLimit`, a cache hit never reaches the limiter and
-does not count against the budget.
+does not count against the budget. Steps that set credentials, such as `bearer`, belong before `cache`: a
+response is only reused for the `Authorization` it was fetched with.
 :::
 
 ## Writing your own

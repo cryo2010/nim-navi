@@ -76,7 +76,7 @@ type
       ## the change applies from the next request on. (The runtime owns
       ## connections, so `tls` and `http` are handled by `fetch`, and a `proxy` is
       ## refused by `newNavi`.)
-    jar: CookieJar          ## kept off-browser; nil in a browser (its store owns cookies)
+    jar*: CookieJar         ## kept off-browser; nil in a browser (its store owns cookies)
 
 proc initNaviConfig*(): NaviConfig =
   ## The only way to build a config (`NaviConfig` requires every field). Safe

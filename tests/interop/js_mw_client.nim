@@ -26,6 +26,17 @@ proc cacheWorks() {.async.} =
   let one = await api.get("/one")
   doAssert one.startsWith("/one ")
   doAssert (await api.get("/one")) == one, "no hit"
+  # credentials (#543)
+  let alice = await api.get("/one", "authorization", "Bearer ALICE")
+  doAssert alice != one
+  doAssert (await api.get("/one", "authorization", "Bearer BOB")) notin [one, alice]
+  doAssert (await api.get("/one", "authorization", "Bearer ALICE")) == alice
+  doAssert (await withMw(bearer("EVE"), cache(store)).get("/one")) notin [one, alice]
+  # the cookies of the jar (#543)
+  let anonymous = await api.get("/vary-cookie")
+  doAssert (await api.get("/vary-cookie")) == anonymous
+  discard await api.get("/login")
+  doAssert (await api.get("/vary-cookie")) != anonymous
   # revalidation
   let tagged = await api.get("/etag")
   doAssert (await api.get("/etag")) == tagged

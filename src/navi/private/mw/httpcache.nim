@@ -5,8 +5,9 @@
 ## Scope: caches safe methods (GET/HEAD) with cacheable statuses; computes
 ## freshness from `Cache-Control: max-age` / `Expires` (honoring `no-store`,
 ## `no-cache`, `private`); revalidates stale entries with `If-None-Match` /
-## `If-Modified-Since` and refreshes them on a 304. `Vary` is honored by keying on
-## the named request headers (a `Vary: *` response is never stored). Not a shared
+## `If-Modified-Since` and refreshes them on a 304. `Vary` is honored by comparing
+## the named request headers, as they are sent (a `Vary: *` response is never stored).
+## An entry is only used for the credentials it was fetched with (`identity`). Not a shared
 ## proxy cache: `s-maxage` and request-directive nuances beyond `no-store` are out
 ## of scope.
 ##
@@ -14,7 +15,7 @@
 ## entries, and drops what was not used for the longest time.
 
 import std/[times, tables, strutils]
-import ../../core/[request, response, headers, url]
+import ../../core/[request, response, headers, url, cookies, digest, exchange]
 
 type
   CacheEntry = ref object
@@ -70,6 +71,7 @@ proc newCacheStore*(maxBytes = 64 * 1024 * 1024, maxEntries = 10_000): CacheStor
 
 const
   cacheableStatuses = [200, 203, 204, 300, 301, 308, 404, 410]
+  maxVary = 32              ## header names; more than that counts as `*`
   slotOverhead = 512        ## estimate: the slot, the entry and the tables
   fieldOverhead = 64        ## estimate: per header field
 
@@ -159,19 +161,48 @@ proc parseHttpDate(s: string): Option[Time] =
 
 # --- keying / vary ------------------------------------------------------------
 
-proc primaryKey(req: Request): string = $req.verb & " " & $req.url
+proc uriKey(url: Url): string = url.originKey & url.requestTarget
 
-proc varyNames(resp: Response): seq[string] =
+proc identity*(config: NaviConfigBase, authorization: seq[string]): string =
+  ## What else but the request decides about the answer: the credentials, i.e. the
+  ## `Authorization` header or, without one, those of digest auth, and the settings that
+  ## make a response of one client the wrong one for another. "" for none of it, else a
+  ## hash, so that the store holds no credentials.
+  var parts: string
+  template part(name: char, value: string) =
+    parts.add name & $value.len & ':' & value
+  for value in authorization: part('a', value)
+  if authorization.len == 0 and config.auth.kind == akDigest:
+    part('u', config.auth.user)
+    part('p', config.auth.pass)
+  if config.unixSocket.len > 0: part('s', config.unixSocket)
+  if config.tls.insecureSkipVerify: part('v', "")
+  if not config.wantsDecompress: part('d', "")
+  if config.redirectLimit <= 0: part('r', "")
+  if parts.len == 0: "" else: sha256hex(parts)
+
+proc entryKey*(req: Request, who = ""): string =
+  $req.verb & " " & who & " " & uriKey(req.url)
+
+proc varyNames*(resp: Response): seq[string] =
+  ## What the response varies on, without `Authorization`: `identity` covers that.
   for raw in resp.headers.getAll("vary"):
     for n in raw.split(','):
       let name = n.strip.toLowerAscii
-      if name.len > 0: result.add name
+      if name.len == 0 or name == "authorization" or name in result: continue
+      if result.len == maxVary: return @["*"]
+      result.add name
 
 proc varyKeyFor(req: Request, names: seq[string]): string =
-  ## The request's values for the `Vary` header names, joined -- two requests
-  ## share a cached entry only when these match.
+  ## The request's values for the `Vary` header names, hashed since they may be cookies
+  ## -- two requests share a cached entry only when these match.
+  if names.len == 0: return
+  var values: string
   for name in names:
-    result.add name & "=" & req.headers.getAll(name).join(",") & "\x00"
+    let all = req.headers.getAll(name)
+    values.add name & ' ' & $all.len & ' '
+    for value in all: values.add $value.len & ':' & value
+  sha256hex(values)
 
 # --- freshness ----------------------------------------------------------------
 
@@ -197,11 +228,26 @@ proc isCacheableRequest*(req: Request): bool =
   if req.verb notin {GET, HEAD}: return false
   parseCacheControl(req.headers).noStore == false
 
-proc lookup*(store: CacheStore, req: Request, now = getTime()): Lookup =
+proc asSent*(req: Request, jar: CookieJar, e: Exchange): Request =
+  ## `req` as the server saw it, for `Vary`. Before it is sent, that is with the cookies
+  ## the jar has now.
+  result = req
+  if e.answered:
+    result.url = e.url
+    result.headers = e.headers
+    for name in ["if-none-match", "if-modified-since"]: result.headers.del(name)
+  else:
+    applyCookies(jar, result)
+
+proc credentials*(req: Request, e: Exchange): seq[string] =
+  ## The `Authorization` that `req` is or was sent with, before a digest answer.
+  if e.answered: e.authorization else: req.headers.getAll("authorization")
+
+proc lookup*(store: CacheStore, req: Request, who = "", now = getTime()): Lookup =
   ## Find a stored entry for `req` and classify it fresh / stale / miss. A stale
   ## entry with a validator can be revalidated (see `revalidationHeaders`).
   if not isCacheableRequest(req): return Lookup(kind: fMiss)
-  let key = primaryKey(req)
+  let key = entryKey(req, who)
   let i = store.index.getOrDefault(key)
   if i == 0: return Lookup(kind: fMiss)
   let e = store.slots[i].entry
@@ -231,11 +277,11 @@ proc drop*(store: CacheStore, key: string) =
   let i = store.index.getOrDefault(key)
   if i != 0: store.remove(i)
 
-proc storeResponse*(store: CacheStore, req: Request, resp: Response,
+proc storeResponse*(store: CacheStore, req: Request, resp: Response, who = "",
                     now = getTime()) =
   ## Store `resp` for `req` if it is cacheable; otherwise evict any stale entry
   ## for the key (a `no-store`/`private`/uncacheable response invalidates it).
-  let key = primaryKey(req)
+  let key = entryKey(req, who)
   let cc = parseCacheControl(resp.headers)
   let names = varyNames(resp)
   if resp.status notin cacheableStatuses or cc.noStore or cc.private or
@@ -251,11 +297,11 @@ proc storeResponse*(store: CacheStore, req: Request, resp: Response,
     vary: names, varyKey: varyKeyFor(req, names)))
 
 proc refreshOn304*(store: CacheStore, req: Request, resp304: Response,
-                   now = getTime()): Response =
+                   who = "", now = getTime()): Response =
   ## Apply a 304 Not Modified: update the stored entry's freshness/validators from
   ## the 304's headers and return the stored response to serve. Falls back to the
   ## 304 itself if the entry vanished (should not happen in normal flow).
-  let key = primaryKey(req)
+  let key = entryKey(req, who)
   let i = store.index.getOrDefault(key)
   if i == 0: return resp304
   var e = CacheEntry()

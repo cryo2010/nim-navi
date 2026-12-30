@@ -108,6 +108,12 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`mw.cache` has a memory limit.** It kept every response for good. `newCacheStore` now
   takes `maxBytes` (64 MiB) and `maxEntries` (10,000), drops the least recently used
   responses beyond that, and does not store one over a quarter of `maxBytes` (#545).
+- **`mw.cache` no longer serves the response of one user to another.** With a shared store,
+  or an `Authorization` header per request, the second user got what the first had
+  fetched. A response is now only reused for the credentials it was fetched with
+  (`config.auth` or the header), and `Vary` also sees the cookies the jar adds. A
+  middleware that sets credentials (`mw.bearer`, `mw.basic`) must come before `mw.cache`:
+  after it, nothing is reused (#543).
 
 ### Fixed
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**

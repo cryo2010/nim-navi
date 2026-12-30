@@ -11,7 +11,7 @@ when not defined(js):
 
 import std/[asyncjs, jsffi]
 from std/strutils import cmpIgnoreCase
-import ../core/[headers, url, request, response, cancel, sinkgate]
+import ../core/[headers, url, request, response, cancel, sinkgate, exchange]
 
 type
   BodySink* = proc(data: seq[byte]): Future[void] {.closure.}
@@ -267,6 +267,12 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
     raise fetchRejected()
   finally:
     cancel.disarmHook(hook)
+  if req.exchange != nil and req.exchange.recording:
+    let e = req.exchange
+    e.answered = true
+    e.url = req.url
+    e.headers = req.headers
+    e.authorization = req.headers.getAll("authorization")
   if wantGated:
     # js `fetch` hides the negotiated version, so httpVersion is "" (protocolAllowed
     # passes on js, http == {}); the redirect/digest mirrors are inert (fetch follows

@@ -19,13 +19,29 @@ import std/base64
 import navi/private/mw/httpcache
 export httpcache.CacheStore, httpcache.newCacheStore
 
+proc settle(store: CacheStore, ctx: NaviContext) =
+  ## Store what the network (or an inner middleware) answered.
+  let ex = ctx.exchange
+  let sent = ctx.req.asSent(ctx.client.jar, ex)
+  let who = identity(ctx.client.config, sent.credentials(ex))
+  if defined(js) and ctx.client.jar.isNil and "cookie" in varyNames(ctx.res):
+    store.drop(entryKey(sent, who))       # the browser does not tell which cookies it sent
+  else:
+    store.storeResponse(sent, ctx.res, who)
+
 proc cache*(store = newCacheStore()): NaviMiddleware =
   ## Serve fresh responses from `store`, revalidate stale ones (If-None-Match /
   ## If-Modified-Since, refreshing on 304), and store cacheable responses. GET/HEAD
-  ## only; honors Cache-Control no-store/no-cache/private and Vary. Buffered
+  ## only; honors Cache-Control no-store/no-cache/private and Vary. A response is only
+  ## reused for the credentials (`Authorization`) it was fetched with, so a middleware
+  ## that sets them belongs before this one. Buffered
   ## `request()` only -- streamed responses bypass middleware and are not cached.
   mkMw(ctx):
-    let lk = store.lookup(ctx.req)
+    let ex = ctx.exchange
+    ex.recording = true
+    ex.answered = false
+    let lk = store.lookup(ctx.req.asSent(ctx.client.jar, ex),
+                          identity(ctx.client.config, ctx.req.credentials(ex)))
     case lk.kind
     of fFresh:
       ctx.res = lk.toResponse                       # short-circuit: no request
@@ -39,12 +55,13 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
         if e.response.status == 304: ctx.res = e.response
         else: raise
       if ctx.res.status == 304:
-        ctx.res = store.refreshOn304(ctx.req, ctx.res)
+        ctx.res = store.refreshOn304(ctx.req, ctx.res,
+          identity(ctx.client.config, ctx.req.credentials(ex)))
       else:
-        store.storeResponse(ctx.req, ctx.res)
+        settle(store, ctx)
     of fMiss:
       chainNext(ctx)
-      store.storeResponse(ctx.req, ctx.res)
+      settle(store, ctx)
 
 proc bearer*(token: string): NaviMiddleware =
   ## Set `Authorization: Bearer <token>` on every request.
