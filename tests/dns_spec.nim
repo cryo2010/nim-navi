@@ -7,6 +7,7 @@
 {.compile: "support_dns.c".}
 proc answerDns(on: cint) {.importc: "navi_test_dns_answer", cdecl.}
 proc asked(): cint {.importc: "navi_test_dns_asked", cdecl.}
+proc blocksSignals(): cint {.importc: "navi_test_dns_blocks_signals", cdecl.}
 
 proc openFds(): int =
   for fd in 0.cint ..< 1024.cint:
@@ -143,6 +144,11 @@ when backendName == "sync":
       var tickets: seq[ptr Ticket]
       for i in 1 .. maxWanted + 10: tickets.add ask("silent-w" & $i & ".test")
       check settled(proc(): bool = asked() == before + maxWanted)
+      check queued == 10
+      let late = ask("silent-late.test")
+      check queued == 11
+      drop(late)                                  # which leaves the queue
+      check queued == 10
       for i in 0 .. 5: drop(tickets[i])           # each makes room for one
       check settled(proc(): bool = asked() == before + maxWanted + 6)
       # Wanted again, so it counts again.
@@ -155,6 +161,17 @@ when backendName == "sync":
       answerDns(1)
       check settled(proc(): bool = threads() <= maxIdle and lookups == nil)
       check wanted == 0 and queued == 0
+
+    test "signals should be left to the program's own threads":
+      let before = asked()
+      let asker = ask("silent-signals.test")
+      check settled(proc(): bool = asked() == before + 1)
+      check blocksSignals() == 1
+      drop(asker)
+      var none, mine: Sigset
+      discard sigemptyset(none)
+      discard pthread_sigmask(SIG_BLOCK, none, mine)
+      check sigismember(mine, SIGTERM) == 0      # and the caller has its own back
 
     test "there should be 512 threads at most, and few once they are idle":
       answerDns(0)

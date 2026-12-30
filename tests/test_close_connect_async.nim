@@ -68,8 +68,10 @@ suite "a connect that is given up, asyncdispatch":
     peer.stop()
 
   test "a lookup that is answered in the same turn should not be reported twice":
-    # A second packet for the event had the memory of the first, which was freed.
-    for _ in 1 .. 20:
+    # On Windows a second packet for the event had the memory of the first, which was
+    # freed. One lookup is given up in the turn it was answered in, or many at once, of
+    # names that do not exist as well.
+    for round in 1 .. 25:
       let gaveUp = newFuture[void]("test.gaveUp")
       let first = newAsyncEvent()              # what the loop hears of first
       addEvent(first, proc(_: AsyncFD): bool =
@@ -78,7 +80,9 @@ suite "a connect that is given up, asyncdispatch":
         true)
       first.trigger()
       os.sleep(20)
-      let looking = lookUpAsync("localhost", gaveUp)
-      os.sleep(50)
-      check within(looking, promptMs)
+      var looking = @[lookUpAsync("localhost", gaveUp)]
+      if round > 20:
+        for i in 1 .. 30: looking.add lookUpAsync("x" & $i & ".invalid", gaveUp)
+      os.sleep(if round > 20: 300 else: 50)
+      for lookup in looking: check within(lookup, promptMs)
       pause(20)
