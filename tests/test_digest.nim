@@ -86,6 +86,50 @@ suite "digest computation":
     check "cnonce" notin header
     check "nc=" notin header
 
+  test "digestAuthHeader should send the cnonce of a session algorithm without qop (#541)":
+    # The server needs it for HA1. RFC 2617 3.2.2.2.
+    let ch = parseChallenge("Digest realm=\"r\", nonce=\"n\", algorithm=MD5-sess")
+    let header = digestAuthHeader("u", "p", "GET", "/", ch.get, cnonce = "abc")
+    check "cnonce=\"abc\"" in header
+    check "response=\"e0241b9c750475ed04fc00719f65de23\"" in header
+    check "qop" notin header
+    check "nc=" notin header
+
+  test "a challenge may escape characters and put spaces around the equals sign (#541)":
+    let ch = parseChallenge(
+      "Digest realm = \"a\\\"b, c\\\\\" , nonce\t=\"n\\\"1\",opaque=\"o\\\"\", algorithm = MD5")
+    check ch.isSome
+    check ch.get == DigestChallenge(realm: "a\"b, c\\", nonce: "n\"1", opaque: "o\"",
+                                    algorithm: "MD5")
+    # The hash is made of the plain values, and the header escapes them again.
+    let header = digestAuthHeader("u", "p", "GET", "/", ch.get)
+    check "realm=\"a\\\"b, c\\\\\"" in header
+    check "nonce=\"n\\\"1\"" in header
+    check "opaque=\"o\\\"\"" in header
+    check "response=\"a6718364db7dc7165c87c6cb43adba49\"" in header
+
+  test "a Digest challenge should be found among others on one line (#541)":
+    let digest = "Digest realm=\"r\", nonce=\"n\", algorithm=MD5"
+    for line in ["Basic realm=\"x\", " & digest, digest & ", Basic realm=\"x\"",
+                 "Negotiate, " & digest, "Negotiate YWJj==, " & digest,
+                 "Basic realm=\"Digest realm=\\\"q\\\", nonce=\\\"q\\\"\", " & digest,
+                 "Digest realm=\"no nonce\", " & digest]:
+      checkpoint line
+      let ch = bestChallenge([line])
+      check ch.isSome
+      check ch.get(DigestChallenge()).realm == "r"
+      check ch.get(DigestChallenge()).nonce == "n"
+    check bestChallenge([digest & ", Digest realm=\"r\", nonce=\"s\", algorithm=SHA-256"])
+      .get.nonce == "s"
+    # Parameters of another scheme do not belong to it.
+    check parseChallenge("Digest realm=\"r\", Other nonce=\"n\"").isNone
+
+  test "a broken challenge should be ignored or read as far as it goes":
+    for line in ["", "Digest", "Digest ", "Digest =", "Digest realm", "Digest realm=",
+                 "Digest realm=\"", "Digest realm=\"r\\", ",,=,=\"", "Digest nonce=\"n\""]:
+      check parseChallenge(line).isNone
+    check parseChallenge("digest realm=r, nonce=\"n").get.nonce == "n"
+
 # End-to-end flow uses a plain-http in-process server (no TLS needed).
 import std/[net, os]
 import navi

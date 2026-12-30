@@ -107,6 +107,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **Digest: more challenges are answered.** One behind another on the same line
+  (`Basic realm="x", Digest ...`), one with escaped quotes or with spaces around `=`, and
+  one for a `-sess` algorithm without `qop`, for which the client nonce was never sent (#541).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one
