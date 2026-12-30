@@ -563,6 +563,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`request()` leaves the headers of a response without content as they came.** A HEAD or a
   304 for a compressed resource lost its `Content-Encoding` and had its `Content-Length` set
   to 0 (#523).
+- **HTTP/2 works with a server that wants a smaller HPACK table.** One that sends a
+  `SETTINGS_HEADER_TABLE_SIZE` below 4096, 0 for example, could end the connection with a
+  COMPRESSION_ERROR at every second request, because navi did not confirm the size (#527).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

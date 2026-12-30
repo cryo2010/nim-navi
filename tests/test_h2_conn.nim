@@ -322,6 +322,39 @@ suite "h2 max concurrent streams":
     discard c.feed(encodeSettings({settingsMaxConcurrentStreams: 3'u32}))
     check c.maxConcurrentStreams == 3
 
+suite "h2 SETTINGS_HEADER_TABLE_SIZE":
+  proc blockStart(c: H2Conn): uint8 =
+    let sid = c.openStream()
+    var d: FrameDecoder
+    d.feed(c.encodeRequest(sid, @[(":method", "GET"), (":scheme", "https"), (":path", "/"),
+                                  (":authority", "x")], body = ""))
+    var f: Frame
+    check d.next(f)
+    var dec = initHpackDecoder()
+    check dec.decode(f.payload).len == 4
+    uint8(f.payload[0])
+  const update = 0x20'u8                                    # to a size of 0
+
+  test "a lower limit should be answered once, by the next header block (#527)":
+    let c = newServerConn()
+    check c.blockStart != update
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 0'u32)]))
+    check c.blockStart == update
+    check c.blockStart != update
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 100'u32)]))
+    check c.blockStart != update                            # there is no table any more
+
+  test "a limit that was lowered and raised again should be answered too":
+    let c = newServerConn()
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 100'u32),
+                                   (settingsHeaderTableSize, 4096'u32)]))
+    check c.blockStart == update
+
+  test "a limit that is not lower should not be answered":
+    let c = newServerConn()
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 65536'u32)]))
+    check c.blockStart != update
+
 suite "h2 CONTINUATION on send":
   test "the h2 client should split a large header block across HEADERS and CONTINUATION frames":
     let c = newServerConn()

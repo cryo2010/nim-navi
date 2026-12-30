@@ -80,8 +80,16 @@ type
                           ## the peer finished first and the rest was never sent
     isHead: bool          ## request was HEAD -> a declared content-length has no body
 
+  EncoderTable = enum
+    ## The dynamic table that the peer keeps for our header blocks. `HpackEncoder` puts
+    ## nothing in it, so when it has to shrink it can as well go.
+    etDefault    ## 4096 bytes, as every connection starts
+    etDropping   ## the next header block has to say that it is gone
+    etGone
+
   H2Conn* = ref object
     enc: HpackEncoder
+    encTable: EncoderTable
     dec: HpackDecoder            ## connection-wide (dynamic table is per-direction)
     frames: FrameDecoder
     nextId: uint32
@@ -185,7 +193,11 @@ proc encodeHeaderFrames(c: H2Conn, streamId: uint32, headers: openArray[HeaderPa
   if s != nil:                               # content-length describes an absent body
     for (k, v) in headers:
       if k == ":method": s.isHead = v == "HEAD"; break
-  let headerBlock = c.enc.encode(headers)
+  var headerBlock = ""
+  if c.encTable == etDropping:
+    headerBlock = tableSizeUpdate(0)
+    c.encTable = etGone
+  headerBlock.add c.enc.encode(headers)
   let mfs = c.maxFrameSize
   if headerBlock.len <= mfs:
     result = encodeHeaders(streamId, headerBlock, endStream = endStream,
@@ -557,6 +569,10 @@ proc handleSettings(c: H2Conn, f: Frame, outbuf: var string) =
         c.connFail(errProtocolError, "SETTINGS_MAX_FRAME_SIZE out of range", outbuf)
         return
       c.maxFrameSize = int(value)
+    elif id == settingsHeaderTableSize:
+      # A lower limit must be answered at the start of the next header block (RFC 7541
+      # 4.2), or the peer may fail the connection with a COMPRESSION_ERROR.
+      if value < defaultTableSize and c.encTable == etDefault: c.encTable = etDropping
     elif id == settingsEnablePush:
       if value > 1'u32:                               # RFC 9113 6.5.2: must be 0 or 1
         c.connFail(errProtocolError, "SETTINGS_ENABLE_PUSH must be 0 or 1", outbuf)
