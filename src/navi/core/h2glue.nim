@@ -21,9 +21,8 @@ proc appendMappedHeaders(result: var seq[HeaderPair], headers: Headers) =
     let lower = name.toLowerAscii
     if lower.len == 0 or lower[0] == ':': continue
     # proxy-authorization: neither is spoken to a proxy, only to the origin (#483).
-    if lower in ["host", "connection", "keep-alive", "proxy-connection",
-                 "proxy-authorization", "transfer-encoding", "upgrade", "content-length"]:
-      continue
+    if lower in connectionFields or
+       lower in ["host", "proxy-authorization", "content-length"]: continue
     if lower in nominated: continue
     if lower == "te" and value.strip(chars = {' ', '\t'}).toLowerAscii != "trailers": continue
     result.add((lower, value))

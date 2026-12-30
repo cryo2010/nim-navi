@@ -138,9 +138,8 @@ proc wsExtraFields*(headers: Headers): seq[(string, string)] =
   for (k, v) in headers.pairs:
     validateField("WebSocket header", k, v)
     let lk = k.toLowerAscii
-    if lk in ["host", "connection", "keep-alive", "proxy-connection",
-              "proxy-authorization", "transfer-encoding", "content-length", "upgrade",
-              "http2-settings",
+    if lk in connectionFields or
+       lk in ["host", "proxy-authorization", "content-length", "http2-settings",
               "sec-websocket-key", "sec-websocket-accept",
               "sec-websocket-version"]: continue
     result.add((lk, v))

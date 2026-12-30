@@ -45,7 +45,7 @@ proc replayableAnyMethod*(req: Request, e: ref Exception): bool =
   ## Mirrors Go net/http's post-write replay rule (RFC 9110 9.2.2).
   (e of UnprocessedError) or ((e of KeepAliveRaceError) and hasIdempotencyKey(req))
 
-proc isReplayClassError*(e: ref Exception): bool =
+proc isReplayClassError(e: ref Exception): bool =
   ## Whether `e` is one of the two transport error classes a reused/pooled
   ## fall-through may replay on a fresh connection: `KeepAliveRaceError` (the request
   ## was written, then the connection dropped before any response began -- ambiguous)

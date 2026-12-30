@@ -197,6 +197,11 @@ proc merge*(base: Headers, overrides: Headers): Headers =
     if repeated: result.add(k, v)
     else: result[k] = v
 
+const connectionFields* = ["connection", "keep-alive", "proxy-connection",
+                           "transfer-encoding", "upgrade"]
+  ## The fields of one HTTP/1.1 connection, which h2 and h3 forbid (RFC 9113 8.2.2, RFC
+  ## 9114 4.2).
+
 const forbiddenTrailerNames* = ["connection", "content-length", "host", "keep-alive",
                                 "proxy-authorization", "proxy-connection", "te", "trailer",
                                 "transfer-encoding", "upgrade"]

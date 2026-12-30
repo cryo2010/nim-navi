@@ -21,7 +21,8 @@
 
 import std/[deques, strutils, tables]
 import ./frame, ./hpack
-from ../../core/headers import maxHeaderListBytes   # the cross-protocol header cap
+from ../../core/headers import maxHeaderListBytes,   # the cross-protocol header cap
+                               connectionFields
 
 type
   H2Response* = object
@@ -80,16 +81,9 @@ type
                           ## the peer finished first and the rest was never sent
     isHead: bool          ## request was HEAD -> a declared content-length has no body
 
-  EncoderTable = enum
-    ## The dynamic table that the peer keeps for our header blocks. `HpackEncoder` puts
-    ## nothing in it, so when it has to shrink it can as well go.
-    etDefault    ## 4096 bytes, as every connection starts
-    etDropping   ## the next header block has to say that it is gone
-    etGone
-
   H2Conn* = ref object
     enc: HpackEncoder
-    encTable: EncoderTable
+    tableUpdateDue: bool         ## the next header block has to begin with a table size
     dec: HpackDecoder            ## connection-wide (dynamic table is per-direction)
     frames: FrameDecoder
     nextId: uint32
@@ -194,9 +188,9 @@ proc encodeHeaderFrames(c: H2Conn, streamId: uint32, headers: openArray[HeaderPa
     for (k, v) in headers:
       if k == ":method": s.isHead = v == "HEAD"; break
   var headerBlock = ""
-  if c.encTable == etDropping:
-    headerBlock = tableSizeUpdate(0)
-    c.encTable = etGone
+  if c.tableUpdateDue:
+    headerBlock = tableSizeUpdate(0)         # `HpackEncoder` puts nothing in the table
+    c.tableUpdateDue = false
   headerBlock.add c.enc.encode(headers)
   let mfs = c.maxFrameSize
   if headerBlock.len <= mfs:
@@ -487,8 +481,7 @@ proc applyHeaders(c: H2Conn, s: Stream, sid: uint32, outbuf: var string) =
     # A CR, LF or NUL in a value would start a new field wherever it is passed on as text.
     if value.find({'\r', '\n', '\0'}) >= 0: malformed = true
     if malformed: continue
-    if name in ["connection", "keep-alive", "proxy-connection", "transfer-encoding",
-                "upgrade"]:
+    if name in connectionFields:
       malformed = true; continue                          # connection-specific field (8.2.2)
     if name == "te" and value.strip.toLowerAscii != "trailers":
       malformed = true; continue                          # TE may only be "trailers" (8.2.2)
@@ -576,7 +569,7 @@ proc handleSettings(c: H2Conn, f: Frame, outbuf: var string) =
     elif id == settingsHeaderTableSize:
       # A lower limit must be answered at the start of the next header block (RFC 7541
       # 4.2), or the peer may fail the connection with a COMPRESSION_ERROR.
-      if value < defaultTableSize and c.encTable == etDefault: c.encTable = etDropping
+      if value < defaultTableSize: c.tableUpdateDue = true
     elif id == settingsEnablePush:
       if value > 1'u32:                               # RFC 9113 6.5.2: must be 0 or 1
         c.connFail(errProtocolError, "SETTINGS_ENABLE_PUSH must be 0 or 1", outbuf)
