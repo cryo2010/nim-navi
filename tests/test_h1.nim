@@ -510,8 +510,11 @@ suite "h1 parse":
         var p = initH1Parser()
         for c in bad: p.feed($c)
       expect IOError:                  # the reader of the WebSocket handshake
-        var scanned = 0
-        discard scanHeadEnd(bad, scanned)
+        var start, scanned = 0
+        discard finalHeadEnd(bad, start, scanned)
+      expect IOError:
+        var start, scanned = 0
+        discard finalHeadEnd("HTTP/1.1 103 Early Hints\r\n\r\n" & bad, start, scanned)
     # Nor is what follows the head: these are the first WebSocket frames.
     for split in [false, true]:
       const head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"
@@ -802,6 +805,30 @@ suite "h1 head scan (#406)":
     except HeaderTooLargeError as e: msg = e.msg
     check "maxHeaderListBytes" in msg
     check buf.len <= maxHeaderListBytes + 8192   # it stopped, it did not grow on
+
+  test "finalHeadEnd should pass over interim heads, but not over a 101":
+    const interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\na: b\r\n\r\n"
+    for final in ["HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+                  "HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.0 403 No\r\n\r\n"]:
+      for step in [1, 7, 1000]:
+        checkpoint final.escape & " " & $step
+        let wire = interim & final & "FRAMES"
+        var buf = ""
+        var start, scanned = 0
+        var idx = -1
+        while idx < 0:
+          buf.add wire[buf.len ..< min(buf.len + step, wire.len)]
+          idx = finalHeadEnd(buf, start, scanned)
+        check start == interim.len
+        check buf[start ..< idx + 4] == final
+
+  test "finalHeadEnd should cap interim heads that never end":
+    var buf = ""
+    var start, scanned = 0
+    expect HeaderTooLargeError:
+      while buf.len <= maxHeaderListBytes + 8192:
+        buf.add repeat("HTTP/1.1 103 Early Hints\r\n\r\n", 200)
+        discard finalHeadEnd(buf, start, scanned)
 
 suite "url port parsing":
   test "an explicit port and the scheme defaults parse":

@@ -9,25 +9,29 @@
 import std/[times, monotimes]
 
 proc establishMs*(connectMs, fallbackMs: int, defaultMs = 0): int =
-  ## The establishment budget for a connect: `connectMs` wins when set, then
-  ## `fallbackMs` (a total deadline caps establishment when no explicit connect
-  ## limit is given), then `defaultMs` (a backend-specific floor, e.g. quic's 30s
-  ## handshake default; 0 = no floor, meaning unbounded).
-  if connectMs > 0: connectMs
+  ## The establishment budget for a connect: the smaller of `connectMs` and `fallbackMs`
+  ## (a total deadline), of those that are set, else `defaultMs` (a backend-specific
+  ## floor, e.g. quic's 30s handshake default; 0 = no floor, meaning unbounded).
+  if connectMs > 0 and fallbackMs > 0: min(connectMs, fallbackMs)
+  elif connectMs > 0: connectMs
   elif fallbackMs > 0: fallbackMs
   else: defaultMs
 
 const maxBudgetMs* = high(int32).int
   ## The longest budget worth telling apart from "no limit": about 24 days.
 
+proc budgetMs*(ms: int): int =
+  ## A configured limit as one to compute with, 0 .. `maxBudgetMs`. One near `high(int)`
+  ## or `low(int)` would otherwise overflow the clock arithmetic, which is a Defect.
+  clamp(ms, 0, maxBudgetMs)
+
 const naviTimerSliceMs* = 1000
   ## The longest timer that a bounded wait of an async client sets. Neither event loop can
   ## drop a timer before it is due, so a longer limit is waited for in slices of this.
 
 proc deadlineAfter*(ms: int): MonoTime =
-  ## The moment `ms` from now, clamped to 0 .. `maxBudgetMs`: a configured timeout near
-  ## `high(int)` would otherwise overflow the clock arithmetic, which is a Defect.
-  getMonoTime() + initDuration(milliseconds = clamp(ms, 0, maxBudgetMs))
+  ## The moment `ms` from now, clamped by `budgetMs`.
+  getMonoTime() + initDuration(milliseconds = budgetMs(ms))
 
 proc remainingMs*(deadline: MonoTime): int =
   ## Milliseconds left until `deadline` (may be <= 0 once it has lapsed).

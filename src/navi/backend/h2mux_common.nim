@@ -122,6 +122,7 @@ type
     drainSpent: int             ## body bytes `readChunk` has handed out (across every
                                 ## stream on this mux) since a body puller last parked
                                 ## or yielded; see the turn budget above (#461)
+    readTimedOut: bool          ## `readerError` is that of `timeouts.read`
     readerError: string         ## why the reader stopped, unless the peer just closed:
                                 ## a transport read error, a runtime fault. Appended to
                                 ## the connection-closed failure, so that the two can be
@@ -510,6 +511,7 @@ proc reader(mux: H2Mux) {.async.} =
         sliceRestart()                            # the loop just turned
   except CatchableError as e:
     mux.readerError = e.msg
+    mux.readTimedOut = e of response.TimeoutError
   mux.failAll()
   mux.control.setLen(0)
   try: await mux.closeTransport()
@@ -864,6 +866,16 @@ proc drainDownload*(mux: H2Mux, st: H2Stream, sink: BodySink): Future[void] {.as
 
 # --- tunnels ------------------------------------------------------------
 
+proc tunnelEnd*(mux: H2Mux, e: ref CatchableError): ref CatchableError =
+  ## What the failure `e` of a tunnel means: a `TimeoutError` if the peer was silent for
+  ## `timeouts.read` or has stopped taking data, nil if the tunnel or its connection is
+  ## simply gone (reset, GOAWAY, hung up), else `e`.
+  if e of response.TimeoutError: e
+  elif mux.readTimedOut: newException(response.TimeoutError, mux.readerError)
+  elif mux.readerError.len > 0: e                  # say, a TLS record that is corrupt
+  elif e of IOError: nil
+  else: e
+
 proc openConnect*(mux: H2Mux, headers: seq[(string, string)]): Future[H2Stream] {.async.} =
   ## Open an Extended CONNECT (RFC 8441) tunnel stream and return it once the
   ## response headers arrive (send side left open). The caller checks
@@ -872,12 +884,14 @@ proc openConnect*(mux: H2Mux, headers: seq[(string, string)]): Future[H2Stream] 
   ## (RFC 8441), so an origin that does not support it fails fast and clearly.
   await mux.settingsSeen
   if not mux.alive:
-    raise newException(IOError, "navi: http/2 connection closed")
+    let e = newException(IOError, "navi: http/2 connection closed")
+    raise (if mux.readTimedOut: mux.tunnelEnd(e) else: e)
   if not mux.h2.peerAllowsConnect:
     raise newException(ProtocolError,
       "navi: server does not support WebSocket over HTTP/2 " &
       "(no SETTINGS_ENABLE_CONNECT_PROTOCOL); use an h1 WebSocket")
-  return await mux.sendAndReadHeaders(headers, "", connectTunnel = true)
+  try: return await mux.sendAndReadHeaders(headers, "", connectTunnel = true)
+  except IOError as e: raise (if mux.readTimedOut: mux.tunnelEnd(e) else: e)
 
 proc tunnelSend*(mux: H2Mux, st: H2Stream, data: string) {.async.} =
   ## Send `data` as DATA frames on a tunnel stream (never END_STREAM) and wait until it is
@@ -890,7 +904,8 @@ proc tunnelSend*(mux: H2Mux, st: H2Stream, data: string) {.async.} =
   raise newException(IOError, "navi: http/2 stream closed")
 
 proc tunnelRecv*(mux: H2Mux, st: H2Stream): Future[string] =
-  ## One inbound tunnel chunk, or "" once the peer half-closes.
+  ## One inbound tunnel chunk, or "" once the peer half-closes. For what it raises see
+  ## `tunnelEnd`.
   mux.readChunk(st)
 
 proc tunnelClose*(mux: H2Mux, st: H2Stream) {.async.} =

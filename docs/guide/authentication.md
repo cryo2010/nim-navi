@@ -26,9 +26,11 @@ You can change it on a live client. It applies from the next request on.
 
 - **Digest** needs a challenge from the server first. navi sends the request, reads the challenge from the 401
   response and answers it, with MD5 or SHA-256. A [streamed upload](/guide/uploads#replays) cannot be sent twice, so it
-  does not work with Digest.
+  does not work with Digest. In a browser navi answers a challenge only if it can see it: with one of another origin,
+  if that exposes `WWW-Authenticate` (CORS), and never after a redirect.
 - **An `Authorization` header** that you pass with a request takes precedence over `config.auth`.
-- **Redirects** to another origin do not get the credentials.
+- **Redirects** to another origin do not get the `Authorization` header. A key that you send in a header of its own,
+  such as `X-Api-Key`, does go along: see [Redirects](/guide/requests#redirects).
 
 ## Tokens that expire
 

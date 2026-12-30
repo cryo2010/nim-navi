@@ -28,6 +28,14 @@ let r2 = h3Get("127.0.0.1", 4433, sni = "127.0.0.1", path = "/sni", caFile = ca)
 doAssert r2.body == "sni=", "the IP literal was sent as SNI: " & r2.body
 echo "ok: no SNI sent for an IP-literal origin (sync)"
 
+# 2b. The dot of an absolute name (#513). Caddy knows the site without it.
+let named = h3Open("127.0.0.1", 4433, sni = "localhost.", tls = TlsConfig(caFile: ca),
+                   authority = "localhost:4433")
+let dotted = named.request("GET", "/sni")
+named.close()
+doAssert dotted.body == "sni=localhost", "the name was sent as " & dotted.body
+echo "ok: a trailing dot is not part of the name to prove (sync)"
+
 # 3. The identity check is real, not skipped: the same origin, required to prove a
 #    different address, must be rejected -- and the rejection must say so. Since #446
 #    the driver records the reason instead of printing it to stderr, so this is a

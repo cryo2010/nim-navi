@@ -13,7 +13,7 @@ api.config.timeouts.total = 5_000   # the whole request, retries included
 
 | Field | Bounds | Clients |
 | --- | --- | --- |
-| `timeouts.connect` | TCP connect and TLS handshake | native |
+| `timeouts.connect` | Name lookup, TCP connect and TLS handshake | native |
 | `timeouts.read` | Waiting for the next response chunk, or for the peer to take more data | native |
 | `timeouts.attempt` | One attempt, with its redirect hops | all |
 | `timeouts.total` | The whole request, with retries, backoff and redirects | all |
@@ -27,9 +27,12 @@ api.config.timeouts.read    = 5_000
 api.config.timeouts.total   = 30_000
 ```
 
+`total` is one deadline for the whole call: a [middleware](/guide/middleware) that calls `next` again does not get
+more time, and the requests of a `parallel()` batch share it.
+
 The async clients enforce `total` with an outer guard that aborts the IO in flight. The sync client checks
 it at each connect and read. On `navi/js` only `total` and `attempt` apply, because `fetch` hides the other
-phases.
+phases. `total` bounds the opening of a WebSocket there too.
 
 ## Per attempt
 
@@ -42,7 +45,19 @@ api.config.timeouts.attempt = 2_000    # give up on one try after 2 s and retry
 api.config.timeouts.total   = 10_000   # but never spend more than 10 s overall
 ```
 
-The budget for one try is the smaller of `attempt` and what is left of `total`.
+The budget for one try is the smaller of `attempt` and what is left of `total`. All requests of a try share it: a
+redirect hop, or the answer to a digest challenge, gets what the ones before it have left.
+
+A `stream()` is a single attempt, from the connect to the end of its body, and it is not retried. So `attempt` ends it
+just as `total` does: leave both off, or set them on a client of their own, for downloads that may take long. An
+[SSE stream](/guide/server-sent-events#limits-and-timeouts) ignores both.
+
+## Name lookups
+
+A host name is looked up on a thread, so a name server that does not answer cannot outlast your timeouts or
+hold up the event loop. The lookup itself cannot be stopped: it ends in the background, and later requests for
+the same name share it. A program built with `--threads:off` has no such threads. There a lookup blocks until
+the system gives up, whatever the timeouts are.
 
 ## What a timed-out request leaves behind
 
@@ -84,5 +99,6 @@ one step and answer.
 or HTTP/1.1 in time. With none of the three set, the limit is 30 seconds.
 
 ::: info
-Every timeout is cut to about 24 days, so a very large number means "practically never".
+Every timeout is cut to about 24 days, so a very large number means "practically never"; a negative one is
+`0`, no limit.
 :::

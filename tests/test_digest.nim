@@ -3,7 +3,7 @@
 
 import unittest
 import std/[strutils, options]
-import navi/core/digest
+import navi/core/[digest, headers, request, response, url]
 
 suite "digest computation":
   test "the digest computation should match the worked example (RFC 2617 3.5)":
@@ -79,12 +79,60 @@ suite "digest computation":
     # The realm boundary after the escaped username stays intact.
     check ", realm=\"r\"" in header
 
+  test "digestAuthHeader should escape a quote in the request target":
+    let ch = parseChallenge("Digest realm=\"r\", nonce=\"n\"")
+    check "uri=\"/a\\\"b\"" in digestAuthHeader("u", "p", "GET", "/a\"b", ch.get)
+
   test "digestAuthHeader should omit qop, nc, and cnonce when the challenge has no qop":
     let ch = parseChallenge("Digest realm=\"r\", nonce=\"n\"")
     let header = digestAuthHeader("u", "p", "GET", "/", ch.get)
     check "qop" notin header
     check "cnonce" notin header
     check "nc=" notin header
+
+  test "digestAuthHeader should send the cnonce of a session algorithm without qop (#541)":
+    # The server needs it for HA1. RFC 2617 3.2.2.2.
+    let ch = parseChallenge("Digest realm=\"r\", nonce=\"n\", algorithm=MD5-sess")
+    let header = digestAuthHeader("u", "p", "GET", "/", ch.get, cnonce = "abc")
+    check "cnonce=\"abc\"" in header
+    check "response=\"e0241b9c750475ed04fc00719f65de23\"" in header
+    check "qop" notin header
+    check "nc=" notin header
+
+  test "a challenge may escape characters and put spaces around the equals sign (#541)":
+    let ch = parseChallenge(
+      "Digest realm = \"a\\\"b, c\\\\\" , nonce\t=\"n\\\"1\",opaque=\"o\\\"\", algorithm = MD5")
+    check ch.isSome
+    check ch.get == DigestChallenge(realm: "a\"b, c\\", nonce: "n\"1", opaque: "o\"",
+                                    algorithm: "MD5")
+    # The hash is made of the plain values, and the header escapes them again.
+    let header = digestAuthHeader("u", "p", "GET", "/", ch.get)
+    check "realm=\"a\\\"b, c\\\\\"" in header
+    check "nonce=\"n\\\"1\"" in header
+    check "opaque=\"o\\\"\"" in header
+    check "response=\"a6718364db7dc7165c87c6cb43adba49\"" in header
+
+  test "a Digest challenge should be found among others on one line (#541)":
+    let digest = "Digest realm=\"r\", nonce=\"n\", algorithm=MD5"
+    for line in ["Basic realm=\"x\", " & digest, digest & ", Basic realm=\"x\"",
+                 "Negotiate, " & digest, "Negotiate YWJj==, " & digest,
+                 "Basic realm=\"Digest realm=\\\"q\\\", nonce=\\\"q\\\"\", " & digest,
+                 "Digest realm=\"no nonce\", " & digest]:
+      checkpoint line
+      let ch = bestChallenge([line])
+      check ch.isSome
+      check ch.get(DigestChallenge()).realm == "r"
+      check ch.get(DigestChallenge()).nonce == "n"
+    check bestChallenge([digest & ", Digest realm=\"r\", nonce=\"s\", algorithm=SHA-256"])
+      .get.nonce == "s"
+    # Parameters of another scheme do not belong to it.
+    check parseChallenge("Digest realm=\"r\", Other nonce=\"n\"").isNone
+
+  test "a broken challenge should be ignored or read as far as it goes":
+    for line in ["", "Digest", "Digest ", "Digest =", "Digest realm", "Digest realm=",
+                 "Digest realm=\"", "Digest realm=\"r\\", ",,=,=\"", "Digest nonce=\"n\""]:
+      check parseChallenge(line).isNone
+    check parseChallenge("digest realm=r, nonce=\"n").get.nonce == "n"
 
 # End-to-end flow uses a plain-http in-process server (no TLS needed).
 import std/[net, os]
@@ -168,6 +216,23 @@ proc serveDigestMulti(portOut: ptr int) {.thread.} =
            "\r\nConnection: close\r\n\r\n" & body)
     c.close()
   server.close()
+
+suite "the answer to a response":
+  test "a challenge is answered for the target of the request, once":
+    let auth = digestAuth("user", "pass")
+    var req = Request(verb: GET, url: parseUrl("http://a.test/x?y=1"), headers: initHeaders())
+    let resp = initResponse(401, "", "", initHeaders({"www-authenticate":
+      "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-256"}), "")
+    check "uri=\"/x?y=1\"" in digestAnswer(auth, req, resp)
+    check digestAnswer(basicAuth("user", "pass"), req, resp) == ""
+    var other = resp
+    other.status = 403
+    check digestAnswer(auth, req, other) == ""
+    other = resp
+    other.headers["www-authenticate"] = "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512"
+    check digestAnswer(auth, req, other) == ""
+    req.headers["authorization"] = "Bearer x"       # the caller's, or the first answer
+    check digestAnswer(auth, req, resp) == ""
 
 suite "digest auth end to end":
   test "the client should answer a 401 Digest challenge and retry with credentials":

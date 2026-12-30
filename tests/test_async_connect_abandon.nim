@@ -18,7 +18,7 @@ import unittest
 import std/[asyncdispatch, net, nativesockets, strutils]
 import navi/backend/asyncdispatch as be
 import navi/backend/api                 # TlsConfig / ProxyTarget
-import navi/backend/happyeyeballs       # resolveAddrs: the pool `connect` will race
+import navi/backend/resolver       # lookUp: the pool `connect` will race
 import navi/core/response as naviresp   # navi's TimeoutError (std/net defines one too)
 
 type StallCtx = object
@@ -117,7 +117,7 @@ suite "asyncdispatch abandons a timed-out connect":
         accepts: addr acceptsV6, sawEof: addr eofV6, stop: addr stop))
 
     # What `establish` will actually race. Both entries are our stalling listeners.
-    let pool = resolveAddrs("localhost", port)
+    let pool = lookUp("localhost").ips
     echo "  address pool for localhost:", port, " = ", pool
     let dualHomed = pool.len >= 2
     if not dualHomed:

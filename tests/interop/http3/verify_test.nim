@@ -47,6 +47,10 @@ from navi/backend/lifetime import closeLifetime
 from navi/backend/quic import h3CtxCacheStats, h3ReleaseTlsContexts
 from navi/backend/tls_store import newTlsCtxStore, closeTlsCtxStore
 
+{.compile: "../../support_dns.c".}       # counts who asks for silent.test
+proc answerDns(on: cint) {.importc: "navi_test_dns_answer", cdecl.}
+proc asked(): cint {.importc: "navi_test_dns_asked", cdecl.}
+
 const
   secret = "Bearer navi-h3-verify-secret"   # must never reach an unverified origin
   budgetMs = 10_000
@@ -775,10 +779,12 @@ proc runClose(ca, goodUrl, silentUrl: string) =
     let api = clientFor({H3})
     now api.close()
     assertNoConnection:
-      # The second does not resolve, and must not be looked up.
-      for host in ["localhost:" & $findCase("mute").port, "navi.invalid"]:
+      answerDns(1)
+      let lookups = asked()
+      for host in ["localhost:" & $findCase("mute").port, "silent.test:1"]:
         let outcome = failure(now api.websocket("wss://" & host & "/"))
         doAssert outcome.startsWith(closedError), outcome
+      doAssert asked() == lookups, "the host was looked up"
     doAssert cached() == before
   check "the verify callback closes the client: its connection is not used":
     let before = cached()

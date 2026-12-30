@@ -113,6 +113,7 @@ if res.bodyTruncated: echo "stopped early"
 Only the body of the response that you get back. A redirect, a digest challenge or a status that is retried
 never does. A response that raises `HttpError` does not either: its body is in `e.response.body`. Responses
 without a body (`HEAD`, 204, 304) do not call the sink. Compressed bodies are decoded first.
+A response from middleware, such as a hit in `mw.cache`, reaches the sink in one call.
 
 ::: info
 Over HTTP/3 the sink gets the whole body in one call. HTTP/1.1 and HTTP/2 deliver it as it arrives.

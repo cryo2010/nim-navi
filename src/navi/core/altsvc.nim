@@ -54,12 +54,12 @@ proc parseAuthority(auth: string): AltSvcEndpoint =
     result.host = s[1 ..< close]
     let rest = s[close + 1 .. ^1]
     if rest.startsWith(':'):
-      result.port = try: parseInt(rest[1 .. ^1]) except ValueError: 0
+      result.port = parsePort(rest[1 .. ^1])
   else:
     let colon = s.rfind(':')
     if colon < 0: return
     result.host = s[0 ..< colon]
-    result.port = try: parseInt(s[colon + 1 .. ^1]) except ValueError: 0
+    result.port = parsePort(s[colon + 1 .. ^1])
 
 proc parseAltSvc*(value: string): AltSvc =
   ## Parse one Alt-Svc header value (RFC 7838). Recognizes the first `h3=`

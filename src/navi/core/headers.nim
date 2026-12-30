@@ -59,8 +59,8 @@ proc hasCtlChars*(s: string): bool =
   ## value (or in the request target or Host) splits an HTTP/1.1 message: the peer
   ## reads the bytes after the CRLF as further header lines, or as a whole
   ## smuggled request. `validateRequest` applies this to every request the engine
-  ## dispatches; the WebSocket opening handshake never builds a `Request`, so it
-  ## calls this directly on its own field set.
+  ## dispatches; the WebSocket opening handshake never builds a `Request`, so
+  ## `checkHandshake` applies it there.
   for c in s:
     if c in {'\r', '\n', '\0'}: return true
   false
@@ -120,6 +120,18 @@ proc addFieldLine*(fields: var Headers, held: var string, line: string) =
       raise newException(ValueError, "h1: malformed header line: " & held)
     fields.add(name, value)
   held = line
+
+proc parseSeconds*(s: string): int =
+  ## The seconds of a field such as `Retry-After: 120` or `max-age=60`, or -1 if `s` is
+  ## not a row of digits. The sender picks the number, so one that is too large stands for
+  ## the largest here (RFC 9111 1.2.2): about 68 years, which every `int` can hold. On js
+  ## `parseInt` stops there as well, but with a `ValueError`.
+  const most = high(int32).int
+  if s.len == 0: return -1
+  for c in s:
+    if c notin Digits: return -1
+    let d = ord(c) - ord('0')
+    result = if result > (most - d) div 10: most else: result * 10 + d
 
 proc splitParam*(part: string): tuple[key, value: string, hasValue: bool] =
   ## Split one delimited `key=value` token at its FIRST `=`, returning the raw

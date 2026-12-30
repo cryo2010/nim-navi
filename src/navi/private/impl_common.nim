@@ -35,6 +35,9 @@ type
     abort: CancelToken       ## `Request.abort`, kept here because `req` is the
                              ## middleware's to replace
     givenUp: GiveUp          ## when the request counts as given up
+    exchange: Exchange       ## for navi's own middleware
+    deadline: RetryDeadline  ## `timeouts.total`, to see what still fits in: a wait, or a
+                             ## retry. The guard around the request enforces it
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.naviMwClosure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -614,6 +617,10 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
       sc.unclaimed = true
   except CatchableError as e:
     sc.error = e
+  except Defect as e:
+    # A bug, in navi or a library. Without an outcome `openFreshConn` would connect again,
+    # and again (#506).
+    sc.error = newException(IOError, "navi: the connect failed: " & e.msg)
   if client.pendingMux.getOrDefault(origin, nil) == sc: client.pendingMux.del(origin)
   if sc.waiting == 0: client.dropUnclaimed(sc, origin)
 
@@ -673,7 +680,7 @@ proc resolveReusableMux(client: Navi, origin: string,
     # else: that connect turned out http/1.1, or resolved dead -- fall through
   return nil
 
-proc openFreshConn(client: Navi, rq: Request, origin: string,
+proc openFreshConn(client: Navi, rq: Request, proxyTarget: ProxyTarget, origin: string,
                    wantH2: bool): Future[tuple[conn: Conn, mux: H2Mux]] {.async.} =
   ## Open a fresh connection to `rq`'s origin, coalescing concurrent cold connects
   ## to the same new origin through one `SharedConnect` so a burst still lands on
@@ -681,9 +688,9 @@ proc openFreshConn(client: Navi, rq: Request, origin: string,
   ## shared h2 connection (use `mux`); a nil `mux` means the origin negotiated http/1.1
   ## (use `conn`). Raises on connect/handshake failure, and so do the requests that
   ## joined. `applyProxy` must already have run on `rq` (it is what the caller sends
-  ## with). Shared by the buffered (transportInner) and streaming
+  ## with), for `proxyTarget`, and `origin` must be the key for it: the config may have
+  ## changed since. Shared by the buffered (transportInner) and streaming
   ## (openStreamConn) routers so the coalescing dance lives in one place.
-  let proxyTarget = resolveProxy(client.config, rq.url)
   if not wantH2:
     let conn = await connect(rq.url.host, rq.url.port, rq.url.isTls,
                              client.config.tls, proxyTarget, @[],
@@ -704,7 +711,7 @@ proc openFreshConn(client: Navi, rq: Request, origin: string,
     if got.hasConn: return (got.conn, H2Mux(nil))
     if got.mux != nil and (own or got.mux.canReuse): return (default(Conn), got.mux)
 
-proc transportInner(client: Navi, req: Request, sink: BodySink,
+proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySink,
                     asyncStream: AsyncBodyProducer = nil,
                     userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
   ## Multiplex over a shared h2 connection when available/negotiable; otherwise
@@ -712,8 +719,8 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
   ## cold burst still ends up on one h2 connection. `asyncStream` (when set) is an
   ## awaited pull-based upload producer, streamed up in place of a buffered body.
   ## `userSink`/`gate` (when set) stream the FINAL response body to the caller's gated
-  ## sink (the buffered `request()` sink path). `applyProxy` must have run on `req`.
-  let origin = connKey(client.config, req.url)
+  ## sink (the buffered `request()` sink path). `applyProxy` must have run on `req` for `proxy`.
+  let origin = connKey(req.url, proxy)
   let wantH2 = client.config.wantsH2 and req.url.isTls
   client.pruneDeadMuxes()          # evict muxes that died since the last request (#312)
 
@@ -778,7 +785,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
       # else fall through to a fresh connection below
 
   # 3. Open a fresh connection (coalescing concurrent cold h2 connects).
-  let (conn, mux) = await client.openFreshConn(req, origin, wantH2)
+  let (conn, mux) = await client.openFreshConn(req, proxy, origin, wantH2)
   if mux != nil:
     result = await client.muxRequest(mux, req, sink, asyncStream, userSink, gate)
   else:
@@ -873,6 +880,11 @@ when defined(naviHttp3):
               raise
           pending.fail(e)
         raise
+      except Defect as e:              # a bug; nobody is to wait, now or later (#506)
+        let failure = newException(QuicError, "navi: the HTTP/3 connect failed: " & e.msg)
+        client.pendingH3.del(origin)
+        if not pending.finished: pending.fail(failure)
+        raise failure
 
   proc h3Transport(client: Navi, req: Request,
                         ep: AltSvcEndpoint): Future[Response] {.async.} =
@@ -965,8 +977,9 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           # fall through to h2/h1 below (rq is buffered by now)
   # Here, ahead of the pooled, the shared and the fresh connection alike: a request on
   # a reused connection to an http proxy needs the absolute form just as much (#483).
-  rq.applyProxy(resolveProxy(client.config, rq.url))
-  result = await transportInner(client, rq, sink, producer, userSink, gate)
+  let proxy = resolveProxy(client.config, rq.url)
+  rq.applyProxy(proxy)
+  result = await transportInner(client, rq, proxy, sink, producer, userSink, gate)
   when defined(naviHttp3):
     client.recordAltSvc(rq, result)
 
@@ -1038,10 +1051,12 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
 
 proc doRequest(client: Navi, req0: Request, givenUp: GiveUp,
                asyncStream: AsyncBodyProducer = nil,
-               userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
+               userSink: BodySink = nil, gate: SinkGate = nil,
+               callEnds = RetryDeadline()): Future[Response] {.async.} =
+  ## `callEnds` is `timeouts.total` of a call that began before this: by middleware.
   var req = req0
   req.bodyStream = req.bodyStream.within(givenUp)     # maybe a middleware's own
-  result = performRequest(client, req, nil, asyncStream, userSink, gate)
+  result = performRequest(client, req, nil, asyncStream, userSink, gate, callEnds)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -1057,24 +1072,30 @@ proc cookies*(client: Navi): seq[StoredCookie] =
 proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## Run the rest of the chain: the next middleware, or -- once they are
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
+  ## Not before the first call has ended, though: there is one `ctx` for all of them.
   let mws = ctx.clientv.config.middleware
   throwIfCancelled(ctx.abort)
   if ctx.idx >= mws.len:
     ctx.req.abort = ctx.abort
+    ctx.req.attach ctx.exchange
     ctx.res = await doRequest(ctx.clientv, ctx.req, ctx.givenUp, ctx.asyncStream,
-                              ctx.userSink, ctx.gate)
+                              ctx.userSink, ctx.gate, ctx.deadline)
   else:
-    let m = mws[ctx.idx]
+    let at = ctx.idx
     inc ctx.idx
     # The public NaviMiddleware type is a plain closure (portable to js), so it
     # carries no chronos raises annotation. Middleware raise at most CatchableError
     # (navi's error contract; CancelledError is one, so cancellation still flows),
     # which we assert here to satisfy chronos's strict effect tracking.
-    {.cast(raises: [CatchableError]).}:
-      await m(ctx)
+    try:
+      {.cast(raises: [CatchableError]).}:
+        await mws[at](ctx)
+    finally: ctx.idx = at
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()
+  deliverRest(ctx)
   return ctx.res
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
@@ -1137,7 +1158,9 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                        doRequest(client, req, givenUp, asyncStream, userSink, gate),
                        cancel, abort)
   let ctx = NaviContext(req: req, clientv: client, asyncStream: asyncStream,
-                        userSink: userSink, gate: gate, abort: abort, givenUp: givenUp)
+                        userSink: userSink, gate: gate, abort: abort, givenUp: givenUp,
+                        exchange: newExchange(abort, not userSink.isNil),
+                        deadline: initRetryDeadline(client.config.totalMs))
   return await guard(client.config.totalMs, runChain(ctx), cancel, abort)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

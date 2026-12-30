@@ -1,6 +1,8 @@
 ## Response model and body accessors.
 
 import std/json
+when defined(js):
+  from std/strutils import startsWith
 import ./headers, ./charset
 export json
 
@@ -126,12 +128,23 @@ proc text*(r: Response): string =
   ## text for non-UTF-8 responses (ISO-8859-1, Windows-1252, UTF-16).
   decodeText(r.body, r.headers.get("content-type"))
 
+when defined(js):
+  proc parseBody(body: string): JsonNode =
+    ## `std/json` leaves the work to the runtime's `JSON.parse` here, which throws an error
+    ## that is no Nim exception, and does not skip a byte order mark as the native one does.
+    const bom = "\xEF\xBB\xBF"
+    try: parseJson(if body.startsWith(bom): body[bom.len .. ^1] else: body)
+    except:  # noqa: bare - see above
+      raise newException(JsonParsingError, "navi: " & getCurrentExceptionMsg())
+else:
+  template parseBody(body: string): JsonNode = parseJson(body)
+
 proc data*(r: Response): JsonNode =
   ## The body parsed as JSON, regardless of Content-Type, parsed once and cached
   ## (so `res.data["a"]` and `res.data["b"]` reuse one parse). Raises
   ## JsonParsingError on invalid JSON.
   if r.dataCache == nil:            # response built without a cache slot
-    return parseJson(r.body)
+    return parseBody(r.body)
   if r.dataCache[] == nil:
-    r.dataCache[] = parseJson(r.body)
+    r.dataCache[] = parseBody(r.body)
   r.dataCache[]

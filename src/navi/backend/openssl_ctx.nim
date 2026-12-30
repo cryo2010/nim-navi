@@ -1294,7 +1294,7 @@ when defined(ssl):
   proc checkCertName(ssl: SslPtr, host: string) =
     ## Match the peer certificate's SAN (or, for a SAN-less certificate, its
     ## subject CN) against `host` with X509_check_host. Redundant once
-    ## `bindExpectedIdentity` has bound the same name into the handshake, and kept
+    ## `nameTo` has bound the same name into the handshake, and kept
     ## as the belt-and-braces check. Callers skip it for IP literals:
     ## X509_check_host matches DNS names, `checkCertIp` matches iPAddress SANs.
     let cert = SSL_get_peer_certificate(ssl)
@@ -1314,8 +1314,11 @@ when defined(ssl):
     X509_free(cert)
     if match != 1: fail("certificate does not match IP " & host)
 
-  proc bindExpectedIdentity(ssl: SslPtr, host: string, verify: bool): bool =
-    ## Bind the identity we expect the peer to prove into the SSL's
+  proc nameTo(ssl: SslPtr, host: string, verify: bool): bool =
+    ## Name `host` in the handshake (SNI, for DNS names only), and with `verify` make the
+    ## peer prove that it is `host`. False if that could not be arranged.
+    ##
+    ## For the latter, bind the identity we expect the peer to prove into the SSL's
     ## X509_VERIFY_PARAM *before* the handshake: the DNS name through
     ## SSL_set1_host (with the shared host-check flags) or, for an IP literal,
     ## the address through X509_VERIFY_PARAM_set1_ip_asc. OpenSSL then folds the
@@ -1324,7 +1327,7 @@ when defined(ssl):
     ## the post-handshake check alone, an mTLS client disclosed its identity to
     ## any chain-valid impostor. A library that lacks these entry points gets the same
     ## from `installChainCheck`, which is told the identity here. `verifyPeer` still
-    ## re-checks afterwards. A no-op (true) when verification is off.
+    ## re-checks afterwards.
     ##
     ## Verification ON with no host is a failure (#435): the request must fail
     ## before the handshake rather than after the client has presented its
@@ -1333,14 +1336,18 @@ when defined(ssl):
     ## local invariant for anything that grows a third caller, and deliberately
     ## sits ahead of every allocation this proc makes (none today).
     requireVerifiableHost(host, verify)
+    let name = host.tlsName
+    let isIp = isIpAddress(name)
+    if name.len > 0 and not isIp:
+      discard SSL_set_tlsext_host_name(ssl, name.cstring)
     if not verify: return true
-    if needsChainCheck(): return expectIdentity(ssl, host)
-    if isIpAddress(host):
+    if needsChainCheck(): return expectIdentity(ssl, name)
+    if isIp:
       let param = sslGet0Param(ssl)
       if param.isNil: return false
-      return paramSet1IpAsc(param, host.cstring) == 1
+      return paramSet1IpAsc(param, name.cstring) == 1
     sslSetHostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS)
-    sslSet1Host(ssl, host.cstring) == 1
+    sslSet1Host(ssl, name.cstring) == 1
 
   proc newClientSsl*(ctx: SslContext, fd: SocketHandle, host: string,
                      verify: bool, slot: SessionSlot = nil): SslPtr =
@@ -1351,7 +1358,7 @@ when defined(ssl):
     ## SSL on failure.
     ##
     ## The "verify on, no host" refusal (#435) runs first, before anything is
-    ## allocated: `bindExpectedIdentity` raises it, and raising it from there would
+    ## allocated: `nameTo` raises it, and raising it from there would
     ## abandon the SSL this proc had already created (the caller only frees what it
     ## was returned, and it is returned nothing).
     requireVerifiableHost(host, verify)
@@ -1359,9 +1366,7 @@ when defined(ssl):
     if result.isNil: fail("SSL_new failed")
     discard SSL_set_fd(result, fd)
     applySession(result, slot)   # present a cached session before the handshake
-    if host.len > 0 and not isIpAddress(host):
-      discard SSL_set_tlsext_host_name(result, host.cstring)   # SNI
-    if not bindExpectedIdentity(result, host, verify):
+    if not nameTo(result, host, verify):
       SSL_free(result)
       fail("could not require the certificate to match " & host)
 
@@ -1377,7 +1382,7 @@ when defined(ssl):
     ## returned `rbio`/`wbio` are for pumping only -- freeing the SSL frees them.
     ##
     ## As in `newClientSsl`, the "verify on, no host" refusal (#435) runs before
-    ## anything is allocated: raised from `bindExpectedIdentity` it would abandon
+    ## anything is allocated: raised from `nameTo` it would abandon
     ## the SSL and both memory BIOs, since the caller is handed nothing to free.
     requireVerifiableHost(host, verify)
     let ssl = SSL_new(ctx.context)
@@ -1388,9 +1393,7 @@ when defined(ssl):
       SSL_free(ssl); fail("could not allocate TLS memory BIOs")
     sslSetBio(ssl, rbio, wbio)   # SSL now owns both BIOs (freed by SSL_free)
     applySession(ssl, slot)      # present a cached session before the handshake
-    if host.len > 0 and not isIpAddress(host):
-      discard SSL_set_tlsext_host_name(ssl, host.cstring)   # SNI
-    if not bindExpectedIdentity(ssl, host, verify):
+    if not nameTo(ssl, host, verify):
       SSL_free(ssl)
       fail("could not require the certificate to match " & host)
     sslSetConnectState(ssl)
@@ -1435,9 +1438,7 @@ when defined(ssl):
     SSL_set_bio(inner, bio, bio)
     owned = inner
     applySession(inner, slot)
-    if host.len > 0 and not isIpAddress(host):
-      discard SSL_set_tlsext_host_name(inner, host.cstring)   # SNI
-    if not bindExpectedIdentity(inner, host, verify):
+    if not nameTo(inner, host, verify):
       fail("could not require the certificate to match " & host)
     sslSetConnectState(inner)
     ok = true
@@ -1498,14 +1499,14 @@ when defined(ssl):
                    slot: SessionSlot = nil) =
     ## After a completed handshake, confirm the chain and the certificate
     ## identity. Both are already enforced during the handshake (SSL_VERIFY_PEER
-    ## for the chain, `bindExpectedIdentity` for the name), so this is the
+    ## for the chain, `nameTo` for the name), so this is the
     ## belt-and-suspenders repeat: the SAN/CN for a DNS host, or the iPAddress SAN
     ## for an IP literal. No-op when `verify` is off. Raises `ValueError` on
     ## mismatch.
     ##
     ## An empty `host` with verification on is a failure, not a licence to check
     ## only the chain (#435): it would accept any certificate issued by a trusted
-    ## CA for whatever answered on the socket. `bindExpectedIdentity` already
+    ## CA for whatever answered on the socket. `nameTo` already
     ## refuses it before the handshake; this keeps the invariant local, for a
     ## caller that drives its own SSL and only reaches us here.
     ##
@@ -1519,8 +1520,9 @@ when defined(ssl):
       let code = verifyResult(ssl)
       if code != X509_V_OK:
         fail("certificate verification failed for " & host & certFailureReason(code))
-      if isIpAddress(host): checkCertIp(ssl, host)   # match the iPAddress SAN
-      else: checkCertName(ssl, host)
+      let name = host.tlsName
+      if isIpAddress(name): checkCertIp(ssl, name)   # match the iPAddress SAN
+      else: checkCertName(ssl, name)
     except CatchableError as e:
       rejectSession(slot)
       e.markCertRejection()
@@ -1587,7 +1589,7 @@ when defined(ssl):
         if cert.isNil: fail("server presented no certificate")
         let der = certDer(cert)
         X509_free(cert)
-        if not cfg.verifyCallback(der):
+        if not cfg.verifyCallback.accepts(der):
           fail("the verify callback rejected the certificate for " & host)
     except CatchableError as e:
       rejectSession(slot)

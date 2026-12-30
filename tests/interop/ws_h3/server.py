@@ -9,7 +9,9 @@
 # with 200 if it arrives, so a client that ignores the setting is caught by the test
 # rather than masked by a server-side rejection.
 #
-# The paths under /send/ are for backpressure.nim. They answer each message with its
+# /pick and /extend select a subprotocol and an extension that the client did not offer.
+#
+# The paths under /send/ are for backpressure.nim, and three of them for ends.inc. They answer each message with its
 # length ("got <n>") instead of echoing it, and stop granting flow-control window when the
 # tunnel opens, so the client can send WS_WINDOW bytes and no more. What else happens:
 #
@@ -190,6 +192,10 @@ class WsH3Protocol(QuicConnectionProtocol):
                     end_stream=True)
             elif hd.get(b":method") == b"CONNECT" and hd.get(b":protocol") == b"websocket":
                 answer = [(b":status", b"200"), (b"x-origin", b"interop")]
+                if hd[b":path"] == b"/pick":                # which the client did not offer
+                    answer.append((b"sec-websocket-protocol", b"chat"))
+                elif hd[b":path"] == b"/extend":
+                    answer.append((b"sec-websocket-extensions", b"permessage-deflate"))
                 if b"sec-websocket-protocol" in hd:
                     offered = hd[b"sec-websocket-protocol"].split(b",")
                     answer.append((b"sec-websocket-protocol", offered[-1].strip()))

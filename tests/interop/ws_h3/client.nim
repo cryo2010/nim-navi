@@ -2,6 +2,7 @@ import navi/asyncdispatch
 import std/[os, strutils]
 
 include ../ws_handshake.inc
+include ./ends.inc
 
 proc main() {.async.} =
   var cfg = initNaviConfig()
@@ -18,6 +19,7 @@ proc main() {.async.} =
   echo "H3_WS_OK payload=", msg.data
   await ws.close(4321, "done")
   checkHandshake(api, "wss://127.0.0.1:" & port)
+  checkEnds(api, "wss://127.0.0.1:" & port)
   await api.close()
 
 waitFor main()

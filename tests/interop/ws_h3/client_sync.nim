@@ -3,6 +3,7 @@ import std/[monotimes, os, strutils, times]
 
 template await(x: untyped): untyped = x
 include ../ws_handshake.inc
+include ./ends.inc
 
 var cfg = initNaviConfig()
 cfg.tls.verify = false          # self-signed test cert
@@ -27,4 +28,5 @@ doAssert ms < 2000, "three echoes took " & $ms & " ms"
 echo "H3_WS_SYNC_OK payload=", msg.data
 ws.close(4321, "done")
 checkHandshake(api, "wss://127.0.0.1:" & port)
+checkEnds(api, "wss://127.0.0.1:" & port)
 api.close()

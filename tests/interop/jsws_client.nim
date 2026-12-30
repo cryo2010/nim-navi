@@ -58,26 +58,57 @@ proc binaryRound(api: Navi) {.async.} =
 
   await ws.close()
 
-proc echoRound(api: Navi) {.async.} =
-  let ws = await api.websocket(base & "/chat")
+proc echoRound() {.async.} =
+  # (`sock`, since `stream` once compiled with a variable called `ws` only)
+  let prefixed = newNavi()
+  prefixed.config.prefixUrl = base
+  let sock = await prefixed.websocket("/chat")
 
-  await ws.send("hello from navi/js")
-  let m1 = await ws.receive()
+  sock.stream(writer): await writer.write("hello from navi/js")
+  let m1 = await sock.receive()
   doAssert m1.kind == wmText, "expected text"
   doAssert m1.data == "hello from navi/js", "text echo mismatch: " & m1.data
 
-  await ws.send("\x01\x02\x03\xff", binary = true)
-  let m2 = await ws.receive()
+  await sock.send("\x01\x02\x03\xff", binary = true)
+  let m2 = await sock.receive()
   doAssert m2.kind == wmBinary, "expected binary"
   doAssert m2.data.len == 4, "binary length mismatch: " & $m2.data.len
 
+  var late: WsWriter
+  sock.streamBinary(writer):             # (the server echoes frames, and this is one)
+    await writer.write("ab")
+    await writer.write("cd")
+    late = writer
+  let m3 = await sock.receive()
+  doAssert m3.kind == wmBinary and m3.data == "abcd", "streamed out: " & m3.data
+  var refused = false
+  try: await late.write("lost")          # the message has been sent
+  except IOError: refused = true
+  doAssert refused, "a write after the block must raise"
+
+  proc leavesEarly() {.async.} =       # the message is sent all the same
+    sock.stream(writer):
+      await writer.write("early")
+      if sock != nil: return
+  await leavesEarly()
+  doAssert (await sock.receive()).data == "early"
+  var own = ""
+  try:
+    sock.stream(writer):                # and here it is not
+      await writer.write("never sent")
+      raise newException(KeyError, "own")
+  except KeyError as e: own = e.msg
+  doAssert own == "own"
+  await sock.send("next")
+  doAssert (await sock.receive()).data == "next"
+
   # The reserved local-use codes may never be sent, as on the native clients.
   var raised = false
-  try: await ws.close(closeNoStatus)
+  try: await sock.close(closeNoStatus)
   except ValueError: raised = true
   doAssert raised, "close(closeNoStatus) must raise while the socket is open"
 
-  await ws.close()
+  await sock.close()
 
 proc closeCodeRound(api: Navi, path: string, want: uint16) {.async.} =
   ## Open `path`, poke the server so it runs its close scenario, and assert the
@@ -153,7 +184,15 @@ proc closedRound(api: Navi) {.async.} =
   why = ""
   try: await wordy.close(closeNormal, repeat('x', 124))
   except ValueError as e: why = e.msg
-  doAssert "over 125 bytes" in why, why
+  doAssert "over 123 bytes" in why, why
+  template refused(call: untyped) =
+    why = ""
+    try: call
+    except ValueError as e: why = e.msg
+    doAssert why.len > 0
+  refused: await wordy.send("caf\xe9")
+  refused: await wordy.close(5000)
+  refused: await wordy.close(closeNormal, "\xff")
   await wordy.send("still open")
   doAssert (await wordy.receive()).data == "still open"
   await wordy.close(closeNormal, repeat('x', 123))
@@ -166,9 +205,39 @@ proc closedRound(api: Navi) {.async.} =
   doAssert "maxMessageBytes" in first
   doAssert (await failureOf(small)) == first
 
+proc settled(work: Future[void]): Future[void] {.importjs: "#.then(() => {}, () => {})".}
+
+proc laterError(work: Future[void]): Future[string] {.async.} =
+  ## The type of the error in `work`, which is over before the `try` here begins.
+  await settled(work)
+  try: await work
+  except CatchableError as e: return $e.name
+
+proc untriedRound(api: Navi) {.async.} =
+  ## An error raised while the program is in no `try` is still a Nim exception of its type.
+  let ws = await api.websocket(base & "/chat")
+  proc failsInBlock() {.async.} =
+    ws.stream(writer):
+      await writer.write("never sent")
+      raise newException(KeyError, "own")
+  proc writesLate() {.async.} =
+    var late: WsWriter
+    ws.stream(writer): late = writer
+    await late.write("lost")
+  let own = failsInBlock()
+  doAssert (await laterError(own)) == "KeyError"
+  let lost = writesLate()
+  doAssert (await laterError(lost)) == "IOError"
+  let text = ws.send("caf\xe9")
+  doAssert (await laterError(text)) == "ValueError"
+  let code = ws.close(5000)
+  doAssert (await laterError(code)) == "ValueError"
+  await ws.close()
+
 proc main() {.async.} =
   let api = newNavi()
-  await api.echoRound()
+  await api.untriedRound()
+  await echoRound()
   await api.binaryRound()
   await api.closedRound()
   await api.closeCodeRound("/close-code", explicitCode)

@@ -13,7 +13,7 @@ import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
 import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./chronos_timers, ./unsent,
-  ./chronos_idle
+  ./chronos_idle, ./unixpath, ./resolver, ./resolve_chronos
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
 import ../core/socks
@@ -21,11 +21,12 @@ import ../core/socks
 const shutdownGraceMs = 1000
   ## upper bound on the FIN handshake `gracefulShutdown` waits for before `close`
   ## falls through to `closesocket` anyway
-from ./happyeyeballs import heAttemptDelayMs, heMaxAddresses, keepFailure
+from ./happyeyeballs import heAttemptDelayMs, keepFailure
 when defined(ssl):
   import ./openssl_ctx, ./chronos_tls
 
-export api, chronos, tls_store
+export api except accepts, tlsName
+export chronos, tls_store
 export lifetime.closeLifetime
 
 type
@@ -151,20 +152,11 @@ proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.
 proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
   socksConnectDriver(c, host, port, user, pass)
 
-proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
-  ## RFC 8305 §4 family interleaving over resolved transport addresses, leading
-  ## with the family the resolver put first, up to `heMaxAddresses`.
-  var v6, v4: seq[TransportAddress]
-  for a in addrs:
-    if a.family == AddressFamily.IPv6: v6.add a else: v4.add a
-  let (x, y) =
-    if addrs.len > 0 and addrs[0].family == AddressFamily.IPv6: (v6, v4) else: (v4, v6)
-  var i = 0
-  while i < x.len or i < y.len:
-    if i < x.len: result.add x[i]
-    if i < y.len: result.add y[i]
-    inc i
-  if result.len > heMaxAddresses: result.setLen(heMaxAddresses)
+proc unixTAddress(path: string): TransportAddress =
+  ## Not `initTAddress`, which cuts a long path short, and so dials another socket.
+  checkUnixPath(path)
+  result = TransportAddress(family: AddressFamily.Unix, port: Port(1))
+  if path.len > 0: copyMem(addr result.address_un[0], unsafeAddr path[0], path.len)
 
 proc discardLoser(f: Future[StreamTransport]) {.async.} =
   ## Cancel a losing Happy Eyeballs attempt; if it had already connected, close the
@@ -242,7 +234,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               proxy: ProxyTarget, alpn: seq[string] = @[],
               connectMs = 0, readMs = 0, totalMs = 0,
               abort: CancelToken = nil): Future[Conn] {.async.} =
-  ## `connectMs` bounds establishment (TCP connect + TLS handshake); `readMs` is
+  ## `connectMs` bounds establishment (name lookup + TCP connect + TLS handshake); `readMs` is
   ## stored for per-read timeouts. `totalMs` is enforced by the chronos entry's
   ## guard (structured cancellation), so it is unused here. `alpn` (e.g.
   ## @["h2","http/1.1"]) is offered on the TLS handshake; the negotiated protocol
@@ -260,9 +252,9 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
 
   proc establish() {.async.} =
     if proxy.kind == pkUnix:
-      # A Unix path (leading '/') builds a Unix TransportAddress; chronos dials it
-      # like any StreamTransport. TLS still layers over it using the URL host.
-      let transport = await connect(initTAddress(proxy.host))
+      # chronos dials it like any StreamTransport. TLS still layers over it using the
+      # URL host.
+      let transport = await connect(unixTAddress(proxy.host))
       conn.transport = transport
       if tls:
         when defined(ssl):
@@ -299,9 +291,10 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       return
     let dialHost = if proxy.isSet: proxy.host else: host
     let dialPort = if proxy.isSet: proxy.port else: port
-    var pool = interleaveTAddr(resolveTAddress(dialHost, Port(dialPort)))
-    if pool.len == 0:
-      raise newException(IOError, "navi: could not resolve " & dialHost)
+    let found = await lookUpChronos(dialHost)
+    if found.why.len > 0: raise unresolved(dialHost, found.why)
+    var pool: seq[TransportAddress]
+    for ip in found.ips: pool.add initTAddress(ip, Port(dialPort))
 
     when not defined(ssl):
       if tls or proxy.tls:
@@ -657,9 +650,11 @@ proc gracefulShutdown*(transport: StreamTransport) {.async.} =
   ## bare EOF); Microsoft's own guidance is to `shutdown` first, which is what the
   ## asyncdispatch client's `shutdownConn` already does. Best effort and bounded:
   ## a peer that never drains its receive buffer must not turn `close` into a hang.
+  ## `noCancel`, as in `ChronosTls.close`: a cancellation caught here would be lost.
   if transport.isNil: return
   try:
-    discard await withTimeout(transport.shutdownWait(), shutdownGraceMs.milliseconds)
+    discard await noCancel withTimeout(transport.shutdownWait(),
+                                       shutdownGraceMs.milliseconds)
   except CatchableError: discard          # already reset / closed: nothing to flush
 
 proc close*(c: Conn): Future[void] {.async.} =

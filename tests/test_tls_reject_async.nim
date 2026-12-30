@@ -3,7 +3,7 @@ import unittest
 import std/[asyncdispatch, nativesockets, os, strutils]
 import navi/backend/asyncdispatch as be
 import navi/backend/api
-import navi/backend/happyeyeballs
+import navi/backend/[happyeyeballs, resolver]
 import navi/backend/openssl_ctx
 import navi/core/response as naviresp
 import ./support_tls
