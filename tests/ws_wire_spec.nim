@@ -385,6 +385,19 @@ suite "the wire of a WebSocket, " & backendName:
             check errorOf(await r.readChunk()) == "IOError"      # and it stays that way
           discard peer.ended
 
+  test "a new message in the middle of another should read as 1002":
+    let peer = startWsPeer(WsPeerPlan(
+      parts: says(part(opText, "half", fin = false) & part(opText, "new"))))
+    scenario:
+      let ws = await api(false).websocket(peer.url)
+      let r = await ws.stream()
+      check (await r.readChunk()) == "half"
+      for _ in 1 .. 2:
+        check errorOf(await r.readChunk()) == "IOError"
+        check r.closeCode == closeProtocolError
+      await ws.close()
+    check peer.ended.frames[^1].payload == closePayload(closeProtocolError)
+
   test "nothing should be sent that the peer has to refuse":
     let peer = startWsPeer(WsPeerPlan())
     const long = "\u20ac".repeat(41)                       # 123 bytes

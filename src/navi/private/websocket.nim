@@ -763,6 +763,7 @@ proc readChunk*(r: WsReader): string =
           raise r.failed
         else:
           let e = newException(IOError, "navi: expected a continuation frame mid-message")
+          r.protocolFailed(e)
           r.ws.failClose(e)         # tear down, don't just raise (#284)
           raise e
       r.checkTextUtf8(chunk)

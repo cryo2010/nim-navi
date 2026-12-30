@@ -734,6 +734,7 @@ proc readChunk*(r: WsReader): Future[string] {.async.} =
           raise r.failed
         else:
           let e = newException(IOError, "navi: expected a continuation frame mid-message")
+          r.protocolFailed(e)
           await r.ws.failClose(e) # tear down, don't just raise (#284)
           raise e
       await r.checkTextUtf8(chunk)
