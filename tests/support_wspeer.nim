@@ -12,7 +12,7 @@ type
     peHangUp      ## close it
     peSilent      ## never answer the handshake
     peNoTunnel    ## h2: the answer to the handshake ends the stream
-    peReset       ## h2: reset the stream
+    peReset       ## h2: reset the stream when the client sends something in it
     peGoAway      ## h2: GOAWAY, and close the connection
   WsPeerPart* = object
     ## What to do after the handshake: send `say`, and with `ack` (h1) wait until the client
@@ -66,6 +66,10 @@ proc pickAlpn(ssl: SslPtr; output: ptr cstring; outlen: cstring; input: cstring;
   cast[ptr char](outlen)[] = h2[0]
   cint(SSL_TLSEXT_ERR_OK)
 
+proc sayGoodbye(c: Socket) =
+  ## A close_notify, without which the end of a TLS connection is an error.
+  discard SSL_shutdown(c.sslHandle)
+
 proc serveH2(p: ptr PeerObj, c: Socket) =
   let dir = currentSourcePath.parentDir / "fixtures" / "tls"
   let ctx = newContext(verifyMode = CVerifyNone, certFile = dir / "localhost.cert.pem",
@@ -86,7 +90,9 @@ proc serveH2(p: ptr PeerObj, c: Socket) =
     while frames.next(f):
       if f.typ == uint8(ftSettings) and (f.flags and flagAck) == 0:
         c.send(encodeSettingsAck(), {})
-      elif f.typ == uint8(ftData): p.got.add f.payload
+      elif f.typ == uint8(ftData):
+        p.got.add f.payload
+        if p.plan.ends == peReset: c.send(encodeRstStream(f.streamId, errCancel), {})
       elif f.typ == uint8(ftHeaders):
         let sid = f.streamId
         for (k, v) in dec.decode(f.payload): p.request.add k & ": " & v & "\r\n"
@@ -99,11 +105,12 @@ proc serveH2(p: ptr PeerObj, c: Socket) =
           if part.say.len > 0: c.send(encodeData(sid, part.say, endStream = false), {})
         case p.plan.ends
         of peHangUp:
+          c.sayGoodbye()
           hangUp(c.getFd)
           return
-        of peReset: c.send(encodeRstStream(sid, errCancel), {})
         of peGoAway:
           c.send(encodeGoAway(0, errNoError), {})
+          c.sayGoodbye()
           hangUp(c.getFd)
           return
         else: discard

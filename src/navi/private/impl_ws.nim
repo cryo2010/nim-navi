@@ -203,6 +203,16 @@ proc startRead(ws: WebSocket): Future[string] =
     when defined(naviHttp3): ws.tr.qc.tunnelRecv(ws.tr.h3sid)
     else: raise newException(ValueError, "navi: h3 WebSocket without -d:naviHttp3")
 
+proc ended(tr: WsTransport, e: ref CatchableError): ref CatchableError =
+  ## What the failure `e` of a read means: nil for a connection that is gone. That is the
+  ## end of the transport like any other, on every protocol.
+  case tr.kind
+  of wkH1: e
+  of wkH2: tr.mux.tunnelEnd(e)
+  of wkH3:
+    when defined(naviHttp3): (if e of QuicSubmittedError: nil else: e)
+    else: e
+
 proc peerBusy(ws: WebSocket, last: var int): bool =
   ## Whether the peer is still taking what was sent, so that a ping cannot have been
   ## answered yet.
@@ -272,7 +282,8 @@ proc takeData(ws: WebSocket): bool =
       elif ws.link.failure == nil and ws.failure == nil: ws.eof = true
     except CatchableError as e:
       if ws.failure == nil and not ws.over:
-        ws.failure = if ws.link.failure != nil: ws.link.failure else: e
+        ws.failure = if ws.link.failure != nil: ws.link.failure else: ws.tr.ended(e)
+        ws.eof = ws.failure == nil
   if ws.link.failure != nil and ws.failure == nil and not ws.over:
     ws.failure = ws.link.failure
   ws.checkReceivable()

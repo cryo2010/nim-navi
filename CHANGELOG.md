@@ -117,6 +117,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   not fit. A large frame also takes about its own size of memory, no longer four times that.
 
 ### Fixed
+- **async: a WebSocket over h2 or h3 ends like one over http/1.1.** A connection that was lost
+  or reset raised an `IOError` that named an h2 or QUIC detail, where `receive` now returns
+  `wmClose` with code 1006. When `timeouts.read` had passed over h2 it raised an `IOError` as
+  well, now `TimeoutError`.
 - **Two WebSocket messages no longer mix.** A `send` while a `ws.stream(writer)` block was
   open put a whole message between two fragments of another. Both calls reported success, and
   the server failed the connection with 1002. `send` and a second `stream(writer)` now raise

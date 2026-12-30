@@ -247,6 +247,36 @@ suite "the wire of a WebSocket, " & backendName:
         await ws.close()
       check peer.sentBy == "one|.<opClose>"
 
+  for (name, h2, ends) in [("h1", false, peHangUp), ("h2", true, peHangUp),
+                           ("h2, reset", true, peReset), ("h2, GOAWAY", true, peGoAway)]:
+    test "a connection that is lost should read as 1006: " & name:
+      let peer = startWsPeer(WsPeerPlan(h2: h2, ends: ends, parts: says(part(opText, "hi"))))
+      scenario:
+        let ws = await api(h2).websocket(peer.url)
+        check (await ws.receive()).data == "hi"
+        if ends == peReset: await ws.send("go")
+        let last = await ws.receive()
+        check last.kind == wmClose
+        check last.closeCode == closeAbnormal
+        check errorOf(await ws.receive()) == "IOError"
+        await ws.close()
+      discard peer.ended
+
+  for h2 in [false, true]:
+    test "a server that says nothing for timeouts.read should be a timeout, h2: " & $h2:
+      for ends in [peSilent, peStay]:
+        let peer = startWsPeer(WsPeerPlan(h2: h2, ends: ends))
+        scenario:
+          let api = api(h2, read = 200)
+          if ends == peSilent:
+            check errorOf(await api.websocket(peer.url)) == "TimeoutError"
+          else:
+            let ws = await api.websocket(peer.url)
+            check errorOf(await ws.receive()) == "TimeoutError"
+            check errorOf(await ws.receive()) == "TimeoutError"
+            await ws.close()
+        discard peer.ended
+
   test "a tunnel that the answer to the handshake ends should read as 1006 (h2)":
     let peer = startWsPeer(WsPeerPlan(h2: true, ends: peNoTunnel))
     scenario:
