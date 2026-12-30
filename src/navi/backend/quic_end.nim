@@ -58,7 +58,7 @@ proc checkReads(qc: QuicConn) =
     elif (now - l.since).inMilliseconds >= l.ms:
       l.expired = true
       # An acknowledgement takes one round trip. Without anything in flight there is none.
-      if navi_h3_in_flight(qc.c) != 0 and (now - qc.heardAt).inMilliseconds >= l.ms div 2:
+      if navi_h3_in_flight(qc.c) != 0 and navi_h3_silent_ms(qc.c) >= uint64(l.ms div 2):
         qc.silent = true
       for fut in [qc.waiters.getOrDefault(sid, nil), qc.recvReady.getOrDefault(sid, nil)]:
         if fut != nil and not fut.finished: fut.complete()

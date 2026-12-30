@@ -28,24 +28,6 @@ from std/strutils import startsWith, find, splitLines, strip, cmpIgnoreCase,
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic
-  from std/times import epochTime
-
-  type H3Cached = object
-    ## One pooled HTTP/3 connection, keyed by origin (see `NaviObj.h3conns`).
-    conn: QuicConn
-    endpoint: AltSvcEndpoint   ## what it is connected to
-    lastUse: float          ## epochTime() when its last request finished
-
-  const h3MaxIdleSec = 20.0
-    ## Reuse a pooled h3 connection only if it went idle less than this long ago.
-    ## The sync backend runs no background pump, so an idle connection sends no
-    ## keep-alive PINGs and the peer silently reclaims it once its idle timer fires
-    ## (the client advertises 30 s, the effective timeout is the minimum of the two).
-    ## Reusing it past that point would submit a request onto a connection that is
-    ## already gone -- an indeterminate, non-replayable failure for a POST. Below the
-    ## threshold, re-open pre-emptively instead: a cold connect is provably
-    ## pre-submit, so every method stays safe. (Of a server that allows less than 30 s
-    ## the driver knows: see `alive`.)
 export sse.SseEvent, sse.defaultSseMinRetryMs
 
 claimEntry("navi")
@@ -94,7 +76,7 @@ type
                                ## a `sharedView` (see `armIdleGuard`)
     when defined(naviHttp3):
       altSvc: AltSvcCache      ## per-origin h3 discovery cache (HTTP/3 builds)
-      h3conns: TableRef[string, H3Cached]
+      h3conns: TableRef[string, QuicConn]
         ## Live per-origin HTTP/3 connections, the QUIC twin of `pool`. Requests to
         ## the same origin reuse one connection (new h3 stream each) instead of
         ## paying a fresh QUIC handshake -- and, far worse, leaving the server a
@@ -112,7 +94,7 @@ proc closeIdle(pool: Pool[PooledConn[Conn]]) =
     except CatchableError: discard
 
 when defined(naviHttp3):
-  proc closeH3Conns(conns: TableRef[string, H3Cached]) =
+  proc closeH3Conns(conns: TableRef[string, QuicConn]) =
     ## Close and forget every pooled h3 connection (each owns a UDP socket plus
     ## ngtcp2/nghttp3/OpenSSL state, and its `close` sends the peer a
     ## CONNECTION_CLOSE so the server drops its half immediately). Shared by
@@ -122,7 +104,7 @@ when defined(naviHttp3):
     ## zeroed temporary), and a `TableRef` deref would crash there (#466, nit 6).
     if conns == nil: return
     for e in conns.mvalues:
-      try: e.conn.close()
+      try: e.close()
       except CatchableError: discard
     conns.clear()
 
@@ -180,7 +162,7 @@ proc newNavi*(config = initNaviConfig()): Navi =
     jar: newCookieJar())
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
-    result.h3conns = newTable[string, H3Cached]()
+    result.h3conns = newTable[string, QuicConn]()
   result.armIdleGuard()
 
 proc extend*(client: Navi, config: NaviConfig): Navi =
@@ -200,7 +182,7 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
     jar: (if client.jar == nil: nil else: newCookieJar()))
   when defined(naviHttp3):
     result.altSvc = newAltSvcCache()
-    result.h3conns = newTable[string, H3Cached]()
+    result.h3conns = newTable[string, QuicConn]()
   result.armIdleGuard()
 
 proc sharedView(client: Navi, config: NaviConfig): Navi =
@@ -327,20 +309,17 @@ when defined(naviHttp3):
     ## Drop `conn` from the pool (if it is still the entry for `origin`) and close it,
     ## which also sends the peer a CONNECTION_CLOSE so it releases its state at once.
     client.h3conns[].withValue(origin, e):
-      if e.conn == conn: client.h3conns.del(origin)
+      if e[] == conn: client.h3conns.del(origin)
     try: conn.close()
     except CatchableError: discard
 
   proc liveH3Conn(client: Navi, origin: string): QuicConn =
     ## The pooled connection for `origin` when it is free and still usable, else nil
-    ## (having closed and dropped an unusable one). "Usable" is `alive` -- the handle is open
-    ## and the peer has not closed it or sent a GOAWAY -- plus recently used: see `h3MaxIdleSec` for why
-    ## a long-idle connection is retired rather than probed.
+    ## (having closed and dropped an unusable one, see `alive`).
     client.h3conns[].withValue(origin, e):
-      if e.conn.busy: return nil     # by a request whose body producer asks for this one
-      if e.conn.alive and epochTime() - e.lastUse < h3MaxIdleSec:
-        return e.conn
-      let dead = e.conn
+      if e[].busy: return nil     # by a request whose body producer asks for this one
+      if e[].alive: return e[]
+      let dead = e[]
       client.h3conns.del(origin)
       try: dead.close()
       except CatchableError: discard
@@ -357,12 +336,11 @@ when defined(naviHttp3):
     if origin in client.h3conns:
       let pooled = client.h3conns[origin]
       if client.altSvc.h3Advertised("https", req.url.host, req.url.port) != some(pooled.endpoint):
-        client.evictH3(origin, pooled.conn)
+        client.evictH3(origin, pooled)
 
   proc reportH3(client: Navi, conn: QuicConn, url: Url, e: ref CatchableError = nil) =
     ## Tell the Alt-Svc cache how a request on `conn` went.
-    if e != nil and conn.pardon: return
-    if e == nil or e of QuicError or e of UnprocessedError or e of response.TimeoutError:
+    if e == nil or e.blames:
       conn.report(client.altSvc, url.host, url.port, failed = e != nil)
 
   proc h3Transport(client: Navi, req: Request, ep: AltSvcEndpoint): Response =
@@ -415,7 +393,8 @@ when defined(naviHttp3):
                  authority = req.url.authority))
         spare = origin in client.h3conns    # (that one is busy)
         if not spare:
-          client.h3conns[origin] = H3Cached(conn: conn, endpoint: ep, lastUse: epochTime())
+          conn.endpoint = ep
+          client.h3conns[origin] = conn
       defer:
         if spare: conn.close()
       try:
@@ -423,8 +402,6 @@ when defined(naviHttp3):
                              req.bodyStream, fwdTrl, deadlineMs = leftMs(),
                              readMs = client.config.readMs,
                              maxBody = uint64(max(0, client.config.maxResponseBytes)))
-        client.h3conns[].withValue(origin, e):
-          if e.conn == conn: e.lastUse = epochTime()
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
         result.trailers = initHeaders(r.trailers)
         client.reportH3(conn, req.url)

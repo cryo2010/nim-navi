@@ -15,7 +15,7 @@
 when not defined(naviHttp3):
   {.error: "navi/backend/quic_chronos is a -d:naviHttp3-only module.".}
 
-import std/[monotimes, os, sets, strutils, tables]
+import std/[monotimes, sets, strutils, tables]
 from std/times import inMilliseconds
 import pkg/chronos
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
@@ -23,11 +23,6 @@ import ../core/cancel     # Request.abort
 import ../core/altsvc     # the endpoint's standing, reported by quic_common
 import ./quic, ./lifetime, ./timing
 export quic
-
-proc sockSend(fd: cint, buf: pointer, len: csize_t, flags: cint): int
-  {.importc: "send", header: "<sys/socket.h>".}
-proc sockRecv(fd: cint, buf: pointer, len: csize_t, flags: cint): int
-  {.importc: "recv", header: "<sys/socket.h>".}
 
 const wakeCapMs = 100
   ## Cap on one wait, so a lost poke costs at most this even on an idle connection.
@@ -56,7 +51,6 @@ type
     unread: HashSet[int64]            ## streams whose response is still wanted
     leftover: H3Leftover              ## `c` again, once only `unread` keeps it
     limits: Table[int64, H3ReadLimit] ## the streams with a `timeouts.read`
-    heardAt: MonoTime                 ## when the last datagram came
     silent: bool                      ## not even an acknowledgement came in time
     retiring: bool                    ## see `retire`
     standing: H3Standing
@@ -109,15 +103,8 @@ proc step(qc: QuicConn): Future[bool] {.async.} =
   ## / a wake, then feed incoming datagrams and run any due loss recovery. Returns
   ## whether the cycle actually moved anything (datagrams out or in, or the connection
   ## ended), which is what paces the reader below.
-  var buf: array[1500, uint8]
-  var moved = false
-  var n = navi_h3_send(qc.c, addr buf[0], csize_t(buf.len))
-  while n > 0:
-    moved = true
-    if sockSend(cint(qc.fd), addr buf[0], csize_t(n), 0) < 0:
-      h3CheckSocket(qc.c, osLastError())
-    n = navi_h3_send(qc.c, addr buf[0], csize_t(buf.len))
-  if n < 0:
+  let before = navi_h3_last_io(qc.c)
+  if navi_h3_flush(qc.c) != 0:
     raise newException(QuicError, h3Reason("navi HTTP/3: send failed"))
   qc.wakeSenders()
 
@@ -129,22 +116,11 @@ proc step(qc: QuicConn): Future[bool] {.async.} =
   await signal
   qc.wakeup = nil
 
-  for _ in 1 .. navi_h3_max_datagrams():        # drain incoming datagrams
-    let r = sockRecv(cint(qc.fd), addr buf[0], csize_t(buf.len), 0)
-    if r < 0: h3CheckSocket(qc.c, osLastError())
-    if r <= 0: break
-    moved = true
-    qc.heardAt = getMonoTime()
-    let rc = navi_h3_recv(qc.c, addr buf[0], csize_t(r))
-    if rc < 0:
-      raise newException(QuicError, h3Reason("navi HTTP/3: read_pkt failed"))
-    if rc > 0:                    # peer closed gracefully: stop reading and let the reader
-      qc.alive = false            # deliver completed streams, then tear down cleanly (#278)
-      break
-  if qc.alive and navi_h3_timeout_ms(qc.c) == 0:   # skip once a graceful close ended it (#278)
-    if navi_h3_handle_timeout(qc.c) != 0:
-      raise newException(QuicError, h3Reason("navi HTTP/3: handle_timeout failed"))
-  return moved or not qc.alive
+  if navi_h3_service(qc.c) != 0:
+    raise newException(QuicError, h3Reason("navi HTTP/3: receive failed"))
+  if navi_h3_draining(qc.c) != 0:   # closed gracefully: the reader delivers what is complete
+    qc.alive = false                # and then tears it down (#278)
+  return navi_h3_last_io(qc.c) != before or not qc.alive
 
 proc stopIo(qc: QuicConn) =
   ## No datagram goes in or out any more. Idempotent.

@@ -893,8 +893,7 @@ when defined(naviHttp3):
     ## was cancelled counts as timed out if it had run for half its limit: here that is
     ## all there is to see of an expired `timeouts.attempt` or `total`. (The handshake,
     ## which has a limit of its own, gets no more than the other half: `h3ConnectMs`.)
-    if e != nil and qc.pardon: return
-    var failed = e of QuicError or e of UnprocessedError or e of response.TimeoutError
+    var failed = e != nil and e.blames
     var cancelled = e != nil and req.abort.cancelled or e of RequestCancelledError
     when declared(CancelledError): cancelled = cancelled or e of CancelledError
     if cancelled:

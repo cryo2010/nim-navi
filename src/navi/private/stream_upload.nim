@@ -275,8 +275,8 @@ when defined(naviHttp3):
       let queued = qc.uploadPending(sid)
       if queued < 0 or queued >= h3UploadWindow: return
       let chunk = try: up.nextChunk()
-                  except CatchableError:
-                    qc.excuse()
+                  except CatchableError as e:
+                    e.markBodyFailure()
                     raise
       if chunk.len > 0: qc.uploadSend(sid, chunk)
       else:

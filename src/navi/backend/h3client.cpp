@@ -313,6 +313,7 @@ struct H3Conn {
   std::unordered_map<int64_t, Stream> streams;   // by id; see Stream for how long
   std::size_t held = 0;     // memory that is kept for released streams only
   std::uint64_t opened = 0;   // when the last stream was opened on it, 0 = none was
+  std::uint64_t heard = 0;    // when a datagram last came
   std::uint64_t last_io = 0;  // when a datagram last went out or was taken in
   bool idled = false;         // that was too long ago at some time (see idled_out)
   // The first error on the connection (`fail`). It is of no use after that, though ngtcp2
@@ -1853,6 +1854,10 @@ int navi_h3_accepts(H3Conn *c) {
          c->idled || idled_out(c) ? 0 : 1;
 }
 
+// Milliseconds since a datagram last came; and when one last went out or was taken in.
+std::uint64_t navi_h3_silent_ms(H3Conn *c) { return (now_ns() - c->heard) / NGTCP2_MILLISECONDS; }
+std::uint64_t navi_h3_last_io(H3Conn *c) { return c->last_io; }
+
 // 1 once the server has begun to answer a request on the connection.
 int navi_h3_answered(H3Conn *c) { return c->answered ? 1 : 0; }
 
@@ -1930,8 +1935,6 @@ int navi_h3_flush(H3Conn *c) {
 // faster than we read, and would keep us from ever looking at a timeout again.
 constexpr int kMaxDatagrams = 256;
 
-int navi_h3_max_datagrams(void) { return kMaxDatagrams; }
-
 // Feed the datagrams that have already arrived to the connection, then run its timer if
 // that is due. Never waits and never sends. Returns 0, or -1 with the reason recorded.
 int navi_h3_service(H3Conn *c) {
@@ -1945,6 +1948,7 @@ int navi_h3_service(H3Conn *c) {
     ssize_t r = recv(c->fd, buf.data(), buf.size(), 0);
     if (r < 0 && navi_h3_io_error(c, errno) != 0) return -1;
     if (r <= 0) break;
+    c->heard = now_ns();
     int rc = navi_h3_recv(c, buf.data(), static_cast<std::size_t>(r));
     if (rc < 0) return -1;
     if (rc > 0) return 0;   // peer closed gracefully; callers check navi_h3_draining
@@ -2282,7 +2286,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
 
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
-    settings.initial_ts = c->last_io = now_ns();
+    settings.initial_ts = c->last_io = c->heard = now_ns();
     // Bound the QUIC handshake by navi's connect budget. ngtcp2 defaults this to
     // UINT64_MAX, so a black-holed UDP port used to stall until the 30s idle timer
     // fired no matter what connectMs said (#432); with it set, ngtcp2 fails the

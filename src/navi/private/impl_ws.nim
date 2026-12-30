@@ -412,8 +412,7 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
 
 when defined(naviHttp3):
   proc doWebsocketH3(client: Navi, u: Url, headers: Headers,
-                     maxMessageBytes, keepAlive: int,
-                     abort: CancelToken): Future[WebSocket] {.async.} =
+                     maxMessageBytes, keepAlive: int): Future[WebSocket] {.async.} =
     ## WebSocket over HTTP/3 Extended CONNECT (RFC 9220). Dials a dedicated h3
     ## (QUIC) connection to the origin and opens a CONNECT `:protocol=websocket`
     ## stream, tunnelling frames as DATA. Sec-WebSocket-Key/Accept are not used.
@@ -428,8 +427,6 @@ when defined(naviHttp3):
     let qc = try: await openQuicConn(u.host, u.port, u.host, client.config.tls,
                                      limit.budgetMs, 0, u.authority)
              except QuicError as e: raise limit.openFailure(e)
-    let hook = onAbort(abort, client.trackOrphan(closeOrphanQuic(qc)))
-    defer: abort.disarmHook(hook)
     try:
       let (sid, status, fields) = await guard(limit.answerMs,
         qc.openConnect(u.requestTarget, wsExtraFields(headers), "websocket",
@@ -457,7 +454,7 @@ proc doWebsocket(client: Navi, url: string,
     return await client.doWebsocketH2(u, headers, maxMessageBytes, keepAlive, abort)
   elif H3 in httpset and u.isTls:                    # opt-in h3 (RFC 9220): config.http = {H3}
     when defined(naviHttp3):
-      return await client.doWebsocketH3(u, headers, maxMessageBytes, keepAlive, abort)
+      return await client.doWebsocketH3(u, headers, maxMessageBytes, keepAlive)
     else:
       raise newException(ProtocolError,
         "navi: WebSocket over h3 requires a -d:naviHttp3 build")

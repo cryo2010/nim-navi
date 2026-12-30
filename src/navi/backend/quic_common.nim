@@ -51,8 +51,6 @@ proc usable*(qc: QuicConn): bool =
 proc report*(qc: QuicConn, cache: AltSvcCache, host: string, port: int, failed: bool) =
   qc.standing.report(qc.c, cache, host, port, failed)
 
-proc pardon*(qc: QuicConn): bool = qc.standing.pardon()
-
 proc answered*(qc: QuicConn): bool =
   ## Whether the server has begun to answer a request on it.
   qc.standing.look(qc.c)
@@ -167,7 +165,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
 
   if qc.c == nil:                          # `closeConn` came between
     raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
-  pe.raiseFailure(qc.standing)
+  pe.raiseFailure()
   if navi_h3_stream_done(qc.c, sid) == 0: qc.checkExpired(sid)
   if navi_h3_stream_rejected(qc.c, sid) != 0: raise rejectedError()
   if navi_h3_stream_reset(qc.c, sid) != 0:

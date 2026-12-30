@@ -37,8 +37,8 @@ type
     endpoint: AltSvcEndpoint
     expires: MonoTime
     brokenUntil: MonoTime  ## while in the future, the endpoint is suppressed
-    failures: int          ## consecutive failures, for the doubling backoff
-    works: bool            ## it has answered since it last failed to
+    failures: int          ## consecutive failures, for the doubling backoff; -1 once it has
+                           ## answered, which forgives it the next connection that does not
 
   AltSvcCache* = ref object
     ## Per-client origin -> h3-endpoint cache, keyed by `scheme://host:port`.
@@ -121,8 +121,7 @@ proc record*(c: AltSvcCache, scheme, host: string, port: int, header: string) =
     endpoint: ep,
     expires: getMonoTime() + initDuration(seconds = min(a.maxAge, maxCachedAge)),
     brokenUntil: (if same: prior.brokenUntil else: default(MonoTime)),
-    failures: (if same: prior.failures else: 0),
-    works: same and prior.works)
+    failures: (if same: prior.failures else: 0))
 
 proc recordFrom*(c: AltSvcCache, url: Url, header: string) =
   ## Record one response's `Alt-Svc` header against the origin it came from. This
@@ -157,7 +156,7 @@ proc markBroken*(c: AltSvcCache, scheme, host: string, port: int) =
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
-    e.failures = min(e.failures + 1, 16)      # clamped so the shift below cannot overflow
+    e.failures = min(max(e.failures, 0) + 1, 16)      # clamped so the shift below cannot overflow
     let secs = min(brokenBackoffSecs shl (e.failures - 1), brokenBackoffMaxSecs)
     e.brokenUntil = getMonoTime() + initDuration(seconds = secs)
 
@@ -168,10 +167,8 @@ proc markWorking*(c: AltSvcCache, scheme, host: string, port: int) =
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
-    e.works = true
-    if e.failures > 0:
-      e.failures = 0
-      e.brokenUntil = default(MonoTime)
+    e.failures = -1
+    e.brokenUntil = default(MonoTime)
 
 proc markUnanswered*(c: AltSvcCache, scheme, host: string, port: int) =
   ## A connection to the origin's h3 alternative was made, but ended, or let a request
@@ -181,7 +178,7 @@ proc markUnanswered*(c: AltSvcCache, scheme, host: string, port: int) =
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
-    if e.works: e.works = false
+    if e.failures < 0: e.failures = 0
     else: c.markBroken(scheme, host, port)
 
 proc h3ConnectMs*(connectMs, budgetMs: int): int =

@@ -102,7 +102,6 @@ type
     ## What a connection has shown of its endpoint, for the backoff in core/altsvc.
     answered*: bool        ## it has answered a request, as last seen
     judged: bool           ## its failure to has been counted
-    excused: bool          ## the request that fails now does because of its own body producer
 
   QuicConn* = ref object
     ## A persistent QUIC/h3 connection to one origin. Open it once and issue
@@ -115,6 +114,7 @@ type
     bounded: bool
     deadline: MonoTime
     standing: H3Standing
+    endpoint*: AltSvcEndpoint   ## what the client's pool has it for
 
 proc ngtcp2_version(least: cint): ptr Ngtcp2Info
   {.importc, cdecl, header: "ngtcp2/ngtcp2.h".}
@@ -190,14 +190,26 @@ proc h3PullThunk*(env: pointer, outPtr: ptr cstring): int {.cdecl.} =
   outPtr[] = cast[cstring](addr pe.current[0])
   pe.current.len
 
-proc raiseFailure*(pe: H3PullEnv, standing: var H3Standing) =
+type BodyFailure = object of CatchableError
+  ## Never raised: the `parent` of an error that came from the request's own body producer.
+
+proc markBodyFailure*(e: ref CatchableError) =
+  ## The endpoint had no part in `e` (see `H3Standing`).
+  if not (e.parent of BodyFailure): e.parent = newException(BodyFailure, "", e.parent)
+
+proc blames*(e: ref CatchableError): bool =
+  ## Whether `e`, which ended a request, is held against the endpoint.
+  (e of QuicError or e of UnprocessedError or e of response.TimeoutError) and
+    not (e.parent of BodyFailure)
+
+proc raiseFailure*(pe: H3PullEnv) =
   ## Raise what ended the request body, if anything did. If that came from another h3
   ## request it must not pass for a failure of this one, which could then be sent again:
   ## the producer cannot be asked a second time.
   if pe == nil or pe.failure == nil: return
-  standing.excused = true               # the endpoint had no part in it
+  pe.failure.markBodyFailure()
   if pe.failure of QuicError or pe.failure of UnprocessedError:
-    raise newException(QuicSubmittedError, pe.failure.msg, pe.failure)
+    raise newException(QuicSubmittedError, pe.failure.msg, pe.failure.parent)
   raise pe.failure
 
 # Non-blocking step functions (exported for the asyncdispatch driver in
@@ -206,19 +218,18 @@ proc raiseFailure*(pe: H3PullEnv, standing: var H3Standing) =
 proc navi_h3_new*(ip, port, sni, authority: cstring, tls: ptr NaviH3Tls): pointer {.importc, cdecl.}
   ## `ip` must be numeric; `sni` is the host the certificate must prove.
 proc navi_h3_fd*(c: pointer): cint {.importc, cdecl.}
-proc navi_h3_send*(c: pointer, buf: pointer, buflen: csize_t): int {.importc, cdecl.}
-proc navi_h3_recv*(c: pointer, pkt: pointer, len: csize_t): cint {.importc, cdecl.}
   ## 0 ok, 1 the peer closed the connection gracefully, -1 a transport error.
 proc navi_h3_draining*(c: pointer): cint {.importc, cdecl.}
   ## 1 once the peer has gracefully closed the connection (CONNECTION_CLOSE / draining).
 proc navi_h3_accepts*(c: pointer): cint {.importc, cdecl.}
   ## 0 once the peer has closed the connection, sent a GOAWAY or must have dropped it
   ## because it was idle for too long
+proc navi_h3_silent_ms*(c: pointer): uint64 {.importc, cdecl.}
+proc navi_h3_last_io*(c: pointer): uint64 {.importc, cdecl.}
 proc navi_h3_answered(c: pointer): cint {.importc, cdecl.}
   ## 1 once the peer has begun to answer a request
 proc navi_h3_reset_waiting*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_writing*(c: pointer): cint {.importc, cdecl.}
-proc navi_h3_max_datagrams*(): cint {.importc, cdecl.}
 proc navi_h3_timeout_ms*(c: pointer): uint64 {.importc, cdecl.}
 proc navi_h3_handle_timeout*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_handshake_done*(c: pointer): cint {.importc, cdecl.}
@@ -227,7 +238,7 @@ proc navi_h3_reject_cert(c: pointer) {.importc, cdecl.}
   ## close with a certificate alert: a check on this side refused the peer
 proc navi_h3_io_error(c: pointer, err: cint): cint {.importc, cdecl.}
   ## -1 if this errno from the socket means a handshake has nothing to talk to
-proc navi_h3_service(c: pointer): cint {.importc, cdecl.}
+proc navi_h3_service*(c: pointer): cint {.importc, cdecl.}
   ## feed the datagrams that have arrived and run a due timer; never waits
 proc navi_h3_wait(cs: ptr pointer, n: csize_t, maxMs: cint) {.importc, cdecl.}
   ## poll `n` connections for input or a due timer
@@ -426,13 +437,6 @@ proc isH3EndpointFailure*(e: ref CatchableError): bool =
   ## again soon is pointless: any `QuicError`, and a certificate refused by an SPKI pin
   ## or the verify callback. Not a cancellation, nor a mistake in the caller's config.
   e of QuicError or e.isCertRejection
-
-proc h3CheckSocket*(handle: pointer, err: OSErrorCode) =
-  ## After a send or recv on the connection's socket failed with `err`: raise if that
-  ## means this address will not work, so the attempt ends now rather than at the
-  ## deadline. The driver decides (navi_h3_io_error), as it does for the sync client.
-  if navi_h3_io_error(handle, cint(err)) != 0:
-    raise newException(QuicError, h3Reason("navi HTTP/3 handshake failed"))
 
 proc h3TlsFail(msg: string) {.noreturn, raises: [ValueError].} =
   ## Same exception and wording as the TCP backends' `fail` (backend/openssl_ctx),
@@ -723,15 +727,6 @@ proc report*(s: var H3Standing, handle: pointer, cache: AltSvcCache, host: strin
 proc report*(c: QuicConn, cache: AltSvcCache, host: string, port: int, failed: bool) =
   c.standing.report(c.handle, cache, host, port, failed)
 
-proc excuse*(c: QuicConn) = c.standing.excused = true
-
-proc pardon*(s: var H3Standing): bool =
-  ## Whether the request that has just failed is excused. That is good for one.
-  result = s.excused
-  s.excused = false
-
-proc pardon*(c: QuicConn): bool = c.standing.pardon()
-
 type H3Leftover* = object
   ## Frees the driver of a dead connection whose last reader was dropped, not finished.
   c*: pointer
@@ -921,7 +916,7 @@ proc request*(c: QuicConn, verb: string, path = "/",
   if navi_h3_stream_reset(c.handle, sid) != 0:
     if pe != nil and pe.failure != nil:
       c.freeStream(sid)
-      pe.raiseFailure(c.standing)
+      pe.raiseFailure()
     let rejected = navi_h3_stream_rejected(c.handle, sid) != 0
     c.freeStream(sid)
     if rejected: raise rejectedError()
@@ -1279,9 +1274,8 @@ when compileOption("threads"):
       ## Nim (as of 2.2.10) does not give the heap of a finished thread back: 84 KB each.
       ## So there are as many as there were WebSockets open at one time, and those without
       ## one sleep, which a process may end in.
-      lock: Lock
-      changed: Cond
-      job: WsH3Pump                  ## what it runs; nil once it is done with that
+      job: WsH3Pump                  ## what it runs
+      given, done: ChunkQueue        ## an empty chunk for each job, and for each end of one
       next: ptr PumpWorker           ## in `idleWorkers`
       forks: int                     ## which process its thread is in, see `forked`
       thr: Thread[ptr PumpWorker]
@@ -1311,7 +1305,7 @@ when compileOption("threads"):
     if over or ended: p.over.store(true)       # after `written`, which it makes final
     navi_h3_notify(p.conn)
 
-  proc wsPumpLoop(p: ptr WsH3PumpObj) {.thread.} =
+  proc wsPumpLoop(p: ptr WsH3PumpObj) =
     var buf = newString(64 * 1024)
     var eof: cint
     proc deliver(limit: int) =
@@ -1371,15 +1365,9 @@ when compileOption("threads"):
 
   proc runJobs(w: ptr PumpWorker) {.thread.} =
     while true:
-      acquire(w.lock)
-      while w.job == nil: wait(w.changed, w.lock)
-      let p = w.job
-      release(w.lock)
-      wsPumpLoop(p)
-      acquire(w.lock)
-      w.job = nil
-      signal(w.changed)
-      release(w.lock)
+      c_free(w.given.take(wait = true))
+      wsPumpLoop(w.job)
+      w.done.put("")
 
   proc startPump(p: WsH3Pump) {.raises: [ResourceExhaustedError].} =
     ## Have an idle worker run `p`, or a new one, which may fail.
@@ -1389,25 +1377,23 @@ when compileOption("threads"):
         if p.worker != nil: idleWorkers = p.worker.next
     if p.worker == nil:
       let w = cast[ptr PumpWorker](zeroed(sizeof(PumpWorker)))
-      initLock(w.lock)
-      initCond(w.changed)
+      w.given.open()
+      w.done.open()
       w.forks = forks
       try: createThread(w.thr, runJobs, w)
       except ResourceExhaustedError:
-        deinitCond(w.changed)
-        deinitLock(w.lock)
+        w.given.close()
+        w.done.close()
         c_free(w)
         raise
       p.worker = w
-    withLock p.worker.lock:
-      p.worker.job = p
-      signal(p.worker.changed)
+    p.worker.job = p
+    p.worker.given.put("")
 
   proc awaitPump(p: WsH3Pump) =
     ## Wait until `p` has ended, after which its worker is idle.
     let w = p.worker
-    withLock w.lock:
-      while w.job != nil: wait(w.changed, w.lock)
+    c_free(w.done.take(wait = true))
     {.cast(gcsafe).}:
       withLock idleLock:
         w.next = idleWorkers
