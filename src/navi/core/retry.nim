@@ -95,7 +95,10 @@ proc shouldRetryAfterError*(attempt: int; bodyReplayable, replayableAnyMethod: b
   ## remain, the body can be replayed, and either the verb is in the retry policy or the
   ## error is replayable regardless of method (`replayableAnyMethod` -- a proven-
   ## unprocessed error, or an Idempotency-Key-vouched keep-alive race; see that proc).
-  attempt < policy.limit and bodyReplayable and
+  ##
+  ## Never with `noReplay`: what is known of most errors is only that no answer came, and
+  ## the request may have been sent and acted on by then.
+  not policy.noReplay and attempt < policy.limit and bodyReplayable and
     (isRetryableVerb(verb, policy) or replayableAnyMethod)
 
 proc shouldRetryAfterResponse*(attempt, status: int; bodyReplayable: bool;

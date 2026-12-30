@@ -59,14 +59,15 @@ type
     methods*: set[HttpVerb]         ## verbs eligible for retry (idempotent by default)
     statuses*: seq[int]             ## response statuses that trigger a retry
     maxDelay*: int                  ## upper bound on the wait between attempts, ms
-    noReplay*: bool                 ## never re-send a request because its connection
-                                    ## broke before an answer. By default an idempotent
-                                    ## or keyed request that meets a stale pooled
-                                    ## connection goes out once more on a fresh one,
-                                    ## outside `limit` and unseen by the caller. With
-                                    ## `limit = 0` and this set, a request is sent at
-                                    ## most once and the error is raised (redirects and
-                                    ## a digest challenge are still answered)
+    noReplay*: bool                 ## never re-send a request that failed without an
+                                    ## answer: the error of the first try is raised,
+                                    ## whatever `limit` is. That covers the retries
+                                    ## after an error or `timeouts.attempt`, and the one
+                                    ## re-send outside `limit` that an idempotent or
+                                    ## keyed request gets when it meets a stale pooled
+                                    ## connection. A status in `statuses` is an answer
+                                    ## and still retried up to `limit` times, and
+                                    ## redirects and a digest challenge are answered
 
   Timeouts* = object
     ## Per-phase deadlines in milliseconds; 0 (default) disables that phase's

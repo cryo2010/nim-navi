@@ -144,6 +144,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A `prefixUrl` with a query works.** The target was put behind the query:
   `https://h/v1?k=1` and `users` made `https://h/v1?k=1/users`. The query now goes with
   every request, in front of the target's own: `https://h/v1/users?k=1` (#542).
+- **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
+  request whose connection broke before an answer was still sent up to three times. Now
+  no error leads to another try, neither a broken connection nor an expired
+  `timeouts.attempt`. Statuses are retried up to `retry.limit` as before (#538).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one

@@ -50,6 +50,22 @@ suite "retry backoff (Retry-After)":
     check backoffMs(1, respWith(""), policy) == 100
     check backoffMs(2, respWith(""), policy) == 200
 
+suite "retry.noReplay (#538)":
+  test "it rules out a retry after an error, whatever the limit and the method":
+    for anyMethod in [false, true]:
+      for verb in [GET, POST]:
+        var p = defaultRetryPolicy()
+        p.limit = 5
+        check shouldRetryAfterError(0, true, anyMethod, verb, p) == (verb == GET or anyMethod)
+        p.noReplay = true
+        check not shouldRetryAfterError(0, true, anyMethod, verb, p)
+
+  test "a status is an answer and still retried":
+    var p = defaultRetryPolicy()
+    p.noReplay = true
+    check shouldRetryAfterResponse(0, 503, true, GET, p)
+    check not shouldRetryAfterResponse(p.limit, 503, true, GET, p)
+
 suite "per-attempt budget (#375)":
   test "the smaller of the per-attempt cap and the remaining total wins":
     check effectiveAttemptMs(1000, 200) == 200   # attempt cap is tighter

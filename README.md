@@ -305,7 +305,7 @@ let api = newNavi(config)
 | `retry.limit` | `int` | `2` | Retry attempts; `0` disables. |
 | `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms. |
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs eligible for retry. |
-| `retry.noReplay` | `bool` | `false` | Never re-send a request whose connection broke before an answer; the error is raised instead. See [Retries](#retries). |
+| `retry.noReplay` | `bool` | `false` | Never re-send a request that failed without an answer, whatever `retry.limit` is; the error is raised instead. See [Retries](#retries). |
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Response statuses that trigger a retry. |
 | `throwHttpErrors` | `bool` | `true` | Raise `HttpError` on a non-2xx response. |
 | `unixSocket` | `string` | `""` | Dial this Unix socket path instead of TCP (POSIX; native clients); the URL host is used only for the Host header and TLS SNI. Bypasses proxies. |
@@ -633,9 +633,11 @@ api.config.retry.maxDelay = 30_000                # cap the wait between attempt
 
 ```nim
 let api = newNavi()
-api.config.retry.limit = 0
-api.config.retry.noReplay = true   # each request is sent at most once, or raises
+api.config.retry.noReplay = true   # a request that fails without an answer raises
+api.config.retry.limit = 0         # and no status is retried either
 ```
+
+`noReplay` rules out every re-send after an error, those of `limit` and after a `timeouts.attempt` included, since the server may have acted on the request. A status that `retry.statuses` lists is an answer, and is still retried up to `limit` times. With both settings each request is sent at most once.
 
 Redirects and digest challenges are still answered with a new request, and a request that finds no HTTP/3 connection still goes to HTTP/2 or HTTP/1.1, since nothing has been sent then.
 
