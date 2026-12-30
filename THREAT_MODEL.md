@@ -245,8 +245,12 @@ indefinitely, or spin.
   closes with 1009 and raises `WsMessageTooLarge`, so a peer cannot grow one message
   without bound.
 - **Cookie flood.** The jar holds at most 180 cookies per domain and 3000 in total, of
-  4096 bytes each, storing them takes linear time, and a `Cookie` field carries at most
-  16 KB (`src/navi/core/cookies.nim`).
+  4096 bytes each, storing them takes about linear time, and a `Cookie` line has at most
+  8190 bytes (`src/navi/core/cookies.nim`). A full jar takes from the site with the most
+  cookies first, so one site cannot push out another's. What remains, without a public
+  suffix list: an attacker with thousands of domains, or with many under one suffix of
+  two labels or more (`a.co.uk`, `b.co.uk`, ..., or any under `k12.ma.us`), can still do
+  it, and cookies set over plain http can be pushed out by any host of the same site.
 - **`Retry-After` tarpit.** A `Retry-After` value is honored but clamped to
   `retry.maxDelay` (10 s default), so a server cannot park the client for hours
   (`src/navi/core/retry.nim`).
