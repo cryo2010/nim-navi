@@ -181,12 +181,11 @@ proc openStreamConn(client: Navi, req: Request,
     # otherwise a submitted-then-reset POST would be silently re-sent over h2/h1.
     if client.config.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
        client.config.allowsH3(req.url):
-      let ep = client.altSvc.h3Endpoint("https", req.url.host, req.url.port)
-      if ep.isSome:
+      if client.altSvc.h3Endpoint("https", req.url.host, req.url.port).isSome:
         let up = upload(produced or req.body.len > 0 or req.trailers.len > 0)
         let since = getMonoTime()
         try:
-          let qc = await client.getH3Conn(origin, ep.get, req)
+          let qc = await client.getH3Conn(origin, req)
           var fwd: seq[(string, string)]
           for k, v in req.headers:
             let lk = k.toLowerAscii

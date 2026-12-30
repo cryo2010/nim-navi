@@ -784,14 +784,6 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
     result = await client.h1OnConn(conn, origin, req, sink, asyncStream, userSink, gate)
 
 when defined(naviHttp3):
-  proc recordAltSvc(client: Navi, req: Request, resp: Response) =
-    ## Cache an h3 endpoint the origin advertised, so later requests can upgrade.
-    ## `recordFrom` applies the RFC 7838 2.1 gate: an advertisement carried by a
-    ## cleartext response is not learned for the https origin (#434).
-    let alt = resp.headers.get("alt-svc")
-    if alt.len > 0:
-      client.altSvc.recordFrom(req.url, alt)
-
   proc closeOrphanQuic(qc: QuicConn) {.async.} =
     ## Fire-and-forget close of a QUIC connection displaced from `client.h3conns`
     ## (a stale slot getH3Conn overwrites) or evicted by a stream-scoped QuicError,
@@ -809,8 +801,24 @@ when defined(naviHttp3):
       client.h3conns.del(origin)
       client.trackOrphan(qc.retire(client.config.tls.contextStore))
 
-  proc getH3Conn(client: Navi, origin: string, ep: AltSvcEndpoint,
-                 req: Request): Future[QuicConn] {.async.} =
+  proc h3Advertised(client: Navi, url: Url): Option[AltSvcEndpoint] =
+    ## Where the origin offers h3 now. A connection to where it did before is retired.
+    result = client.altSvc.h3Advertised("https", url.host, url.port)
+    let origin = originKey(url)
+    let pooled = client.h3conns.getOrDefault(origin, nil)
+    if pooled != nil and result != some(pooled.endpoint): client.retireH3(origin, pooled)
+
+  proc recordAltSvc(client: Navi, req: Request, resp: Response) =
+    ## Cache an h3 endpoint the origin advertised, so later requests can upgrade, or
+    ## that it offers none any more.
+    ## `recordFrom` applies the RFC 7838 2.1 gate: an advertisement carried by a
+    ## cleartext response is not learned for the https origin (#434).
+    let alt = resp.headers.get("alt-svc")
+    if alt.len > 0:
+      client.altSvc.recordFrom(req.url, alt)
+    discard client.h3Advertised(req.url)
+
+  proc getH3Conn(client: Navi, origin: string, req: Request): Future[QuicConn] {.async.} =
     ## Reuse the origin's live h3 connection, or open one and cache it. Concurrent
     ## cold connects to the same origin are coalesced through a single in-flight
     ## future (mirrors pendingMux for h2): without it, a burst of streams to a new
@@ -821,6 +829,8 @@ when defined(naviHttp3):
     ## http/1.1: with a connect for each, a server that sends a GOAWAY right after every
     ## handshake would cost as many handshakes as there are requests.
     while true:
+      let ep = client.h3Advertised(req.url)     # it may have changed during a wait
+      if ep.isNone: raise newException(QuicError, "navi: the origin offers no HTTP/3 any more")
       let pooled = client.h3conns.getOrDefault(origin, nil)
       if pooled != nil:
         if pooled.usable:
@@ -844,10 +854,11 @@ when defined(naviHttp3):
         # backoff window, so the next request goes straight to TCP instead of stalling
         # on the same dead QUIC path again (#432). Shared with the sync openers (#453).
         let qc = client.altSvc.openH3Tracked(req.url.host, req.url.port,
-          await openQuicConn(ep.host, ep.port, req.url.host, client.config.tls,
+          await openQuicConn(ep.get.host, ep.get.port, req.url.host, client.config.tls,
                              h3ConnectMs(client.config.connectMs,
                                          totalMsFor(client.config, req)), 0,
                              req.url.authority))
+        qc.endpoint = ep.get
         # A dead-but-uncleaned prior conn can occupy this slot: the loop above only
         # returns a cached entry when it is `alive`, so a `not alive` one falls
         # through to here and would be silently overwritten. Its background reader may
@@ -896,8 +907,7 @@ when defined(naviHttp3):
       # The next request may well leave h3 alone, and so not find that it is of no use.
       client.retireH3(originKey(req.url), qc)
 
-  proc h3Transport(client: Navi, req: Request,
-                        ep: AltSvcEndpoint): Future[Response] {.async.} =
+  proc h3Transport(client: Navi, req: Request): Future[Response] {.async.} =
     ## Send `req` (any verb with a buffered body) over a shared HTTP/3 connection
     ## (multiplexed with concurrent requests), building a navi Response so the
     ## policy layer is reused unchanged. Raises `QuicError`.
@@ -912,7 +922,7 @@ when defined(naviHttp3):
         fwdTrl.add((lk, v))
     let origin = originKey(req.url)
     let since = getMonoTime()
-    let qc = await client.getH3Conn(origin, ep, req)
+    let qc = await client.getH3Conn(origin, req)
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
                                      req.bodyStream, fwdTrl, req.abort,
@@ -948,8 +958,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
     if client.config.wantsH3 and rq.url.isTls and client.config.tls.h3TlsUsable and
        client.config.allowsH3(rq.url):
       # buffered or streamed body
-      let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
-      if ep.isSome:
+      if client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port).isSome:
         # The h3 request body is pulled by a synchronous C callback (h3PullThunk),
         # which cannot await, so an async producer cannot feed it incrementally. Drain
         # it into a buffered body before the h3 attempt (constant-memory piping is lost
@@ -973,7 +982,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           h3rq.hasStreamedBody = false
           producer = nil   # already drained: the fallback sends h3rq's buffered body
           rq = h3rq
-        try: return await h3Transport(client, h3rq, ep.get)
+        try: return await h3Transport(client, h3rq)
         except CatchableError as e:
           if not (e of QuicError or e of UnprocessedError): raise
           # A QUIC failure only falls back to h2/h1 under the same discipline the

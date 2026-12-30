@@ -18,6 +18,7 @@ not, and logs what it gets.
     /die          closes the connection instead of answering
     /tardy        answers "ok" 300 ms after the request, and has it acknowledged
     /reset/<code> resets the stream instead of answering
+    /where        answers with its port
     /clear        answers "ok" and withdraws h3 (Alt-Svc)
     /moved/<port> answers "ok" and says that h3 is on <port> from now on
 
@@ -143,9 +144,9 @@ class Origin(QuicConnectionProtocol):
             self.h3.send_data(sid, b"\x88\x02\x03\xe8", end_stream=False)
             self.transmit()
 
-    def answer(self, sid, status="200", more=()):
+    def answer(self, sid, status="200", more=(), body=b"ok"):
         self.h3.send_headers(sid, [(b":status", status.encode()), *more])
-        self.h3.send_data(sid, b"ok", end_stream=True)
+        self.h3.send_data(sid, body, end_stream=True)
         self.transmit()
 
     def start(self, sid, what, arg="200"):
@@ -199,6 +200,8 @@ class Origin(QuicConnectionProtocol):
         elif what == "reset":
             self._quic.reset_stream(sid, int(arg, 16))
             self.transmit()
+        elif what == "where":
+            self.answer(sid, body=b"%d" % self._transport.get_extra_info("sockname")[1])
         elif what == "clear":
             self.answer(sid, more=[(b"alt-svc", b"clear")])
         elif what == "moved":

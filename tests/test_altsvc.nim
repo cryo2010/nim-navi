@@ -123,6 +123,16 @@ suite "alt-svc broken-endpoint backoff":
     c.markBroken("https", "example.com", 443)
     check c.h3Endpoint("https", "example.com", 443).isNone
 
+  test "h3Advertised should tell of an endpoint in its backoff, but not of one withdrawn":
+    let c = newAltSvcCache()
+    check c.h3Advertised("https", "example.com", 443).isNone
+    c.record("https", "example.com", 443, "h3=\":443\"; ma=60; persist=1")
+    c.markBroken("https", "example.com", 443)
+    check c.h3Advertised("https", "example.com", 443).get.port == 443
+    c.record("https", "example.com", 443, "clear")
+    check c.h3Advertised("https", "example.com", 443).isNone
+    check AltSvcCache(nil).h3Advertised("https", "example.com", 443).isNone
+
   test "markWorking should clear an active backoff":
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")

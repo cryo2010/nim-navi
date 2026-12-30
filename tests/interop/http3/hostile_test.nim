@@ -703,21 +703,30 @@ proc testProducerNotBlamed() =
   echo "an endpoint was not blamed for a body"
 
 proc testAltSvc() =
-  ## What an answer over h3 says about h3 counts, however it was asked for.
+  ## What an answer over h3 says about h3 counts, however it was asked for, and for the
+  ## connection that there is as well.
   for streamed in [false, true]:
     let api = client()
-    privateAccess(typeof(api[]))
-    proc ask(path: string): string =
+    proc tell(path: string) =
+      ## What of the server's answer is of interest here is the Alt-Svc.
       if streamed:
         let s = now api.stream.get(twoWay & path)
-        result = s.httpVersion
+        doAssert s.httpVersion == "HTTP/3"
         now s.close()
-      else: result = (now api.get(twoWay & path)).httpVersion
-    doAssert ask("/ok") == "HTTP/3"
-    doAssert ask("/moved/" & $lossy) == "HTTP/3"
-    doAssert api.altSvc.h3Endpoint("https", "localhost", port + 1).get.port == lossy
-    doAssert ask("/clear") == "HTTP/3"
-    doAssert ask("/ok") == "HTTP/1.1", "streamed=" & $streamed
+      else: doAssert (now api.get(twoWay & path)).httpVersion == "HTTP/3"
+    proc where(): string = (now api.get(twoWay & "/where")).body
+    doAssert where() == $port
+    when not isSync:
+      let other = api.get(twoWay & "/tardy")
+      doAssert waitUntil(seen("open /tardy") == (if streamed: 2 else: 1))
+    tell("/moved/" & $hasty)
+    doAssert where() == $hasty, "it did not move, streamed=" & $streamed
+    when not isSync:
+      doAssert (now other).body == "ok", "a request under way was lost"
+    doAssert waitUntil(seen("left") == seen("joined") - 1), "the old one was left open"
+    tell("/clear")
+    doAssert waitUntil(seen("left") == seen("joined")), "left open, streamed=" & $streamed
+    doAssert where() == "tcp"
     now api.close()
   echo "Alt-Svc was heeded over h3"
 

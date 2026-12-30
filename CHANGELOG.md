@@ -124,10 +124,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   ignores a `total` below `connect` (#550).
 - **An HTTP/3 endpoint that takes connections but never answers is left alone for a while**,
   like one that cannot be reached, and requests go over h2 or h1. Each request used to try
-  it again and fail. An endpoint that has answered before is forgiven one lost connection
-  (#551).
+  it again and fail. That includes one that resets or refuses every request. An endpoint
+  that has answered before is forgiven one lost connection (#551).
 - **`Alt-Svc` is heeded on responses over HTTP/3.** `request()` ignored it there, so that a
-  server could not withdraw or move HTTP/3; `stream()` did not (#552).
+  server could not withdraw or move HTTP/3; `stream()` did not. The connection there is
+  follows as well: requests under way finish on it, new ones go elsewhere (#552).
 - **sync: a WebSocket over HTTP/3 no longer hangs when its connection fails while it is
   opened.** A `receive` without a timeout waited for good (#568).
 - **sync: opening one WebSocket over HTTP/3 after the other no longer costs memory each

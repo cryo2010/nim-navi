@@ -33,6 +33,7 @@ when defined(naviHttp3):
   type H3Cached = object
     ## One pooled HTTP/3 connection, keyed by origin (see `NaviObj.h3conns`).
     conn: QuicConn
+    endpoint: AltSvcEndpoint   ## what it is connected to
     lastUse: float          ## epochTime() when its last request finished
 
   const h3MaxIdleSec = 20.0
@@ -347,10 +348,16 @@ when defined(naviHttp3):
 
   proc recordAltSvc(client: Navi, req: Request, resp: Response) =
     ## Learn from `resp`, over whichever version it came, where the origin offers h3, or
-    ## that it does no more. `recordFrom` ignores what did not come over TLS (#434); the
-    ## cache is keyed on the https origin either way.
+    ## that it does no more, which ends a connection to where it was before. `recordFrom`
+    ## ignores what did not come over TLS (#434); the cache is keyed on the https origin
+    ## either way.
     let alt = resp.headers.get("alt-svc")
     if alt.len > 0: client.altSvc.recordFrom(req.url, alt)
+    let origin = originKey(req.url)
+    if origin in client.h3conns:
+      let pooled = client.h3conns[origin]
+      if client.altSvc.h3Advertised("https", req.url.host, req.url.port) != some(pooled.endpoint):
+        client.evictH3(origin, pooled.conn)
 
   proc reportH3(client: Navi, conn: QuicConn, url: Url, e: ref CatchableError = nil) =
     ## Tell the Alt-Svc cache how a request on `conn` went.
@@ -408,7 +415,7 @@ when defined(naviHttp3):
                  authority = req.url.authority))
         spare = origin in client.h3conns    # (that one is busy)
         if not spare:
-          client.h3conns[origin] = H3Cached(conn: conn, lastUse: epochTime())
+          client.h3conns[origin] = H3Cached(conn: conn, endpoint: ep, lastUse: epochTime())
       defer:
         if spare: conn.close()
       try:

@@ -244,6 +244,13 @@ proc h3Endpoint*(c: AltSvcCache, scheme, host: string, port: int): Option[AltSvc
   if now < entry.brokenUntil: return    # in the RFC 7838 2.4 backoff: stay on h2/h1
   some(entry.endpoint)
 
+proc h3Advertised*(c: AltSvcCache, scheme, host: string, port: int): Option[AltSvcEndpoint] =
+  ## Where the origin offers h3 as far as is known, which `h3Endpoint` keeps to itself
+  ## during a backoff.
+  if c == nil: return
+  let entry = c.entries.getOrDefault(originKey(scheme, host, port))
+  if entry.endpoint.port != 0 and getMonoTime() < entry.expires: return some(entry.endpoint)
+
 proc clear*(c: AltSvcCache) =
   ## Drop all cached advertisements (e.g. on client close).
   if c != nil: c.entries.clear()

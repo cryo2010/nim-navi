@@ -55,6 +55,7 @@ type
     silent: bool                      ## not even an acknowledgement came in time
     retiring: bool                    ## see `retire`
     standing: H3Standing
+    endpoint*: AltSvcEndpoint         ## what the client's pool has it for
   QuicConn = QuicConnAsync            ## the name the shared quic_common fragment uses
 
 include ./quic_end
