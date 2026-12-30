@@ -88,6 +88,13 @@ suite "the form in which a URL is sent":
       applyCookies(jar, req)
       check req.headers.get("cookie") == "k=v"
 
-  test "a host that would break the line it is sent in should be refused":
-    for host in ["a b", "a\tb", "a\x7f", "a\r\nX: y", "a\"b", "<a>", "a\\b"]:
-      expect UrlError: parseUrl("http://" & host & "/").requireHttp()
+  test "a host that is not one should be refused, also without a scheme":
+    for host in ["a b", "a\tb", "a\x7f", "a\r\nX: y", "a\"b", "<a>", "a^b", "a|b", "%65vil.test",
+                 "evil.test\\.good.test", "evil.test\\@good.test", "u:p\\@good.test", "[a b]"]:
+      checkpoint host
+      for scheme in ["http:", "https:", ""]:
+        expect UrlError: parseUrl(scheme & "//" & host & "/").requireHttp(relativeOk = true)
+      expect UrlError: discard parseWsUrl("ws://" & host & "/")
+    for host in ["caf\xc3\xa9.test", "a_b.test", "[fe80::1%en0]", "u:p%40x@h.test", "u:p@x@h.test"]:
+      checkpoint host
+      parseUrl("http://" & host & "/").requireHttp()

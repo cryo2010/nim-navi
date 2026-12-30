@@ -33,6 +33,13 @@ proc main() {.async.} =
   doAssert "invalid URL port" in refused(api.get("http://h.test:80:80/x"))
   doAssert "no scheme" in refused(api.get("/x"))          # `fetch` would dial the host "x"
 
+  # `fetch` would go to evil.test, and navi send it the cookies of good.test.
+  for host in ["evil.test\\.good.test", "evil.test\\@good.test", "%65vil.test"]:
+    for start in ["http://", "//"]:
+      let why = refused(api.get(start & host & "/"))
+      doAssert why.len > 0 and "no scheme" notin why, why     # refused for its host
+    doAssert refused(api.websocket("ws://" & host & "/")).len > 0
+
   discard await api.get("HTTPS://h.test/x?q=1")
   doAssert asked() == "https://h.test/x?q=1"
   for (url, dialled) in {"HTTPS://h.test/x": "wsS://h.test/x", "http://h.test/": "ws://h.test/",

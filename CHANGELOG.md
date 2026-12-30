@@ -116,6 +116,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **A URL whose host is not one is refused.** `http://evil.test\.good.test/` counted as a
+  host in `good.test`, so the cookies of that domain went out for it, to `evil.test` if a
+  proxy reads the `\` as a `/`. A host with a `\`, a `%`, a blank or the like now raises
+  `UrlError`, from a redirect too, and so does a `\` before the `@`.
 - **`api.config.proxy` and `api.config.unixSocket` set on a client take effect.** They were
   read by `newNavi` only: set later, even before the first request, they were ignored and
   the request went straight to the target. They now apply from the next request on, which

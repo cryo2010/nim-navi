@@ -61,6 +61,35 @@ suite "a URL that is not http(s), " & backendName:
       sync api.close()
       check peer.finish().len == 3
 
+  test "a host that only ends like a cookie's domain should get no cookie, by any route":
+    # `evil.test\.good.test` ends in `.good.test`, but a proxy may read `evil.test/.good.test`.
+    const hosts = ["evil.test\\.good.test", "evil.test\\@good.test", "evil.test .good.test",
+                   "evil.test%2f.good.test"]
+    let setCookie = "Set-Cookie: k=v; Domain=good.test\r\n"
+    var replies = @[answer(200, setCookie)]
+    for host in hosts:
+      for _ in 1 .. 2: replies.add answer(302, "Location: http://" & host & "/\r\n")
+    let proxy = startHeads(replies)
+    let api = client()
+    api.config.proxy = "http://127.0.0.1:" & $proxy.port
+    discard sync api.get("http://good.test/")
+    for host in hosts:
+      checkpoint host
+      let url = "http://" & host & "/"
+      check "URL" in refusal(api.get(url))
+      check "URL" in refusal(api.stream(GET, url))
+      check "URL" in refusal(api.sse(url))
+      check "URL" in refusal(api.websocket(url))
+      when compiles(api.parallel(@[url])): check "URL" in refusal(api.parallel(@[url]))
+      check "URL" in refusal(api.get("http://good.test/"))           # which redirects there
+      check "URL" in refusal(api.stream(GET, "http://good.test/"))
+    sync api.close()
+    let heads = proxy.finish()
+    check heads.len == replies.len
+    for i, head in heads:
+      check head.startsWith("GET http://good.test/ HTTP/1.1\r\n")
+      check ("cookie: k=v" in head.toLowerAscii) == (i > 0)
+
   test "a target should be escaped alike in the request, its digest and its redirect":
     const raw = "/a b\x01\xc3\xa9%20?q=1 2"
     const sent = "/a%20b%01%C3%A9%20?q=1%202"

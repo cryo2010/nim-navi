@@ -32,6 +32,7 @@ discard api.get("users/42")   # https://api.example.com/users/42
 ::: info Which URLs are accepted
 `request`, `stream`, `sse` and `parallel` take `http` and `https`; `websocket` takes `ws` and `wss` as well.
 The URL must name a host, which `https:///path` does not, and a port must be a number from 1 to 65535.
+A host must not contain a blank, a control character or any of `\ % " < > @ ^ { | }` or a backtick.
 Anything else raises `UrlError`, a `ValueError`, before anything is dialled, and is not retried. The same goes
 for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is not followed.
 :::

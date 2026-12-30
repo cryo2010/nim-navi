@@ -83,7 +83,20 @@ proc port*(u: Url): int =
   if u.raw.port.len > 0: return portOf(u.raw.port)
   if u.isTls: 443 else: 80
 
-const notInHost = {'\0' .. ' ', '\x7F', '"', '<', '>', '\\', '^', '`', '{', '|', '}'}
+const notInHost = {'\0' .. ' ', '\x7F', '"', '%', '<', '>', '@', '\\', '^', '`', '{', '|', '}'}
+  ## Neither RFC 3986 nor a browser has these in a host, except for `%` ahead of an IPv6
+  ## zone. Other programs read such a URL differently: `evil.test\.good.test` is one host
+  ## here, to which cookies of good.test would go, but `evil.test` to a browser and to some
+  ## proxies. Bytes over 0x7F pass, and the resolver gets a UTF-8 name as it is.
+
+proc requireHost(u: Url) =
+  let bad = if ':' in u.host: notInHost - {'%'} else: notInHost
+  if u.host.contains(bad):
+    raise newException(UrlError, "navi: invalid character in URL host " & u.host.escape)
+  # `http://evil.test\@good.test/`: `fetch` would go to evil.test.
+  if '\\' in u.raw.username or '\\' in u.raw.password:
+    raise newException(UrlError, "navi: '\\' in the user name or password of the URL for " &
+      u.host.escape)
 
 proc requireHttp*(u: Url, relativeOk = false) =
   ## Raise `UrlError` unless `u` is an `http` or `https` URL with a host. Everything that
@@ -97,12 +110,13 @@ proc requireHttp*(u: Url, relativeOk = false) =
   ## meant no SNI and no certificate identity check, so any chain-valid certificate was
   ## accepted (#435).
   ##
-  ## A host that would break up the field or the line it is sent in is refused as well.
+  ## A host that is not one is refused as well, with or without a scheme.
   ##
   ## Applied to the caller's target by `buildRequest`, to a redirect's by
   ## `redirectRequest`, and to every dispatch by `validateRequest`, since a middleware can
   ## change the URL in between. `relativeOk` lets a target without a scheme
   ## pass: a middleware may answer such a request, or complete its URL, before it is sent.
+  u.requireHost()
   let scheme = u.raw.scheme.toLowerAscii
   if scheme.len == 0:
     if relativeOk: return
@@ -112,8 +126,6 @@ proc requireHttp*(u: Url, relativeOk = false) =
       $u & "'" & (if scheme in ["ws", "wss"]: " (use `websocket`)" else: ""))
   if u.host.len == 0:
     raise newException(UrlError, "navi: URL has no host: '" & $u & "'")
-  if u.host.contains(notInHost):       # it goes into Host, `CONNECT` and SNI as it is
-    raise newException(UrlError, "navi: invalid character in URL host " & u.host.escape)
 
 proc parseWsUrl*(url: string): Url =
   ## Parse a WebSocket target into the URL its transport dials: `ws://` becomes
