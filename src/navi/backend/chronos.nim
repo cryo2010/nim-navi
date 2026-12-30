@@ -544,7 +544,10 @@ proc closedCleanly*(c: Conn): bool =
   ## close itself.
   when defined(ssl):
     if not c.tls.isNil: return c.tls.closedCleanly()
-  not c.transport.endedByReset()
+  case c.waits.ended
+  of weNone: not c.transport.endedByReset()
+  of weClosed: true
+  of weReset: false
 
 proc startRead(c: Conn): Future[string] =
   ## Begin one read, resuming the one a previous `recvWithin` parked rather than

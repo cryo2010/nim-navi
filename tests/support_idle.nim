@@ -23,6 +23,8 @@
 ##   /endless  is a body without a length and without an end
 ##   /reset    is a body without a length, cut by a reset
 ##   /close    is the same body, ended as it should be
+##   /reset-early, /end-early  the same two while the request body, which nobody reads, is
+##             still on its way. The second is reset as well, but after its end
 ##   /huge     nothing, but the answer has a Content-Length of 1 TB and no body
 ##   /ticket   over TLS a new session ticket, 50 ms later
 ##
@@ -35,9 +37,10 @@ when defined(ssl):
     {.cdecl, dynlib: DLLSSLName, importc.}         # OpenSSL 3.0
   proc SSL_do_handshake(ssl: SslPtr): cint {.cdecl, dynlib: DLLSSLName, importc.}
 when defined(posix):
-  from std/posix import signal, SIGPIPE, SIG_IGN, SOL_SOCKET, SO_LINGER, setsockopt, SockLen
+  from std/posix import signal, SIGPIPE, SIG_IGN, SOL_SOCKET, SO_LINGER, setsockopt, SockLen,
+    shutdown, SHUT_WR
 else:
-  from std/winlean import accept, SOL_SOCKET, setsockopt, SockLen
+  from std/winlean import accept, shutdown, SOL_SOCKET, setsockopt, SockLen
   const SO_LINGER = 0x80.cint
 
 type
@@ -76,6 +79,13 @@ proc serve(c: Socket, arg: Conn) =
       head.add b
     let path = head.split(' ')[1]
     discard requests.fetchAdd(1)
+    if path in ["/reset-early", "/end-early"]:
+      c.send("HTTP/1.1 200 OK\r\n\r\nsome", {})
+      if path == "/end-early":
+        discard shutdown(arg.fd, (when defined(windows): 1 else: SHUT_WR))
+      sleep(100)
+      resets = true
+      return
     if "content-length: " in head.toLowerAscii:    # one digit is all the tests send
       discard c.recv(parseInt($head.toLowerAscii.split("content-length: ")[1][0]))
     answers true

@@ -13,18 +13,49 @@
 import pkg/chronos, pkg/chronos/transports/stream
 from std/nativesockets import SocketHandle
 when not defined(windows):
-  import std/oserrors
-  from std/posix import EAGAIN, EWOULDBLOCK, EINTR, MSG_NOSIGNAL
+  import std/[nativesockets, oserrors]
+  from std/posix import EAGAIN, EWOULDBLOCK, EINTR, ECONNRESET, MSG_NOSIGNAL
 import ../core/response  # for navi's TimeoutError
-import ./timing, ./chronos_timers, ./unsent
+import ./timing, ./chronos_timers, ./chronos_idle, ./unsent
 
-type WriteQueue* = object of SendWaits
-  ## The writes of one transport, in the order they were started.
-  last: Future[void]      ## the pump of the latest one
+type
+  WriteEnd* = enum
+    weNone       ## no write has failed (or it is Windows, where reads tell all)
+    weClosed     ## one has, and the peer had ended the stream before
+    weReset      ## one has, on a reset that came instead of that end
+
+  WriteQueue* = object of SendWaits
+    ## The writes of one transport, in the order they were started.
+    last: Future[void]      ## the pump of the latest one
+    ended*: WriteEnd
 
 when not defined(windows):
-  proc sendNow(transport: StreamTransport, data: ref string, off: int): int =
+  proc room(transport: StreamTransport): Future[void] =
+    ## Until the kernel may have room again, or the transport is closed. Not a write of
+    ## chronos: that takes a connection's error off the socket and keeps it to itself.
+    let fut = newFuture[void]("navi.room")
+    let fd = transport.fd
+    if addWriter2(fd, proc(_: pointer) {.gcsafe, raises: [].} =
+      if not transport.closed(): discard removeWriter2(fd)
+      if not fut.finished: fut.complete()).isErr:
+      raise newException(IOError, "navi: connection closed")
+    fut
+
+  proc failure(transport: StreamTransport, err: int32): WriteEnd =
+    ## What a write that failed with `err` says about the end of the stream. Linux reports
+    ## EPIPE if the peer's FIN came before the reset. Elsewhere it is always that, and the
+    ## reset is still on the socket.
+    let reset =
+      try: err == ECONNRESET or
+           SocketHandle(transport.fd).getSockOptInt(SOL_SOCKET.int, SO_ERROR.int) == ECONNRESET
+      except OSError: false
+    if reset: weReset else: weClosed
+
+  proc sendNow(transport: StreamTransport, data: ref string, off: int,
+               queue: ref WriteQueue): int =
     ## Give the kernel what it has room for, from `off` on; 0 when it has none.
+    # The read that found the end may have taken the error, and this write the rest of it.
+    if queue.ended == weNone and transport.endedByReset(): queue.ended = weReset
     while true:
       # Checked each time: once closed, the descriptor may be somebody else's.
       if transport.closed(): raise newException(IOError, "navi: connection closed")
@@ -34,6 +65,7 @@ when not defined(windows):
       let err = osLastError().int32
       if err == EAGAIN or err == EWOULDBLOCK: return 0
       if err != EINTR:
+        if queue.ended == weNone: queue.ended = transport.failure(err)
         raise newException(IOError, "navi: socket write failed: " &
                            osErrorMsg(OSErrorCode(err)))
 
@@ -45,18 +77,15 @@ proc pump(transport: StreamTransport, data: ref string, queue: ref WriteQueue,
   while off < data[].len:
     when defined(windows):
       let piece = min(stallChunk, data[].len - off)
+      # A peer that has gone makes chronos report fewer bytes, not an error.
+      if await(transport.write(addr data[][off], piece)) != piece:
+        raise newException(IOError, "navi: connection closed by the peer")
     else:
       # Straight to the socket, so that every byte the kernel takes is counted. chronos
       # would keep to itself how much of a piece is gone: with a slow peer that is all
-      # the progress there is. It only gets one byte, to wait for room with.
-      let n = transport.sendNow(data, off)
-      off += n
-      queue.accepted += n
-      if off == data[].len: break
-      const piece = 1
-    # A peer that has gone makes chronos report fewer bytes, not an error.
-    if await(transport.write(addr data[][off], piece)) != piece:
-      raise newException(IOError, "navi: connection closed by the peer")
+      # the progress there is.
+      let piece = transport.sendNow(data, off, queue)
+      if piece == 0: await transport.room()
     off += piece
     queue.accepted += piece
 

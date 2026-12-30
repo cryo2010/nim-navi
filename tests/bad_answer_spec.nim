@@ -60,6 +60,17 @@ proc badAnswerSpec(name, base: string) =
           expect IOError: read("/reset")
           await api.close()
 
+    test "a reset during the upload should not end a body either (#522)":
+      # The write that fails takes the error with it, and the read after it saw a plain end.
+      let body = 'x'.repeat(3_000_000)
+      scenario:
+        let api = newApi()
+        expect IOError: discard await api.post("/reset-early", body = body)
+        when defined(linux):       # elsewhere the end is lost in the reset that follows it
+          if base.startsWith("http:"):
+            check (await api.post("/end-early", body = body)).body == "some"
+        await api.close()
+
     test "a malformed answer to an Expect should raise its error (#521)":
       # The async clients went on reading after it, without end.
       scenario:

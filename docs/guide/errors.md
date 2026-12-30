@@ -47,7 +47,9 @@ raise for a status, whatever this setting says. Check `ok` or `status` on what t
 | `ValueError` | The request or the configuration is invalid: a URL without a host, a line break in a header, a bad proxy URL. |
 | `JsonParsingError` | `res.data` on a body that is not JSON. |
 
-Other network failures surface as the error of the socket layer, such as `OSError` or `IOError`.
+Other network failures surface as the error of the socket layer, such as `OSError` or `IOError`. One of them is
+an HTTP/1.1 answer without a `Content-Length` or chunked framing from a server that closes before it has read all
+of the request: that resets the connection, so nothing says that the answer is complete.
 
 ## TLS failures
 

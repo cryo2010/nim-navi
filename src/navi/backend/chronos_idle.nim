@@ -35,10 +35,12 @@ proc waiting*(t: StreamTransport): Waiting {.raises: [].} =
 
 proc endedByReset*(t: StreamTransport): bool {.raises: [].} =
   ## For a transport that has been read to its end: whether that was an error rather than
-  ## the peer's FIN. chronos reports a reset as an ordinary end, so the socket is asked.
+  ## the peer's FIN; false for one that has not. chronos reports a reset as an ordinary
+  ## end, so the socket is asked. Not for after a failed write (`WriteQueue.ended`).
   privateAccess(StreamTransport)
   if t.isNil or t.closed: return false
   if ReadError in t.state: return true
+  if ReadEof notin t.state: return false
   let fd = SocketHandle(t.fd)
   when defined(windows):
     var b: char
@@ -46,14 +48,13 @@ proc endedByReset*(t: StreamTransport): bool {.raises: [].} =
   else:
     # The failed read took the error with it, but a reset also takes the peer's address
     # away, which a FIN does not. The end of a Unix socket may do so as well. A reset that
-    # answered a write of ours can have come after the FIN: the write has met that error
-    # (`WriteEof`), or has left it on the socket.
+    # answered a write of ours can have come after the FIN: that one is still on the socket.
     var address: Sockaddr_storage
     var len = sizeof(address).SockLen
     if getsockname(posix.SocketHandle(fd), cast[ptr SockAddr](addr address), addr len) == 0 and
        address.ss_family.cint == AF_UNIX: return false
     len = sizeof(address).SockLen
-    if getpeername(posix.SocketHandle(fd), cast[ptr SockAddr](addr address), addr len) == 0 or
-       t.state * {WriteEof, WriteError} != {}: return false
+    if getpeername(posix.SocketHandle(fd), cast[ptr SockAddr](addr address), addr len) == 0:
+      return false
     try: fd.getSockOptInt(SOL_SOCKET.int, SO_ERROR.int) == 0
     except OSError: false

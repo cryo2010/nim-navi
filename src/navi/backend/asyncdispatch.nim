@@ -211,7 +211,8 @@ type
 
   ReadEnd = object
     ## How the stream ended, for all the value copies of a Conn.
-    unclean: bool       ## a read has reported `tsUncleanEnd`, or failed in cleartext
+    unclean: bool       ## a read has reported `tsUncleanEnd`, or a read or write in
+                        ## cleartext has met a reset
     met: TlsReadStep    ## over TLS: the end, once `sslRead` has met it, which can be behind data that
                         ## it returns first; `tsData` until then. Every later read reports
                         ## it from here: OpenSSL tells a fatal error only once
@@ -1208,6 +1209,9 @@ template writeOut(c: Conn, data: string) =
           if c.readMs > 0: awaitFairVoid(c.boundedSend(room))
           else: awaitFairVoid(room)
         elif errno != EINTR:
+          # The write takes the error, and a read then sees a plain end. EPIPE: the end came
+          # before the reset. (macOS always says that, but reports the reset to the read.)
+          if errno == ECONNRESET: c.readEnd.unclean = true
           raise newException(IOError, "navi: socket write failed: " &
                              osErrorMsg(osLastError()))
       else:

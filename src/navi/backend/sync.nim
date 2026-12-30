@@ -64,6 +64,7 @@ when defined(windows):
     ## On a non-blocking socket. Not WSAETIMEDOUT, which there means a dead connection.
     osLastError().int32 == WSAEWOULDBLOCK
   proc interrupted(): bool = false     # Winsock calls are not
+  proc wasReset(): bool = false        # every later read reports it again
   proc setIoTimeout(fd: SocketHandle, ms: int) =
     setSockOptInt(fd, SOL_SOCKET.int, SO_RCVTIMEO.int, ms)  # win: DWORD ms
     setSockOptInt(fd, SOL_SOCKET.int, SO_SNDTIMEO.int, ms)
@@ -84,6 +85,9 @@ else:
     errno == EAGAIN or errno == EWOULDBLOCK
   proc wouldBlock(): bool = errno == EAGAIN or errno == EWOULDBLOCK
   proc interrupted(): bool = errno == EINTR
+  proc wasReset(): bool = errno == ECONNRESET
+    ## Whether a failed write met a reset that came before the end of the stream. (The BSDs
+    ## and macOS always report EPIPE, and leave the reset for the next read to find.)
   proc setIoTimeout(fd: SocketHandle, ms: int) =
     var tv = Timeval(tv_sec: posix.Time(ms div 1000),
                      tv_usec: Suseconds((ms mod 1000) * 1000))
@@ -736,6 +740,15 @@ proc awaitSend(c: Conn, forRead = false) =
   when defined(ssl):
     if not c.ssl.isNil: SSL_set_quiet_shutdown(c.ssl, 0)
 
+proc markUncleanEof(c: Conn) {.inline.} =
+  ## Remember for `closedCleanly` how the stream ended. Writes through the shared cell,
+  ## so the flag survives the Conn being passed by value.
+  if not c.uncleanEof.isNil: c.uncleanEof[] = true
+
+proc raiseWriteFailed(c: Conn) {.noreturn.} =
+  if wasReset(): c.markUncleanEof()       # a write takes the error: reads see a plain end
+  raise newException(IOError, "navi: socket write failed")
+
 proc sendAll*(c: Conn, data: string) =
   ## Write all of `data`, bounded by the read limit and the overall deadline (see
   ## `awaitSend`). A write that raises may have sent part of it: the connection is
@@ -764,12 +777,7 @@ proc sendAll*(c: Conn, data: string) =
     if n > 0: off += n
     elif n < 0 and wouldBlock(): c.awaitSend()
     elif n < 0 and interrupted(): discard
-    else: raise newException(IOError, "navi: socket write failed")
-
-proc markUncleanEof(c: Conn) {.inline.} =
-  ## Remember for `closedCleanly` how the stream ended. Writes through the shared cell,
-  ## so the flag survives the Conn being passed by value.
-  if not c.uncleanEof.isNil: c.uncleanEof[] = true
+    else: c.raiseWriteFailed()
 
 when defined(ssl):
   const
@@ -882,7 +890,7 @@ proc trySend*(c: Conn, data: string, off: int): int =
   # no telling a server that is busy with it from one that has gone silent.
   result = sysSend(c.fd, unsafeAddr data[off], min(left, 64 * 1024))
   if result < 0 and (wouldBlock() or interrupted()): return 0
-  if result <= 0: raise newException(IOError, "navi: socket write failed")
+  if result <= 0: c.raiseWriteFailed()
 
 proc tryRecv*(c: Conn): tuple[blocked: bool, data: string] =
   ## `recvSome` without the wait: `blocked` when there is nothing to read now, else one
