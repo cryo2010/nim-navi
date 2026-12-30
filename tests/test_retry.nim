@@ -21,8 +21,16 @@ suite "retry backoff (Retry-After)":
     check backoffMs(1, respWith("2"), policy) == 2000
     check backoffMs(1, respWith("999999"), policy) == 5000   # clamped to maxDelay
 
+  test "a delta-seconds Retry-After of any length is capped, not ignored (#577)":
+    for secs in ["2147483648", "9223372036854775808", "99999999999999999999999"]:
+      check backoffMs(1, respWith(secs), policy) == 5000
+    check backoffMs(1, respWith("+5"), policy) == 100        # not a row of digits
+
   test "a past HTTP-date Retry-After clamps to 0":
     check backoffMs(1, respWith("Wed, 09 Jun 2021 10:18:14 GMT"), policy) == 0
+
+  test "an HTTP-date Retry-After far away is capped (#577)":
+    check backoffMs(1, respWith("Fri, 31 Dec 9999 23:59:59 GMT"), policy) == 5000
 
   test "a negative Retry-After falls back to exponential backoff":
     check backoffMs(1, respWith("-5"), policy) == 100        # attempt 1: 100 * 2^0

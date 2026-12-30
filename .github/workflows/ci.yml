@@ -255,6 +255,13 @@ jobs:
           nim js --path:src --hints:off -o:js_ws_codec.js tests/js_ws_codec.nim
           node js_ws_codec.js
 
+      # The same for the shared core: a date or a number that a server sends must not
+      # overflow an `int` of 32 bits, which is a Defect and ends the program.
+      - name: navi/core under Node (32-bit int target)
+        run: |
+          nim js --path:src --hints:off -o:js_core.js tests/js_core.nim
+          node js_core.js
+
       # Run the script directly (not `nimble wsjs`): nimble does not propagate a
       # task's exit code (nim-lang/nimble#1802). jsws.sh uses `set -e`.
       - name: navi/js WebSocket runtime test

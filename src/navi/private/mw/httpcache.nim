@@ -66,8 +66,7 @@ proc parseCacheControl(h: Headers): CacheControl =
       of "no-cache": result.noCache = true
       of "private": result.private = true
       of "max-age":
-        try: result.maxAge = parseInt(val)
-        except ValueError: discard
+        result.maxAge = parseSeconds(val)
 
 const httpDateFormats = [
   "ddd, dd MMM yyyy HH:mm:ss 'GMT'",
@@ -100,6 +99,10 @@ proc varyKeyFor(req: Request, names: seq[string]): string =
 
 # --- freshness ----------------------------------------------------------------
 
+proc seconds(d: Duration): int =
+  ## `d` cut to what every `int` holds: the server picks the dates, and js has 32 bits.
+  int(clamp(d.inSeconds, 0, high(int32).int64))
+
 proc freshnessLifetime(resp: Response, cc: CacheControl): int =
   ## Seconds the response may be served without revalidation. `max-age` wins;
   ## otherwise `Expires - Date` when both are present; otherwise 0 (revalidate).
@@ -108,12 +111,11 @@ proc freshnessLifetime(resp: Response, cc: CacheControl): int =
   if expires.isSome:
     let dateHdr = parseHttpDate(resp.headers.get("date"))
     let base = if dateHdr.isSome: dateHdr.get else: getTime()
-    let secs = (expires.get - base).inSeconds
-    return max(0, secs.int)
+    return seconds(expires.get - base)
   0
 
 proc currentAge(entry: CacheEntry, now: Time): int =
-  max(0, (now - entry.storedAt).inSeconds.int)
+  seconds(now - entry.storedAt)
 
 # --- public decisions ---------------------------------------------------------
 

@@ -207,6 +207,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   longer says that the client was.
 - **`navi/js`: a `CancelToken` ends the reading of a stream and an event stream**, not only
   their opening.
+- **js: a date or a number that a server sends can no longer end the program.** A
+  `Retry-After` date more than 25 days away, in the past included, and such an `Expires`
+  with `mw.cache` raised a Defect, since an `int` has 32 bits there. On every client a
+  `Retry-After` in seconds is now capped by `retry.maxDelay` however long it is; a very
+  large one was ignored (#577).
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now

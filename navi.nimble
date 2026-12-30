@@ -456,6 +456,11 @@ task jsWsCodec, "navi/proto/ws frame codec under Node (js is the 32-bit `int` ta
   exec "nim js --path:src --hints:off -o:tests/js_ws_codec.js tests/js_ws_codec.nim"
   exec "node tests/js_ws_codec.js"
 
+task jsCore, "navi/core under Node (js is the 32-bit `int` target)":
+  # What a server's numbers and dates do to the shared code where `int` has 32 bits.
+  exec "nim js --path:src --hints:off -o:tests/js_core.js tests/js_core.nim"
+  exec "node tests/js_core.js"
+
 task jsSseRetry, "navi/js SSE reconnect-delay runtime test (Node)":
   # Verifies the floor under the SSE reconnect delay and the empty-connect backoff
   # on js: a `retry: 0` server, and one that answers 200 and closes with no events,

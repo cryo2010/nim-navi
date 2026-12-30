@@ -60,6 +60,7 @@ tests/test_h2_fairness_chronos
 tests/interop/jsws_server
 tests/interop/jsws_client.js
 tests/js_ws_codec.js
+tests/js_core.js
 navi_js.js
 # Compiled example binaries (sources are .nim)
 examples/basics/https_get
