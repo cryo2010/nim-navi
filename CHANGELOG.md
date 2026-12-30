@@ -989,6 +989,8 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`mw.cache` leaves alone what it cannot answer.** A GET with a body got the answer to an
   earlier one with another body, and a request with its own condition (`If-None-Match` and
   the like) got one that ignored it. Both go to the server now.
+- `navi/js` in a page: `//host/path` goes to that host, and not to the page's own server, and
+  `websocket()` takes a relative URL, as the other calls do (#615).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

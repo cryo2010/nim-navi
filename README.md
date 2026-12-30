@@ -1334,7 +1334,8 @@ answers pings automatically and reassembles fragmented messages, so `receive` al
 yields a whole message. A `send` that returns has given the message to the connection, which
 does not mean that the peer got it. If the connection ends at about that time, `send` raises
 `IOError` or not, depending on timing; `receive` still returns what had arrived, and then the
-close. A relative URL is resolved against `prefixUrl`, as for a request.
+close. A relative URL is resolved against `prefixUrl`, as for a request, and without that
+against the page's own URL (`navi/js`).
 Middleware does not apply to `websocket()`.
 
 `closeCode` reports what the peer actually sent, following RFC 6455 7.1.5, and two of

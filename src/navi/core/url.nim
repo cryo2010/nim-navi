@@ -95,7 +95,9 @@ proc `$`*(u: Url): string =
   var raw = u.raw
   raw.path = encoded(raw.path)
   raw.query = encoded(raw.query)
-  $raw
+  result = $raw
+  # `std/uri` leaves these out, and the host would then read as the start of a path.
+  if raw.scheme.len == 0 and raw.hostname.len > 0: result.insert("//", 0)
 
 proc scheme*(u: Url): string = u.raw.scheme
 proc host*(u: Url): string = u.raw.hostname
@@ -162,11 +164,12 @@ proc requireHttp*(u: Url, relativeOk = false) =
   if u.host.len == 0:
     raise newException(UrlError, "navi: URL has no host: '" & $u & "'")
 
-proc parseWsUrl*(url: string): Url =
+proc parseWsUrl*(url: string, relativeOk = false): Url =
   ## Parse a WebSocket target into the URL its transport dials: `ws://` becomes
   ## `http://` and `wss://` becomes `https://`, so one scheme pair drives the pool
   ## key, `isTls`, the default port and the TLS identity. `http` and `https` stay as
   ## they are, and anything else raises `UrlError`, as does a URL without a host.
+  ## `relativeOk` lets a target without a scheme pass, as `requireHttp` does.
   ##
   ## The scheme is case-insensitive (RFC 3986 3.1), so the prefix is matched on a
   ## lowercased copy. Matching it case-sensitively was a silent TLS downgrade:
@@ -178,7 +181,7 @@ proc parseWsUrl*(url: string): Url =
   if lowered.startsWith("ws://"): s = "http://" & s["ws://".len .. ^1]
   elif lowered.startsWith("wss://"): s = "https://" & s["wss://".len .. ^1]
   result = parseUrl(s)
-  result.requireHttp()
+  result.requireHttp(relativeOk)
 
 proc originKey*(scheme, host: string, port: int): string =
   ## Canonical origin key `scheme://host:port`. Scheme and host are lowercased

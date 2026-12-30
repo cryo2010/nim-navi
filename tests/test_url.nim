@@ -53,6 +53,7 @@ suite "the schemes navi speaks":
       check url.refused(relativeOk = true)
 
   test "a URL without a scheme should pass only where something can still complete it":
+    check $parseUrl("//h.test:8/x?q") == "//h.test:8/x?q"        # not "h.test:8/x?q" (#615)
     for url in ["/x", "x/y", "//h/x", "?q", ""]:
       check url.refused
       check not url.refused(relativeOk = true)

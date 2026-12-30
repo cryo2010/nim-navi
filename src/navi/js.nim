@@ -855,7 +855,7 @@ proc websocket*(client: Navi, url: string,
   let scope = newScope(nil, client.closing, client.config.totalMs)
   try:
     # http(s) for ws(s), as the native clients dial it
-    let target = parseWsUrl($join(client.config.prefixUrl, url))
+    let target = parseWsUrl($join(client.config.prefixUrl, url), relativeOk = true)
     checkHandshake(target, headers)
     let u = runtimeUrl(target)
     result = await openWebSocket("ws" & ($u)["http".len .. ^1], maxMessageBytes, scope)
