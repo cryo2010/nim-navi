@@ -746,8 +746,7 @@ proc transportInner(client: Navi, req: Request, sink: BodySink,
         # connect); a second failure falls through to steps 2/3. Any other error class
         # (a post-response truncation, a cancellation) is terminal and propagates.
         if (gate != nil and gate.fed) or
-           not (isReplayClassError(e) and isReplayable(req) and
-                replayableAfterError(req, e)): raise
+           not (isReplayable(req) and replayableAfterError(req, e)): raise
         if attempted: break          # already retried once: stop coalescing, go fresh
         attempted = true             # loop once more through resolveReusableMux
 

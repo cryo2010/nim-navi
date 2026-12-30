@@ -244,8 +244,7 @@ proc openStreamConn(client: Navi, req: Request,
       try:
         return await client.openH2(mux, req, up, origin)
       except CatchableError as e:
-        if not (isReplayClassError(e) and replayable(up) and
-                replayableAfterError(req, e)): raise
+        if not (replayable(up) and replayableAfterError(req, e)): raise
         if attempted: break          # already retried once: stop coalescing, go fresh
         attempted = true             # loop once more through resolveReusableMux
 

@@ -153,7 +153,9 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
     raise
   except QuicError as e:
     if qc.clientClosed: raise closedError()
-    raise newException(QuicSubmittedError, e.msg, e)
+    let failure = submittedError(qc.c, sid, e.msg)
+    failure.parent = e
+    raise failure
 
   if qc.c == nil:                          # `closeConn` came between
     raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
@@ -163,7 +165,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   if navi_h3_stream_reset(qc.c, sid) != 0:
     # The stream was reset/aborted, not answered. The defer frees its C-side entry;
     # raise so the engine falls back to h2/h1 instead of a bogus empty response.
-    raise newException(QuicSubmittedError, "navi HTTP/3 stream was reset")
+    raise submittedError(qc.c, sid, "navi HTTP/3 stream was reset")
   checkFields(qc.c, sid)
   if navi_h3_stream_too_large(qc.c, sid) != 0:
     # Body exceeded maxResponseBytes: the driver stopped buffering. A real (received)
@@ -270,9 +272,10 @@ proc awaitHeaders*(qc: QuicConn, sid: int64):
     if navi_h3_stream_done(qc.c, sid) != 0:
       checkFields(qc.c, sid)
       if navi_h3_stream_rejected(qc.c, sid) != 0: raise rejectedError()
-      raise newException(QuicSubmittedError, "navi HTTP/3 stream ended before headers")
+      raise submittedError(qc.c, sid, "navi HTTP/3 stream ended before headers")
     if not qc.alive:                    # checked last: the headers may have come first
-      raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
+      if qc.clientClosed: raise closedError()
+      raise submittedError(qc.c, sid, "navi HTTP/3 connection closed")
     qc.checkExpired(sid)
     await waitProgress(qc, sid)
 

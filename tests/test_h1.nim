@@ -552,6 +552,17 @@ suite "h1 parse":
     # A response without content is not framed at all.
     check parseAll("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip\r\n\r\n").status == 304
 
+  test "a response should count as begun from its first byte on (#526)":
+    var p = initH1Parser()
+    check not p.responseBegan
+    p.feed("H")
+    check p.responseBegan
+    check not p.answered               # an Expect: 100-continue waits for all of a head
+    p.feed("TTP/1.1 100 Continue\r\n")
+    check p.responseBegan and not p.answered
+    p.feed("\r\n")
+    check p.responseBegan and p.answered and not p.headersReady
+
   test "limitBody should end a body as soon as it is over the limit (#516)":
     const length = "HTTP/1.1 200 OK\r\nContent-Length: "
     for (head, chunk) in {"HTTP/1.1 200 OK\r\n\r\n": "0123456789",

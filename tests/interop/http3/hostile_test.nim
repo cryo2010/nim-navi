@@ -385,6 +385,23 @@ proc testRefusedBody() =
       discard now api.stream(POST, origin & "/refuse", body = stuck))
   echo "a refused body kept no request alive"
 
+proc testBegun() =
+  ## A GET is not sent again, over h2 or h1, once its response has begun.
+  let api = client()
+  template sentOnce(path: string, call: untyped) =
+    var failure: ref CatchableError
+    try: discard call
+    except CatchableError as e: failure = e
+    doAssert failure of IOError, path
+    doAssert not (failure of QuicError), path & ": " & $failure.name & ": " & failure.msg
+    doAssert waitUntil(seen("open " & path) == 1), path
+    doAssert logged("tcp") == 0, path
+  for what in ["interim", "head"]:
+    sentOnce("/begun/" & what & "?1", now api.get(twoWay & "/begun/" & what & "?1"))
+  sentOnce("/begun/interim?2", now api.stream.get(twoWay & "/begun/interim?2"))
+  now api.close()
+  echo "a response that had begun was not asked for twice"
+
 proc testUnwilling() =
   ## A server that sends a GOAWAY after every handshake costs one connection for all who
   ## wait for it, not one for each. The connection is closed once nobody can use it.
@@ -544,6 +561,7 @@ run testBusyProducer
 run testProducerFails
 run testLargeAnswer
 run testFlood
+run testBegun
 run testUnwilling
 run testUsedUp
 run testAbandoned

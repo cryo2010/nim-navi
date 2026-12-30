@@ -542,6 +542,11 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A request header, trailer or WebSocket header whose name is no token raises a
   `ValueError`.** An empty name, `Q ` or `Q:Q` was sent as it was, and over h2 and h3 so was
   a CR or LF in a WebSocket header (#525).
+- **A request is not sent again behind the caller's back once its response has begun.** On a
+  pooled HTTP/1.1 connection a GET whose answer broke off in the middle, or after an interim
+  response, was sent a second time even with `retry.limit = 0`. Over HTTP/3 it went on to h2
+  or h1. It fails with the error now, and `retry.limit` alone decides on another attempt
+  (#526).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

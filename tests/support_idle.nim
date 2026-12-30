@@ -13,6 +13,9 @@
 ##   /cut      the end of the connection, over TLS without a close_notify
 ##   /first    nothing, but only the first request of a connection is answered: later ones
 ##             get the end of the connection
+##   /interim  nothing, but the second request of a connection gets a 103 and its end
+##   /head     the same, with the first bytes of a status line instead
+##   /body     the same, with half of an answer
 ##   /half     the end of the connection, in the middle of the answer
 ##   /endless  is a body without a length and without an end
 ##   /huge     nothing, but the answer has a Content-Length of 1 TB and no body
@@ -70,8 +73,14 @@ proc serve(c: Socket, arg: Conn) =
     if path == "/endless":
       c.send("HTTP/1.1 200 OK\r\n\r\n", {})
       while true: c.send('x'.repeat(16_000), {})
-    if path == "/half": c.send(answer[0 .. ^2], {})
-    if path == "/half" or (path == "/first" and served > 1):
+    if served > 1 or path == "/half":
+      case path
+      of "/interim": c.send("HTTP/1.1 103 Early Hints\r\n\r\n", {})
+      of "/head": c.send(answer[0 .. 9], {})
+      of "/half", "/body": c.send(answer[0 .. ^2], {})
+      else: discard
+    if path == "/half" or
+       (served > 1 and path in ["/first", "/interim", "/head", "/body"]):
       when defined(ssl):
         if arg.tls: discard SSL_shutdown(c.sslHandle)
       return

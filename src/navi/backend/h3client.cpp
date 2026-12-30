@@ -2618,6 +2618,13 @@ int navi_h3_stream_rejected(H3Conn *c, std::int64_t sid) {
   return (s && s->rejected) ? 1 : 0;
 }
 
+// 1 once a header section of the response to stream `sid` has arrived, an interim one or
+// the final one: the server has the request.
+int navi_h3_stream_began(H3Conn *c, std::int64_t sid) {
+  const Stream *s = find_stream(c, sid);
+  return (s && s->began) ? 1 : 0;
+}
+
 // A number that changes whenever something arrives on stream `sid`, or the server takes,
 // or navi supplies, some of its request.
 std::uint64_t navi_h3_stream_moved(H3Conn *c, std::int64_t sid) {

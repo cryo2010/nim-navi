@@ -55,16 +55,16 @@ proc h1NeedsUpload*(req: Request, produced: bool): bool =
     h1ExpectMs(req, produced) > 0
 
 proc raiseUnanswered*(parser: H1Parser, sendErr: ref CatchableError = nil) {.noreturn.} =
-  ## The http/1.1 connection ended before any FINAL response headers. If a 1xx interim
-  ## had arrived the peer demonstrably began replying, so this is a truncation, never
-  ## auto-replayed (as on h2). Otherwise it is the keep-alive race: a pooled connection
+  ## The http/1.1 connection ended before any FINAL response headers. If a 1xx interim, or
+  ## part of a head, had arrived the peer demonstrably began replying, so this is a
+  ## truncation, never auto-replayed (as on h2). Otherwise it is the keep-alive race: a pooled connection
   ## that the server had already closed, or a fresh one dropped before responding.
   ## `KeepAliveRaceError` lets the caller replay the request on a fresh connection if it
   ## is idempotent, or has an Idempotency-Key (Go net/http; RFC 9110 9.2.2). A failed
   ## send (`sendErr`) means the same: part of the request may have been processed.
   if parser.responseBegan:
     raise newException(IOError,
-      "navi: http/1.1 connection closed after an interim response")
+      "navi: http/1.1 connection closed before the final response was complete")
   raise newException(KeepAliveRaceError,
     if sendErr != nil: "navi: http/1.1 send failed before any response: " & sendErr.msg
     else: "navi: http/1.1 connection closed before response")
@@ -74,14 +74,14 @@ template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
   ## Yields whether it closed the connection instead. The reads are `recvWithin`, the
   ## one bounded read that leaves the connection usable when it expires -- a per-read
   ## timeout is terminal, so it could not be used here. The loop re-reads on a partial
-  ## head, and stops as soon as ANY response began: `responseBegan and not
+  ## head, and stops as soon as ANY response is in: `answered and not
   ## headersReady` is exactly "a 1xx (the 100) arrived", since `finishHeaders` discards
   ## an interim and reopens the status line.
   mixin await, recvWithin
   block:
     var closed = false
     let gateEnd = getMonoTime() + initDuration(milliseconds = gateMs)
-    while not parser.responseBegan and not parser.finished:
+    while not parser.answered:
       let leftMs = int((gateEnd - getMonoTime()).inMilliseconds)
       if leftMs <= 0: break
       let got = await recvWithin(transport, leftMs)

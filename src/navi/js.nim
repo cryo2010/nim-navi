@@ -190,7 +190,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
       # runtime discards the dead socket, so mirror it: one immediate replay when it is
       # safe (`replayableAfterError`: an idempotent method or an Idempotency-Key; RFC
       # 9110 9.2.2). js request bodies are always buffered, hence replayable.
-      if not replayed and isReplayClassError(e) and replayableAfterError(req, e):
+      if not replayed and replayableAfterError(req, e):
         replayed = true
         continue
       # Then the policy loop, as on native: an idempotent verb via `isRetryableVerb`,

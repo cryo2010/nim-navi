@@ -1,7 +1,7 @@
 ## Shared spec for http/1.1 answers that go wrong, on every native client. Each includer
 ## imports its client and defines `badBackend` and `scenario` (see test_bad_answer.nim),
 ## then `include`s this. Not named `t*`, so the runner does not compile it alone.
-import std/atomics
+import std/[atomics, strutils]
 
 proc badAnswerSpec(name, base: string) =
   proc newApi(retries = 0): Navi =
@@ -24,6 +24,35 @@ proc badAnswerSpec(name, base: string) =
           expect ResponseTooLargeError: discard await api.get(path)
           check requests.load == before + 1
           await api.close()
+
+    for path in ["/interim", "/head", "/body"]:
+      test "a request should not be sent again once its response has begun (#526): " & path:
+        # On a pooled connection, where one that breaks off before is sent again.
+        for streamed in [false, true]:
+          scenario:
+            let api = newApi()
+            check (await api.get(path)).body.endsWith(" " & path)
+            let before = requests.load
+            var error: ref CatchableError
+            try:
+              if streamed:
+                let sr = await api.stream(GET, path)
+                while (await sr.readChunk()).len > 0: discard
+              else: discard await api.get(path)
+            except CatchableError as e: error = e
+            check error of IOError
+            check not (error of KeepAliveRaceError)
+            check requests.load == before + 1
+            check (await api.get("/ok")).status == 200
+            await api.close()
+
+    test "a request should be sent again when its pooled connection ends before a response":
+      scenario:
+        let api = newApi()
+        let first = (await api.get("/first")).body
+        check (await api.get("/first")).body notin ["", first]
+        check (await api.put("/first", body = "x")).status == 200
+        await api.close()
 
 badAnswerSpec("cleartext", startOrigin(tls = false))
 when defined(ssl): badAnswerSpec("TLS", startOrigin(tls = true))

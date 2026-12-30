@@ -36,6 +36,7 @@ and without telling you, if that is safe:
 
 If that does not help either, the request fails with the error of the last try, such as
 `UnprocessedError`, whose message says why. This holds for `request()` and `stream()` on every protocol.
+Once any part of a response has arrived, an interim one included, only `limit` allows another attempt.
 
 ## At most once
 

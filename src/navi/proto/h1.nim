@@ -302,13 +302,16 @@ proc headersReady*(p: H1Parser): bool {.inline.} =
   ## before it starts draining the body.
   p.state notin {stStatusLine, stHeaders}
 
-proc responseBegan*(p: H1Parser): bool {.inline.} =
-  ## True once the peer has sent ANY response -- a 1xx interim (100/103/...) or the
-  ## final headers. Mirrors the h2 `responseBegan`: used to classify a connection drop.
-  ## A close after the final headers is truncation (`headersReady` alone catches that),
-  ## but a close after ONLY a 1xx interim (which the parser discards) must also count as
-  ## "the peer began responding," so it is not misread as a safe keep-alive race.
+proc answered*(p: H1Parser): bool {.inline.} =
+  ## Whether a response head has arrived in full: a 1xx interim (which the parser
+  ## discards) or the final one.
   p.sawInterim or p.headersReady
+
+proc responseBegan*(p: H1Parser): bool {.inline.} =
+  ## True once the peer has sent ANY byte of a response. Used to classify a connection
+  ## drop, like the h2 `responseBegan`: after that it is a truncation and no safe
+  ## keep-alive race, as the server has the request.
+  p.answered or p.state == stHeaders or p.pos < p.buf.len
 
 proc markBodySkipped*(p: var H1Parser) =
   ## Record that the request body was withheld (an expect-gated upload the server

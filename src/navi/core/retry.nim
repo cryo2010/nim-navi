@@ -58,11 +58,13 @@ proc isReplayClassError*(e: ref Exception): bool =
 proc replayableAfterError*(req: Request, e: ref Exception): bool =
   ## The single transport-layer replay predicate, shared by every reused/pooled
   ## connection fall-through (h1 + h2, sync + async, streaming + buffered): re-send `req`
-  ## on a fresh connection after `e` when the method is idempotent, or the error makes it
-  ## replayable regardless of method (`replayableAnyMethod`). Orthogonal to `isReplayable`
+  ## on a fresh connection after `e` when no response had begun (`isReplayClassError`), and
+  ## the method is idempotent or the error makes the request replayable regardless of
+  ## method (`replayableAnyMethod`). Orthogonal to `isReplayable`
   ## (body rewindability), which the caller must also check.
   ## Never with `retry.noReplay`.
-  not req.noReplay and (isIdempotent(req.verb) or replayableAnyMethod(req, e))
+  not req.noReplay and isReplayClassError(e) and
+    (isIdempotent(req.verb) or replayableAnyMethod(req, e))
 
 proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): bool =
   ## Whether an HTTP/3 attempt that failed with a `QuicError` may be re-sent over
