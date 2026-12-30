@@ -62,6 +62,16 @@ suite "toBody arm selection":
     check b.contentType.startsWith("multipart/form-data; boundary=")
     check "k" in b.content
 
+  test "a line break or a NUL in a part's content type should be refused (#560)":
+    for bad in ["text/plain\r\nEvil: 1", "text/plain\nEvil: 1", "text/plain\r\n\r\nx", "a\0b"]:
+      expect ValueError: discard toBody(@[filePart("p", "f.txt", "data", bad)])
+      expect ValueError:                       # a part built without the helper, too
+        discard toBody(@[MultipartPart(name: "p", content: "data", contentType: bad)])
+
+  test "a NUL in the name or the file name of a part should be refused (#560)":
+    expect ValueError: discard toBody(@[field("a\0b", "1")])
+    expect ValueError: discard toBody(@[filePart("p", "f\0.txt", "data")])
+
   test "an empty Multipart should be a no-op (default ResolvedBody)":
     check toBody(Multipart(@[])) == ResolvedBody()
 

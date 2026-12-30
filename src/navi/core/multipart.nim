@@ -59,9 +59,18 @@ proc escapeName(s: string): string =
     of '"': result.add("%22")
     else: result.add(c)
 
+proc validatePart(p: MultipartPart) =
+  ## Refuse what would end a header line of the part, or be cut off at by a C parser.
+  if p.contentType.find({'\r', '\n', '\0'}) >= 0:
+    raise newException(ValueError, "navi: CR, LF or NUL in the content type of a multipart part")
+  if '\0' in p.name or '\0' in p.filename:
+    raise newException(ValueError, "navi: NUL in the name of a multipart part")
+
 proc encodeMultipart*(parts: Multipart): tuple[body, contentType: string] =
   ## Serialize `parts` into a `multipart/form-data` body and return it with the
-  ## Content-Type header value (including the generated boundary).
+  ## Content-Type header value (including the generated boundary). Raises `ValueError` for
+  ## a line break or a NUL in a content type, and for a NUL in a name.
+  for p in parts: validatePart(p)
   let boundary = newBoundary(parts)
   var body = ""
   for p in parts:

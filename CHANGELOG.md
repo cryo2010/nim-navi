@@ -102,6 +102,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   your own `close` still worked through what had arrived before, and answered a ping among
   it. The pong went to the closed descriptor, which may have been another socket of the
   program by then, or into a freed TLS session or h3 connection.
+- **A line break in the content type of a multipart part raises a `ValueError`.** It was sent
+  as it is, so whoever chose the content type of an upload could add header fields to the
+  part, or replace its content. The same goes for a NUL there and in a name (#560).
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
