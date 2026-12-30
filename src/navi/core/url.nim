@@ -125,15 +125,23 @@ proc absoluteTarget*(u: Url): string =
 
 proc join*(prefix: string, target: string): Url =
   ## Resolve `target` against `prefix` (ky's prefixUrl semantics). An absolute
-  ## `target` (has a scheme) wins outright; otherwise it is appended to prefix.
+  ## `target` (has a scheme) wins outright; otherwise it is appended to the path of
+  ## the prefix. A query of the prefix goes in front of the target's; its fragment, which
+  ## is never sent, is dropped.
   if target.len == 0:
     return parseUrl(prefix)
   let t = parseUri(target)
   if t.scheme.len > 0 or prefix.len == 0:
     return parseUrl(target)
-  var base = prefix
+  let pathEnd = prefix.find({'?', '#'})
+  var base = if pathEnd < 0: prefix else: prefix[0 ..< pathEnd]
   if not base.endsWith('/'): base.add('/')
-  return parseUrl(base & target.strip(leading = true, trailing = false, chars = {'/'}))
+  result = parseUrl(base & target.strip(leading = true, trailing = false, chars = {'/'}))
+  if pathEnd >= 0:
+    let query = parseUri(prefix).query
+    if query.len > 0:
+      result.raw.query = if result.raw.query.len == 0: query
+                         else: query & "&" & result.raw.query
 
 proc removeDotSegments(path: string): string =
   ## RFC 3986 5.2.4: `path` with its `.` and `..` segments worked in. `..` stops at the

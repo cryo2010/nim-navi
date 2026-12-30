@@ -300,7 +300,7 @@ let api = newNavi(config)
 | `maxRedirects` | `int` | `20` | Redirects to follow; `0` disables. |
 | `maxResponseBytes` | `int` | `0` | Max response body size in bytes; `0` is unlimited. |
 | `middleware` | `seq[NaviMiddleware]` | `@[]` | Onion-style steps wrapping each request. |
-| `prefixUrl` | `string` | `""` | Base URL that relative request targets resolve against. |
+| `prefixUrl` | `string` | `""` | Base URL that relative request targets are appended to. A query in it goes with every request. |
 | `proxy` | `string` | `""` | Proxy URL (`http://`, `https://`, or `socks5://`/`socks5h://`, with optional `user:pass@`); `""` falls back to `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`. Anything else raises `ValueError` in `newNavi`, as does any value on `navi/js`. |
 | `retry.limit` | `int` | `2` | Retry attempts; `0` disables. |
 | `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms. |

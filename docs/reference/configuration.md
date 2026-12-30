@@ -31,7 +31,7 @@ request on.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `prefixUrl` | `string` | `""` | Base URL that relative targets resolve against. |
+| `prefixUrl` | `string` | `""` | Base URL that relative targets are appended to. A query in it goes with every request. |
 | `headers` | `Headers` | empty | [Headers](/guide/requests#headers) sent with every request. |
 | `auth` | `Auth` | none | [Credentials](/guide/authentication) for every request, from `basicAuth`, `bearerAuth` or `digestAuth`. |
 | `middleware` | `seq[NaviMiddleware]` | `@[]` | [Steps](/guide/middleware) that wrap each request. |

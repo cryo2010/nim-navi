@@ -138,6 +138,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   or a missing zone was ignored: the cookie stayed, as a session cookie, and was sent
   on. Dates in cookies are now read as RFC 6265 5.1.1 says. A `Max-Age` too far below
   zero for an integer also deletes the cookie (#536).
+- **A `prefixUrl` with a query works.** The target was put behind the query:
+  `https://h/v1?k=1` and `users` made `https://h/v1?k=1/users`. The query now goes with
+  every request, in front of the target's own: `https://h/v1/users?k=1` (#542).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one
