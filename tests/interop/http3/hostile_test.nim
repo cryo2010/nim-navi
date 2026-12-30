@@ -97,11 +97,12 @@ proc testEarlyAnswer() =
 proc testLostTail() =
   ## The request is out in full when the answer comes, but its body is lost on the way. It
   ## is sent again when the caller has long had the answer, from memory that is still there.
-  let api = client(via = relayed)
   let other = client()
-  api.served("/ok")
   for body in [bBuffered, bProduced]:
     for trailers in [initHeaders(), initHeaders({"x-sum": "1"})]:
+      # A connection that has been through this sends less at once, maybe not all of it.
+      let api = client(via = relayed)
+      api.served("/ok")
       let done = seen("complete /hole 9000")
       let sent = repeat('b', 9000)
       var asked = 0
@@ -119,9 +120,9 @@ proc testLostTail() =
       pause(300)
       doAssert api.comesTrue(seen("complete /hole 9000") == done + 1),
         $body & ": the rest never came"
+      now api.close()
   doAssert seen("foreign /hole") == 0, "somebody else's bytes"
   doAssert seen("reset /hole") == 0
-  now api.close()
   now other.close()
   echo "a lost body was sent again after the answer"
 
