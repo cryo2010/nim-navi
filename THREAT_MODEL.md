@@ -53,7 +53,7 @@ Security controls that are **opt-in** (off until you set them):
 | Opt-in | Field / flag |
 |--------|--------------|
 | Response body cap (decompression-bomb guard) | `maxResponseBytes` (default `0`, unbounded) |
-| WebSocket message cap | `websocket(..., maxMessageBytes)` (default `0`, unbounded) |
+| WebSocket message cap | `websocket(..., maxMessageBytes)` (default `0`: 64 MiB for a frame, unbounded for a message) |
 | Per-phase timeouts | `timeouts.connect` / `.read` / `.total` (default `0`) |
 | TLS version floor/ceiling | `tls.minVersion` / `tls.maxVersion` |
 | TLS cipher restriction | `tls.ciphers` / `tls.cipherSuites` |
@@ -230,8 +230,9 @@ indefinitely, or spin.
   (`src/navi/backend/h3client.cpp`).
 - **Oversized chunks / framing.** The HTTP/1.1 chunk size is bounded and HTTP/2
   frame/padding violations raise, as under Tampering.
-- **WebSocket frames / messages.** A single WebSocket frame is capped at 64 MiB
-  (always on) and a reserved opcode or an out-of-range 64-bit length fails the
+- **WebSocket frames / messages.** A single WebSocket frame is capped at 64 MiB, or at a
+  larger `maxMessageBytes` (`ws.stream()` never holds more than 64 KiB of one), and a
+  reserved opcode or an out-of-range 64-bit length fails the
   connection (`src/navi/proto/ws.nim`). A *reassembled* message (across continuation
   frames) is bounded by the **opt-in** `websocket(..., maxMessageBytes)`; once a frame's
   header takes the message past it navi closes with 1009 and raises `WsMessageTooLarge`,

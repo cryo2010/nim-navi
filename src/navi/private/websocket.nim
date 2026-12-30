@@ -425,9 +425,10 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## for h3 (RFC 9220, needs `-d:naviHttp3`); both require `wss`. Use `send`,
   ## `receive`, and `close`.
   ##
-  ## `maxMessageBytes` (0 = unlimited) caps a reassembled message: as soon as a frame's
-  ## header goes past it `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted servers,
-  ## since a peer can otherwise grow one message without bound via continuation frames.
+  ## `maxMessageBytes` caps a reassembled message: as soon as a frame's header goes past it
+  ## `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted
+  ## servers, since a peer can otherwise grow one message without bound via continuation
+  ## frames: with 0 only a single frame is limited, to 64 MiB. `stream()` has no limit.
   ##
   ## `config.timeouts.total` bounds the open, then each send; `timeouts.read` bounds a
   ## `receive` with nothing arriving and a send the peer takes nothing of. A send that
@@ -662,17 +663,17 @@ type
     started: bool
 
 proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
-  ## The next non-control frame (data / continuation / close), answering pings along
-  ## the way; keepalive applies (via `nextData`). A transport EOF yields a synthetic
-  ## close frame with `eof` set, which the close paths report as 1006 without
-  ## validating or echoing it (it never came from the peer).
+  ## The next non-control frame (data / continuation / close), or a piece of a large one,
+  ## answering pings along the way; keepalive applies (via `nextData`). A transport EOF
+  ## yields a synthetic close frame with `eof` set, which the close paths report as 1006
+  ## without validating or echoing it (it never came from the peer).
   while true:
     var f: Frame
     var got = false
     while not got:
       ws.checkReceivable()
       try:                                     # a malformed frame fails the
-        got = ws.dec.next(f)                   # connection (see receive)
+        got = ws.dec.nextPiece(f)              # connection (see receive)
       except CatchableError as e:
         ws.failClose(e)
         raise
@@ -767,7 +768,8 @@ proc protocolFailed(r: WsReader) =
   r.closeCode = closeProtocolError
 
 proc readChunk*(r: WsReader): string =
-  ## The next chunk of the streamed message (one frame's payload), or "" at its end, and
+  ## The next chunk of the streamed message (one frame's payload, or up to 64 KiB of a
+  ## frame larger than that, as it arrives), or "" at its end, and
   ## when a close cut it short: `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
   ## on.
@@ -858,10 +860,10 @@ proc finishWrite(w: WsWriter) =
     w.ws.sendRaw(encodeFrame(opContinuation, "", fin = true))
 
 template stream*(ws: WebSocket): WsReader =
-  ## Begin receiving the next message as a stream of chunks (one per frame) instead
-  ## of buffering the whole thing. `kind` is set from the first frame. Consume the
-  ## returned reader with `each` or `readChunk`. `maxMessageBytes` does not apply --
-  ## you bound your own sink.
+  ## Begin receiving the next message as a stream of chunks (one per frame, or several of
+  ## at most 64 KiB for a larger frame) instead of buffering the whole thing. `kind` is set
+  ## from the first frame. Consume the returned reader with `each` or `readChunk`. No size
+  ## limit applies, `maxMessageBytes` included -- you bound your own sink.
   openStreamReader(ws)
 
 template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped) =

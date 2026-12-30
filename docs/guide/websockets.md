@@ -94,8 +94,8 @@ let ws = api.websocket("wss://example.com/socket", maxMessageBytes = 8 * 1024 * 
 ```
 
 ::: warning Set it for servers you do not trust
-It is `0`, unlimited, by default, and a peer can grow one message forever with continuation frames. It is the only
-size limit on a WebSocket: `maxResponseBytes` does not apply.
+It is `0` by default. That limits a single frame to 64 MiB, but a peer can grow one message forever with continuation
+frames. `maxResponseBytes` does not apply to a WebSocket.
 :::
 
 ## Detecting a dead peer
@@ -119,7 +119,7 @@ To stop waiting for a message without closing the socket, set [`timeouts.read`](
 
 ## Streaming large messages
 
-A message can be streamed frame by frame instead of being held in memory. `ws.stream()` reads the next inbound
+A message can be streamed in chunks instead of being held in memory. `ws.stream()` reads the next inbound
 message, and `ws.stream(writer)` sends one:
 
 ::: code-group
@@ -147,7 +147,8 @@ ws.stream(writer):
 :::
 
 **Reading.** `reader.kind` tells text from binary. If a close came instead of a message, it is `wmClose` and
-`reader.closeCode` has the code. `maxMessageBytes` does not apply here, so bound what you store. As with
+`reader.closeCode` has the code. You get one chunk per frame, or chunks of at most 64 KiB if the frame is larger. No size
+limit applies here, not even `maxMessageBytes`, so bound what you store. As with
 [downloads](/guide/downloads#pull-with-a-handle), `break` cannot leave `each`. Raise to stop early, which closes the
 connection.
 

@@ -5,7 +5,7 @@ from std/times import inMilliseconds
 import std/asyncdispatch
 import navi/asyncdispatch
 from navi/core/response import nil
-from navi/proto/ws import Opcode, encodeFrame, closePayload
+from navi/proto/ws import Opcode, encodeFrame, closePayload, maxFramePayload
 import ./support_heirs
 import ./support_tls
 import ./support_ws

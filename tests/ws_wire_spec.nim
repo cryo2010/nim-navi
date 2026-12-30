@@ -45,3 +45,25 @@ suite "the wire of a WebSocket, " & backendName:
         let frames = peer.ended.frames
         check frames.len == 1 and frames[0].opcode == opClose
         check frames[0].payload == closePayload(closeMessageTooBig)
+
+  test "a streamed read should take a frame of any size, as it arrives":
+    const size = maxFramePayload + 5
+    var parts = @[WsPeerPart(say: header(opText, size) & "a".repeat(100), ack: true)]
+    parts.add says("a".repeat(size - 100), part(opText, "next"))
+    let peer = startWsPeer(WsPeerPlan(parts: parts))
+    scenario:
+      let ws = await api(false).websocket(peer.url, maxMessageBytes = 1000)
+      let r = await ws.stream()
+      check r.kind == wmText
+      check (await r.readChunk()).len == 100            # the rest has yet to be sent
+      await ws.send("go on")
+      var total = 100
+      var largest = 0
+      r.each(chunk):
+        total += chunk.len
+        largest = max(largest, chunk.len)
+      check total == size
+      check largest <= 64 * 1024
+      check (await ws.receive()).data == "next"
+      await ws.close()
+    discard peer.ended

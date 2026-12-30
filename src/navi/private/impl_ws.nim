@@ -472,9 +472,10 @@ proc websocket*(client: Navi, url: string,
   ## `{H3}` for h3 (RFC 9220, needs `-d:naviHttp3`). The whole open is bounded by
   ## `timeout`. Use `send`, `receive`, and `close`.
   ##
-  ## `maxMessageBytes` (0 = unlimited) caps a reassembled message: as soon as a frame's
-  ## header goes past it `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted servers,
-  ## since a peer can otherwise grow one message without bound via continuation frames.
+  ## `maxMessageBytes` caps a reassembled message: as soon as a frame's header goes past it
+  ## `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted
+  ## servers, since a peer can otherwise grow one message without bound via continuation
+  ## frames: with 0 only a single frame is limited, to 64 MiB. `stream()` has no limit.
   ##
   ## `config.timeouts.total` bounds the open, then each send; `timeouts.read` bounds a
   ## wait for data, and a send the peer takes nothing of. A send that times out raises
@@ -623,9 +624,9 @@ type
     started: bool
 
 proc takeDataFrame(ws: WebSocket, f: var Frame): bool =
-  ## The next non-control frame that has arrived (data/continuation/close), answering
-  ## pings.
-  while ws.dec.next(f):
+  ## The next non-control frame that has arrived (data/continuation/close), or a piece of a
+  ## large one, answering pings.
+  while ws.dec.nextPiece(f):
     # RFC 6455 5.1: a server-to-client frame must never be masked. `receive` rejects
     # one through `offer(rejectMasked = true)`; the streaming path checks it here so
     # a masked frame cannot slip past (a masked close would otherwise be echoed back).
@@ -730,7 +731,8 @@ proc protocolFailed(r: WsReader) =
   r.closeCode = closeProtocolError
 
 proc readChunk*(r: WsReader): Future[string] {.async.} =
-  ## The next chunk of the streamed message (one frame's payload), or "" at its end, and
+  ## The next chunk of the streamed message (one frame's payload, or up to 64 KiB of a
+  ## frame larger than that, as it arrives), or "" at its end, and
   ## when a close cut it short: `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
   ## on.
@@ -808,9 +810,10 @@ template each*(r: WsReader; chunk, body: untyped): untyped =
   await r.drain(proc(chunk: string): Future[void] {.async.} = body)
 
 template stream*(ws: WebSocket): untyped =
-  ## Begin receiving the next message as a stream of chunks (one per frame). `kind`
-  ## is set from the first frame. Consume with `each`/`readChunk`. `maxMessageBytes`
-  ## does not apply -- you bound your own sink. Returns a `Future[WsReader]`, so:
+  ## Begin receiving the next message as a stream of chunks (one per frame, or several of
+  ## at most 64 KiB for a larger frame). `kind` is set from the first frame. Consume with
+  ## `each`/`readChunk`. No size limit applies, `maxMessageBytes` included -- you bound your
+  ## own sink. Returns a `Future[WsReader]`, so:
   ##   let reader = await ws.stream()
   openStreamReader(ws)
 

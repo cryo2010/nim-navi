@@ -435,6 +435,54 @@ suite "websocket frame codec":
       else:
         expect WsMessageTooLarge: discard d.next(f, max)
 
+  test "maxMessageBytes should be able to raise the limit of a single frame (#575)":
+    const wire = "\x82\x7f\x00\x00\x00\x00\x04\x00\x00\x01"      # 64 MiB and a byte
+    var f: Frame
+    for max in [0, maxFramePayload, maxFramePayload + 1]:
+      var d: WsDecoder
+      d.feed(wire)
+      if max > maxFramePayload: check not d.next(f, max)
+      else:
+        expect WsMessageTooLarge: discard d.next(f, max)
+
+  test "nextPiece should cut a large frame up like a fragmented message (#575)":
+    var payload = newString(300_000)
+    for i in 0 ..< payload.len: payload[i] = char(i * 7 mod 251)
+    for masked in [false, true]:
+      for (size, fin) in [(maxPieceBytes, true), (maxPieceBytes + 1, true), (300_000, false)]:
+        checkpoint $(masked, size, fin)
+        let wire = encodeFrame(opBinary, payload[0 ..< size], masked = masked, fin = fin) &
+                   encodeFrame(opPing, "?")
+        var d: WsDecoder
+        var f: Frame
+        var pieces: seq[Frame]
+        for at in countup(0, wire.high, 50_001):
+          d.feed(wire[at .. min(at + 50_000, wire.high)])
+          while d.nextPiece(f): pieces.add f
+        check pieces.pop.opcode == opPing
+        check (pieces.len == 1) == (size == maxPieceBytes)       # small ones stay whole
+        var all = ""
+        for i, p in pieces:
+          check p.opcode == (if i == 0: opBinary else: opContinuation)
+          check p.fin == (fin and i == pieces.high)
+          check p.payload.len in 1 .. maxPieceBytes
+          all.add p.payload
+        check all == payload[0 ..< size]
+
+  test "nextPiece should go on with a frame that next has begun (#575)":
+    let payload = "0123456789".repeat(20_000)
+    let wire = encodeFrame(opText, payload)
+    var d: WsDecoder
+    var f: Frame
+    d.feed(wire[0 .. 150_000])
+    check not d.next(f)
+    var got = ""
+    while d.nextPiece(f): got.add f.payload
+    d.feed(wire[150_001 .. ^1])
+    while d.nextPiece(f): got.add f.payload
+    check f.fin
+    check got == payload
+
   test "a large frame should be buffered once, and not before it arrives (#566)":
     var payload = newString(5_000_000)
     for i in 0 ..< payload.len: payload[i] = char(i * 7 mod 251)

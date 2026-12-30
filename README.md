@@ -1322,7 +1322,8 @@ Pass `maxMessageBytes` to bound a reassembled message; a peer can otherwise grow
 single message without limit via continuation frames. As soon as the header of a frame tells
 that a message will exceed the cap, `receive` closes the connection with code 1009 (Message
 Too Big; `navi/js` cannot send one, and gets the whole message first) and raises
-`WsMessageTooLarge`. It is `0` (unlimited) by default, so set it for untrusted servers.
+`WsMessageTooLarge`. It is `0` by default, which limits only a single frame, to 64 MiB, so set
+it for untrusted servers, or above 64 MiB for a peer that sends larger frames.
 It is the only size bound on a WebSocket: `config.maxResponseBytes` caps response
 bodies and never a WebSocket tunnel, over h1, h2 or h3 alike (the tunnel is neither
 capped nor content-decoded).
@@ -1375,13 +1376,14 @@ Nim). Over h2/h3 the handshake uses the `:protocol` pseudo-header (no
 h2/h3 selected without TLS, or against a server that does not accept Extended
 CONNECT), `websocket()` raises `ProtocolError` rather than silently downgrading.
 
-For a large message you can stream it a frame at a time instead of buffering the whole
+For a large message you can stream it in chunks instead of buffering the whole
 thing, mirroring HTTP `stream()` and a streamed request body. `ws.stream()` returns a reader for the
-next inbound message (`kind` tells you text vs binary); consume it with `each` (one
-chunk per frame). `ws.stream(writer): …` sends the next message as fragments, `write`
+next inbound message (`kind` tells you text vs binary); consume it with `each`: one
+chunk per frame, or chunks of at most 64 KiB as they arrive if the frame is larger.
+`ws.stream(writer): …` sends the next message as fragments, `write`
 each chunk, and the final frame is sent automatically on block exit (use `streamBinary`
-for a binary message). `maxMessageBytes` does not apply to the streaming read -- you
-bound your own sink.
+for a binary message). Neither `maxMessageBytes` nor the 64 MiB limit applies to the
+streaming read -- you bound your own sink.
 
 ```nim
 let reader = ws.stream()               # sync; `await ws.stream()` on the async clients

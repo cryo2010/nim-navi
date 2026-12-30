@@ -15,9 +15,10 @@ type
     peReset       ## h2: reset the stream
     peGoAway      ## h2: GOAWAY, and close the connection
   WsPeerPart* = object
-    ## What to do after the handshake: send `say`, and wait for `wait` ms.
+    ## What to do after the handshake: send `say`, and with `ack` (h1) wait until the client
+    ## has sent something.
     say*: string
-    wait*: int
+    ack*: bool
   WsPeerPlan* = object
     h2*: bool
     interim*: string           ## h1: sent ahead of the 101
@@ -49,7 +50,7 @@ proc serveH1(p: ptr PeerObj, c: Socket) =
   c.send(head & "\r\n", {})
   for part in p.plan.parts:
     c.send(part.say, {})
-    sleep(part.wait)
+    if part.ack: p.got.add c.recv(16384)
   if p.plan.ends == peHangUp:
     hangUp(c.getFd)
     return
@@ -96,7 +97,6 @@ proc serveH2(p: ptr PeerObj, c: Socket) =
                              endStream = p.plan.ends == peNoTunnel, endHeaders = true), {})
         for part in p.plan.parts:
           if part.say.len > 0: c.send(encodeData(sid, part.say, endStream = false), {})
-          sleep(part.wait)
         case p.plan.ends
         of peHangUp:
           hangUp(c.getFd)

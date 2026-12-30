@@ -5,7 +5,7 @@ from std/times import inMilliseconds
 import pkg/chronos
 import navi/chronos as navic
 from navi/core/response import nil
-from navi/proto/ws import Opcode, encodeFrame, closePayload
+from navi/proto/ws import Opcode, encodeFrame, closePayload, maxFramePayload
 import ./support_heirs
 import ./support_tls
 import ./support_ws

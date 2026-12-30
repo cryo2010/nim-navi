@@ -100,8 +100,8 @@ const
     ## no status code, so an application can distinguish it from an explicit 1000.
   maxFramePayload* = 64 * 1024 * 1024
     ## The largest single frame that `next` takes without a `maxMessageBytes` (64 MiB).
-  maxPieceBytes = 64 * 1024
-    ## A frame up to this size gets all the memory it needs at once.
+  maxPieceBytes* = 64 * 1024
+    ## The most that `nextPiece` gives at a time.
 
 # --- opening handshake ---
 
@@ -318,9 +318,10 @@ proc take(d: var WsDecoder, n: int) =
   let have = d.head.payload.len
   if have + n > d.room:
     # Never more capacity than the frame needs, but only as the bytes arrive: the length
-    # is no more than the peer's word.
+    # is no more than the peer's word. In steps of four, since what the last one leaves
+    # behind is not reused (what is ahead of the bytes is address space only).
     let whole = uint64(have) + d.left
-    d.room = int(min(whole, uint64(max(max(have + n, 2 * d.room), maxPieceBytes))))
+    d.room = int(min(whole, max([uint64(have + n), 4 * uint64(d.room), uint64(maxPieceBytes)])))
     var bigger = newStringOfCap(d.room)
     bigger.add d.head.payload
     d.head.payload = move(bigger)
@@ -362,8 +363,28 @@ proc next*(d: var WsDecoder, f: var Frame, maxMessageBytes = 0, held = 0): bool 
     elif size > uint64(maxFramePayload):
       raise newException(WsMessageTooLarge, "navi: WebSocket frame of " & $size &
         " bytes exceeds the " & $maxFramePayload & "-byte limit that applies without " &
-        "maxMessageBytes; set that higher")
+        "maxMessageBytes; set that higher, or read the message with stream()")
   d.takeFrame(f)
+
+proc nextPiece*(d: var WsDecoder, f: var Frame): bool =
+  ## Like `next`, but a frame over `maxPieceBytes` comes in pieces as it arrives, none of
+  ## them larger than that, so that it may have any size. The pieces look like the fragments
+  ## of a message: all but the first are continuations, and only the last can be final.
+  if not d.readHeader(): return false
+  if uint64(d.head.payload.len) + d.left <= uint64(maxPieceBytes): return d.takeFrame(f)
+  if d.head.payload.len == 0:                    # (else `next` has begun with the frame)
+    let n = int(min(d.left, uint64(min(d.buf.len - d.pos, maxPieceBytes))))
+    if n == 0: return false
+    d.head.payload = newStringOfCap(n)
+    d.room = n
+    d.take(n)
+  let rest = Frame(opcode: opContinuation, fin: d.head.fin, masked: d.head.masked)
+  f = move(d.head)
+  f.fin = f.fin and d.left == 0
+  d.inFrame = d.left > 0
+  d.head = rest
+  d.room = 0
+  true
 
 proc closePayload*(code: uint16, reason = ""): string =
   ## The 2-byte big-endian code followed by an optional UTF-8 reason.

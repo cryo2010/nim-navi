@@ -113,6 +113,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   not fit. A large frame also takes about its own size of memory, no longer four times that.
 
 ### Fixed
+- **A WebSocket frame over 64 MiB can be received.** It used to fail the connection whatever
+  `maxMessageBytes` was, and `ws.stream()` as well, while the documentation called the default
+  unlimited. A `maxMessageBytes` above 64 MiB now holds for a single frame too, and
+  `ws.stream()` takes frames of any size: one over 64 KiB comes in chunks of at most that, as
+  it arrives, and is no longer held in memory. Without `maxMessageBytes`, `receive` still
+  refuses such a frame, now with `WsMessageTooLarge`.
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one
