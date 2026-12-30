@@ -36,8 +36,8 @@ type
                              ## middleware's to replace
     givenUp: GiveUp          ## when the request counts as given up
     exchange: Exchange       ## for navi's own middleware
-    deadline: RetryDeadline  ## `timeouts.total`, for a middleware that waits; the guard
-                             ## around the request enforces it
+    deadline: RetryDeadline  ## `timeouts.total`, to see what still fits in: a wait, or a
+                             ## retry. The guard around the request enforces it
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.naviMwClosure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -1024,10 +1024,12 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
 
 proc doRequest(client: Navi, req0: Request, givenUp: GiveUp,
                asyncStream: AsyncBodyProducer = nil,
-               userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
+               userSink: BodySink = nil, gate: SinkGate = nil,
+               callEnds = RetryDeadline()): Future[Response] {.async.} =
+  ## `callEnds` is `timeouts.total` of a call that began before this: by middleware.
   var req = req0
   req.bodyStream = req.bodyStream.within(givenUp)     # maybe a middleware's own
-  result = performRequest(client, req, nil, asyncStream, userSink, gate)
+  result = performRequest(client, req, nil, asyncStream, userSink, gate, callEnds)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -1049,7 +1051,7 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
     ctx.req.abort = ctx.abort
     ctx.req.attach ctx.exchange
     ctx.res = await doRequest(ctx.clientv, ctx.req, ctx.givenUp, ctx.asyncStream,
-                              ctx.userSink, ctx.gate)
+                              ctx.userSink, ctx.gate, ctx.deadline)
   else:
     let m = mws[ctx.idx]
     inc ctx.idx
