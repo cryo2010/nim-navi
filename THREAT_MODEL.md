@@ -194,7 +194,8 @@ should not receive it.
   `Domain` cookie is, a `Set-Cookie` for an unrelated domain, for a top-level
   domain or for part of an IP address is rejected, path
   matching respects `/` boundaries, and the `Secure` attribute is honored (a
-  Secure cookie is never sent over plaintext).
+  Secure cookie is never sent over plaintext, and a response that came over
+  plaintext cannot set, replace, delete or shadow one).
 - **Session-cache scoping.** TLS session resumption is scoped per origin
   (`host:port`), so a cached session is only ever presented back to the server it
   came from. Sessions with an `https://` proxy are kept under keys of their own.

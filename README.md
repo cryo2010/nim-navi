@@ -737,9 +737,9 @@ A client that acts for several users, as a proxy does, must not mix up their coo
 is sent as ever. (Native clients only.)
 
 > [!NOTE]
-> `__Host-` and `__Secure-` name-prefixed cookies are enforced per RFC 6265bis (rejected unless Secure over https, and for `__Host-` also host-only with `Path=/`).
+> `__Host-` and `__Secure-` name-prefixed cookies are enforced per RFC 6265bis (rejected unless Secure over https, and for `__Host-` also host-only with `Path=/`). Without TLS a server cannot set, replace, delete or shadow a `Secure` cookie.
 >
-> The jar holds 180 cookies per domain and 3,000 in total; when it is full, expired cookies make room first, then those that have not been used for longest. A cookie of more than 4,096 bytes (name and value) is not stored, and one request carries at most 16 KB of cookies.
+> The jar holds 180 cookies per domain and 3,000 in total; when it is full, expired cookies make room first, then those that have not been used for longest, `Secure` ones last. A cookie of more than 4,096 bytes (name and value) is not stored, and one request carries at most 16 KB of cookies.
 >
 > A `Domain` that is a top-level domain or part of an IP address is refused. There is no public suffix list, so `Domain=co.uk` from `shop.co.uk` is accepted.
 

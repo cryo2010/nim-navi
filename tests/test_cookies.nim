@@ -223,6 +223,52 @@ proc snapshot(jar: CookieJar): seq[StoredCookie] =
   # (its expression capture resolves `jar.len` as a field, not the proc).
   for c in items(jar): result.add c
 
+suite "a Secure cookie and an origin without TLS (#537)":
+  proc jarWithSecure(attrs = "; Path=/"): CookieJar =
+    stored("sid=GOOD; Secure" & attrs, "https://a.x.test/")
+
+  test "it neither replaces nor deletes the cookie":
+    for value in ["sid=EVIL; Path=/", "sid=EVIL; Path=/; Secure", "sid=; Path=/; Max-Age=0"]:
+      checkpoint value
+      let jar = jarWithSecure()
+      storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp(value))
+      check jar.replayed("https://a.x.test/") == "sid=GOOD"
+
+  test "it does not set one of that name beside it either":
+    for value in ["sid=EVIL; Path=/app", "sid=EVIL; Path=/; Domain=x.test",
+                  "sid=EVIL; Path=/; Domain=a.x.test"]:
+      checkpoint value
+      let jar = jarWithSecure()
+      storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp(value))
+      check jar.replayed("https://a.x.test/app") == "sid=GOOD"
+    let jar = jarWithSecure("; Path=/; Domain=x.test")
+    storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("sid=EVIL; Path=/"))
+    check jar.replayed("https://a.x.test/") == "sid=GOOD"
+
+  test "it cannot push the cookie out with others":
+    let jar = jarWithSecure()
+    for i in 0 ..< 200:
+      storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("c" & $i & "=1"))
+    check "sid=GOOD" in jar.replayed("https://a.x.test/")
+
+  test "it still sets a cookie of another name, path or domain":
+    let jar = jarWithSecure("; Path=/app")
+    storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("sid=1; Path=/"))
+    storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("lang=en; Path=/app"))
+    storeCookies(jar, parseUrl("http://b.x.test/"), setCookieResp("sid=2; Path=/app"))
+    check jar.replayed("http://a.x.test/app") == "lang=en; sid=1"
+    check jar.replayed("http://b.x.test/app") == "sid=2"
+
+  test "a Secure cookie from an origin without TLS is refused":
+    check stored("a=1; Secure", "http://x.test/").len == 0
+
+  test "over https the cookie is replaced and deleted as ever":
+    let jar = jarWithSecure()
+    storeCookies(jar, parseUrl("https://a.x.test/"), setCookieResp("sid=NEW; Path=/"))
+    check jar.replayed("https://a.x.test/") == "sid=NEW"
+    storeCookies(jar, parseUrl("https://a.x.test/"), setCookieResp("sid=; Path=/; Max-Age=0"))
+    check jar.len == 0
+
 proc setCookies(lines: seq[string]): Response =
   var h = initHeaders()
   for line in lines: h.add("set-cookie", line)
@@ -318,7 +364,7 @@ suite "cookie jar inspection (#374)":
   test "len and items should reflect every stored cookie":
     let jar = newCookieJar()
     storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("a=1; Max-Age=3600"))
-    storeCookies(jar, parseUrl("http://x.test/"),
+    storeCookies(jar, parseUrl("https://x.test/"),
                  setCookieResp("b=2; Domain=x.test; Path=/foo; Secure"))
     let n = len(jar)
     check n == 2

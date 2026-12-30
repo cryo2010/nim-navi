@@ -22,14 +22,14 @@ type
   SetCookieVerdict = enum
     ## What to do with a parsed Set-Cookie. `scStore` replaces/adds the cookie;
     ## `scDelete` evicts a matching stored cookie (Max-Age<=0 / past Expires);
-    ## `scReject` leaves the store untouched (RFC 6265 5.3: a Domain the request
-    ## host is not within, or a `__Host-`/`__Secure-` prefix violation).
+    ## `scReject` leaves the store untouched (see `parseSetCookie`).
     scStore, scDelete, scReject
   CookieKey = tuple[name, domain, path: string]
     ## What makes two cookies the same one (RFC 6265 5.3.11).
   CookieJar* = ref object
     ## Holds at most `maxCookies`, and `maxCookiesPerDomain` for each domain. Beyond
-    ## that the expired ones go first, then the least recently used.
+    ## that the expired ones go first, then the least recently used, those without
+    ## `Secure` before the others.
     cookies: seq[Cookie]
     uses: int64              ## counts the requests and responses the jar took part in
 
@@ -145,7 +145,8 @@ proc prefixAllows(c: Cookie, secureContext: bool): bool =
 proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, SetCookieVerdict) =
   ## Parse one Set-Cookie. Returns (cookie, verdict): `scReject` when the cookie
   ## must be wholly ignored (its Domain attribute is not one the request host is
-  ## within, or a `__Host-`/`__Secure-` prefix violation), `scDelete` when it is
+  ## within, a `__Host-`/`__Secure-` prefix violation, a Secure cookie from an origin
+  ## without TLS, or one that is too large), `scDelete` when it is
   ## already expired (so a matching stored cookie is evicted), else `scStore`.
   let host = host.toLowerAscii
   var c = Cookie(hostOnly: true, domain: host,
@@ -197,6 +198,8 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
   # A prefix violation is a rejection (ignore entirely), which takes precedence
   # over a delete: such a Set-Cookie must never touch the store.
   if not prefixAllows(c, secureContext): verdict = scReject
+  # RFC 6265bis 5.7: nothing that came in the clear may claim to be Secure.
+  if c.secure and not secureContext: verdict = scReject
   if c.name.len + c.value.len > maxCookieBytes or c.path.len > maxCookiePathBytes:
     verdict = scReject
   (c, verdict)
@@ -230,8 +233,12 @@ proc evict(jar: CookieJar) =
   recount()
   if not isOver(): return
   # Least recently used first; the sort is stable, so the older one of two goes first.
+  # Secure ones go last: or else an origin without TLS, which may not replace one, could
+  # push it out with others and then set its own (RFC 6265bis 5.7).
   var order = toSeq(0 .. jar.cookies.high)
-  order.sort(proc (a, b: int): int = cmp(jar.cookies[a].lastUse, jar.cookies[b].lastUse))
+  order.sort(proc (a, b: int): int =
+    let (x, y) = (jar.cookies[a], jar.cookies[b])
+    if x.secure != y.secure: cmp(x.secure, y.secure) else: cmp(x.lastUse, y.lastUse))
   var gone = newSeq[bool](jar.cookies.len)
   var left = jar.cookies.len
   for i in order:
@@ -248,17 +255,32 @@ proc evict(jar: CookieJar) =
   var at = 0
   jar.cookies.keepItIf((inc at; not gone[at - 1]))
 
+proc shadows(c, guarded: Cookie): bool =
+  ## Whether `c` would be sent where the Secure cookie `guarded` is, by the same name
+  ## (RFC 6265bis 5.7). An origin without TLS must not set such a cookie: anyone on the
+  ## network can speak for it, and the server cannot tell the two apart.
+  c.name == guarded.name and pathMatches(c.path, guarded.path) and
+    (domainMatches(c.domain, guarded.domain) or domainMatches(guarded.domain, c.domain))
+
 proc storeCookies*(jar: CookieJar, url: Url, resp: Response) =
   ## Keep the cookies `resp` sets. A nil jar keeps none. The work is linear in the number
   ## of cookies: one pass over the response, then one over the jar.
   if jar == nil: return
   var arrived: seq[(Cookie, SetCookieVerdict)]
   var latest: Table[CookieKey, int]      # the last one of the response counts
+  var guarded: Table[string, seq[Cookie]]    # over plain http: the Secure ones, by name
+  if not url.isTls:
+    let now = getTime()
+    for c in jar.cookies:
+      if c.secure and c.live(now): guarded.mgetOrPut(c.name, @[]).add c
   for (name, value) in resp.headers.pairs:
     if cmpIgnoreCase(name, "set-cookie") != 0: continue
     let (c, verdict) = parseSetCookie(value, url.host, url.path, url.isTls)
     if c.name.len == 0: continue   # a nameless cookie is ignored
     if verdict == scReject: continue   # RFC 6265 5.3: ignore, leave the store as is
+    var shadowed = false
+    guarded.withValue(c.name, same): shadowed = same[].anyIt(c.shadows(it))
+    if shadowed: continue
     latest[c.key] = arrived.len
     arrived.add (c, verdict)
   if arrived.len == 0: return

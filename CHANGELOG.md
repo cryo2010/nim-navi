@@ -114,7 +114,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   held the client up for seconds after a few requests, on the async clients the whole
   event loop. The jar now holds 180 cookies per domain and 3,000 in total, of at most
   4,096 bytes each (name and value). Expired ones make room first, then those that have
-  not been used for longest. A `Cookie` header carries at most 16 KB (#532).
+  not been used for longest, `Secure` ones last. A `Cookie` header carries at most 16 KB (#532).
+- **A plain http response can no longer replace a `Secure` cookie.** Anyone on the network
+  can forge one, and so could put a session of their own in place of yours. Without TLS a
+  server can now neither replace, delete nor shadow a `Secure` cookie, nor set one, as
+  RFC 6265bis 5.7 demands (#537).
 - **sync: nothing is written to a WebSocket's connection after `close`.** A `receive` after
   your own `close` still worked through what had arrived before, and answered a ping among
   it. The pong went to the closed descriptor, which may have been another socket of the
