@@ -89,9 +89,9 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
     check accepts == 2
 
-  test "a non-idempotent request with an Idempotency-Key is replayed on a dropped fresh connection":
-    # A pre-response drop is ambiguous, so a non-idempotent POST is replayed only when
-    # the caller vouches safety with an Idempotency-Key (Go net/http's escape hatch).
+  test "a POST with an Idempotency-Key on a dropped fresh connection is retried if retry.methods has POST":
+    # This is no idle connection that the server closed, so it is a matter for the policy
+    # (#645); hops_spec.nim has the case without POST in `methods`.
     var port = 0
     var accepts = 0
     var closed1 = false
@@ -99,6 +99,7 @@ suite "asyncdispatch entry end to end":
     startFreshDrop(th, port, addr closed1, addr accepts)
 
     let api = newNavi()
+    api.config.retry.methods.incl POST
     let key = "http://127.0.0.1:" & $port
     var h = initHeaders()
     h["idempotency-key"] = "req-1"
