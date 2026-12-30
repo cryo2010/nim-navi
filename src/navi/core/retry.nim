@@ -1,7 +1,9 @@
 ## Retry policy: which requests may be retried, and how long to wait.
 
-import std/[strutils, times, monotimes]
-import ./headers, ./request, ./response
+import std/[strutils, times]
+when not defined(js): import std/monotimes
+import ./headers, ./request, ./response, ./httpdate
+from ../backend/timing import maxBudgetMs
 
 proc isRetryableVerb*(verb: HttpVerb, policy: RetryPolicy): bool =
   ## Whether `verb` is eligible for retry under `policy` (idempotent by default).
@@ -94,7 +96,10 @@ proc shouldRetryAfterError*(attempt: int; bodyReplayable, replayableAnyMethod: b
   ## remain, the body can be replayed, and either the verb is in the retry policy or the
   ## error is replayable regardless of method (`replayableAnyMethod` -- a proven-
   ## unprocessed error, or an Idempotency-Key-vouched keep-alive race; see that proc).
-  attempt < policy.limit and bodyReplayable and
+  ##
+  ## Never with `noReplay`: what is known of most errors is only that no answer came, and
+  ## the request may have been sent and acted on by then.
+  not policy.noReplay and attempt < policy.limit and bodyReplayable and
     (isRetryableVerb(verb, policy) or replayableAnyMethod)
 
 proc shouldRetryAfterResponse*(attempt, status: int; bodyReplayable: bool;
@@ -110,21 +115,13 @@ proc retryAfterMs(resp: Response): int =
   ## 07:28:00 GMT"), per RFC 9110; a past date clamps to 0.
   let raw = resp.headers.get("retry-after").strip
   if raw.len == 0: return -1
-  try:
-    let secs = parseInt(raw)
-    if secs < 0: return -1            # a negative delta-seconds is malformed
-    # Clamp before multiplying: a value that parses as int64 but overflows the
-    # `* 1000` (anything above ~9.2e15) would raise OverflowDefect -- not a
-    # CatchableError, so it would escape every handler and crash the process
-    # (a remotely triggerable crash from one header). The min(cap, ...) bound in
-    # backoffMs then clamps the (still large) result to the policy's maxDelay.
-    return min(secs, high(int) div 1000) * 1000
-  except ValueError: discard
-  try:
-    let at = parse(raw, "ddd, dd MMM yyyy HH:mm:ss 'GMT'", utc())
-    return max(0, int((at.toTime - getTime()).inMilliseconds))
-  except TimeParseError, ValueError:
-    return -1
+  # The multiplication must not overflow: that is a Defect, which would escape every
+  # handler and end the process (a remotely triggerable crash from one header).
+  let secs = parseSeconds(raw)
+  if secs >= 0: return int(min(secs.int64 * 1000, maxBudgetMs.int64))
+  let at = parseHttpDate(raw)
+  if at.isNone: return -1
+  int(clamp((at.get - getTime()).inMilliseconds, 0, maxBudgetMs.int64))
 
 type RetryDeadline* = object
   ## An absolute deadline for the *whole* request (all attempts, redirects, and
@@ -135,24 +132,31 @@ type RetryDeadline* = object
   ## budget is spent and cap each backoff sleep to what remains. An inactive
   ## deadline (`totalMs <= 0`) is unbounded.
   active: bool
-  at: MonoTime
+  at: float      ## by `clockMs`
+
+when defined(js):
+  # `getMonoTime` takes it from `window`, which Node, Deno, Bun and Workers do not have.
+  proc clockMs(): float {.importjs: "performance.now()".}
+else:
+  proc clockMs(): float = getMonoTime().ticks.float / 1e6
 
 proc initRetryDeadline*(totalMs: int): RetryDeadline =
   ## Arm a deadline `totalMs` from now, or an inactive (unbounded) one when
   ## `totalMs <= 0`. Called once at request start, before the first attempt.
   if totalMs > 0:
-    RetryDeadline(active: true, at: getMonoTime() + initDuration(
-      milliseconds = min(totalMs, high(int32).int)))      # no overflow
+    RetryDeadline(active: true, at: clockMs() + min(totalMs, maxBudgetMs).float)
   else:
     RetryDeadline(active: false)
+
+proc isActive*(d: RetryDeadline): bool = d.active
+  ## Whether there is a limit at all.
 
 proc remainingMs*(d: RetryDeadline): int =
   ## Milliseconds left in the budget: `int.high` when unbounded, and never below
   ## 0 (a lapsed deadline reports 0, which callers treat as "no time for another
   ## attempt").
   if not d.active: return high(int)
-  let left = (d.at - getMonoTime()).inMilliseconds
-  if left <= 0: 0 else: int(left)
+  max(0, int(d.at - clockMs()))
 
 proc attemptBudgetMs*(d: RetryDeadline): int =
   ## The per-attempt connect/total budget to stamp on the next attempt's request
@@ -160,17 +164,24 @@ proc attemptBudgetMs*(d: RetryDeadline): int =
   ## fresh `totalMs`. 0 when unbounded -- meaning "fall back to config.total" (which
   ## is itself unbounded then), so an inactive deadline never fabricates a huge
   ## `deadlineMs` that would overflow the monotonic-clock arithmetic at connect.
-  if not d.active: 0 else: d.remainingMs
+  ## At least 1 otherwise, or a budget spent this very moment would become none.
+  if not d.active: 0 else: max(1, d.remainingMs)
+
+proc isSpent*(d: RetryDeadline): bool = d.active and d.remainingMs <= 0
+  ## Whether the budget has run out. Never, when unbounded.
+
+proc nextHopMs*(d: RetryDeadline): int =
+  ## The budget for the next request of one attempt, a redirect hop or the answer to a
+  ## digest challenge: the rest of the attempt's own. 0 when unbounded. Raises a timeout
+  ## when nothing is left.
+  if d.isSpent: raise newException(TimeoutError, "navi: request timed out")
+  d.attemptBudgetMs
 
 proc freshConnMs*(d: RetryDeadline, e: ref CatchableError): int =
-  ## The budget for replaying on a fresh connection what just failed with `e` on a
-  ## pooled one: the rest of the attempt's own, not a second one. 0 when unbounded.
-  ## Raises a timeout when nothing is left.
-  if not d.active: return 0
-  result = d.remainingMs
-  if result <= 0:
-    if e of TimeoutError: raise e
-    raise newException(TimeoutError, "navi: request timed out")
+  ## `nextHopMs` for replaying on a fresh connection what just failed with `e` on a
+  ## pooled one. If that was a timeout, it is the one raised.
+  if d.isSpent and e of TimeoutError: raise e
+  d.nextHopMs
 
 proc effectiveAttemptMs*(remainingTotalMs, attemptMs: int): int =
   ## The wall-clock budget for one attempt: the smaller of the per-attempt cap
@@ -184,6 +195,17 @@ proc effectiveAttemptMs*(remainingTotalMs, attemptMs: int): int =
   if attemptMs <= 0: remainingTotalMs
   elif remainingTotalMs <= 0: attemptMs
   else: min(remainingTotalMs, attemptMs)
+
+proc streamMs*(opts: NaviConfigBase): int =
+  ## The deadline of a `stream()`, body included: it is one attempt, so `timeouts.attempt`
+  ## bounds it like `timeouts.total`. 0 when unbounded.
+  effectiveAttemptMs(opts.totalMs, opts.attemptMs)
+
+proc raiseTimeout*(ms: int) {.noreturn.} =
+  ## What the guard of the async backends raises when its limit of `ms` is up.
+  raise newException(TimeoutError, "navi: request timed out after " & $ms & " ms")
+
+proc raiseTotalTimeout*(opts: NaviConfigBase) {.noreturn.} = raiseTimeout(opts.totalMs)
 
 proc backoffWithinDeadline*(d: RetryDeadline, backoff: int): int =
   ## The backoff sleep to actually perform before the next attempt, or -1 to stop
@@ -201,8 +223,9 @@ proc backoffWithinDeadline*(d: RetryDeadline, backoff: int): int =
 proc backoffMs*(attempt: int, resp: Response, policy: RetryPolicy): int =
   ## Wait before retry `attempt`: a `Retry-After` value takes precedence,
   ## otherwise capped exponential backoff. Either way it is bounded by
-  ## `policy.maxDelay` so a hostile `Retry-After` cannot stall the client.
+  ## `policy.maxDelay` so a hostile `Retry-After` cannot stall the client, and by what
+  ## a timer can take: past that the clock arithmetic overflows, which is a Defect.
   let ra = retryAfterMs(resp)
-  let cap = if policy.maxDelay > 0: policy.maxDelay else: high(int)
+  let cap = if policy.maxDelay > 0: min(policy.maxDelay, maxBudgetMs) else: maxBudgetMs
   if ra >= 0: return min(cap, ra)
   min(cap, 100 * (1 shl min(attempt - 1, 6)))

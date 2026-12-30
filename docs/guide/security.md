@@ -4,8 +4,8 @@ description: "What navi protects by default, what you should configure, and how 
 
 # Security model
 
-navi is secure by default. It treats everything it receives from the network as hostile input, and it never sends
-credentials to an origin they were not meant for.
+navi is secure by default. It treats everything it receives from the network as hostile input, and it does not send
+`Authorization`, proxy credentials or cookies to an origin they were not meant for.
 
 ## On by default
 
@@ -49,6 +49,12 @@ control.
 ::: warning Validate URLs that come from outside
 navi connects to any URL you give it and follows redirects wherever they point. If users can influence a URL, check the
 destination first, or they can reach your internal services (SSRF).
+:::
+
+::: warning Custom credential headers follow redirects
+Only `Authorization`, `Proxy-Authorization`, `Cookie` and `Host` are held back when a redirect leaves the origin. A
+secret in any other header, such as `X-Api-Key`, goes to the new host too. Set `maxRedirects = 0` if the server you send
+it to could redirect you elsewhere.
 :::
 
 ## Reporting a vulnerability

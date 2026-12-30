@@ -77,7 +77,7 @@ proc main() {.async.} =
 discard main()   # a browser or Node runs the returned Promise
 ```
 
-The platform owns TLS, protocol negotiation, redirects and decompression. navi keeps request building,
+The platform owns TLS, protocol negotiation and decompression. navi keeps request building,
 [retries](/guide/retries), errors on non-2xx and [middleware](/guide/middleware). That has some
 consequences:
 
@@ -87,6 +87,8 @@ consequences:
 - Streamed request bodies are buffered before they are sent.
 - Cookies persist without any configuration. In a browser its store handles them. On a runtime without
   one (Node, Deno, Bun, Workers) navi keeps its own jar.
+- Redirects follow the same line: a browser follows them out of sight and ignores `maxRedirects`, elsewhere
+  navi does it as on the native clients.
 - A WebSocket wraps the native one, so custom handshake headers are ignored and the runtime handles
   ping/pong.
 - `config.proxy` and `config.unixSocket` raise a `ValueError`. Configure a proxy in the runtime.

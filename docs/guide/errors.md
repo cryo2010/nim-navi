@@ -45,7 +45,8 @@ raise for a status, whatever this setting says. Check `ok` or `status` on what t
 | `WsHandshakeError` | The server refused a [WebSocket](/guide/websockets) handshake, or selected what was not offered. An `IOError`, with `status` and `headers`. |
 | `WsBusyError` | Nothing was sent, since a `ws.stream(writer)` block has a message under way. An `IOError`, but the WebSocket is fine. |
 | `WsMessageTooLarge` | A WebSocket message is over `maxMessageBytes`. |
-| `ValueError` | The request or the configuration is invalid: a URL without a host, a line break in a header, a bad proxy URL. |
+| `UrlError` | The URL, or that of a redirect, is not one navi [sends requests to](/guide/requests). A `ValueError`; it is not retried. |
+| `ValueError` | The request or the configuration is invalid: a line break in a header, a bad proxy URL. |
 | `JsonParsingError` | `res.data` on a body that is not JSON. |
 
 Other network failures surface as the error of the socket layer, such as `OSError` or `IOError`.

@@ -298,7 +298,7 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
   result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
                      readMs: client.config.readMs,
                      sendMs: client.config.totalMs, headers: answer.headers,
-                     maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
+                     maxMessageBytes: maxMessageBytes, keepAlive: budgetMs(keepAlive))
   if buf.len > headEnd:                 # server frames already buffered
     result.dec.feed(buf[headEnd .. ^1])
   result.guard = transportGuard(result.tr)
@@ -386,7 +386,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
                      readMs: client.config.readMs,
                      sendMs: client.config.totalMs,
                      headers: initHeaders(answer.headers),
-                     maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
+                     maxMessageBytes: maxMessageBytes, keepAlive: budgetMs(keepAlive))
   result.guard = transportGuard(result.tr)
   handshakeOk = true
 
@@ -423,7 +423,7 @@ when defined(naviHttp3):
       result = WebSocket(tr: WsTransport(kind: wkH3, pump: pump), open: true,
                          readMs: client.config.readMs,
                          sendMs: client.config.totalMs, headers: initHeaders(fields),
-                         maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
+                         maxMessageBytes: maxMessageBytes, keepAlive: budgetMs(keepAlive))
       result.guard = transportGuard(result.tr)
 
 proc websocket*(client: Navi, url: string, headers = initHeaders(),

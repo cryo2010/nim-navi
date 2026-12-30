@@ -205,8 +205,38 @@ proc closedRound(api: Navi) {.async.} =
   doAssert "maxMessageBytes" in first
   doAssert (await failureOf(small)) == first
 
+proc settled(work: Future[void]): Future[void] {.importjs: "#.then(() => {}, () => {})".}
+
+proc laterError(work: Future[void]): Future[string] {.async.} =
+  ## The type of the error in `work`, which is over before the `try` here begins.
+  await settled(work)
+  try: await work
+  except CatchableError as e: return $e.name
+
+proc untriedRound(api: Navi) {.async.} =
+  ## An error raised while the program is in no `try` is still a Nim exception of its type.
+  let ws = await api.websocket(base & "/chat")
+  proc failsInBlock() {.async.} =
+    ws.stream(writer):
+      await writer.write("never sent")
+      raise newException(KeyError, "own")
+  proc writesLate() {.async.} =
+    var late: WsWriter
+    ws.stream(writer): late = writer
+    await late.write("lost")
+  let own = failsInBlock()
+  doAssert (await laterError(own)) == "KeyError"
+  let lost = writesLate()
+  doAssert (await laterError(lost)) == "IOError"
+  let text = ws.send("caf\xe9")
+  doAssert (await laterError(text)) == "ValueError"
+  let code = ws.close(5000)
+  doAssert (await laterError(code)) == "ValueError"
+  await ws.close()
+
 proc main() {.async.} =
   let api = newNavi()
+  await api.untriedRound()
   await echoRound()
   await api.binaryRound()
   await api.closedRound()

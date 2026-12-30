@@ -15,6 +15,7 @@
 ## for use across a reconnect.
 
 import std/[deques, strutils, options]   # strutils for `delete(string, HSlice)`
+from ../backend/timing import budgetMs
 
 const maxSseEventBytes* = 16 * 1024 * 1024
   ## A single event's accumulated data (or one unterminated line) may not exceed
@@ -203,7 +204,7 @@ proc sseRetryDelay*(retryMs, minRetryMs, maxRetryMs: int): int =
   ## `retryMs` clamped into the floor/ceiling the stream was opened with. Used for
   ## the configured base, for a `retry:` the server sent, and for the delay actually
   ## slept, so no path can produce a sub-floor (or over-ceiling) reconnect.
-  let hi = max(maxRetryMs, 0)
+  let hi = budgetMs(maxRetryMs)
   let lo = max(min(minRetryMs, hi), 0)
   result = max(min(retryMs, hi), lo)
 
@@ -212,7 +213,7 @@ proc sseBackoff*(retryMs, baseRetryMs, minRetryMs, maxRetryMs: int): int =
   ## a single event: double the current delay (never below the base or the floor),
   ## saturating at the ceiling. The halfway test also keeps the doubling from
   ## overflowing on an extreme ceiling.
-  let hi = max(maxRetryMs, 0)
+  let hi = budgetMs(maxRetryMs)
   let lo = max(min(minRetryMs, hi), 0)
   let cur = max(max(retryMs, baseRetryMs), lo)
   result = if cur >= hi div 2: hi else: max(min(cur * 2, hi), lo)

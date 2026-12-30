@@ -217,6 +217,9 @@ jobs:
 
       - uses: ./.github/actions/setup-nim
 
+      - name: Install checksums
+        run: sh tests/packaging/nimble_deps.sh checksums   # digest auth; proto/ws of the echo server
+
       # The js entry is guarded to the JavaScript backend, so it must be built
       # with `nim js`; this is the only CI job that compiles it.
       - name: Compile the JavaScript backend
@@ -227,8 +230,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.24.0"
-      - name: Install checksums
-        run: sh tests/packaging/nimble_deps.sh checksums   # the native echo server pulls in proto/ws
 
       # navi/asyncdispatch and navi/chronos fall back to navi/js under `nim js`,
       # so a library written on either must compile for the browser/Node too
@@ -255,6 +256,19 @@ jobs:
           nim js --path:src --hints:off -o:js_ws_codec.js tests/js_ws_codec.nim
           node js_ws_codec.js
 
+      # The same for the shared core: a date or a number that a server sends must not
+      # overflow an `int` of 32 bits, which is a Defect and ends the program.
+      - name: navi/core under Node (32-bit int target)
+        run: |
+          nim js --path:src --hints:off -o:js_core.js tests/js_core.nim
+          node js_core.js
+
+      # Which URLs navi/js refuses, and what of the others the runtime is given.
+      - name: navi/js URLs under Node
+        run: |
+          nim js --path:src --hints:off -o:js_url.js tests/js_url.nim
+          node js_url.js
+
       # Run the script directly (not `nimble wsjs`): nimble does not propagate a
       # task's exit code (nim-lang/nimble#1802). jsws.sh uses `set -e`.
       - name: navi/js WebSocket runtime test
@@ -264,6 +278,11 @@ jobs:
       # path (a value-object client miscompiled via unsafeAddr under nim js).
       - name: navi/js cookie jar + middleware runtime test
         run: bash tests/interop/js_cookiejar.sh
+
+      # The included middleware under Node: what `fetch` tells `mw.cache` about cookies
+      # and redirects, and the wait of `mw.rateLimit`, which only ends itself on js.
+      - name: navi/js included middleware runtime test
+        run: bash tests/interop/js_mw.sh
 
       # Response sink under Node: chunked delivery, bool-stop truncation, the void
       # form, the delivery rule, and throw-on-non-2xx never calling the sink. Guards
@@ -280,6 +299,17 @@ jobs:
       # every later read, so that it cannot be taken for the end of the body.
       - name: navi/js end-of-stream runtime test
         run: bash tests/interop/js_end.sh
+
+      # A server that does its worst, under Node: every request ends in time, with the
+      # documented result or error. An error of the runtime that gets through is no Nim
+      # exception, so it would end the program.
+      - name: navi/js hostile server runtime test
+        run: bash tests/interop/js_hostile.sh
+
+      # Deadlines and retries under Node: `timeouts.total` spans a whole call and
+      # `timeouts.attempt` a stream, both as a TimeoutError; `retry.noReplay` sends once.
+      - name: navi/js deadline and retry policy runtime test
+        run: bash tests/interop/js_policy.sh
 
       # Keep-alive race replay under Node: a socket dropped before any response is
       # replayed for a GET or a keyed POST, not for an unkeyed POST, and every fetch
