@@ -29,7 +29,7 @@ from std/strutils import startsWith, toLowerAscii
 import navi/private/entryguard
 import navi/proto/sse
 import navi/core/public
-import navi/core/cancel          # armHook, disarmHook
+import navi/core/[cancel, url]   # armHook, disarmHook, parseWsUrl
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/retry
 import navi/core/sinkgate

@@ -1,6 +1,6 @@
 ## Unusable URLs on asyncdispatch; see bad_url_spec.nim.
 import unittest
-import std/[monotimes, strutils, times]
+import std/strutils
 import navi/asyncdispatch
 import ./support_heads
 

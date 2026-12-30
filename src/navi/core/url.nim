@@ -21,7 +21,7 @@ proc portOf(s: string): int =
   result = parseInt(s)
   if result notin 1 .. 65535: badPort(s)
 
-proc isIpv6(s: string): bool =
+proc isIpv6Address(s: string): bool =
   ## Whether `s` is an IPv6 address, with or without a zone (`fe80::1%en0`). Not std/net's
   ## parser, which navi/js cannot use.
   let zone = s.find('%')
@@ -59,17 +59,15 @@ proc parseChecked(s: string): Uri =
   let stop = s.find({'/', '?', '#'}, start)
   let authority = s[start ..< (if stop < 0: s.len else: stop)]
   let hostPort = authority[authority.rfind('@') + 1 .. ^1]
-  let v6 = hostPort.startsWith("[")
-  var colon = if v6: hostPort.find("]:") else: hostPort.find(':')
-  if v6 and colon >= 0: inc colon
-  let host = if colon < 0: hostPort else: hostPort[0 ..< colon]
-  if (if v6: not (host.endsWith("]") and isIpv6(host[1 .. ^2]))
-      else: host.contains({'[', ']'})):
-    raise newException(UrlError, "navi: malformed URL host '" & hostPort & "'")
+  let host = if result.isIpv6: "[" & result.hostname & "]" else: result.hostname
+  let read = if result.port.len > 0: host & ":" & result.port else: host
+  if hostPort != read and (result.port.len > 0 or hostPort != read & ":") or
+      result.isIpv6 and not result.hostname.isIpv6Address:
+    raise newException(UrlError, "navi: malformed URL host or port '" & hostPort & "'")
   if authority[0 ..< authority.len - hostPort.len].contains({'[', ']'}):
     raise newException(UrlError, "navi: '[' or ']' in the user name or password of the " &
-      "URL for " & hostPort.escape & "; write %5B or %5D")
-  if colon >= 0 and colon < hostPort.high: discard portOf(hostPort[colon + 1 .. ^1])
+      "URL for " & hostPort & "; write %5B or %5D")
+  if result.port.len > 0: discard portOf(result.port)
 
 proc parseUrl*(s: string): Url =
   ## Raises `UrlError` for a malformed host or port.
@@ -122,7 +120,7 @@ const notInHost = {'\0' .. ' ', '\x7F', '"', '#', '%', '/', ':', '<', '>', '?', 
 proc requireHost(u: Url) =
   let h = u.host
   let bare = if h.len > 2 and h[0] == '[' and h[^1] == ']': h[1 .. ^2] else: h
-  if h.contains(notInHost) and not bare.isIpv6:
+  if h.contains(notInHost) and not bare.isIpv6Address:
     raise newException(UrlError, "navi: invalid character in URL host " & u.host.escape)
   # `http://evil.test\@good.test/`: `fetch` would go to evil.test.
   if '\\' in u.raw.username or '\\' in u.raw.password:
@@ -143,9 +141,8 @@ proc requireHttp*(u: Url, relativeOk = false) =
   ##
   ## A host that is not one is refused as well, with or without a scheme.
   ##
-  ## Applied to the caller's target by `buildRequest`, to a redirect's by
-  ## `redirectRequest`, and to every dispatch by `validateRequest`, since a middleware can
-  ## change the URL in between. `relativeOk` lets a target without a scheme
+  ## Applied to the caller's target by `buildRequest`, and to every dispatch by
+  ## `validateRequest`: a redirect leads to another URL, and a middleware can change it. `relativeOk` lets a target without a scheme
   ## pass: a middleware may answer such a request, or complete its URL, before it is sent.
   u.requireHost()
   let scheme = u.raw.scheme.toLowerAscii

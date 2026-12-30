@@ -8,7 +8,7 @@ import navi/proto/sse
 import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/[engine, pool, session, proxy, h2glue, sinkgate]
-import navi/core/[redirect, cookies, digest, cancel, retry, response]
+import navi/core/[redirect, cookies, digest, cancel, retry, response, url]
 import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 import navi/proto/h1
 import navi/proto/ws

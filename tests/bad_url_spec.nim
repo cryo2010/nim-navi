@@ -33,9 +33,17 @@ suite "a URL that is not http(s), " & backendName:
     check "unsupported URL scheme 'ftp'" in refusal(api.websocket("ftp" & base))
     check "no scheme" in refusal(api.get("127.0.0.1/x"))
     check "no scheme" in refusal(api.websocket("/x"))
-    check "invalid URL port" in refusal(api.get("http://127.0.0.1:" & $peer.port & ":0/"))
+    check "malformed URL host or port" in refusal(
+      api.get("http://127.0.0.1:" & $peer.port & ":0/"))
+    let split = "http://127.0.0.1:" & $peer.port & "/a\r\nX-Injected: y"
+    check refusal(api.get(split)).startsWith("navi: invalid request target")
+    check refusal(api.stream(GET, split)).startsWith("navi: invalid request target")
     sync api.close()
     check peer.finish().len == 0
+
+  test "what only navi itself uses should not be exported":
+    check not (declared(requireHttp) or declared(parseWsUrl) or declared(accepts) or
+               declared(tlsName))
 
   test "a middleware's URL should be refused as well":
     let peer = startHeads(answer(200))
@@ -53,13 +61,11 @@ suite "a URL that is not http(s), " & backendName:
       let peer = startHeads(answer(302, "Location: " & location & "\r\n"))
       let api = client()
       let url = "http://127.0.0.1:" & $peer.port & "/"
-      let started = getMonoTime()
       check "URL" in refusal(api.get(url))
       check "URL" in refusal(api.stream(GET, url))
       check "URL" in refusal(api.sse(url))
-      check (getMonoTime() - started).inMilliseconds < 1500        # nothing was retried
       sync api.close()
-      check peer.finish().len == 3
+      check peer.finish().len == 3             # one for each: nothing was retried
 
   test "a host that only ends like a cookie's domain should get no cookie, by any route":
     # `evil.test\.good.test` ends in `.good.test`, but a proxy may read `evil.test/.good.test`.

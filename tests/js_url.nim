@@ -30,7 +30,7 @@ proc main() {.async.} =
     doAssert want in refused(api.sse(url)), url
   doAssert "unsupported URL scheme 'ftp'" in refused(api.websocket("ftp://h.test/"))
   doAssert "no host" in refused(api.get("https:///x"))
-  doAssert "invalid URL port" in refused(api.get("http://h.test:80:80/x"))
+  doAssert "malformed URL host or port" in refused(api.get("http://h.test:80:80/x"))
   doAssert "no scheme" in refused(api.get("/x"))          # `fetch` would dial the host "x"
 
   # `fetch` would go to evil.test, and navi send it the cookies of good.test.

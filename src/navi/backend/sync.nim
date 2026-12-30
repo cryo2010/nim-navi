@@ -15,7 +15,8 @@ import ../core/socks
 when defined(ssl):
   import std/openssl
 
-export api, tls_store
+export api except accepts, tlsName
+export tls_store
 export lifetime.closeLifetime
 
 type
@@ -285,7 +286,7 @@ when defined(ssl):
     ## An expiry of the poll itself raises the same `TimeoutError` rather than
     ## returning false: a false verdict reaches the caller as `startClientTls`'s
     ## generic `ValueError("TLS handshake timed out for ...")`, which the
-    ## `Timeouts.connect` contract ("TCP connect + TLS handshake") says must be a
+    ## `Timeouts.connect` contract ("name lookup + TCP connect + TLS handshake") says must be a
     ## TimeoutError, and which `connectAcross` would answer by dropping the address
     ## and re-racing the rest of the pool (issue #442).
     if budget.ms <= 0: return nil

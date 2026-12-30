@@ -1,6 +1,6 @@
 ## Unusable URLs on the sync client; see bad_url_spec.nim.
 import unittest
-import std/[monotimes, strutils, times]
+import std/strutils
 import navi
 import ./support_heads
 

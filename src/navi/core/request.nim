@@ -74,7 +74,7 @@ type
     ## asyncdispatch, chronos); `total` and `attempt` on all four. On `navi/js`
     ## only `total` and `attempt` are enforceable (via `AbortSignal.timeout`), as
     ## `fetch` hides the connect/read phases.
-    connect*: int   ## TCP connect + TLS handshake (establishment)
+    connect*: int   ## name lookup + TCP connect + TLS handshake (establishment)
     read*: int      ## stall waiting for a response chunk (per-read idle), or for the
                     ## peer to take any more of what is being sent
     total*: int     ## whole request, including retries/redirects
@@ -255,7 +255,7 @@ proc checkH2Windows*(opts: NaviConfigBase) =
 # `high(int)` would overflow the clock arithmetic, here or in chronos, which is a Defect.
 
 proc connectMs*(opts: NaviConfigBase): int = min(opts.timeouts.connect, maxBudgetMs)
-  ## Deadline for TCP connect + TLS handshake, in ms; 0 disables.
+  ## Deadline for name lookup + TCP connect + TLS handshake, in ms; 0 disables.
 proc readMs*(opts: NaviConfigBase): int = min(opts.timeouts.read, maxBudgetMs)
   ## Per-read stall deadline while waiting for a response chunk, in ms; 0 disables.
 proc totalMs*(opts: NaviConfigBase): int = min(opts.timeouts.total, maxBudgetMs)
@@ -382,7 +382,7 @@ proc validateRequest*(req: Request) =
   # Other controls and spaces are escaped in the target, but these are more likely an
   # injection than a name, so the caller gets to know (#274).
   if hasCtlChars(req.url.requestTarget):
-    raise newException(ValueError,
+    raise newException(UrlError,
       "navi: invalid request target (path or query contains CR, LF, or NUL)")
   for (k, v) in req.headers.pairs:
     if hasCtlChars(k) or hasCtlChars(v):

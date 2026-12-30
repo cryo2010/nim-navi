@@ -25,7 +25,8 @@ from ./happyeyeballs import heAttemptDelayMs, keepFailure
 when defined(ssl):
   import ./openssl_ctx, ./chronos_tls
 
-export api, chronos, tls_store
+export api except accepts, tlsName
+export chronos, tls_store
 export lifetime.closeLifetime
 
 type
@@ -233,7 +234,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               proxy: ProxyTarget, alpn: seq[string] = @[],
               connectMs = 0, readMs = 0, totalMs = 0,
               abort: CancelToken = nil): Future[Conn] {.async.} =
-  ## `connectMs` bounds establishment (TCP connect + TLS handshake); `readMs` is
+  ## `connectMs` bounds establishment (name lookup + TCP connect + TLS handshake); `readMs` is
   ## stored for per-read timeouts. `totalMs` is enforced by the chronos entry's
   ## guard (structured cancellation), so it is unused here. `alpn` (e.g.
   ## @["h2","http/1.1"]) is offered on the TLS handshake; the negotiated protocol
