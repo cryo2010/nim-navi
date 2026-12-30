@@ -26,10 +26,10 @@ proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch, hasBody: bool) =
   ## Store what the network (or an inner middleware) answered.
   let ex = ctx.exchange
   let sent = ctx.req.asSent(ctx.client.jar, ex)
-  let who = identity(ctx.client.config, sent.credentials(ex))
+  let who = identity(ctx.client.config, sent)
   if ex.redirected:
     # It is the answer of another URL, and what the redirect said about caching is gone.
-    store.drop(entryKey(ctx.req, who))
+    store.drop(entryKey(ctx.req, identity(ctx.client.config, ctx.req)))
   elif store.overtaken(fetch):
     discard
   elif not hasBody:
@@ -39,16 +39,20 @@ proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch, hasBody: bool) =
   else:
     store.storeResponse(sent, ctx.res, who, began = fetch.at)
 
+proc invalidateSent(store: CacheStore, ctx: NaviContext, target: Url) =
+  ## Drop what is stored for every URL that an unsafe request for `target` went to.
+  store.invalidate(target)
+  store.invalidate(ctx.req.url)
+  store.invalidate(ctx.exchange.url)
+  for url in ctx.exchange.changed: store.invalidate(url)
+
 proc settleUnsafe(store: CacheStore, ctx: NaviContext, target: Url) =
-  ## Invalidate what an unsafe request changed: the targets it had, unless the answer was
-  ## an error, and what the response names.
+  ## Invalidate what an unsafe request changed: the URLs it went to, unless the first
+  ## answer was an error, and what the response names.
   let ex = ctx.exchange
-  for url in ex.changed: store.invalidate(url)
   if ex.redirected or ctx.res.status in 200 .. 399:
-    store.invalidate(target)
-    let final = if ex.answered: ex.url else: ctx.req.url
-    store.invalidate(final)
-    store.invalidateNamed(final, ctx.res)
+    store.invalidateSent(ctx, target)
+    store.invalidateNamed(if ex.answered: ex.url else: ctx.req.url, ctx.res)
 
 proc checkServed(ctx: NaviContext) =
   ## For a response from the store, what the engine does for one from the network.
@@ -71,14 +75,16 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
     ex.answered = false
     ex.changed.setLen 0
     let target = ctx.req.url
+    ex.url = target
     let safe = ctx.req.verb.isSafe
     let cacheable = isCacheableRequest(ctx.req)
     var lk = Lookup(kind: fMiss)
     var key: string
     if cacheable:
-      let who = identity(ctx.client.config, ctx.req.credentials(ex))
-      key = entryKey(ctx.req, who)
-      lk = store.lookup(ctx.req.asSent(ctx.client.jar, ex), who)
+      let asked = ctx.req.asSent(ctx.client.jar, ex)
+      let who = identity(ctx.client.config, asked)
+      key = entryKey(asked, who)
+      lk = store.lookup(asked, who)
     if lk.kind == fFresh:
       ctx.res = lk.toResponse                       # short-circuit: no request
       checkServed(ctx)
@@ -93,29 +99,31 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
         failure = nil
         ex.answered = false
         ex.redirected = false
+        ex.error = nil
         for (k, v) in lk.revalidationHeaders: ctx.req.headers[k] = v
         try:
           chainNext(ctx)
-        except HttpError as e:
-          # navi's throw-on-non-2xx fires first; the answer counts all the same.
-          failure = e
-          ctx.res = e.response
-        except CatchableError:
-          # The server may have done it nevertheless.
-          if not safe: store.invalidate(target)
-          raise
+        except CatchableError as e:
+          failure = ex.error
+          if failure.isNil or e != failure:
+            # No answer, or a middleware failed after it. The server may have done what
+            # was asked nevertheless.
+            if not safe: store.invalidateSent(ctx, target)
+            raise
+          # navi's throw-on-non-2xx: the answer counts all the same.
+          ctx.res = failure.response
         finally:
           for (k, _) in lk.revalidationHeaders: ctx.req.headers.del(k)
         if lk.kind != fStale or ctx.res.status != 304: break
-        let who = identity(ctx.client.config, ctx.req.credentials(ex))
-        if not ex.redirected and
-           entryKey(ctx.req.asSent(ctx.client.jar, ex), who) == key:
+        let sent = ctx.req.asSent(ctx.client.jar, ex)
+        if not ex.redirected and lk.matches(sent) and
+           entryKey(sent, identity(ctx.client.config, sent)) == key:
           ctx.res = lk.refreshed(ctx.res)
           confirmed = true
           failure = nil
           break
-        # The 304 came from another URL (or for other credentials), whose validator only
-        # looks the same. Ask again, without the condition.
+        # The 304 is about another URL, or about the page of another user, whose validator
+        # only looks the same. Ask again, without the condition.
         lk = Lookup(kind: fMiss)
       if cacheable: settle(store, ctx, fetch, hasBody = confirmed or not ex.toSink)
       if not safe: settleUnsafe(store, ctx, target)

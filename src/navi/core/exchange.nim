@@ -20,10 +20,13 @@ type
     answered*: bool             ## a response came from the network, and not from a
                                 ## middleware
     redirected*: bool           ## a redirect was followed on the way to it
-    url*: Url                   ## the request that got the response
+    url*: Url                   ## where the last request went, the one that got the
+                                ## response if there is one
     headers*: Headers           ## its header fields as they were sent
     authorization*: seq[string] ## the caller's credentials, without a digest answer
-    error*: ref HttpError       ## what the response was raised as, if it was
+    error*: ref HttpError       ## what the response was raised as, if it was; an
+                                ## `HttpError` of a request that a middleware makes on
+                                ## its own is another one
     changed*: seq[Url]          ## targets of unsafe requests that led to a redirect
 
 when defined(js):

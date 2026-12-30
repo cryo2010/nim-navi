@@ -111,7 +111,8 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`mw.cache` no longer serves the response of one user to another.** With a shared store,
   or an `Authorization` header per request, the second user got what the first had
   fetched. A response is now only reused for the credentials it was fetched with
-  (`config.auth` or the header), and `Vary` also sees the cookies the jar adds. A
+  (`config.auth` or the header) and for the same `Host` header, and `Vary` also sees the
+  cookies the jar adds. A 304 for another user confirms nothing. A
   middleware that sets credentials (`mw.bearer`, `mw.basic`) must come before `mw.cache`:
   after it, nothing is reused (#543).
 - **`mw.cache` no longer stores the answer of a redirect's target under the original URL.**
@@ -531,7 +532,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   `mw.concurrencyLimit` could run more requests than its limit when one was given up, or
   one that came at the right moment overtook the queue.
 - **`mw.cache` no longer returns outdated responses** (#546). A PUT, POST, PATCH or DELETE
-  that succeeds drops what is stored for its URL. `Age` and `Date` count toward the age.
+  that succeeds, or fails with no answer, drops what is stored for its URL and for those
+  it was redirected to. An `HttpError` from a request that a middleware makes on its own
+  is no longer taken for the answer, and stored. `Age` and `Date` count toward the age.
   `Cache-Control` on a request is honored: `no-cache`, `max-age`, `min-fresh`, `max-stale`
   and `only-if-cached`, which gives a 504 on a miss. An error response replaces the stored
   one, a 304 without `Cache-Control` renews the entry for its old lifetime, and a hit

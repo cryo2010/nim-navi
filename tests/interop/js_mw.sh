@@ -16,6 +16,7 @@ import http from 'node:http';
 let count = 0;
 const server = http.createServer((req, res) => {
   count += 1;
+  if (req.url === '/silent') return;
   if (req.url === '/redirect') {
     res.writeHead(302, { Location: '/one?' + count, 'Cache-Control': 'no-store' });
     return res.end();

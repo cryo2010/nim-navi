@@ -830,7 +830,7 @@ api.config.middleware = @[
   shared `store` to reuse a cache across clients. `newCacheStore(maxBytes = 64 MiB,
   maxEntries = 10_000)` sets its limits: beyond them the least recently used responses are
   dropped, and one over a quarter of `maxBytes` is not stored.
-  A response is only reused for the `Authorization` it was fetched with, and `Vary` sees the
+  A response is only reused for the `Authorization` and `Host` it was fetched with, and `Vary` sees the
   request as it is sent, jar cookies included. What else tells users apart (a client
   certificate, or a cookie or API key header that the server does not name in `Vary`) is
   not known to the cache: give such clients a store each. The answer to a redirected

@@ -54,14 +54,16 @@ proc noteStart(req: Request) =
   let e = req.exchangeOf
   if e == nil: return
   e.redirected = false
+  e.url = req.url
   e.authorization = req.headers.getAll("authorization")
 
-proc noteRedirect(req: Request) =
-  ## For the `Exchange`: `req` was answered with a redirect that is followed.
+proc noteRedirect(req, follow: Request) =
+  ## For the `Exchange`: `req` was answered with a redirect, and `follow` is sent next.
   let e = req.exchangeOf
   if e == nil: return
   e.redirected = true
   if not req.verb.isSafe: e.changed.add req.url
+  e.url = follow.url
 
 proc noteAnswer(req: var Request) =
   ## For the `Exchange`: `req`, as it was sent, has its response. Takes the header
@@ -69,7 +71,6 @@ proc noteAnswer(req: var Request) =
   let e = req.exchangeOf
   if e == nil: return
   e.answered = true
-  e.url = req.url
   e.headers = move req.headers
 
 proc h1ExpectMs*(req: Request, produced: bool): int =
@@ -572,8 +573,9 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
         break
       if not preservesBody(resp.status, rreq.verb):
         bodyDropped = true            # the producer goes with the body (#395)
-      noteRedirect(rreq)
-      rreq = redirectRequest(rreq, resp.status, location)
+      let follow = redirectRequest(rreq, resp.status, location)
+      noteRedirect(rreq, follow)
+      rreq = follow
       inc hops
     else:
       break

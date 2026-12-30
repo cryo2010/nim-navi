@@ -1,12 +1,12 @@
 ## Batteries middleware: cache + rate-limit cores (unit) and the cache middleware
 ## end to end on the sync client, plus sync factory instantiation.
 
-import std/[unittest, strutils, times, monotimes]
+import std/[unittest, strutils, times, monotimes, os, sets]
+import std/net except TimeoutError
 import navi
 import navi/mw                                   # sync factories: cache/rateLimit/...
 import navi/core/[request, response, headers, url]
 import navi/private/mw/[httpcache, ratelimit]    # the pure cores, for unit tests
-import ./support                                 # CacheSrv / startCache
 import ./support_script
 
 proc req(verb: HttpVerb, url: string, hdrs: openArray[(string, string)] = []): Request =
@@ -157,6 +157,85 @@ suite "cache core (RFC 9111 subset)":
     check s.lookup(req(GET, "http://y/b")).kind == fFresh
     check s.len == 2
 
+  test "each part of the identity counts (#543)":
+    var seen: HashSet[string]
+    template other(change: untyped) =
+      block:
+        var config {.inject.} = initNaviConfig()
+        var sent {.inject.} = req(GET, "http://x/")
+        change
+        let who = identity(config, sent)
+        check who notin seen
+        check "secret" notin who
+        seen.incl who
+    other: discard
+    check "" in seen
+    other: sent.headers["authorization"] = "secret"
+    other: sent.headers["authorization"] = "secret2"
+    other: config.auth = digestAuth("u", "secret")
+    other: config.auth = digestAuth("u", "secret2")
+    other: config.auth = digestAuth("u2", "secret")
+    other: config.auth = digestAuth("usecret", "")
+    other: sent.headers["host"] = "a.test"
+    other: sent.headers["host"] = "b.test"
+    other: config.unixSocket = "/a.sock"
+    other: config.unixSocket = "/b.sock"
+    other: config.tls.insecureSkipVerify = true
+    other: config.decompress = false
+    other: config.maxRedirects = 0
+
+  test "a server error leaves the entry alone":
+    let s = newCacheStore()
+    let r = req(GET, "http://x/a")
+    s.storeResponse(r, resp(200, {"cache-control": "max-age=60"}, "good"))
+    s.storeResponse(r, resp(503, {"cache-control": "max-age=60"}, "bad"))
+    check s.lookup(r).toResponse.body == "good"
+
+  test "a 304 updates the fields it may, and is as old as it says":
+    let s = newCacheStore()
+    let r = req(GET, "http://x/a")
+    s.storeResponse(r, resp(200, {"cache-control": "max-age=60", "etag": "1", "age": "50",
+      "date": "Sat, 01 Jan 2000 00:00:00 GMT", "content-length": "6",
+      "content-encoding": "x", "x-old": "kept", "x-new": "1"}, "stored"))
+    let served = s.lookup(r).refreshed(resp(304, {"content-length": "0",
+      "content-encoding": "y", "content-range": "z", "connection": "close",
+      "transfer-encoding": "chunked", "x-new": "2"}, ""))
+    for (name, value) in {"content-length": "6", "content-encoding": "x", "x-old": "kept",
+                          "x-new": "2", "age": "", "date": "", "content-range": "",
+                          "connection": "", "transfer-encoding": ""}:
+      check served.headers.get(name) == value
+    s.storeResponse(r, served)
+    check s.lookup(r).kind == fFresh
+
+  test "Vary with too many names counts as `*`":
+    let s = newCacheStore()
+    let r = req(GET, "http://x/a")
+    for (n, kind) in {32: fFresh, 33: fMiss}:
+      var names: seq[string]
+      for i in 0 ..< n: names.add "x-" & $i
+      s.storeResponse(r, resp(200, {"cache-control": "max-age=60",
+                                    "vary": names.join(",")}, "hi"))
+      check s.lookup(r).kind == kind
+
+  test "Pragma: no-cache counts without a Cache-Control":
+    let s = newCacheStore()
+    s.storeResponse(req(GET, "http://x/a"), resp(200, {"cache-control": "max-age=60"}, "hi"))
+    check s.lookup(req(GET, "http://x/a", {"pragma": "no-cache"})).kind == fMiss
+    check s.lookup(req(GET, "http://x/a", {"pragma": "no-cache",
+                                           "cache-control": "max-age=9"})).kind == fFresh
+
+  test "of two max-age the smaller counts, and the time on the way too":
+    let s = newCacheStore()
+    let r = req(GET, "http://x/a")
+    for value in ["max-age=60, max-age=5", "max-age=5, max-age=60"]:
+      s.storeResponse(r, resp(200, {"cache-control": value}, "hi"), now = at(0))
+      check s.lookup(r, now = at(4)).kind == fFresh
+      check s.lookup(r, now = at(5)).kind == fMiss
+    s.storeResponse(r, resp(200, {"cache-control": "max-age=60"}, "hi"), now = at(0),
+                    began = at(-20))
+    check s.lookup(r, now = at(39)).kind == fFresh
+    check s.lookup(r, now = at(40)).kind == fMiss
+
 suite "cache core (bounds, #545)":
   let keep = {"cache-control": "max-age=60"}
 
@@ -193,6 +272,23 @@ suite "cache core (bounds, #545)":
     check s.lookup(req(GET, "http://x/big")).kind == fMiss
     check s.lookup(req(GET, "http://x/small")).kind == fFresh
 
+  test "a store of many entries can be freed":
+    # One entry freeing the next from within would run out of stack.
+    var freed: bool
+    var th: Thread[ptr bool]
+    proc fill(freed: ptr bool) {.thread.} =
+      {.cast(gcsafe).}:
+        block:
+          let s = newCacheStore(maxBytes = 1 shl 28, maxEntries = 100_000)
+          for i in 0 ..< 100_000:
+            s.storeResponse(req(GET, "http://x/" & $i),
+                            resp(200, {"cache-control": "max-age=60"}, ""))
+          doAssert s.len == 100_000
+        freed[] = true
+    createThread(th, fill, addr freed)
+    joinThread(th)
+    check freed
+
   test "the limits must be positive":
     expect ValueError: discard newCacheStore(maxBytes = 0)
     expect ValueError: discard newCacheStore(maxEntries = 0)
@@ -212,56 +308,26 @@ suite "rate-limit core (token bucket)":
     check b.take() == 0            # burst 2
     check b.take() > 0             # empty: must wait (~10ms at 100/s)
 
+  test "the wait is the real one, however long":
+    let b = newTokenBucket(perSec = 0.001, burst = 1)
+    let now = epochTime()
+    check b.take(now = now) == 0
+    check b.take(now = now) == 1_000_000
+
+  test "a late timer does not lower the rate, and an idle one gives no extra burst":
+    let b = newTokenBucket(perSec = 128, burst = 1)
+    let now = 1024.0
+    check b.take(now = now) == 0
+    check b.take(now = now) == 8
+    for _ in 0 ..< 8:                                      # all of them are due
+      check b.take(waited = true, now = now + 1 / 16) == 0
+    check b.take(waited = true, now = now + 1 / 16) == 8
+    check b.take(now = now + 3600) == 0
+    check b.take(now = now + 3600) == 8
+
   test "perSec 0 means unlimited":
     let b = newTokenBucket(perSec = 0)
     for _ in 0 ..< 5: check b.take() == 0
-
-# --- end-to-end cache middleware on the sync client ---------------------------
-
-suite "cache middleware (sync, end to end)":
-  test "a fresh response is served from cache without a second request":
-    var count = 0
-    var c = CacheSrv(count: addr count, requests: 1, maxAge: 300)
-    var th: Thread[CacheSrv]
-    startCache(th, c)
-    var cfg = initNaviConfig()
-    cfg.middleware = @[cache()]
-    let api = newNavi(cfg)
-    let url = "http://127.0.0.1:" & $c.port & "/x"
-    check api.get(url).body == "payload"
-    check api.get(url).body == "payload"     # served from cache; no 2nd connection
-    joinThread(th)
-    check count == 1
-
-  test "a stale response is revalidated and refreshed on 304":
-    var count = 0
-    var c = CacheSrv(count: addr count, requests: 2, maxAge: 0, etag: "\"v1\"")
-    var th: Thread[CacheSrv]
-    startCache(th, c)
-    var cfg = initNaviConfig()
-    cfg.middleware = @[cache()]
-    let api = newNavi(cfg)
-    let url = "http://127.0.0.1:" & $c.port & "/x"
-    check api.get(url).body == "payload"     # stored (stale: max-age=0 + ETag)
-    let r2 = api.get(url)                     # revalidates -> 304 -> serve stored
-    check r2.status == 200
-    check r2.body == "payload"
-    joinThread(th)
-    check count == 2
-
-  test "a no-store response is not cached":
-    var count = 0
-    var c = CacheSrv(count: addr count, requests: 2, noStore: true)
-    var th: Thread[CacheSrv]
-    startCache(th, c)
-    var cfg = initNaviConfig()
-    cfg.middleware = @[cache()]
-    let api = newNavi(cfg)
-    let url = "http://127.0.0.1:" & $c.port & "/x"
-    discard api.get(url)
-    discard api.get(url)                      # not cached: both hit the server
-    joinThread(th)
-    check count == 2
 
 const mwBackendName = "sync"
 template waitFor(x: untyped): untyped = x
@@ -269,10 +335,11 @@ template waitFor(x: untyped): untyped = x
 include ./mw_batteries_spec
 
 suite "rateLimit (sync)":
+  let canned = NaviMiddleware(proc(ctx: NaviContext) =
+    ctx.res = initResponse(200, "OK", "HTTP/1.1", initHeaders(), "ok"))
+
   test "the wait counts against timeouts.total (#547)":
-    let origin = NaviMiddleware(proc(ctx: NaviContext) =
-      ctx.res = initResponse(200, "OK", "HTTP/1.1", initHeaders(), "ok"))
-    let api = withMw(rateLimit(perSec = 0.05, burst = 1), origin)
+    let api = withMw(rateLimit(perSec = 0.05, burst = 1), canned)
     api.config.timeouts.total = 200
     check api.get("http://mw.test/").status == 200
     let start = getMonoTime()
@@ -280,16 +347,48 @@ suite "rateLimit (sync)":
       expect TimeoutError: discard api.get("http://mw.test/")
     check (getMonoTime() - start).inMilliseconds < 5000        # and not 20 s each
 
+  test "a wait longer than any single sleep raises at once, too":
+    let api = withMw(rateLimit(perSec = 0.001, burst = 1), canned)
+    api.config.timeouts.total = 70_000
+    discard api.get("http://mw.test/")
+    let start = getMonoTime()
+    expect TimeoutError: discard api.get("http://mw.test/")
+    check (getMonoTime() - start).inMilliseconds < 5000
+
+  test "a cancelled request does not wait":
+    let api = withMw(rateLimit(perSec = 0.1, burst = 1), canned)
+    discard api.get("http://mw.test/")
+    let token = newCancelToken()
+    token.cancel()
+    let start = getMonoTime()
+    expect RequestCancelledError: discard api.get("http://mw.test/", cancel = token)
+    check (getMonoTime() - start).inMilliseconds < 5000
+
   test "what is left of timeouts.total bounds the request itself (#547)":
-    var left = 0
-    let api = withMw(
-      NaviMiddleware(proc(ctx: NaviContext) =
-        try: ctx.next()
-        finally: left = ctx.req.deadlineMs),
-      rateLimit(perSec = 20, burst = 1))
-    api.config.timeouts.total = 5000
-    let s = startScript(answer(200), answer(200))
-    discard api.get(s.url)
-    discard api.get(s.url)
-    check left in 1 .. 4990
-    discard s.stop()
+    let silent = newSocket()          # connects, and never answers
+    silent.bindAddr(Port(0), "127.0.0.1")
+    silent.listen()
+    let url = "http://127.0.0.1:" & $silent.getLocalAddr()[1].int & "/"
+    let api = withMw(NaviMiddleware(proc(ctx: NaviContext) =
+      sleep(700)
+      ctx.next()))
+    api.config.timeouts.total = 1000
+    for streamed in [false, true]:
+      proc chunk(): string {.gcsafe, raises: [CatchableError].} =      # without end
+        sleep(20)
+        "x"
+      let start = getMonoTime()
+      expect TimeoutError:
+        if streamed: discard api.request(POST, url, body = chunk)
+        else: discard api.get(url)
+      check (getMonoTime() - start).inMilliseconds in 900 .. 1500      # and not 1700
+    silent.close()
+
+suite "parallel with mw.cache (sync)":
+  test "each request goes through the cache":
+    let s = startScript(answer(200, [fresh60], "one"), answer(200, [fresh60], "two"))
+    let api = withMw(cache())
+    for _ in 0 ..< 2:
+      let all = api.parallel([s.url("/1"), s.url("/2")])
+      check (all[0].body, all[1].body) == ("one", "two")
+    check s.stop().len == 2

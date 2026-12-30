@@ -190,18 +190,20 @@ proc parseHttpDate(s: string): Option[Time] =
 
 proc uriKey(url: Url): string = url.originKey & url.requestTarget
 
-proc identity*(config: NaviConfigBase, authorization: seq[string]): string =
-  ## What else but the request decides about the answer: the credentials, i.e. the
-  ## `Authorization` header or, without one, those of digest auth, and the settings that
-  ## make a response of one client the wrong one for another. "" for none of it, else a
-  ## hash, so that the store holds no credentials.
+proc identity*(config: NaviConfigBase, sent: Request): string =
+  ## What else but the URL and `Vary` decides about the answer: the credentials, i.e. the
+  ## `Authorization` header or, without one, those of digest auth; a `Host` header, which
+  ## names another site than the URL; and the settings that make a response of one client
+  ## the wrong one for another. "" for none of it, else a hash, so that the store holds no
+  ## credentials.
   var parts: string
   template part(name: char, value: string) =
     parts.add name & $value.len & ':' & value
-  for value in authorization: part('a', value)
-  if authorization.len == 0 and config.auth.kind == akDigest:
+  for value in sent.headers.getAll("authorization"): part('a', value)
+  if parts.len == 0 and config.auth.kind == akDigest:
     part('u', config.auth.user)
     part('p', config.auth.pass)
+  for value in sent.headers.getAll("host"): part('h', value.toLowerAscii)
   if config.unixSocket.len > 0: part('s', config.unixSocket)
   if config.tls.insecureSkipVerify: part('v', "")
   if not config.wantsDecompress: part('d', "")
@@ -283,19 +285,18 @@ proc gatewayTimeout*(): Response =
   initResponse(504, "Gateway Timeout", "HTTP/1.1", initHeaders(), "")
 
 proc asSent*(req: Request, jar: CookieJar, e: Exchange): Request =
-  ## `req` as the server saw it, for `Vary`. Before it is sent, that is with the cookies
-  ## the jar has now.
+  ## `req` as the server saw it, for `Vary` and `identity`, but with the caller's
+  ## `Authorization` instead of a digest answer. Before it is sent, that is with the
+  ## cookies the jar has now.
   result = req
   if e.answered:
     result.url = e.url
     result.headers = e.headers
+    result.headers.del("authorization")
+    for value in e.authorization: result.headers.add("authorization", value)
     for name in conditionals: result.headers.del(name)     # ours, see `lookup`
   else:
     applyCookies(jar, result)
-
-proc credentials*(req: Request, e: Exchange): seq[string] =
-  ## The `Authorization` that `req` is or was sent with, before a digest answer.
-  if e.answered: e.authorization else: req.headers.getAll("authorization")
 
 proc lookup*(store: CacheStore, req: Request, who = "", now = getTime()): Lookup =
   ## Find a stored entry for `req` and classify it fresh / stale / miss. A stale
@@ -314,6 +315,10 @@ proc lookup*(store: CacheStore, req: Request, who = "", now = getTime()): Lookup
     Lookup(kind: fStale, entry: e, age: age)      # revalidatable
   else:
     Lookup(kind: fMiss)                 # stale and no validator: not usable
+
+proc matches*(lk: Lookup, sent: Request): bool =
+  ## Whether the entry is one for `sent` as far as `Vary` goes.
+  varyKeyFor(sent, lk.entry.vary) == lk.entry.varyKey
 
 proc toResponse*(lk: Lookup): Response =
   ## The cached response to serve on a fresh hit, with its current `Age`.

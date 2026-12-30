@@ -250,6 +250,8 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
     controller = newAbortController()
     if wantCancel:
       hook = cancel.armHook(proc() {.gcsafe, raises: [].} = controller.abort())
+  let e = req.exchangeOf
+  if e != nil: e.url = req.url
   var signal: JsObject
   let haveController = wantCancel or wantGated
   if haveController and timeout > 0: signal = anySignal(signalOf(controller), abortAfter(timeout))
@@ -267,11 +269,10 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
     raise fetchRejected()
   finally:
     cancel.disarmHook(hook)
-  let e = req.exchangeOf
   if e != nil:
     e.answered = true
     e.redirected = res["redirected"].to(bool)
-    e.url = if e.redirected: parseUrl($res["url"].to(cstring)) else: req.url
+    if e.redirected: e.url = parseUrl($res["url"].to(cstring))
     e.headers = req.headers
     e.authorization = req.headers.getAll("authorization")
   if wantGated:

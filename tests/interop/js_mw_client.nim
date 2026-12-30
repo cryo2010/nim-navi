@@ -2,9 +2,11 @@
 ## know about the sending comes from `fetch` here, and `mw.rateLimit` has to end its own
 ## wait, since no guard around the request does.
 
-import std/strutils
+import std/[importutils, strutils]
 import navi/js
 import navi/js/mw
+
+privateAccess(CancelToken)
 
 const base = "http://127.0.0.1:9523"
 
@@ -19,6 +21,9 @@ proc get(api: Navi, path: string, name = "", value = ""): Future[string] {.async
   var fields = initHeaders()
   if name.len > 0: fields[name] = value
   return (await api.request(GET, base & path, headers = fields)).body
+
+proc setDocument() {.importjs: "(globalThis.document = {})".}
+proc delDocument() {.importjs: "(delete globalThis.document)".}
 
 proc cacheWorks() {.async.} =
   let store = newCacheStore()
@@ -37,6 +42,11 @@ proc cacheWorks() {.async.} =
   doAssert (await api.get("/vary-cookie")) == anonymous
   discard await api.get("/login")
   doAssert (await api.get("/vary-cookie")) != anonymous
+  # In a browser nobody can tell which cookies were sent.
+  setDocument()
+  let browser = withMw(cache())
+  delDocument()
+  doAssert (await browser.get("/vary-cookie")) != (await browser.get("/vary-cookie"))
   # a redirect (#544)
   let first = await api.get("/redirect")
   doAssert first.startsWith("/one ")
@@ -74,21 +84,46 @@ proc outcome(f: Future[Response]): Future[string] {.async.} =
   except TimeoutError: return "timeout"
   except RequestCancelledError: return "cancelled"
 
+proc nowMs(): float {.importjs: "performance.now()".}
+proc sleep(ms: int): Future[void] {.importjs: "(new Promise(r => setTimeout(r, #)))".}
+proc timers(): int {.importjs:
+  "(process.getActiveResourcesInfo().filter(x => x === 'Timeout').length)".}
+
 proc rateLimitWorks() {.async.} =
   let canned: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
     ctx.res = initResponse(200, "OK", "HTTP/1.1", initHeaders(), "ok")
-  let api = withMw(rateLimit(perSec = 1, burst = 1), canned)
+  let limit = rateLimit(perSec = 1, burst = 1)
+  let api = withMw(limit, canned)
+  let hasty = withMw(limit, canned)
+  hasty.config.timeouts.total = 50
   doAssert (await outcome(api.request(GET, base))) == "ok"
   let token = newCancelToken()
   var late, cancelled: seq[Future[string]]
   for _ in 0 ..< 10: cancelled.add outcome(api.request(GET, base, cancel = token))
-  api.config.timeouts.total = 50
-  for _ in 0 ..< 10: late.add outcome(api.request(GET, base))
+  for _ in 0 ..< 10: late.add outcome(hasty.request(GET, base))
+  await sleep(20)                         # the first one waits for its token
   token.cancel()
   for f in cancelled: doAssert (await f) == "cancelled"
   for f in late: doAssert (await f) == "timeout"
-  api.config.timeouts.total = 10_000      # what gave up would have been 20 s of debt
-  doAssert (await outcome(api.request(GET, base))) == "ok"
+  doAssert timers() == 0, "a wait left its timer behind"
+  # What gave up would have been 20 s of debt.
+  let unused = newCancelToken()
+  doAssert (await outcome(api.request(GET, base, cancel = unused))) == "ok"
+  doAssert unused.hooks.len == 0, "a wait left its hook behind"
+  # What the middleware leaves of `timeouts.total` bounds the request itself.
+  let slow: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
+    await sleep(700)
+    await ctx.next()
+  let bounded = withMw(slow)
+  bounded.config.timeouts.total = 1000
+  bounded.config.retry.limit = 0
+  let start = nowMs()
+  try:
+    discard await bounded.request(GET, base & "/silent")
+    doAssert false, "an answer from /silent"
+  except CatchableError: discard
+  let took = nowMs() - start
+  doAssert took >= 900 and took < 1500, "took " & $took      # and not 1700
   echo "OK: mw.rateLimit"
 
 proc failed() {.importjs: "(process.exitCode = 1)".}
