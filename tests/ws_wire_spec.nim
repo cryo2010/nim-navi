@@ -30,6 +30,17 @@ template errorOf(value: untyped): string =
     except CatchableError as e: got = $e.name
     got
 
+template sentBy(peer: WsPeer): string =
+  ## What the client sent, "." for the end of a message: `one|two.` has two fragments.
+  var all = ""
+  for f in peer.ended.frames:
+    all.add (case f.opcode
+             of opText, opBinary: f.payload
+             of opContinuation: "|" & f.payload
+             else: "<" & $f.opcode & ">")
+    if f.opcode in {opText, opBinary, opContinuation} and f.fin: all.add "."
+  all
+
 suite "the wire of a WebSocket, " & backendName:
   test "no line break or NUL should get into the handshake, on any protocol":
     scenario:
@@ -135,6 +146,106 @@ suite "the wire of a WebSocket, " & backendName:
     check frames.mapIt(it.payload)[0 .. 3] == @["a", "", "b", ""]
     check frames.mapIt(it.opcode)[0 .. 3] ==
       @[opText, opContinuation, opBinary, opContinuation]
+
+  test "no message should start inside one that is streamed out":
+    const refusal = "navi: a stream(writer) block is open on this WebSocket"
+    let peer = startWsPeer(WsPeerPlan())
+    scenario:
+      let ws = await api(false).websocket(peer.url)
+      template refused(call: untyped) =
+        try:
+          call
+          check false
+        except IOError as e: check e.msg.splitLines[0] == refusal
+      var late: WsWriter
+      ws.stream(writer):
+        refused(await ws.send("x"))                        # before anything is written, too
+        await writer.write("one")
+        refused(await ws.send("x"))
+        refused(await ws.send("x", binary = true))
+        refused:
+          ws.stream(other): await other.write("x")
+        refused:
+          ws.streamBinary(other): await other.write("x")
+        await ws.ping("?")
+        await writer.write("two")
+        late = writer
+      check errorOf((await late.write("x"); true)) == "IOError"
+      await ws.send("three")
+      await ws.close()
+    check peer.sentBy == "one<opPing>|two|.three.<opClose>"
+
+  test "a streamed message should be finished however its block is left":
+    let peer = startWsPeer(WsPeerPlan())
+    scenario:
+      let ws = await api(false).websocket(peer.url)
+      when backendName == "sync":
+        proc leaves(): string =
+          ws.stream(writer):
+            await writer.write("one")
+            if ws.headers.len > 0: return "early"
+          "late"
+      else:
+        proc leaves(): Future[string] {.async.} =
+          ws.stream(writer):
+            await writer.write("one")
+            if ws.headers.len > 0: return "early"
+          return "late"
+      check (await leaves()) == "early"
+      for i in 1 .. 2:
+        ws.stream(writer):
+          await writer.write($i)
+          if i == 1: break
+          await writer.write("more")
+      await ws.close()
+    check peer.sentBy == "one|.1|.2|more|.<opClose>"
+
+  test "a streamed message should not be finished when its block raises":
+    for defect in [false, true]:
+      let peer = startWsPeer(WsPeerPlan())
+      scenario:
+        let ws = await api(false).websocket(peer.url)
+        var got = ""
+        try:
+          ws.stream(writer):
+            await writer.write("one")
+            if defect: raise newException(IndexDefect, "own")
+            raise newException(KeyError, "own")
+        except KeyError, IndexDefect: got = getCurrentExceptionMsg()
+        check "own" in got
+        check errorOf((await ws.send("x"); true)) == "IOError"
+        await ws.close()
+      check peer.sentBy == (if defect: "one<opClose>" else: "one")
+
+  when backendName != "sync":
+    test "writes that are not waited for should make one message":
+      let peer = startWsPeer(WsPeerPlan())
+      scenario:
+        let ws = await api(false).websocket(peer.url)
+        ws.stream(writer):
+          let a = writer.write("a".repeat(8 shl 20))       # it cannot leave at once
+          let b = writer.write("b")
+          await a
+          await b
+        await ws.close()
+      check peer.ended.frames.mapIt((it.opcode, it.payload.len, it.fin)) ==
+        @[(opText, 8 shl 20, false), (opContinuation, 1, false),
+          (opContinuation, 0, true), (opClose, 2, true)]
+
+    test "a send from another task should be refused while a block is open":
+      let peer = startWsPeer(WsPeerPlan())
+      scenario:
+        let ws = await api(false).websocket(peer.url)
+        proc other(): Future[string] {.async.} =
+          await sleepAsync(20.ms)
+          try: await ws.send("x")
+          except IOError as e: return e.msg.splitLines[0]
+        let pending = other()
+        ws.stream(writer):
+          await writer.write("one")
+          check (await pending) == "navi: a stream(writer) block is open on this WebSocket"
+        await ws.close()
+      check peer.sentBy == "one|.<opClose>"
 
   test "a tunnel that the answer to the handshake ends should read as 1006 (h2)":
     let peer = startWsPeer(WsPeerPlan(h2: true, ends: peNoTunnel))

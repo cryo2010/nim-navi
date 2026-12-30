@@ -215,6 +215,7 @@ type
     ws: WebSocket
     binary: bool
     buf: string
+    failed: bool             ## the `stream` block has raised
 
 proc openStreamReader(ws: WebSocket): Future[WsReader] {.async.} =
   ## The runtime delivers whole messages, so a close can never interrupt one
@@ -252,14 +253,20 @@ proc write*(w: WsWriter, data: string): Future[void] {.async.} =
   ## Buffer a fragment; the whole message is sent when the `stream` block exits.
   w.buf.add data
 
+proc abandon(w: WsWriter) = w.failed = true
+
 proc finishWrite(w: WsWriter): Future[void] {.async.} =
+  if w.failed: return
   await w.ws.send(w.buf, binary = w.binary)
 
 template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped) =
   block:
     let writer {.inject.} = openWriter(ws, isBinary)
-    body
-    await writer.finishWrite()
+    try: body
+    except:
+      writer.abandon()
+      raise
+    finally: await writer.finishWrite()      # also when `body` leaves by `return` or `break`
 
 template stream*(ws: WebSocket; writer, body: untyped): untyped =
   ## Send the next message; `write` buffers fragments, sent whole on block exit.

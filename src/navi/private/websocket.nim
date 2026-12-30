@@ -57,6 +57,7 @@ type
     sendMs: int               ## `timeouts.total` at the open: the bound on one send
     over: bool                ## nothing more may be received: the caller has closed the
                               ## WebSocket, or its end has been reported
+    streaming: bool           ## a `stream(writer)` block is open, its message unfinished
     failure: ref CatchableError  ## what ended the WebSocket, if it was an error: raised
                               ## by every later receive
   WebSocket* = ref WebSocketObj
@@ -468,11 +469,20 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
       "navi: config.http " & $httpset & " permits no usable WebSocket transport on " &
       "the sync client (h2/h3 need TLS; h3 also needs {H3} + -d:naviHttp3)")
 
+proc checkNoWriter(ws: WebSocket) =
+  ## A message must not start inside another one: the fragments of two would mix, and the
+  ## peer fails the connection (RFC 6455 5.4). Raise instead of waiting for the end of the
+  ## block, which is the caller's own.
+  if ws.streaming:
+    raise newException(IOError, "navi: a stream(writer) block is open on this WebSocket")
+
 proc send*(ws: WebSocket, data: string, binary = false) =
   ## Send a text (default) or binary message. Client frames are masked. Raises
   ## `IOError` once the WebSocket is closed (or closing), rather than writing into
-  ## a torn-down transport and failing with whatever the socket layer says.
+  ## a torn-down transport and failing with whatever the socket layer says, and inside a
+  ## `stream(writer)` block, whose message is not finished.
   if not ws.open: raise newException(IOError, "navi: send on a closed WebSocket")
+  ws.checkNoWriter()
   ws.sendRaw(encodeFrame(if binary: opBinary else: opText, data))
 
 proc ping*(ws: WebSocket, data = "") =
@@ -674,6 +684,7 @@ type
     ws: WebSocket
     binary: bool
     started: bool
+    done: bool               ## the `stream` block has ended
 
 proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
   ## The next non-control frame (data / continuation / close), or a piece of a large one,
@@ -854,6 +865,8 @@ template each*(r: WsReader; chunk, body: untyped): untyped =
 proc openWriter(ws: WebSocket, binary: bool): WsWriter =
   ## Not constructed in the `stream` templates, whose `ws` parameter would replace the
   ## name of the field as well.
+  ws.checkNoWriter()
+  ws.streaming = true
   WsWriter(ws: ws, binary: binary)
 
 proc write*(w: WsWriter, data: string) =
@@ -861,23 +874,34 @@ proc write*(w: WsWriter, data: string) =
   ## WebSocket is closed (or closing), like `send`, rather than writing a fragment
   ## into a torn-down transport and failing with whatever the socket layer says.
   if not w.ws.open: raise newException(IOError, "navi: write on a closed WebSocket")
+  if w.done: raise newException(IOError, "navi: write after the end of the message")
   if not w.started:
-    w.ws.sendRaw(encodeFrame(if w.binary: opBinary else: opText, data, fin = false))
     w.started = true
+    w.ws.sendRaw(encodeFrame(if w.binary: opBinary else: opText, data, fin = false))
   else:
     w.ws.sendRaw(encodeFrame(opContinuation, data, fin = false))
 
-proc leaveMessage(w: WsWriter) = w.ws.leaveMessage()
+proc leaveMessage(w: WsWriter) =
+  w.done = true
+  w.ws.leaveMessage()
+
+proc abandon(w: WsWriter) = w.done = true
+  ## After a Defect: the message must not look complete, and the connection takes no other.
 
 proc finishWrite(w: WsWriter) =
   ## Send the terminating fin frame (an empty continuation, or an empty text/binary
-  ## frame for a message with no `write`s). Raises `IOError` on a closed WebSocket
-  ## (see `write`); `streamOut`'s handler then runs its (idempotent) teardown.
-  if not w.ws.open: raise newException(IOError, "navi: write on a closed WebSocket")
-  if not w.started:
-    w.ws.sendRaw(encodeFrame(if w.binary: opBinary else: opText, "", fin = true))
-  else:
-    w.ws.sendRaw(encodeFrame(opContinuation, "", fin = true))
+  ## frame for a message with no `write`s), unless the block has failed. Raises `IOError`
+  ## on a closed WebSocket (see `write`).
+  if w.done: return
+  w.done = true
+  try:
+    if not w.ws.open: raise newException(IOError, "navi: write on a closed WebSocket")
+    let opcode = if w.started: opContinuation elif w.binary: opBinary else: opText
+    w.ws.sendRaw(encodeFrame(opcode, "", fin = true))
+    w.ws.streaming = false
+  except CatchableError:
+    w.leaveMessage()
+    raise
 
 template stream*(ws: WebSocket): WsReader =
   ## Begin receiving the next message as a stream of chunks (one per frame, or several of
@@ -891,12 +915,14 @@ template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped
   ## last-arg rule doesn't apply and the `isBinary` middle param is fine here).
   block:
     let writer {.inject.} = openWriter(ws, isBinary)
-    try:
-      body
-      writer.finishWrite()
+    try: body
     except CatchableError:
       writer.leaveMessage()
       raise
+    except Defect:
+      writer.abandon()
+      raise
+    finally: writer.finishWrite()      # also when `body` leaves by `return` or `break`
 
 template stream*(ws: WebSocket; writer, body: untyped): untyped =
   ## Send the next message as a stream of text fragments: `write` each chunk inside

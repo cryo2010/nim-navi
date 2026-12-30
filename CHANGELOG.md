@@ -117,6 +117,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   not fit. A large frame also takes about its own size of memory, no longer four times that.
 
 ### Fixed
+- **Two WebSocket messages no longer mix.** A `send` while a `ws.stream(writer)` block was
+  open put a whole message between two fragments of another. Both calls reported success, and
+  the server failed the connection with 1002. `send` and a second `stream(writer)` now raise
+  `IOError` until the block ends, from inside it and from other tasks. Two `write`s that were
+  not awaited one by one also started a message each.
+- **`return` and `break` in a `ws.stream(writer)` block finish the message.** It was left
+  open, so the next `send` broke the connection, and `navi/js` did not send it at all.
 - **`ws.stream(writer):` compiles whatever the WebSocket is called.** With a variable of any
   other name than `ws` it was an error about an undeclared field, on all four clients, and
   so was `streamBinary`.

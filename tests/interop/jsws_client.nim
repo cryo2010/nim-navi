@@ -80,6 +80,22 @@ proc echoRound() {.async.} =
   let m3 = await sock.receive()
   doAssert m3.kind == wmBinary and m3.data == "abcd", "streamed out: " & m3.data
 
+  proc leavesEarly() {.async.} =       # the message is sent all the same
+    sock.stream(writer):
+      await writer.write("early")
+      if sock != nil: return
+  await leavesEarly()
+  doAssert (await sock.receive()).data == "early"
+  var own = ""
+  try:
+    sock.stream(writer):                # and here it is not
+      await writer.write("never sent")
+      raise newException(KeyError, "own")
+  except KeyError as e: own = e.msg
+  doAssert own == "own"
+  await sock.send("next")
+  doAssert (await sock.receive()).data == "next"
+
   # The reserved local-use codes may never be sent, as on the native clients.
   var raised = false
   try: await sock.close(closeNoStatus)
