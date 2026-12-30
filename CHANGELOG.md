@@ -131,6 +131,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   gigabytes of memory and stop the event loop for seconds. Limits and cancellation now apply
   between the steps, for a buffered body as well. A sink gets a compressed HTTP/3 body in
   pieces, too (#553).
+- **`stream()`, sinks and `sse()` undo every content coding of a response.** With a list, as
+  in `Content-Encoding: gzip, br`, they delivered the encoded bytes, while a buffered call
+  decoded them. Codings on header lines of their own were missed by both. More than five
+  raise a `ValueError` (#554).
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends

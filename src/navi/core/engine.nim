@@ -315,7 +315,7 @@ template h2ReadChunk*(transport, h2, sid, capped, trailersOut: typed): string =
       let raw = h2.takeBody(sid)
       if raw.len > 0:
         capped.feed(raw,
-          if capped.encodingResolved: "" else: h2.respHeader(sid, "content-encoding"))
+          if capped.encodingResolved: "" else: h2.contentEncoding(sid))
         continue
       if h2.streamDone(sid):                  # no more body: terminal, drop the stream
         let terminal = h2Terminal(h2, sid, capped.streamComplete)
@@ -374,7 +374,7 @@ template h2Finish*(transport, h2, sid, sink, gate, decompress, cap: typed): Resp
     template deliver() =
       if not eff.isNil:
         try:
-          deliverChunk(cd, eff, h2.takeBody(sid), h2.respHeader(sid, "content-encoding"),
+          deliverChunk(cd, eff, h2.takeBody(sid), h2.contentEncoding(sid),
                        decodePause(transport))
         except SinkStopSignal:
           r.bodyTruncated = true
@@ -495,7 +495,7 @@ template drainBuffered*(resp, sink, gate, decompress, cap: typed) =
     if not eff.isNil:
       var cd = initCappedDecoder(decompress, cap)
       try:
-        deliverChunk(cd, eff, move resp.body, resp.headers.get("content-encoding"),
+        deliverChunk(cd, eff, move resp.body, resp.headers.contentEncoding,
                      fairYield())
         if not cd.streamComplete: raise newException(IOError, truncatedBodyErr)
       except SinkStopSignal:

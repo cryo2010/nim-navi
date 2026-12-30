@@ -7,7 +7,7 @@
 ## are loaded lazily, so `br`/`zstd` decoding requires libbrotlidec/libzstd at
 ## runtime (advertised in Accept-Encoding regardless).
 
-import std/[strutils, dynlib]
+import std/[algorithm, strutils, dynlib]
 import ./headers, ./request, ./response
 
 when defined(windows):
@@ -379,6 +379,23 @@ proc newStreamDecoder*(encoding: string): StreamDecoder =
   else:
     nil
 
+const maxCodings = 5
+  ## Most codings to undo for one body, as in curl. More are an attack: each multiplies the
+  ## work that a few bytes can cause.
+
+proc codingsToUndo(encoding: string): seq[string] =
+  ## The codings that a Content-Encoding names, the last one applied first (RFC 9110 8.4).
+  ## None if there is nothing to undo, or if any is one we cannot decode.
+  for part in encoding.split(','):
+    let e = part.strip.toLowerAscii
+    if e.len == 0 or e == "identity": continue
+    if e notin ["gzip", "x-gzip", "deflate", "br", "zstd"]: return @[]
+    result.add e
+  if result.len > maxCodings:
+    raise newException(ValueError,
+      "navi: more than " & $maxCodings & " content codings on one response")
+  result.reverse()
+
 const decodeStepSize* = 64 * 1024
   ## Most plaintext to decode before the caller gets it, unless the input is larger still.
 
@@ -390,8 +407,10 @@ type CappedDecoder* = object
   ##
   ##   cd.feed(raw, encoding)
   ##   while cd.pending: consume cd.step()    # with a look at the limits in between
-  dec: StreamDecoder
-  raw: string           ## input that is passed on as it is
+  layers: seq[StreamDecoder]
+                        ## one for each coding, in the order of decoding: what one step of
+                        ## a layer yields is the input of the next
+  raw: string           ## input that is passed on as it is, if there are no layers
   limit: int            ## most bytes `step` returns
   under: bool           ## `step` was called since the last `feed`
   ready: bool           ## the decoder has been chosen (once the headers are in)
@@ -413,16 +432,19 @@ proc feed*(cd: var CappedDecoder, raw: sink string, encoding: string) =
   ## a sink so the identity (no-decoder) path moves it straight through with no copy.
   if raw.len == 0: return
   if not cd.ready:
-    cd.dec = if cd.decompress: newStreamDecoder(encoding) else: nil
+    if cd.decompress:
+      for coding in codingsToUndo(encoding): cd.layers.add newStreamDecoder(coding)
     cd.ready = true
   cd.under = false
   cd.limit = max(decodeStepSize, raw.len)
-  if cd.dec != nil: cd.dec.feed(raw)
+  if cd.layers.len > 0: cd.layers[0].feed(raw)
   else: cd.raw = raw
 
 proc pending*(cd: CappedDecoder): bool =
   ## Whether `step` has something to work on. If not, it is time for the next chunk.
-  if cd.dec != nil: cd.dec.pending else: cd.raw.len > 0
+  for layer in cd.layers:
+    if layer.pending: return true
+  cd.raw.len > 0
 
 proc expanding*(cd: CappedDecoder): bool = cd.under and cd.pending
   ## Whether the last `step` left some of its input for the next. No read of the
@@ -434,7 +456,16 @@ proc step*(cd: var CappedDecoder): string =
   ## ResponseTooLargeError once the decoded total passes the cap.
   cd.under = true
   # Not `result`, which Nim never frees when the proc then raises.
-  let decoded = if cd.dec != nil: cd.dec.step(cd.limit) else: move cd.raw
+  var decoded = move cd.raw
+  # What is nearest to the plaintext goes first, so that a layer gets new input only once
+  # it has used up what it had.
+  for i in countdown(cd.layers.high, 0):
+    if cd.layers[i].pending:
+      decoded = cd.layers[i].step(cd.limit)
+      if i < cd.layers.high:
+        cd.layers[i + 1].feed(move decoded)
+        decoded = ""
+      break
   cd.seen += decoded.len
   if cd.cap > 0 and cd.seen > cd.cap:
     raise newException(ResponseTooLargeError,
@@ -447,33 +478,23 @@ const truncatedBodyErr* =
 proc streamComplete*(cd: CappedDecoder): bool =
   ## Whether the body ended at a clean decode boundary. False means a compressed
   ## stream was cut short mid-member, so the caller should raise `truncatedBodyErr`
-  ## rather than deliver a partial body as complete. An identity body, or one whose
-  ## decoder was never fed, is complete.
-  cd.dec == nil or cd.dec.state != dsMidMember
+  ## rather than deliver a partial body as complete. An identity body, or one that
+  ## was empty, is complete.
+  for layer in cd.layers:
+    if layer.state == dsMidMember: return false
+  true
 
 proc markStreamDecoded*(resp: var Response) =
   ## Mark a response whose body was ALREADY decoded downstream (the async h2 mux
   ## decodes per-sid via its `CappedDecoder` before buffering) as decoded, so a later
-  ## `decodeBody` does not try to inflate an already-plaintext body. When the
-  ## Content-Encoding is a single token we can decode, drop it and set Content-Length
+  ## `decodeBody` does not try to inflate an already-plaintext body. If the
+  ## Content-Encoding is one we can decode, drop it and set Content-Length
   ## to the body length -- exactly the header rewrite `decodeBody` performs after it
-  ## decodes -- so the two paths leave identical headers. A stacked or unknown
+  ## decodes -- so the two paths leave identical headers. An unknown
   ## encoding is left untouched (the mux did not decode it either).
-  let ce = resp.headers.get("content-encoding")
-  if ce.len == 0: return
-  let e = ce.strip.toLowerAscii
-  if e in ["gzip", "x-gzip", "deflate", "br", "zstd"]:
+  if codingsToUndo(resp.headers.contentEncoding).len > 0:
     resp.headers.del("content-encoding")
     resp.headers["content-length"] = $resp.body.len
-
-proc codingsToUndo(encoding: string): seq[string] =
-  ## The codings that a Content-Encoding names, the last one applied first (RFC 9110 8.4).
-  ## None if there is nothing to undo, or if any is one we cannot decode.
-  for part in encoding.split(','):
-    let e = part.strip.toLowerAscii
-    if e.len == 0 or e == "identity": continue
-    if e notin ["gzip", "x-gzip", "deflate", "br", "zstd"]: return @[]
-    result.insert(e, 0)
 
 template decodeBody*(resp: var Response, opts: NaviConfigBase, pause: untyped) =
   ## Decompress the body in place per Content-Encoding, then drop the headers that
@@ -492,19 +513,15 @@ template decodeBody*(resp: var Response, opts: NaviConfigBase, pause: untyped) =
   ## Now a buffered fetch is just a streamed one with a single chunk. That goes for the
   ## size cap and for a body that ends mid-member, too.
   block:
-    let encodings = if opts.wantsDecompress:
-                      codingsToUndo(resp.headers.get("content-encoding"))
-                    else: @[]
-    for encoding in encodings:
+    let encoding = resp.headers.contentEncoding
+    if opts.wantsDecompress and encoding.len > 0:
       var cd = initCappedDecoder(true, opts.maxResponseBytes)
       cd.feed(move resp.body, encoding)
       while cd.pending:
         resp.body.add cd.step()
-        pause
+        if cd.expanding: pause
       if not cd.streamComplete: raise newException(IOError, truncatedBodyErr)
-    if encodings.len > 0:
-      resp.headers.del("content-encoding")
-      resp.headers["content-length"] = $resp.body.len
+      resp.markStreamDecoded()
 
 proc decodeBody*(resp: var Response, opts: NaviConfigBase) =
   resp.decodeBody(opts): discard

@@ -47,6 +47,16 @@ proc `[]=`*(h: var Headers, name, value: string) =
   if not written:
     h.fields.add((name, value))
 
+proc contentEncoding*(fields: openArray[(string, string)]): string =
+  ## The Content-Encoding, "" if there is none. It is a list, which may be spread over
+  ## several lines (RFC 9110 5.3).
+  for (k, v) in fields:
+    if cmpIgnoreCase(k, "content-encoding") == 0:
+      if result.len > 0: result.add ", "
+      result.add v
+
+proc contentEncoding*(h: Headers): string = h.fields.contentEncoding
+
 proc hasCtlChars*(s: string): bool =
   ## True when `s` carries a CR, LF, or NUL. Such a character in a header name or
   ## value (or in the request target or Host) splits an HTTP/1.1 message: the peer

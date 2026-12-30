@@ -11,6 +11,34 @@ proc newApi(cap = 0): Navi =
   cfg.maxResponseBytes = cap
   newNavi(cfg)
 
+type How = enum buffered, streamed, sunk
+
+template outcome(api: Navi, url: string, how: How): string =
+  ## Status and body, or the name of the error.
+  block:
+    var got = ""
+    try:
+      case how
+      of buffered:
+        let res = await api.get(url)
+        got = $res.status & " " & res.body
+      of sunk:
+        let res = await api.get(url, sink = sinkOf(proc(data: string): bool =
+          got.add data
+          true))
+        got = $res.status & " " & got
+      of streamed:
+        let sr = await api.stream(GET, url)
+        got = $sr.status & " "
+        try:
+          while true:
+            let piece = await sr.readChunk()
+            if piece.len == 0: break
+            got.add piece
+        finally: await sr.close()
+    except CatchableError as e: got = $e.name
+    got
+
 suite "streamed responses (" & streamedBackend & ")":
   test "a small body that expands to a large one should arrive in small pieces (#553)":
     scenario:
@@ -38,6 +66,20 @@ suite "streamed responses (" & streamedBackend & ")":
         check calls == 1
         check largest <= 64 * 1024
         await api.close()
+
+  test "every coding of a list should be undone, as for a buffered response (#554)":
+    scenario:
+      for origin in origins:
+        for (path, want) in {"/stacked": """200 {"ok":true}""",
+                             "/stacked-lines": """200 {"ok":true}""",
+                             "/five": """200 {"ok":true}""",
+                             "/stacked-cut": "IOError", "/six": "ValueError",
+                             "/unknown": "200 as it is"}:
+          for how in How:
+            checkpoint origin & path & " " & $how
+            let api = newApi()
+            check api.outcome(origin & path, how) == want
+            await api.close()
 
   test "maxResponseBytes should end it in between (#553)":
     scenario:

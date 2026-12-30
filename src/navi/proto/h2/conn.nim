@@ -21,7 +21,8 @@
 
 import std/[deques, strutils, tables]
 import ./frame, ./hpack
-from ../../core/headers import maxHeaderListBytes   # the cross-protocol header cap
+from ../../core/headers import maxHeaderListBytes,   # the cross-protocol header cap
+                               contentEncoding
 
 type
   H2Response* = object
@@ -1013,20 +1014,17 @@ proc streamLengthMismatch*(c: H2Conn, streamId: uint32): bool =
 proc takeBody*(c: H2Conn, streamId: uint32): string =
   ## Drain and return the response-body bytes buffered for `streamId` so far, for
   ## incremental delivery to a sink; clears the buffer so a large download stays
-  ## bounded rather than accumulating the whole body. (`respHeader` reads the
-  ## content-encoding to decode as chunks arrive.)
+  ## bounded rather than accumulating the whole body. (`contentEncoding` says
+  ## how to decode the chunks as they arrive.)
   let s = c.streams.getOrDefault(streamId)
   if s != nil and s.resp.body.len > 0:
     result = move(s.resp.body)
     s.resp.body = ""
 
-proc respHeader*(c: H2Conn, streamId: uint32, name: string): string =
-  ## A response header value once the HEADERS block has arrived (h2 field names
-  ## are lowercase, so `name` must be lowercase). "" if absent.
+proc contentEncoding*(c: H2Conn, streamId: uint32): string =
+  ## The response's Content-Encoding once the HEADERS block has arrived; "" if absent.
   let s = c.streams.getOrDefault(streamId)
-  if s != nil:
-    for (k, v) in s.resp.headers:
-      if k == name: return v
+  if s != nil: result = s.resp.headers.contentEncoding
 
 proc headersReady*(c: H2Conn, streamId: uint32): bool =
   ## True once the final (non-1xx) response HEADERS block has arrived, so status

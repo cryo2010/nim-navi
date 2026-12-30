@@ -995,12 +995,13 @@ suite "h2 incremental response body":
     encodeHeaders(sid, enc.encode(@[(":status", "200")] & extra),
                   endStream = false, endHeaders = true)
 
-  test "takeBody drains the body incrementally and respHeader reads a header":
+  test "takeBody drains the body incrementally and contentEncoding says how to decode it":
     let c = newServerConn()
     let sid = c.openStream()
     discard c.encodeRequest(sid, head, "")
-    discard c.feed(serverHeaders(sid, @[("content-encoding", "identity")]))
-    check c.respHeader(sid, "content-encoding") == "identity"
+    discard c.feed(serverHeaders(sid, @[("content-encoding", "gzip"),
+                                            ("content-encoding", "br")]))
+    check c.contentEncoding(sid) == "gzip, br"
     discard c.feed(encodeData(sid, "hello ", endStream = false))
     check c.takeBody(sid) == "hello "
     check c.takeBody(sid) == ""                      # nothing left until more arrives
@@ -1457,7 +1458,7 @@ suite "h2 frame validation (RFC 9113)":
     discard c.feed(encodeHeaders(id2, indexed(8) & indexed(62),
                                  endStream = true, endHeaders = true))
     check c.connError.len == 0
-    check c.respHeader(id2, "x-trace") == "abc"
+    check ("x-trace", "abc") in c.respSnapshot(id2).headers
 
 suite "h2 DATA decoded straight off the frame buffer (#400)":
   # The DATA payload is copied from the decoder buffer into the response body with

@@ -436,7 +436,7 @@ proc readChunk*(sr: StreamResponse): string =
             sr.resp.trailers = initHeaders(trailers)
             return ""
           sr.capped.feed(raw,
-            if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
+            if sr.capped.encodingResolved: "" else: sr.resp.headers.contentEncoding)
       else: discard
   except CatchableError as e:
     sr.fail(e)

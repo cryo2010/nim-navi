@@ -14,7 +14,15 @@ type Answer = object
 
 const bombSize* = 4 shl 20
 
-let brBomb = hexToBytes("9bffff3ff82700e2b14020f7fe07")      # `bombSize` zeros
+let
+  brBomb = hexToBytes("9bffff3ff82700e2b14020f7fe07")        # `bombSize` zeros
+  # {"ok":true}: gzip in br, the same without the end of the gzip, and gzip five times.
+  stacked = hexToBytes("0b0f801f8b08000000000002ffab56cacf56b22a292a4dad0500905fd4a70b00000003")
+  stackedCut = hexToBytes("8b0a801f8b08000000000002ffab56cacf56b22a292a4dad0503")
+  five = hexToBytes("1f8b08000000000002ff93efe6600001a6ff93df3f4b60605cf67ff27d7bef8484986f" &
+                    "f59f6aabdfb7b4ccc8ff1a2ffcfdfd9fcdb5bbfcde9c9ff43e3aacecd755fdcdb77f57" &
+                    "1ceae45d1ed4f72a446f43d285d9354f1733066833acdd3de1b733d038001d05fd1757" &
+                    "000000")
 
 var hits*: Atomic[int]         ## requests answered since it was last reset
 
@@ -24,6 +32,14 @@ proc encoded(coding: string, pieces: varargs[string]): Answer =
 proc answerTo(path: string): Answer =
   case path
   of "/bomb": encoded("br", brBomb)
+  of "/stacked": encoded("gzip, identity, br", stacked)
+  of "/stacked-lines":
+    Answer(status: 200, pieces: @[stacked],
+           fields: @[("content-encoding", "gzip"), ("content-encoding", "br")])
+  of "/stacked-cut": encoded("gzip, br", stackedCut)
+  of "/five": encoded("gzip, gzip, gzip, gzip, gzip", five)
+  of "/six": encoded("gzip, gzip, gzip, gzip, gzip, gzip", five)
+  of "/unknown": encoded("gzip, compress", "as it is")
   else: Answer(status: 200, pieces: @["ok"])
 
 proc pickH2(ssl: SslPtr; output: ptr cstring; outlen: cstring; input: cstring;

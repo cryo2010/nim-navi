@@ -840,7 +840,7 @@ counted against the budget.
 
 ### Decompression
 
-Responses are decoded transparently: clients send `Accept-Encoding: gzip, deflate, br, zstd` and decode the body per `Content-Encoding`. gzip/deflate use the system zlib (present everywhere); `br` and `zstd` use `libbrotlidec` and `libzstd`, loaded lazily, so they are only required if a server actually sends those encodings. Disable all of it with `decompress: false`.
+Responses are decoded transparently: clients send `Accept-Encoding: gzip, deflate, br, zstd` and decode the body per `Content-Encoding`. gzip/deflate use the system zlib (present everywhere); `br` and `zstd` use `libbrotlidec` and `libzstd`, loaded lazily, so they are only required if a server actually sends those encodings. Several codings on one response, as in `Content-Encoding: gzip, br`, are all undone, in the same way for `stream()`, sinks and buffered calls. A response with a coding that navi does not know is left as it came, `Content-Encoding` header included. More than five are an error (`ValueError`). Disable all of it with `decompress: false`.
 
 ### Keep-alive
 

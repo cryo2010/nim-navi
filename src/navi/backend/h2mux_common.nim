@@ -798,10 +798,6 @@ proc respSnapshot*(st: H2Stream): H2Response = st.resp
 proc trailers*(st: H2Stream): seq[(string, string)] = st.resp.trailers
   ## The trailers, once the body has been read to its end.
 
-proc contentEncoding(st: H2Stream): string =
-  for (k, v) in st.resp.headers:
-    if k == "content-encoding": return v
-
 proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
   ## Pull one decoded body chunk of `st`, or "" once the stream ends. Raises on reset /
   ## oversized / unprocessed / gone, which ends the stream. The receive window is
@@ -840,7 +836,7 @@ proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
           st.decoder = initCappedDecoder(mux.decompress,
                                          if st.cap >= 0: st.cap else: mux.cap)
         st.unacked = raw.len
-        st.decoder.feed(raw, if st.decoder.encodingResolved: "" else: st.contentEncoding)
+        st.decoder.feed(raw, if st.decoder.encodingResolved: "" else: st.resp.headers.contentEncoding)
       elif st.over:
         if st.error != nil: raise st.error
         if st.decoding and not st.decoder.streamComplete:

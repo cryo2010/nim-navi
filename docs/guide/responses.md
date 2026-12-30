@@ -57,6 +57,10 @@ navi sends `Accept-Encoding: gzip, deflate, br, zstd` and decodes the body trans
 use the system zlib. `br` and `zstd` use `libbrotlidec` and `libzstd`, which load only when a server sends
 those encodings.
 
+Several codings on one response, as in `Content-Encoding: gzip, br`, are all undone, in the same way for
+`stream()`, sinks and buffered calls. A response with a coding that navi does not know is left as it came,
+`Content-Encoding` header included. More than five are an error (`ValueError`).
+
 To get the encoded bytes instead:
 
 ```nim

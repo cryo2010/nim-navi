@@ -281,7 +281,7 @@ proc takeBody*(p: var H1Parser): string =
 proc contentEncoding*(p: H1Parser): string =
   ## The response's Content-Encoding (once headers are parsed); "" if absent. The
   ## engine uses it to build a streaming decoder for the body it drains.
-  p.headers.get("content-encoding")
+  p.headers.contentEncoding
 
 proc finished*(p: H1Parser): bool {.inline.} = p.state == stDone
 
