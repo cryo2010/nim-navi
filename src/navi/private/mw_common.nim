@@ -37,9 +37,9 @@ proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch, hasBody: bool) =
   elif store.overtaken(fetch):
     discard
   elif not hasBody:
-    store.drop(entryKey(sent, who))       # the sink has the body, or a part of it
+    store.dropFor(sent, who)       # the sink has the body, or a part of it
   elif defined(js) and ctx.client.jar.isNil and "cookie" in varyNames(ctx.res):
-    store.drop(entryKey(sent, who))       # the browser does not tell which cookies it sent
+    store.dropFor(sent, who)       # the browser does not tell which cookies it sent
   else:
     store.storeResponse(sent, ctx.res, who, began = fetch.at)
 

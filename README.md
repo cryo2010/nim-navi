@@ -850,7 +850,8 @@ api.config.middleware = @[
   successful PUT, POST, PATCH or DELETE drops what is stored for its URL. Pass a
   shared `store` to reuse a cache across clients. `newCacheStore(maxBytes = 64 MiB,
   maxEntries = 10_000)` sets its limits: beyond them the least recently used responses are
-  dropped, and one over a quarter of `maxBytes` is not stored.
+  dropped, and one over a quarter of `maxBytes` is not stored. A URL has room for 16
+  answers that differ in what `Vary` names.
   A response is only reused for the `Authorization` and `Host` it was fetched with, and `Vary` sees the
   request as it is sent, jar cookies included. What else tells users apart (a client
   certificate, or a cookie or API key header that the server does not name in `Vary`) is

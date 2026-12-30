@@ -65,6 +65,38 @@ suite "cache core (RFC 9111 subset)":
     check s.lookup(req(GET, "http://x/f2", {"accept": "text/xml", "accept": "a/b"})).kind == fFresh
     check s.lookup(req(GET, "http://x/f2", {"accept": "text/xml"})).kind == fMiss
 
+  test "a URL has room for several variants, up to a limit (#648)":
+    let s = newCacheStore()
+    proc asks(lang: string): Request = req(GET, "http://x/v", {"accept-language": lang})
+    proc put(lang: string, cc = "max-age=60") =
+      s.storeResponse(asks(lang), resp(200, {"cache-control": cc,
+                                             "vary": "Accept-Language"}, lang))
+    proc has(lang: string): bool =
+      let lk = s.lookup(asks(lang))
+      lk.kind == fFresh and lk.toResponse.body == lang
+    put "en"
+    put "de"
+    check has("en") and has("de") and s.len == 2
+    put "en"                                        # in the place of the first
+    check has("en") and has("de") and s.len == 2
+    put("de", "no-store")                           # says nothing about the other
+    check has("en") and not has("de") and s.len == 1
+    for i in 0 ..< 1000: put $i
+    check s.len == 16 and has("999") and not has("en")
+    s.invalidate(parseUrl("http://x/v"))
+    check s.len == 0 and s.bytes == 0
+
+  test "of two that fit the one stored last is served, whatever it varies on":
+    let s = newCacheStore()
+    let en = req(GET, "http://x/v", {"accept-language": "en"})
+    s.storeResponse(req(GET, "http://x/v"), resp(200, {"cache-control": "max-age=60"}, "old"))
+    s.storeResponse(req(GET, "http://x/v", {"accept-language": "de"}),
+      resp(200, {"cache-control": "max-age=60", "vary": "Accept-Language"}, "de"))
+    check s.lookup(en).kind == fMiss           # "old" was one for "de" as well
+    s.storeResponse(en, resp(200, {"cache-control": "max-age=60"}, "new"))
+    check s.lookup(en).toResponse.body == "new"
+    check s.lookup(req(GET, "http://x/v", {"accept-language": "de"})).toResponse.body == "new"
+
   test "a 304 refresh should keep every value of a repeated response header":
     let s = newCacheStore()
     s.storeResponse(req(GET, "http://x/g2"),
@@ -120,6 +152,23 @@ suite "cache core (RFC 9111 subset)":
     s.storeResponse(req(GET, "http://x/cc"), now = at(0), resp = resp(200,
       {"cache-control": "max-age=60, must-revalidate", "etag": "x"}, "hi"))
     check kind("max-stale", 61) == fStale
+
+  test "max-stale counts from an Expires that was over before the Date (#647)":
+    let s = newCacheStore()
+    proc kind(expires: string, maxStale: string): Freshness =
+      s.storeResponse(req(GET, "http://x/ex"), now = at(0), resp = resp(200, {
+        "date": "Fri, 15 Jan 2027 08:00:00 GMT", "expires": expires, "etag": "\"1\""}, "hi"))
+      s.lookup(req(GET, "http://x/ex", {"cache-control": "max-stale=" & maxStale}),
+               now = at(0)).kind
+    const past = "Fri, 15 Jan 2027 07:43:20 GMT"              # by 1000 s
+    check kind(past, "100") == fStale
+    check kind(past, "999") == fStale
+    check kind(past, "1000") == fFresh
+    check kind("Mon, 01 Jan 1601 00:00:00 GMT", "100") == fStale
+    check kind("Mon, 01 Jan 1601 00:00:00 GMT", "") == fFresh       # however stale
+    s.storeResponse(req(GET, "http://x/none"), resp(200, {
+      "date": "Fri, 15 Jan 2027 08:00:00 GMT", "expires": past}, "hi"))
+    check s.lookup(req(GET, "http://x/none", {"cache-control": "max-stale"})).kind == fMiss
 
   test "a huge or malformed number in Cache-Control does no harm":
     let s = newCacheStore()

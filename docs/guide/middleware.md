@@ -71,6 +71,9 @@ a quarter of the size is not stored. Set other limits on the store:
 mw.cache(newCacheStore(maxBytes = 16 * 1024 * 1024, maxEntries = 1000))
 ```
 
+If the server varies its answers (`Vary`), a URL has room for 16 of them, and the one stored first goes for
+the next.
+
 The answer to a request that was redirected is not stored.
 
 Do not share a store between users that only a client certificate, or a cookie or header that the server does

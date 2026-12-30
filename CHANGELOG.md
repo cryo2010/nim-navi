@@ -202,6 +202,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **The cache keeps several variants of a URL.** With `Vary` there was room for one, so that
+  requests which alternate between, say, two `Accept-Language` values never got a hit. Up to
+  16 are kept now, within the limits of the store, and an unsafe request drops them all (#648).
+- **The cache no longer takes a long expired response for one that has just expired.** An
+  `Expires` before the `Date` counted as zero seconds, so that a request with
+  `max-stale=100` got a response that had expired 1000 seconds before it was sent (#647).
 - **`retry.limit` applies to the verbs in `retry.methods` only.** A connection that closed
   before the answer had a `POST` with an `Idempotency-Key`, or any request that the server
   proved it had not processed, sent up to `limit` more times, even with `methods` empty. The
