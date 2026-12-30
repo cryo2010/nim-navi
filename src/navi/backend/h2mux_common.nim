@@ -56,6 +56,7 @@ type
     resp: H2Response         ## the body only if `not sink`
     head, trailers: seq[(string, string)]  ## the request, until the pump takes it
     body: string
+    tunnel: bool             ## what arrived is handed out whoever reset the stream
     streamed: bool           ## the body is staged piece by piece once the stream is open
     sink: bool               ## the response body is read with `readChunk`, which paces the
                              ## peer: the receive window opens as the chunks are taken
@@ -412,9 +413,10 @@ proc failAll(mux: H2Mux) =
 
 proc advance(mux: H2Mux, st: H2Stream) =
   ## The peer has sent something on `st`. If the last of it was a reset, what came before
-  ## is still handed out, and then the error.
+  ## is still handed out, and then the error. Not if the reset is navi's own, unless `st`
+  ## is a tunnel: the messages that came before the peer's mistake are whole.
   let h2 = mux.h2
-  if h2.streamReset(st.id) and not h2.streamResetByPeer(st.id):
+  if h2.streamReset(st.id) and not (st.tunnel or h2.streamResetByPeer(st.id)):
     let error = mux.resetError(st)
     mux.noteFramed(st)
     discard h2.takeResponse(st.id)
@@ -775,6 +777,7 @@ proc sendAndReadHeaders*(mux: H2Mux, headers: seq[(string, string)], body: strin
   let st = mux.start(headers, body, trailers,
                      connectTunnel or bodyStream != nil or asyncStream != nil,
                      sink = true, cap, abort)
+  st.tunnel = connectTunnel
   mux.carryOut(st, bodyStream, asyncStream, trailers, abort)
   if st.error != nil and not st.headersIn: raise st.error
   return st
