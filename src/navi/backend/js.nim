@@ -45,9 +45,10 @@ type
 
 # --- fetch / DOM bindings ---
 proc fetch(url: cstring, init: JsObject): Future[JsObject] {.importjs: "fetch(#, #)".}
-proc checkUrl(url: cstring) {.importjs: "new URL(#)".}
+proc hasBaseUrl(): bool {.importjs: "(typeof location !== 'undefined')".}
+proc checkUrl(url: cstring) {.importjs: "new URL(#, globalThis.location?.href)".}
 proc wireTarget(url: cstring): cstring {.importjs:
-  "((u) => u.pathname + u.search)(new URL(#))".}
+  "((u) => u.pathname + u.search)(new URL(#, globalThis.location?.href))".}
 proc newHeaders(): JsObject {.importjs: "new Headers()".}
 proc append(h: JsObject, name, value: cstring) {.importjs: "#.append(#, #)".}
 proc fromLatin1(s: JsObject): string {.importjs: "Array.from(#, (c) => c.charCodeAt(0))".}
@@ -102,12 +103,16 @@ proc signalOf(c: JsObject): JsObject {.importjs: "#.signal".}
 proc read(reader: JsObject): Future[JsObject] {.importjs: "#.read()".}
 
 proc fetchTarget(req: Request): cstring =
-  ## The URL for `fetch`, which would say no more of a bad one than "fetch failed".
-  result = cstring(req.url.absoluteTarget)
+  ## The URL for `fetch`, which would say no more of a bad one than "fetch failed". A
+  ## target without a scheme is resolved by the runtime where that has something to resolve
+  ## it against, such as a page; elsewhere it raises `UrlError`, as does every URL that the
+  ## native clients refuse.
+  req.url.requireHttp(relativeOk = hasBaseUrl())
+  result = if req.url.scheme.len == 0: cstring($req.url) else: cstring(req.url.absoluteTarget)
   let target = result
   refuse("invalid URL '" & $target & "'"): checkUrl(target)
 
-proc sentTarget*(req: Request): string = $wireTarget(cstring(req.url.absoluteTarget))
+proc sentTarget*(req: Request): string = $wireTarget(req.fetchTarget)
   ## The request target as `fetch` sends it, which escapes more than navi does.
 
 proc buildInit(req: Request, signal: JsObject, follow: bool): JsObject =

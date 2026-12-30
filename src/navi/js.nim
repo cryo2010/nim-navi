@@ -821,17 +821,15 @@ proc websocket*(client: Navi, url: string,
   ## `keepAlive` is accepted for API parity but ignored: the runtime manages its own
   ## WebSocket keepalive and does not expose ping/pong.
   ##
-  ## A URL with no host (`wss:///path`) raises `ValueError`, matching the native
-  ## clients and `buildRequest` rather than leaving the runtime to reject it (#435).
+  ## Any other scheme, or no host (`wss:///path`), raises `UrlError`, matching the native
+  ## clients rather than leaving the runtime to reject it (#435, #507).
   ## `timeouts.total` bounds the opening.
   discard keepAlive
-  var u = parseWsUrl(url)                # http(s) for ws(s), as the native clients dial it
-  u.raw.anchor = ""                      # not for the server; the runtime refuses it
-  case u.scheme.toLowerAscii
-  of "http": u.raw.scheme = "ws"
-  of "https": u.raw.scheme = "wss"
   let scope = newScope(nil, client.closing, client.config.totalMs)
-  try: result = await openWebSocket($u, maxMessageBytes, scope)
+  try:
+    var u = parseWsUrl(url)              # http(s) for ws(s), as the native clients dial it
+    u.raw.anchor = ""                    # not for the server; the runtime refuses it
+    result = await openWebSocket("ws" & ($u)["http".len .. ^1], maxMessageBytes, scope)
   finally: scope.done()
 
 include navi/private/stream_verbs

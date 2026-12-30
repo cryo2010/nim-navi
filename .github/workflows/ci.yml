@@ -263,6 +263,12 @@ jobs:
           nim js --path:src --hints:off -o:js_core.js tests/js_core.nim
           node js_core.js
 
+      # Which URLs navi/js refuses, and what of the others the runtime is given.
+      - name: navi/js URLs under Node
+        run: |
+          nim js --path:src --hints:off -o:js_url.js tests/js_url.nim
+          node js_url.js
+
       # Run the script directly (not `nimble wsjs`): nimble does not propagate a
       # task's exit code (nim-lang/nimble#1802). jsws.sh uses `set -e`.
       - name: navi/js WebSocket runtime test

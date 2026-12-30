@@ -8,6 +8,15 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Security
+- **A URL that is not `http` or `https` is no longer sent in cleartext.** `request`,
+  `stream`, `sse` and `parallel` took any scheme, `wss` and `ftp` too, for plain HTTP on
+  port 80, and followed a redirect to one. They now raise `UrlError`, a `ValueError`,
+  before they dial. `websocket` still takes `ws`, `wss`, `http` and `https`, and refuses
+  the rest. On `navi/js` a target without a scheme, such as `/items`, went to the host
+  `items`; it is now relative to the page, and an error where there is no page (#507).
+- **A malformed port or host is refused instead of guessed at.** `http://h:73:00/` went to
+  port 7300, as did `h:+7300`. The error is now a `UrlError`, and comes before the dial
+  also for the `Location` of a redirect, which is not retried.
 - **An `https://` proxy is now spoken to over TLS.** navi used to read `https://` as
   "an HTTP proxy" and connect to it in cleartext, on port 80 by default, so the proxy
   credentials, the target's name and every http request could be read on the way. The

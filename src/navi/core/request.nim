@@ -375,8 +375,9 @@ proc validateRequest*(req: Request) =
   ## crafted redirect Location whose host carries CRLF) split the request into
   ## extra headers or a smuggled request; on h2/h3 the field is simply invalid.
   ## Called on every dispatch, so both the initial request and each redirect hop
-  ## are checked. The byte test itself is the shared `hasCtlChars` (headers.nim),
+  ## are checked, and so is a URL that a middleware has put in (`requireHttp`). The byte test itself is the shared `hasCtlChars` (headers.nim),
   ## which the WebSocket handshake applies to its own field set.
+  req.url.requireHttp()
   if hasCtlChars(req.url.host):
     raise newException(ValueError,
       "navi: invalid request host (contains CR, LF, or NUL)")
@@ -498,10 +499,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   result.url = join(opts.prefixUrl, target)
   if params.len > 0:
     result.url = result.url.withQuery(params)
-  # A dialable scheme with no authority (`https:///path`) is refused here, the one
-  # place every client builds a request, so it can never reach a transport that
-  # would treat the empty host as "no identity to verify" (#435).
-  result.url.requireHost()
+  result.url.requireHttp(relativeOk = true)
   result.headers = merge(opts.headers, headers)
   result.trailers = trailers
   let resolved = resolveBody(body, form)

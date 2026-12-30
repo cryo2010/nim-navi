@@ -61,6 +61,7 @@ tests/interop/jsws_server
 tests/interop/jsws_client.js
 tests/js_ws_codec.js
 tests/js_core.js
+tests/js_url.js
 navi_js.js
 # Compiled example binaries (sources are .nim)
 examples/basics/https_get

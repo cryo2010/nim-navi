@@ -50,10 +50,10 @@ proc foreignErrors() {.async.} =             # #578
   doAssert (await api.get(Base & "/ok?\xEF\xBB\xBF[1]")).data == %*[1]
   doAssert (await api.get(Base & "/ok?[3000000000]")).data[0].getBiggestInt == 3000000000
 
-  for url in ["ftp://h/", "ws://h:99999/", "ws://a b/"]:
-    discard failure(ValueError): discard await api.websocket(url)
-  for url in ["http://h:99999/", "http://a b/"]:
-    discard failure(ValueError): discard await api.get(url)
+  for url in ["ftp://h/", "ws://h:99999/", "ws://"]:
+    discard failure(UrlError): discard await api.websocket(url)
+  for url in ["http://h:99999/", "http://"]:
+    discard failure(UrlError): discard await api.get(url)
   for name in ["a\r\nb", "a b", ""]:
     let why = failure(ValueError):
       discard await api.get(Base & "/ok", headers = initHeaders({name: "x"}))
@@ -275,7 +275,7 @@ proc redirects() {.async.} =                 # #584
   doAssert first.status == 302 and first.headers.get("location") == "/echo"
   api.config.maxRedirects = 5
   doAssert (await api.get(Base & "/loop")).headers.get("location") == "/loop?6"
-  discard failure(ValueError): discard await api.get(Base & "/to?302%20https:///x")
+  discard failure(UrlError): discard await api.get(Base & "/to?302%20https:///x")
 
   # A browser does not let a script set a Cookie header. It keeps cookies and redirects
   # to itself, so navi leaves both to it.
@@ -367,7 +367,7 @@ proc raisedLater() {.async.} =
   discard failure(HttpError): discard await missing
   discard failure(WsMessageTooLarge): discard await tooLong
   discard failure(ValueError): discard await refused
-  discard failure(ValueError): discard await hostless
+  discard failure(UrlError): discard await hostless
 
 template check(name: string, body: untyped) =
   if ($argument()) in name:

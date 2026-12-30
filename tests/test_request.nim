@@ -206,12 +206,6 @@ suite "empty-host URL rejection":
     expect ValueError:
       discard buildRequest(cfg, GET, "http:///path")
 
-  test "buildRequest should reject ws and wss URLs with no host":
-    expect ValueError:
-      discard buildRequest(cfg, GET, "ws:///chat")
-    expect ValueError:
-      discard buildRequest(cfg, GET, "WSS:///chat")
-
   test "the rejection should name the offending URL":
     var msg = ""
     try: discard buildRequest(cfg, GET, "https:///path")
@@ -228,11 +222,6 @@ suite "empty-host URL rejection":
     check buildRequest(pre, GET, "/path").url.host == "x.test"
 
   test "a schemeless relative target should still be allowed":
-    # Only the schemes navi dials are judged; a bare path is left alone, so
-    # middleware that answers without a transport keeps working.
+    # A bare path is left alone here, so middleware that answers without a transport
+    # keeps working; `validateRequest` refuses it before it is sent.
     check buildRequest(cfg, GET, "/path").url.host == ""
-
-  test "requireHost should ignore a scheme navi does not dial":
-    requireHost(parseUrl("mailto:someone@x.test"))
-    requireHost(parseUrl("file:///etc/hosts"))
-    check true                            # neither call raised
