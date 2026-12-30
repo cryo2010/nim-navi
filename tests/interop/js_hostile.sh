@@ -24,5 +24,5 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 
-node "$work/client.js" "${1:-}" | tee "$work/out.log"
+node --expose-gc "$work/client.js" "${1:-}" | tee "$work/out.log"
 grep -q "all checks passed" "$work/out.log"          # (node exits 0 with a promise pending)

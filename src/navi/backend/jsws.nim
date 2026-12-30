@@ -204,10 +204,12 @@ proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.asyn
       " is reserved and must never be sent (RFC 6455 7.4.1)")
   if reason.len > 123:               # as on the native clients (RFC 6455 5.5)
     fail(ValueError, "navi: WebSocket control frame over 125 bytes")
+  var text: cstring
+  refuse("close reason is not UTF-8"): text = utf8(toU8(reason))
   ws.open = false
   ws.finish()
   if code == closeNormal or code in 3000'u16 .. 4999'u16:
-    ws.raw.jsClose(int(code), cstring(reason))
+    ws.raw.jsClose(int(code), text)
   else: ws.raw.jsCloseCodeless()
 
 # --- WebSocket streaming (whole-message on js) ---

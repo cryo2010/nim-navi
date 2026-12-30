@@ -130,6 +130,8 @@ proc runtimeUrl*(location: string, base: Url): Url = asRuntime(location, base.ab
 
 proc buildInit(req: Request, signal: JsObject, follow: bool): JsObject =
   result = newJsObject()
+  if req.body.len > 0 and req.verb in {GET, HEAD}:
+    fail(ValueError, "navi: fetch cannot send a " & $req.verb & " with a body")
   result["method"] = cstring($req.verb)
   let h = newHeaders()
   for (name, value) in req.headers.pairs:
@@ -240,6 +242,7 @@ proc eachChunk(f: Fetched, cap: int,
   ## (backpressure). More than `cap` bytes (when > 0), counted after decoding, raise
   ## `ResponseTooLargeError`, at once if the head announces them. An error frees the
   ## connection.
+  var whole = false
   try:
     if cap > 0 and announcedBytes(f.res) > cap.float: tooLarge()
     var seen = 0.0
@@ -249,10 +252,10 @@ proc eachChunk(f: Fetched, cap: int,
       seen += jsLen(chunk).float
       if cap > 0 and seen > cap.float: tooLarge()
       await take(chunk)
-  except:  # noqa: bare - the sink is the caller's code
-    let e = caught("navi: sink failed: ")
-    f.abort()
-    rethrow e
+    whole = true
+  except: rethrow caught("navi: sink failed: ")   # noqa: bare - the sink is the caller's code
+  finally:
+    if not whole: f.abort()
 
 proc receive*(f: Fetched, cap: int, userSink: BodySink = nil,
               gate: SinkGate = nil): Future[Response] {.async.} =

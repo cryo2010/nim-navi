@@ -280,6 +280,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   read some URLs differently: of `http://evil.test\.good.test/`, as in a `Location`, `fetch`
   dials `evil.test`, but navi sent the cookies of `good.test` and stored for it what came
   back. navi now takes every URL as the runtime reads it.
+- **js: a `stream()` or `sse()` handle that is dropped without a `close` is freed**, along
+  with its connection. The client, and the `CancelToken`, held on to it.
+- **js: more of the runtime's errors arrive as documented.** `ws.close` with a reason that is
+  not UTF-8 raises a `ValueError` and leaves the WebSocket open. A `GET` or `HEAD` with a
+  body, which `fetch` cannot send, raises one too; it was retried as a failed connection. What a sink
+  of `stream()` throws, a plain JavaScript error included, frees the connection.
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now

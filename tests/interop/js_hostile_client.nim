@@ -420,6 +420,63 @@ proc digest() {.async.} =                    # #586
   doAssert (await api.get(Base & "/digest?MD5")).status == 401
   doAssert (await hits("/digest")) == sent + 2
 
+proc misuse() {.async.} =
+  # What the caller gets wrong is an error of the documented type as well.
+  let api = newNavi()
+  for verb in [GET, HEAD]:                   # `fetch` refuses these
+    let before = await hits("/ok")
+    discard failure(ValueError): discard await api.request(verb, Base & "/ok", body = "x")
+    discard failure(ValueError): discard await api.stream(verb, Base & "/ok", body = "x")
+    doAssert (await hits("/ok")) == before
+  let ws = await api.websocket("ws://" & Host & "/ws?hello")
+  for reason in ["\xFF", repeat('x', 124)]:
+    discard failure(ValueError): await ws.close(closeNormal, reason)
+  doAssert (await ws.receive()).data == "hello"            # still open
+  await ws.close(closeNormal, "\xC3\xA9")
+  # Whatever a sink throws ends the body.
+  let raw = proc (c: seq[byte]): Future[void] {.async.} =
+    if c.len > 0: {.emit: "throw new TypeError('raw');".}
+  let defect = proc (c: seq[byte]): Future[void] {.async.} =
+    if c.len > 0: raise newException(IndexDefect, "mine")
+  const url = Base & "/endless?connection:%20close"
+  let why = failure(IOError): discard await api.get(url, sink = raw)
+  doAssert "raw" in why, why
+  let sr = await api.stream.get(url)
+  for _ in 1 .. 2: discard failure(IOError):
+    if sr.status == 200: await sr.drain(raw)
+  await closed()
+  for pull in [false, true]:
+    try:
+      if pull: await (await api.stream.get(url)).drain(defect)
+      else: discard await api.get(url, sink = defect)
+      doAssert false, "nothing was raised"
+    except IndexDefect: discard
+    await closed()
+
+proc dropped() {.async.} =
+  # A handle that the caller drops is collected, and with it the connection goes, though
+  # the client and the token live on.
+  proc collect() {.importjs: "globalThis.gc()@".}
+  proc holds(api: Navi): int {.importjs: "#.closing.hooks.length".}
+  let api = newNavi()
+  let token = newCancelToken()
+  proc open() {.async.} =
+    for _ in 1 .. 20:
+      discard await api.stream.get(Base & "/endless?connection:%20close", cancel = token)
+      discard await api.sse(Base & "/events", cancel = token)
+  await open()
+  for _ in 1 .. 100:
+    if (await hits("open")) == 0 and api.holds == 0: break
+    collect()
+    await after(20)
+  await closed()
+  doAssert api.holds == 0, $api.holds & " handles are still held"
+  # One that is kept can still be ended.
+  let sr = await api.stream.get(Base & "/endless?connection:%20close")
+  collect()
+  api.close()
+  discard failure(ClientClosedError): discard await sr.readChunk()
+
 proc errorTypes() {.async.} =                # #583
   let api = newNavi()
   block:                                     # every read has the type, the first one and
@@ -491,6 +548,8 @@ proc main() {.async.} =
   check("redirects", redirects())
   check("forms of a URL", urlForms())
   check("digest", digest())
+  check("misuse", misuse())
+  check("dropped handles", dropped())
   check("errors of the runtime", foreignErrors())
   echo "js hostile: all checks passed"
 

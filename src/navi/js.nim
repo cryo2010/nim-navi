@@ -501,7 +501,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                                                 resolved, params = params), scope))
     result = StreamResponse(resp: fetched.head, client: client, fetched: fetched,
                             scope: scope, cap: client.config.maxResponseBytes)
-    scope.letExit()                  # a handle that is dropped must not hold up the exit
+    scope.handOver(cancel, client.closing)
   except CatchableError as e:
     scope.done()
     rethrow e
@@ -583,8 +583,13 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
     if chunk.len == 0:
       if sr.phase == spClosed: rethrow sr.unreadable      # by the sink
       break
-    try: await sink(chunk)
-    except CatchableError as e: sr.failWith(e)
+    var delivered = false
+    try:
+      await sink(chunk)
+      delivered = true
+    except: sr.failWith(caught("navi: sink failed: "))   # noqa: bare - the caller's code
+    finally:
+      if not delivered: discard sr.close()               # after a Defect
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each chunk with `chunk` bound to
@@ -695,6 +700,7 @@ proc sse*(client: Navi, target: string, verb = GET,
   except CatchableError as e:
     s.scope.done()
     rethrow e
+  s.scope.handOver(cancel, client.closing)
   return s
 
 proc close*(s: SseStream) =

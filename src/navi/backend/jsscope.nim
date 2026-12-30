@@ -20,6 +20,12 @@ proc unref(timer: JsObject) {.importjs: "#?.unref?.()".}
 proc race[T](work: Future[T], ends: proc (fail: proc ())): Future[T] {.importjs:
   "Promise.race([#, new Promise((_, no) => (#)(no))])".}
 
+proc weakRef(s: JsObject): JsObject {.importjs:
+  "((s) => globalThis.WeakRef ? new WeakRef(s) : {deref: () => s})(#)".}
+proc newRegistry(): JsObject {.importjs: """(globalThis.FinalizationRegistry
+  ? new FinalizationRegistry((act) => act()) : {register: () => {}})@""".}
+let collected = newRegistry()    ## runs what is registered for an object once that is gone
+
 type Scope* = ref object
   why: ref CatchableError      ## what has ended it, or nil
   ended: CancelToken           ## holds what to do then
@@ -57,19 +63,37 @@ proc startTimer*(s: Scope, ms: int, what = "request") =
   s.timer = setTimeout(proc () =
     s.giveUp(newError(TimeoutError, "navi: " & what & " timed out after " & $ms & " ms")), ms)
 
-proc letExit*(s: Scope) = unref(s.timer)
-  ## Do not let the timer keep the program running (Node).
+proc cancelled(): ref CatchableError = newError(RequestCancelledError, "navi: request cancelled")
+proc closed(): ref CatchableError = newError(ClientClosedError, "navi: the client is closed")
 
 proc newScope*(cancel, closing: CancelToken, ms = 0): Scope =
   ## A scope that ends when `cancel` or `closing`, the end of the client, is tripped, and
   ## after `ms` (0 = no limit). `done` has to follow.
   let s = Scope(ended: newCancelToken())
-  s.outer.add (cancel, cancel.armHook(proc () {.gcsafe, raises: [].} =
-    s.giveUp(newError(RequestCancelledError, "navi: request cancelled"))))
-  s.outer.add (closing, closing.armHook(proc () {.gcsafe, raises: [].} =
-    s.giveUp(newError(ClientClosedError, "navi: the client is closed"))))
+  s.outer.add (cancel, cancel.armHook(proc () {.gcsafe, raises: [].} = s.giveUp(cancelled())))
+  s.outer.add (closing, closing.armHook(proc () {.gcsafe, raises: [].} = s.giveUp(closed())))
   s.startTimer(ms)
   s
+
+proc watchWeakly(token: CancelToken, weak: JsObject, why: proc (): ref CatchableError): int =
+  token.armHook(proc () {.gcsafe, raises: [].} =
+    {.cast(gcsafe), cast(raises: []).}:
+      let s = weak.deref().to(Scope)
+      if not s.isNil: s.giveUp(why()))
+
+proc handOver*(s: Scope, cancel, closing: CancelToken) =
+  ## The scope of an open stream is the caller's from now on, who may drop the handle
+  ## without a `close`. So the tokens, which outlive it, no longer keep it, and the timer
+  ## does not keep the program running (Node). Not for a scope that a call is waiting in:
+  ## the tokens can be all that holds on to such a call.
+  unref(s.timer)
+  let weak = weakRef(s.toJs)
+  for (token, id) in s.outer: token.disarmHook(id)
+  s.outer = @[(cancel, cancel.watchWeakly(weak, cancelled)),
+              (closing, closing.watchWeakly(weak, closed))]
+  let outer = s.outer
+  discard collected.register(s.toJs, proc () =
+    for (token, id) in outer: token.disarmHook(id))
 
 proc within*(outer: Scope, ms = 0): Scope =
   ## A part of `outer`, which ends with it, or alone after `ms` (0 = no limit). `done` has
