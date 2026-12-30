@@ -116,6 +116,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **https to a host with a trailing dot works.** The dot of `https://example.com./` went
+  into SNI and was looked for in the certificate, so no server passed verification (#513).
 - **A proxy may send interim replies before it opens the tunnel.** A `100 Continue` or
   another 1xx ahead of the 200 to a `CONNECT` was taken for a refusal (#512).
 - **A space or another byte that a request line cannot carry is escaped in the target.**

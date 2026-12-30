@@ -28,6 +28,10 @@ proc isRejection(e: ref CatchableError, host: string, code: int): bool =
     "(" & $code & ")" in e.msg
   if not result: echo "  got ", e.name, ": ", e.msg
 
+proc resolves(host: string): bool =
+  try: resolveAddrs(host, 1).len > 0
+  except CatchableError: false
+
 proc dualHomed(): bool =
   ## Whether `localhost` gives the two addresses a fallback needs. On a host without
   ## them the case is reported as skipped, not as passed; CI has them, and must not
@@ -75,6 +79,16 @@ suite "certificate rejection, " & backendName:
     let peer = startPeer(pkTls, "wrongname")
     check failure("localhost", peer.port, trusting()).isRejection("localhost", 62)
     peer.stop()
+
+  test "a host with a trailing dot should be verified by its name":
+    if not resolves("localhost."): skip()
+    else:
+      for (cert, ok) in {"valid": true, "wrongname": false}:
+        let peer = startPeer(pkTls, cert)
+        let e = failure("localhost.", peer.port, trusting())
+        if ok: check e.isNil
+        else: check e.isRejection("localhost.", 62)
+        peer.stop()
 
   test "a peer that hangs up should not be reported as a certificate problem":
     let peer = startPeer(pkDrop)

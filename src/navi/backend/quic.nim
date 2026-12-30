@@ -575,8 +575,9 @@ proc h3Start(d: H3Dial, ip: string, port: int, name, authority: string,
     if authority.len > 0: authority
     elif ':' in name and not name.startsWith("["): "[" & name & "]:" & $port
     else: name & ":" & $port
+  let sni = name.tlsName
   var t = toH3Tls(tls, max(1, remainingMs(d.deadline)))
-  result = navi_h3_new(ip.cstring, ($port).cstring, name.cstring, auth.cstring, addr t)
+  result = navi_h3_new(ip.cstring, ($port).cstring, sni.cstring, auth.cstring, addr t)
   if result == nil:
     quicFail("navi HTTP/3 connect to " & name & " at " & ip & " port " & $port & " failed")
 

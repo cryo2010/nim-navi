@@ -21,6 +21,7 @@
 ## stays transport- and scheme-agnostic.
 
 from std/base64 import nil
+from std/strutils import endsWith
 
 const naviReadBufSize* = 65536
   ## Socket read chunk size in bytes. Draining the socket in 64 KiB reads instead of
@@ -188,6 +189,12 @@ proc `verify=`*(tls: var TlsConfig, v: bool) =
   ## the same as `tls.insecureSkipVerify = true`.
   tls.insecureSkipVerify = not v
 
+proc tlsName*(host: string): string =
+  ## The name of `host` in TLS. A trailing dot makes a DNS name absolute and is not part
+  ## of it: SNI has none (RFC 6066 3), and neither has a name in a certificate, so with
+  ## the dot nothing would match. `Host` keeps it, as in curl and the browsers.
+  if host.endsWith('.'): host[0 .. ^2] else: host
+
 proc requireVerifiableHost*(host: string, verify: bool) =
   ## Fail closed when peer verification is on but there is no identity to check
   ## the certificate against. An empty `host` used to mean "chain-only": no SNI
@@ -209,7 +216,7 @@ proc requireVerifiableHost*(host: string, verify: bool) =
   ##
   ## Pure logic, deliberately placed here rather than in `openssl_ctx` so it is
   ## unit-testable without loading libssl.
-  if verify and host.len == 0:
+  if verify and host.tlsName.len == 0:
     raise newException(ValueError,
       "navi: no hostname to verify against (the URL has an empty host); " &
       "give the URL a host, or set tls.insecureSkipVerify to connect without " &

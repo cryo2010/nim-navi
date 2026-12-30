@@ -52,3 +52,22 @@ suite "the identity precondition runs before the SSL is created (#435)":
     check not ssl.isNil
     SSL_free(ssl)
     destroyContext(ctx)
+
+proc SSL_get_servername(ssl: SslPtr, kind: cint): cstring
+  {.cdecl, dynlib: DLLSSLName, importc.}
+
+suite "the name of a host in TLS (#513)":
+  proc sni(host: string): string =
+    let ctx = newTlsContext(defaultTls())
+    let ssl = newClientSslMem(ctx, host, verify = true).ssl
+    result = $SSL_get_servername(ssl, 0)
+    SSL_free(ssl)
+    destroyContext(ctx)
+
+  test "SNI should not have the trailing dot of an absolute name":
+    check sni("example.com.") == "example.com"
+    check sni("example.com") == "example.com"
+    check sni("127.0.0.1.") == ""            # an address, which is never named
+
+  test "a host that is only a dot should count as none":
+    expect ValueError: discard newClientSslMem(SslContext(), ".", verify = true)
