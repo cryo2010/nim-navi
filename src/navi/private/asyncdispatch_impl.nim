@@ -7,6 +7,7 @@ import navi/private/[entryguard, streamguard, guard_common, remembered]
 import navi/proto/sse
 import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs
+from navi/core/request import armExpiry, setOnExpiry, expireAttempt
 import navi/core/[engine, pool, session, proxy, h2glue, sinkgate, exchange]
 import navi/core/[redirect, cookies, digest, cancel, retry, response, url]
 import navi/core/decompress   # StreamDecoder, for the readChunk decode state

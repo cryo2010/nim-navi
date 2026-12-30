@@ -161,7 +161,7 @@ proc openReplayed(client: Navi, req: Request, scope: Scope, cap: int): Future[Fe
       # dead socket, so mirror it: one immediate replay when it is safe
       # (`replayableAfterError`: an idempotent method or an Idempotency-Key; RFC 9110
       # 9.2.2). js request bodies are always buffered, hence replayable.
-      if replayed or not isReplayClassError(e) or not replayableAfterError(req, e):
+      if replayed or not replayableAfterError(req, e):
         rethrow e
       replayed = true
 

@@ -179,6 +179,7 @@ proc hangUpIfIdle(mux: H2Mux) =
   ## A connection that takes no more requests closes with its last stream.
   if mux.alive and (mux.retired or mux.h2.goneAway) and mux.activeStreams == 0:
     be.shutdownConn(mux.transport)       # the reader sees EOF and closes it
+    mux.control.setLen(0)                # or the pump would write it to a dead connection
 
 proc wake(st: H2Stream) =
   let waiter = move st.changed

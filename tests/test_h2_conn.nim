@@ -322,6 +322,37 @@ suite "h2 max concurrent streams":
     discard c.feed(encodeSettings({settingsMaxConcurrentStreams: 3'u32}))
     check c.maxConcurrentStreams == 3
 
+suite "h2 SETTINGS_HEADER_TABLE_SIZE":
+  proc blockStart(c: H2Conn): uint8 =
+    let sid = c.openStream()
+    var d: FrameDecoder
+    d.feed(c.encodeRequest(sid, @[(":method", "GET"), (":scheme", "https"), (":path", "/"),
+                                  (":authority", "x")], body = ""))
+    var f: Frame
+    check d.next(f)
+    var dec = initHpackDecoder()
+    check dec.decode(f.payload).len == 4
+    uint8(f.payload[0])
+  const update = 0x20'u8                                    # to a size of 0
+
+  test "a lower limit should be answered once, by the next header block (#527)":
+    let c = newServerConn()
+    check c.blockStart != update
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 0'u32)]))
+    check c.blockStart == update
+    check c.blockStart != update
+
+  test "a limit that was lowered and raised again should be answered too":
+    let c = newServerConn()
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 100'u32),
+                                   (settingsHeaderTableSize, 4096'u32)]))
+    check c.blockStart == update
+
+  test "a limit that is not lower should not be answered":
+    let c = newServerConn()
+    discard c.feed(encodeSettings([(settingsHeaderTableSize, 65536'u32)]))
+    check c.blockStart != update
+
 suite "h2 CONTINUATION on send":
   test "the h2 client should split a large header block across HEADERS and CONTINUATION frames":
     let c = newServerConn()
@@ -590,6 +621,25 @@ suite "h2 interim responses and trailers":
     check resp.headers == @[("content-type", "text/plain")]  # grpc-status trailer dropped
 
 suite "h2 flow control on reset streams":
+  test "content that a response cannot have should count toward the connection window (#529)":
+    for isHead in [false, true]:
+      for ends in [false, true]:
+        checkpoint "HEAD: " & $isHead & ", END_STREAM: " & $ends
+        let c = newServerConn()
+        var got = ""
+        for _ in 0 ..< 270:                 # 4.32 MB, more than the client holds back
+          let id = c.openStream()
+          discard c.encodeRequest(id, @[(":method", if isHead: "HEAD" else: "GET"),
+            (":scheme", "https"), (":path", "/"), (":authority", "x")], body = "")
+          let answer = encodeHeaders(id, (HpackEncoder()).encode(
+            @[(":status", if isHead: "200" else: "204")]), endStream = false, endHeaders = true)
+          let sent = c.feed(answer & encodeData(id, repeat("x", 16000), endStream = ends))
+          check firstFrameOfType(sent, ftRstStream) == not ends     # it takes no more of it
+          check c.streamDone(id)
+          check c.takeResponse(id).body == ""
+          got.add sent
+        check hasConnWindowUpdate(got)
+
   test "the connection window should count DATA on a reset stream toward the connection window":
     # A tiny body cap makes the first DATA reset the stream; the server then keeps
     # sending DATA in-flight on that stream. It must still replenish the connection

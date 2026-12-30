@@ -238,6 +238,8 @@ proc navi_h3_stream_done*(c: pointer, sid: int64): cint {.importc, cdecl.}
 proc navi_h3_stream_reset*(c: pointer, sid: int64): cint {.importc, cdecl.}
 proc navi_h3_stream_rejected*(c: pointer, sid: int64): cint {.importc, cdecl.}
   ## 1 if it ended with the promise that the server did not process the request
+proc navi_h3_stream_began(c: pointer, sid: int64): cint {.importc, cdecl.}
+  ## 1 once some of the response has arrived, an interim (1xx) one included
 proc navi_h3_stream_moved*(c: pointer, sid: int64): uint64 {.importc, cdecl.}
   ## changes whenever something happens on the stream
 proc navi_h3_in_flight*(c: pointer): cint {.importc, cdecl.}
@@ -726,6 +728,14 @@ type H3ReadLimit* = object
 proc rejectedError*(): ref UnprocessedError =
   newException(UnprocessedError, "navi: http/3 request not processed: the server refused it")
 
+proc submittedError*(c: pointer, sid: int64, why: string): ref CatchableError =
+  ## For a request that was submitted on `sid`, which must still exist, and broke off. It
+  ## may be sent again over h2 or h1 (`QuicSubmittedError`), but no more once the response
+  ## has begun, as over h1 and h2.
+  if c != nil and navi_h3_stream_began(c, sid) != 0:
+    newException(IOError, why & ", after the response had begun")
+  else: newException(QuicSubmittedError, why)
+
 type ControlBacklog* = object
   ## The pings and pongs of a WebSocket tunnel that no send waited for. `receive` answers
   ## pings, and has to go on reading while the peer has no room for the pongs, but not
@@ -885,21 +895,22 @@ proc request*(c: QuicConn, verb: string, path = "/",
       if navi_h3_stream_done(c.handle, sid) != 0:    # the answer came before the failure
         broken = true
         break
-      let why = h3Reason("navi HTTP/3 pump failed")    # `freeStream` clears it
-      c.freeStream(sid)
-      raise newException(QuicSubmittedError, why)
+      let e = submittedError(c.handle, sid, h3Reason("navi HTTP/3 pump failed"))
+      c.freeStream(sid)                              # (clears both)
+      raise e
   if navi_h3_stream_done(c.handle, sid) == 0:      # connection drained before the response
+    let e = submittedError(c.handle, sid, "navi HTTP/3 connection closed before response")
     c.freeStream(sid)
-    raise newException(QuicSubmittedError, "navi HTTP/3 connection closed before response")
+    raise e
   if navi_h3_stream_reset(c.handle, sid) != 0:
     if pe != nil and pe.failure != nil:
       c.freeStream(sid)
       pe.raiseFailure()
     let rejected = navi_h3_stream_rejected(c.handle, sid) != 0
+    let e = submittedError(c.handle, sid, "navi HTTP/3 " & verb & " " & path & " was reset")
     c.freeStream(sid)
     if rejected: raise rejectedError()
-    raise newException(QuicSubmittedError,
-                       "navi HTTP/3 " & verb & " " & path & " was reset")
+    raise e
   if navi_h3_stream_too_large(c.handle, sid) != 0:
     defer: c.freeStream(sid)
     checkFields(c.handle, sid)
@@ -1063,10 +1074,9 @@ proc awaitHeaders*(c: QuicConn, sid: int64, turn: H3Turn = nil):
     if navi_h3_stream_done(c.handle, sid) != 0:   # ended before any headers => reset
       checkFields(c.handle, sid)
       if navi_h3_stream_rejected(c.handle, sid) != 0: raise rejectedError()
-      raise newException(QuicSubmittedError, "navi HTTP/3 stream ended before headers")
+      raise submittedError(c.handle, sid, "navi HTTP/3 stream ended before headers")
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully (#278)
-      raise newException(QuicSubmittedError,
-                         "navi HTTP/3 connection closed before headers")
+      raise submittedError(c.handle, sid, "navi HTTP/3 connection closed before headers")
     c.pump(sid, turn, wait)
 
 proc readStreamBody*(c: QuicConn, sid: int64, turn: H3Turn = nil): string =

@@ -498,6 +498,10 @@ proc streamComplete*(cd: CappedDecoder): bool =
     if layer.state == dsMidMember: return false
   true
 
+proc markDecoded*(resp: var Response) =
+  resp.headers.del("content-encoding")
+  resp.headers["content-length"] = $resp.body.len
+
 proc markStreamDecoded*(resp: var Response) =
   ## Mark a response whose body was ALREADY decoded downstream (the async h2 mux
   ## decodes per-sid via its `CappedDecoder` before buffering) as decoded, so a later
@@ -505,18 +509,19 @@ proc markStreamDecoded*(resp: var Response) =
   ## Content-Encoding is one we can decode, drop it and set Content-Length
   ## to the body length -- exactly the header rewrite `decodeBody` performs after it
   ## decodes -- so the two paths leave identical headers. An unknown
-  ## encoding is left untouched (the mux did not decode it either).
-  if codingsToUndo(resp.headers.contentEncoding).len > 0:
-    resp.headers.del("content-encoding")
-    resp.headers["content-length"] = $resp.body.len
+  ## encoding is left untouched (the mux did not decode it either), and so is a response
+  ## without content: see `decodeBody`.
+  if resp.body.len > 0 and codingsToUndo(resp.headers.contentEncoding).len > 0:
+    resp.markDecoded()
 
 template decodeBody*(resp: var Response, opts: NaviConfigBase, pause: untyped) =
   ## Decompress the body in place per Content-Encoding, then drop the headers that
   ## described the encoded form. Handles a stacked encoding (e.g. `gzip, br`) by
   ## decoding in reverse of the applied order. No-op when
   ## decompression is disabled, the encoding is identity, or any layer is one we
-  ## cannot decode (the body is then left untouched, header intact). `pause` runs between
-  ## steps, so that others get a turn while a large body is decoded.
+  ## cannot decode (the body is then left untouched, header intact). The same goes for a
+  ## response without content: a HEAD or a 304 describes the content that a GET would get.
+  ## `pause` runs between steps, so that others get a turn while a large body is decoded.
   ##
   ## There is deliberately no second, buffered implementation of each codec. Keeping
   ## one meant every rule had to be written twice -- multi-member gzip and multi-frame
@@ -528,14 +533,14 @@ template decodeBody*(resp: var Response, opts: NaviConfigBase, pause: untyped) =
   ## size cap and for a body that ends mid-member, too.
   block:
     let encoding = resp.headers.contentEncoding
-    if opts.wantsDecompress and encoding.len > 0:
+    if opts.wantsDecompress and resp.body.len > 0 and codingsToUndo(encoding).len > 0:
       var cd = initCappedDecoder(true, opts.maxResponseBytes)
       cd.feed(move resp.body, encoding)
       while cd.pending:
         resp.body.add cd.step()
         if cd.expanding: pause
       if not cd.streamComplete: raise newException(IOError, truncatedBodyErr)
-      resp.markStreamDecoded()
+      resp.markDecoded()
 
 proc decodeBody*(resp: var Response, opts: NaviConfigBase) =
   resp.decodeBody(opts): discard

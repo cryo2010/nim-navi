@@ -265,7 +265,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
         if not raw[k].arrived:
           # Policy as in `performRequest`.
           let e = raw[k].error
-          if e of ClientClosedError or
+          if e.isFinal or
              not shouldRetryAfterError(item.attempt, isReplayable(item.req),
                                        replayableAnyMethod(item.req, e), item.req.verb,
                                        client.config.retry): raise e

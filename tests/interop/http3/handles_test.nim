@@ -472,7 +472,7 @@ proc testNotProcessed() =
   try:
     discard now api.post(twoWay & "/0/belie", body = "x")
     doAssert false, "it succeeded"
-  except QuicSubmittedError: discard
+  except IOError: discard       # not `QuicSubmittedError`, which may be sent again
   doAssert seen("tcp POST /0/belie") == 0
   now api.close()
   echo "a request that was not processed was sent again"

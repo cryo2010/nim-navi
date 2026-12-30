@@ -67,8 +67,22 @@ suite "h2 request header mapping":
     req.hasStreamedBody = true
     check not h2HeaderList(req).has("expect")
 
-  test "a buffered body should keep the caller's Content-Length":
+  test "a buffered body should be sent with its real length over h2 and h3 (#517)":
+    for value in ["", "5", "3", "30"]:
+      checkpoint value
+      var req = post()
+      req.body = "hello"
+      if value.len > 0: req.headers["Content-Length"] = value
+      check h2HeaderList(req).value("content-length") == "5"
+      check h3HeaderList(req).value("content-length") == "5"
+    var get = Request(verb: GET, url: parseUrl("https://example.com/"))
+    get.headers["Content-Length"] = "30"
+    check not h2HeaderList(get).has("content-length")
+    check not h3HeaderList(get).has("content-length")
+
+  test "h3 should get the same regular fields as h2":
     var req = post()
-    req.body = "hello"
-    req.headers["Content-Length"] = "5"
-    check h2HeaderList(req).value("content-length") == "5"
+    for (k, v) in {"Host": "x", "Connection": "x-hop", "X-Hop": "1", "Transfer-Encoding": "gzip",
+                   "TE": "gzip", "X-Trace": "abc"}: req.headers.add(k, v)
+    check h3HeaderList(req) == @{"x-trace": "abc", "content-length": "0"}
+    check h2HeaderList(req)[4 .. ^1] == h3HeaderList(req)

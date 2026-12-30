@@ -174,7 +174,6 @@ when defined(windows):
     setSockOptInt(fd, nativesockets.IPPROTO_TCP.int, winlean.TCP_NODELAY.int, 1)
 else:
   import std/posix
-  from std/net import isDisconnectionError
   proc setNoDelay(fd: SocketHandle) =
     setSockOptInt(fd, posix.IPPROTO_TCP.int, posix.TCP_NODELAY.int, 1)
 
@@ -211,10 +210,11 @@ type
     tsUncleanEnd    ## the transport ended without one (a RST, a bare FIN, a dead peer)
     tsFailed        ## a decrypt or protocol error
 
-  TlsReadEnd = object
-    ## How the TLS stream ended, for all the value copies of a Conn.
-    unclean: bool       ## a read has reported `tsUncleanEnd`
-    met: TlsReadStep    ## the end, once `sslRead` has met it, which can be behind data that
+  ReadEnd = object
+    ## How the stream ended, for all the value copies of a Conn.
+    unclean: bool       ## a read has reported `tsUncleanEnd`, or a read or write in
+                        ## cleartext has met a reset
+    met: TlsReadStep    ## over TLS: the end, once `sslRead` has met it, which can be behind data that
                         ## it returns first; `tsData` until then. Every later read reports
                         ## it from here: OpenSSL tells a fatal error only once
 
@@ -249,6 +249,10 @@ type
                         ## read yields EOF instead of dereferencing the freed SSL (a
                         ## UAF crash). A `ref` so all copies of the Conn value observe
                         ## the same transition.
+    readEnd: ref ReadEnd
+                        ## shared across value copies like `state`, because the read
+                        ## that sees an unclean close and the engine that has to reject a
+                        ## read-until-close body hold different copies of the Conn
     when defined(ssl):
       ssl: SslPtr       ## the TLS connection; nil for plain http
       ctx: SslContext   ## the (usually shared) SSL_CTX this connection used
@@ -258,10 +262,6 @@ type
                         ## owns it (`newClientSslOver`); nil without one. An http
                         ## target has no session of its own: `ssl` is the proxy's then
       hopSlot: SessionSlot  ## `slot`, for the proxy's session
-      readEnd: ref TlsReadEnd
-                        ## shared across value copies like `state`, because the read
-                        ## that sees an unclean close and the engine that has to reject a
-                        ## read-until-close body hold different copies of the Conn
 
 var openedConnections* {.threadvar.}: int
   ## diagnostic: TCP connections opened by this backend, counted per thread (one navi
@@ -650,7 +650,7 @@ when defined(ssl):
         if n < 0 and (e == EAGAIN or e == EWOULDBLOCK): tsWantRead
         else: tsUncleanEnd
       else: tsUncleanEnd
-    of SSL_ERROR_SSL: tsFailed
+    of SSL_ERROR_SSL: (if transportEnded(): tsUncleanEnd else: tsFailed)
     else: tsUncleanEnd          # any other code -> treat as EOF, unauthenticated
 
   const maxRecordsPerRead* = 8
@@ -725,8 +725,9 @@ proc isClosed(c: Conn): bool = not c.state.isNil and c.state[] == csClosed
 
 proc plainRead(c: Conn, max: int): Future[string] =
   ## One read of up to `max` bytes from a cleartext connection; "" means the peer closed.
+  ## A reset is an `OSError`, unlike with the default SafeDisconn (see `outcome`).
   if c.isClosed: raise newException(IOError, "navi: connection closed")
-  when defined(windows): wakeable(c.fd, recv(c.fd, max))
+  when defined(windows): wakeable(c.fd, recv(c.fd, max, {}))
   else:
     # std's `recv` does not look whether the socket is still ours when it is woken, and
     # `closeSocket` wakes it only after the close.
@@ -743,10 +744,21 @@ proc plainRead(c: Conn, max: int): Future[string] =
         return true
       let err = osLastError()
       if err.cint == EINTR or err.cint == EAGAIN or err.cint == EWOULDBLOCK: return false
-      if isDisconnectionError({SocketFlag.SafeDisconn}, err): fut.complete("")
-      else: fut.fail(newOSError(err))
+      fut.fail(newOSError(err))
       true)
     wakeable(c.fd, fut)
+
+proc isPlain(c: Conn): bool {.inline.} =
+  when defined(ssl): c.ssl.isNil else: true
+
+template outcome(c: Conn, begun: Future[string]): string =
+  ## Await a read of `plainRead` or `sslRead`. A cleartext connection that failed has ended too, but not
+  ## in a way that can end a body (`readEnd`). (No proc, which would copy every chunk.)
+  yield begun
+  if begun.failed and c.isPlain and not c.isClosed and begun.error of OSError:
+    c.readEnd.unclean = true
+    ""
+  else: begun.read
 
 # Byte-I/O primitives the shared tunnel drivers (backend/tunnel) mix in.
 # `c` is the half-built connection: an fd, plus the session with an https:// proxy.
@@ -759,17 +771,19 @@ proc sockReadExactly(c: Conn, n: int): Future[string] {.async.} =
   ## Read exactly `n` bytes or raise; SOCKS5 replies are fixed-size frames.
   result = ""
   while result.len < n:
-    let chunk = await plainRead(c, n - result.len)
+    let begun = plainRead(c, n - result.len)
+    let chunk = c.outcome(begun)
     if chunk.len == 0: raise newException(IOError, "navi: SOCKS5 proxy closed the connection")
     result.add chunk
 
-proc sockReadSome(c: Conn, max: int): Future[string] =
+proc sockReadSome(c: Conn, max: int): Future[string] {.async.} =
   ## One read of up to `max` bytes; returns "" at EOF. The CONNECT driver loops
   ## on this until the reply head is terminated, so a short read is expected. From an
   ## https:// proxy it is one TLS record, which can be longer than `max`.
   when defined(ssl):
-    if not c.ssl.isNil: return sslRead(c)
-  plainRead(c, max)
+    if not c.ssl.isNil: return await sslRead(c)
+  let begun = plainRead(c, max)
+  return c.outcome(begun)
 
 proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
   proxyConnectDriver(c, host, port, user, pass)
@@ -1004,8 +1018,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   conn.gate = (ref SendGate)(waits: new(SendWaits))
   conn.state = new(ConnectionState)   # csOpen; shared teardown state (see Conn.state)
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`
-  when defined(ssl):
-    if tls or proxy.tls: conn.readEnd = new(TlsReadEnd)   # see closedCleanly
+  conn.readEnd = new(ReadEnd)         # see closedCleanly
   # Completed by whatever gives up on `establish`: a connectMs that is up, a client that
   # was closed or a request that was given up. asyncdispatch cannot cancel, so this is how
   # the still-running `establish` learns that its result has no owner any more (#443), and
@@ -1037,7 +1050,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       freeFailedSsl(conn.ssl, conn.hop)
       conn.ssl = nil
       conn.hop = nil
-      if not conn.readEnd.isNil: conn.readEnd[] = TlsReadEnd()   # the next one's is its own
+      conn.readEnd[] = ReadEnd()      # the next one's is its own
       if conn.ownsCtx and not conn.ctx.isNil: conn.ctx.destroyContext()
       conn.ctx = nil
       conn.ownsCtx = false
@@ -1301,6 +1314,9 @@ template writeOut(c: Conn, data: string) =
           if c.readMs > 0: awaitFairVoid(c.boundedSend(room))
           else: awaitFairVoid(room)
         elif errno != EINTR:
+          # The write takes the error, and a read then sees a plain end. EPIPE: the end came
+          # before the reset. (macOS always says that, but reports the reset to the read.)
+          if errno == ECONNRESET: c.readEnd.unclean = true
           raise newException(IOError, "navi: socket write failed: " &
                              osErrorMsg(osLastError()))
       else:
@@ -1350,13 +1366,11 @@ proc rearm*(c: var Conn, readMs = 0, totalMs = 0) =
   c.readMs = readMs
 
 proc closedCleanly*(c: Conn): bool =
-  ## Whether the end of this connection was authenticated. True until a TLS read
-  ## sees the transport die without a close_notify, and always true for plain http,
-  ## which has no close_notify to look for. The engine consults it before accepting
-  ## a body that is delimited by the close itself (issue #426).
-  when defined(ssl):
-    if not c.readEnd.isNil: return not c.readEnd.unclean
-  true
+  ## Whether this connection was ended on purpose. True until a TLS read sees the
+  ## transport die without a close_notify (issue #426), or one in cleartext fails, on a
+  ## reset for example (issue #522): a bare FIN is all that plain http has. The engine
+  ## consults it before accepting a body that is delimited by the close itself.
+  c.readEnd.isNil or not c.readEnd.unclean
 
 proc startRead(c: Conn): Future[string] =
   ## Begin one read, resuming the one a previous `recvWithin` parked rather than
@@ -1398,7 +1412,7 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
       if limit.expired(waits, c.fd.SocketHandle):
         retireFailure(readFut)
         raise newException(response.TimeoutError, readTimeoutMsg(c.readMs))
-  result = await readFut
+  result = c.outcome(readFut)
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
 
 proc recvKept*(c: Conn): Future[string] {.async.} =
@@ -1407,7 +1421,7 @@ proc recvKept*(c: Conn): Future[string] {.async.} =
   yieldSlice()
   let readFut = c.startRead()
   let parks = not readFut.finished
-  result = await readFut
+  result = c.outcome(readFut)
   if parks: sliceRestart()
 
 proc readLimit*(c: Conn): ReadLimit = unsent.startRead(c.gate.waits, c.fd.SocketHandle, c.readMs)
@@ -1438,7 +1452,7 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
     else:
       c.parked.fut = readFut
     return (true, "")
-  return (false, await readFut)
+  return (false, c.outcome(readFut))
 
 proc quiet*(c: Conn): bool {.raises: [].} =
   ## Whether an idle connection is open with nothing waiting to be read, so that the

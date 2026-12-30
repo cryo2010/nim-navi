@@ -77,9 +77,10 @@ On `navi/js` the runtime decodes bodies.
 api.config.maxResponseBytes = 10 * 1024 * 1024   # 10 MiB; 0, the default, is unlimited
 ```
 
-On the native clients the cap counts decompressed bytes, so it also stops decompression bombs. A streamed
-body is checked chunk by chunk, and decoded in steps of 64 KiB, so that a few bytes which expand to gigabytes
-never do so at once.
+On the native clients the cap counts decompressed bytes, so it also stops decompression bombs. It is
+checked as the body arrives: the request ends as soon as the cap is passed, or at once if `Content-Length`
+says that it will be. A compressed body is decoded in steps of 64 KiB, so that a few bytes which expand to
+gigabytes never do so at once.
 
 A body that is not streamed is held in a single buffer. Each time it outgrows that, it is moved to a larger
 one, which can stop the event loop for tens of milliseconds at 200 MB. For a body of that size, use

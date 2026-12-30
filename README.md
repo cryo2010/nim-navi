@@ -386,6 +386,8 @@ for (name, value) in h.pairs:
   echo name & ": " & value
 ```
 
+navi sets `Content-Length` itself, to the size of a buffered body. A value of yours is ignored.
+
 ### Transport Layer Security (TLS)
 
 ```nim
@@ -639,7 +641,7 @@ api.config.retry.statuses = @[429, 503]           # response statuses that trigg
 api.config.retry.maxDelay = 30_000                # cap the wait between attempts (ms)
 ```
 
-`limit` does not cover one case. A pooled connection that the server closed while it was idle is not used, but one may still be closed at the moment a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it (an h2 or h3 stream it refused, or one that its GOAWAY leaves out), which allows it for any method and up to twice per attempt. If that does not help either, the request fails with the error of the last try, such as `UnprocessedError`, whose message says why. This holds for `request()` and `stream()` on every protocol. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
+`limit` does not cover one case. A pooled connection that the server closed while it was idle is not used, but one may still be closed at the moment a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it (an h2 or h3 stream it refused, or one that its GOAWAY leaves out), which allows it for any method and up to twice per attempt. If that does not help either, the request fails with the error of the last try, such as `UnprocessedError`, whose message says why. This holds for `request()` and `stream()` on every protocol. Once any part of a response has arrived, an interim one included, only `limit` allows another attempt, and so it does after a timeout: a slow server is not a closed connection. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
 
 ```nim
 let api = newNavi()
@@ -683,12 +685,12 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 - **read** also ends a request, or a WebSocket send, whose data the peer has stopped taking. The wait for an answer starts once the peer's system has taken all of the upload, on Linux and macOS; elsewhere navi cannot see that, and it starts with the last write. What the peer's own system has taken but its application has not read yet is visible to nobody, and it announces room in steps (up to about 1 MB), so keep `read` longer than the slowest peer you accept needs to work through one step and to answer.
 - **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime. Nothing is lost by that, and the WebSocket stays open: the next `receive` goes on where this one stopped. (Over h2 on the async clients the bound is the connection's, which ends.)
 - Every timeout is cut to about 24 days, so a very large number means "practically never"; a negative one is `0`, no limit.
-- **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by **total** or **attempt**.
+- **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one, or raise `TimeoutError` on the sync client, where a connection has one request at a time (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by **total** or **attempt**.
 - Over HTTP/3, **connect** bounds the QUIC handshake. Without it the handshake may take half of what **attempt** and **total** leave, so that a request on a network that drops UDP can still fall back to h2/h1 in time, and 30 seconds if neither is set. **read** does not bound a handshake, on TCP or QUIC.
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
 - On `navi/js` only **total** and **attempt** apply, since `fetch` hides the connect/read phases. **total** covers all of a call there too: middleware, a producer that is drained first, retries with their backoff, and the opening of a `websocket()`.
 
-All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
+All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. After an **attempt** timeout, new requests, the retry included, no longer use that HTTP/2 or HTTP/3 connection, since its server may be stuck; what others have under way on it can finish. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
 
 ### Query parameters
 
@@ -715,7 +717,7 @@ token.cancel()
 
 ### Response size limits
 
-`maxResponseBytes` caps the response body; a larger response raises `ResponseTooLargeError`. Streaming enforces the cap incrementally (per chunk, and a compressed body is decoded in steps of 64 KiB, so a few bytes that expand to gigabytes never do so at once); buffered requests enforce it on the assembled body. That one is held in a single buffer, and to enlarge it can stop the event loop for tens of milliseconds at 200 MB: use `stream()` or a sink for a body of that size. On the native clients the cap counts decompressed bytes, so it also guards against decompression bombs. It does not bound a WebSocket on any protocol (h1, h2 or h3), and none is exposed to that bomb: WebSocket tunnel bytes are never content-decoded, even if the server's handshake response names a `content-encoding`. Use `maxMessageBytes` on `websocket()` to bound a WebSocket.
+`maxResponseBytes` caps the response body; a larger response raises `ResponseTooLargeError`. Streaming enforces the cap incrementally (per chunk, and a compressed body is decoded in steps of 64 KiB, so a few bytes that expand to gigabytes never do so at once); a buffered request ends as soon as the bytes that have arrived pass it, or at once if its `Content-Length` says that they will. That body is held in a single buffer, and to enlarge it can stop the event loop for tens of milliseconds at 200 MB: use `stream()` or a sink for a body of that size. On the native clients the cap counts decompressed bytes, so it also guards against decompression bombs. It does not bound a WebSocket on any protocol (h1, h2 or h3), and none is exposed to that bomb: WebSocket tunnel bytes are never content-decoded, even if the server's handshake response names a `content-encoding`. Use `maxMessageBytes` on `websocket()` to bound a WebSocket.
 
 ```nim
 let api = newNavi()

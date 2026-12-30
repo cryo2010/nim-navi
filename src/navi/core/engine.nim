@@ -24,7 +24,7 @@ const h1TruncatedErr* =
 const h2TruncatedErr* =
   "navi: http/2 response truncated (connection closed before the stream completed)"
 const uncleanEofErr* =
-  "navi: TLS connection closed without close_notify; response may be truncated"
+  "navi: connection reset, or closed without the close_notify of TLS; response may be truncated"
   # bodyLengthErr is defined in proto/h2/conn (shared with the h2 muxes).
 
 template deliverWhole(resp: Response, sink: untyped) =
@@ -71,16 +71,16 @@ proc h1NeedsUpload*(req: Request, produced: bool): bool =
     h1ExpectMs(req, produced) > 0
 
 proc raiseUnanswered*(parser: H1Parser, sendErr: ref CatchableError = nil) {.noreturn.} =
-  ## The http/1.1 connection ended before any FINAL response headers. If a 1xx interim
-  ## had arrived the peer demonstrably began replying, so this is a truncation, never
-  ## auto-replayed (as on h2). Otherwise it is the keep-alive race: a pooled connection
+  ## The http/1.1 connection ended before any FINAL response headers. If a 1xx interim, or
+  ## part of a head, had arrived the peer demonstrably began replying, so this is a
+  ## truncation, never auto-replayed (as on h2). Otherwise it is the keep-alive race: a pooled connection
   ## that the server had already closed, or a fresh one dropped before responding.
   ## `KeepAliveRaceError` lets the caller replay the request on a fresh connection if it
   ## is idempotent, or has an Idempotency-Key (Go net/http; RFC 9110 9.2.2). A failed
   ## send (`sendErr`) means the same: part of the request may have been processed.
   if parser.responseBegan:
     raise newException(IOError,
-      "navi: http/1.1 connection closed after an interim response")
+      "navi: http/1.1 connection closed before the final response was complete")
   raise newException(KeepAliveRaceError,
     if sendErr != nil: "navi: http/1.1 send failed before any response: " & sendErr.msg
     else: "navi: http/1.1 connection closed before response")
@@ -90,14 +90,14 @@ template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
   ## Yields whether it closed the connection instead. The reads are `recvWithin`, the
   ## one bounded read that leaves the connection usable when it expires -- a per-read
   ## timeout is terminal, so it could not be used here. The loop re-reads on a partial
-  ## head, and stops as soon as ANY response began: `responseBegan and not
+  ## head, and stops as soon as ANY response is in: `answered and not
   ## headersReady` is exactly "a 1xx (the 100) arrived", since `finishHeaders` discards
   ## an interim and reopens the status line.
   mixin await, recvWithin
   block:
     var closed = false
     let gateEnd = getMonoTime() + initDuration(milliseconds = gateMs)
-    while not parser.responseBegan and not parser.finished:
+    while not parser.answered:
       let leftMs = int((gateEnd - getMonoTime()).inMilliseconds)
       if leftMs <= 0: break
       let got = await recvWithin(transport, leftMs)
@@ -134,9 +134,8 @@ template h1RequireCleanEof*(transport, parser: typed) =
   ## Guard a body that ended because the connection did. A read-until-close body has
   ## no end marker of its own, so the only proof that the peer meant to stop there is
   ## TLS's close_notify: without it an injected RST (or a bare FIN) truncates the body
-  ## and the response still looks complete. `closedCleanly` is false exactly when the
-  ## TLS transport died before OpenSSL saw a close_notify, and is always true for a
-  ## plaintext connection, which has nothing to authenticate the close with.
+  ## and the response still looks complete. In cleartext a FIN has to do, but a reset is
+  ## no end either. `closedCleanly` tells.
   ## Length- and chunk-delimited bodies carry their own framing and are already
   ## checked by the parser, so they keep their behaviour and never reach this.
   mixin closedCleanly
@@ -173,12 +172,14 @@ template h1DrainBody*(transport, parser, sink, keep, decompress, cap: typed) =
   ## is drained per read, decoded (if `decompress`), size-capped at `cap` decoded
   ## bytes, and `await`ed into the sink -- so a slow sink stalls the read loop
   ## (backpressure) instead of buffering, and the parser never holds the whole body.
-  ## With a nil sink the body accumulates in the parser (buffered request). Sets
+  ## With a nil sink the body accumulates in the parser (buffered request), which holds
+  ## the undecoded bytes to `cap`. Sets
   ## `keep` to whether the connection may be reused. Body bytes buffered during the
   ## header read are delivered first.
   mixin await, recvSome, decodePause, closedCleanly, BodySink
   block:
     let streaming = not sink.isNil
+    if not streaming: parser.limitBody(cap)
     var cd = initCappedDecoder(decompress, cap)   # lazy decoder + running size cap
     template deliver() =
       if streaming:
@@ -669,14 +670,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         # A half-delivered gated body must never be re-issued (it would double-feed
         # the sink), so once the sink has been fed, propagate rather than retry.
         if gate != nil and gate.fed: raise
-        # On the gated-sink path a cap breach is raised mid-drain (inside the retry
-        # loop) rather than after it as on the buffered path; retrying it is pointless
-        # (the response is deterministic) and would double-hit the sink budget, so
-        # surface it straight away. Mirrors the buffered path, where enforceMaxResponse
-        # raises after the loop and is never retried.
-        if gate != nil and (e of ResponseTooLargeError): raise
-        if e of ClientClosedError: raise      # no later attempt can connect either
-        if e of UrlError: raise               # nor get past the same URL, or `Location`
+        if e.isFinal: raise
         # An idempotent verb retries via the policy (`isRetryableVerb`); a non-idempotent
         # one only when `replayableAnyMethod` holds -- a proven-unprocessed error, or an
         # Idempotency-Key-vouched keep-alive race (see retry.nim). This mirrors Go

@@ -385,6 +385,60 @@ proc testRefusedBody() =
       discard now api.stream(POST, origin & "/refuse", body = stuck))
   echo "a refused body kept no request alive"
 
+proc testBegun() =
+  ## A GET is not sent again, over h2 or h1, once its response has begun.
+  let api = client()
+  template sentOnce(path: string, call: untyped) =
+    var failure: ref CatchableError
+    try: discard call
+    except CatchableError as e: failure = e
+    doAssert failure of IOError, path
+    doAssert not (failure of QuicError), path & ": " & $failure.name & ": " & failure.msg
+    doAssert waitUntil(seen("open " & path) == 1), path
+    doAssert logged("tcp") == 0, path
+  for what in ["interim", "head"]:
+    sentOnce("/begun/" & what & "?1", now api.get(twoWay & "/begun/" & what & "?1"))
+  sentOnce("/begun/interim?2", now api.stream.get(twoWay & "/begun/interim?2"))
+  now api.close()
+  echo "a response that had begun was not asked for twice"
+
+proc testStuck() =
+  ## A server that acknowledges everything but answers nothing: an attempt that times out
+  ## takes no later request with it.
+  let api = client()
+  api.served("/ok")
+  let before = logged("joined")
+  api.config.timeouts.attempt = 500
+  var error = ""
+  try: discard now api.get(origin & "/refuse")
+  except CatchableError as e: error = $e.name
+  doAssert error == "TimeoutError", error
+  api.config.timeouts.attempt = 0
+  api.served("/ok")
+  doAssert logged("joined") == before + 1
+  now api.close()
+  echo "an attempt that timed out left the connection to nobody else"
+
+proc testNoContent() =
+  ## Content where a response can have none. nghttp3 fails the connection for it, so the
+  ## caller gets an error, never the content, and the next request a new connection.
+  let api = client()
+  api.config.throwHttpErrors = false
+  api.config.timeouts.total = 5000     # the sync client may not hear of the failure (#548)
+  for (verb, path) in [(GET, "/early/204"), (GET, "/early/304"), (HEAD, "/early/200")]:
+    for streamed in [false, true]:
+      var failed = false
+      try:
+        if streamed:
+          let s = now api.stream(verb, origin & path)
+          doAssert (now s.readChunk()) == "", path
+        else: discard now api.request(verb, origin & path)
+      except CatchableError: failed = true
+      doAssert failed, path & ", streamed: " & $streamed
+      api.served("/ok")
+  now api.close()
+  echo "content where there can be none was refused"
+
 proc testUnwilling() =
   ## A server that sends a GOAWAY after every handshake costs one connection for all who
   ## wait for it, not one for each. The connection is closed once nobody can use it.
@@ -544,6 +598,9 @@ run testBusyProducer
 run testProducerFails
 run testLargeAnswer
 run testFlood
+run testBegun
+run testStuck
+run testNoContent
 run testUnwilling
 run testUsedUp
 run testAbandoned

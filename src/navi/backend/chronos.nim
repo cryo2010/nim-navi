@@ -530,13 +530,17 @@ proc rearm*(c: var Conn, readMs = 0, totalMs = 0) =
   c.readMs = readMs
 
 proc closedCleanly*(c: Conn): bool =
-  ## Whether the end of this connection was authenticated. True until a TLS read
-  ## sees the transport die without a close_notify, and always true for plain http,
-  ## which has no close_notify to look for. The engine consults it before accepting
-  ## a body that is delimited by the close itself (issue #426).
+  ## Whether this connection was ended on purpose. Over TLS true until a read sees the
+  ## transport die without a close_notify (issue #426). In cleartext, where a bare FIN is
+  ## all there is, only a reset or another error is not (issue #522). The engine consults
+  ## it, once the stream has ended, before accepting a body that is delimited by the
+  ## close itself.
   when defined(ssl):
     if not c.tls.isNil: return c.tls.closedCleanly()
-  true
+  case c.waits.ended
+  of weNone: not c.transport.endedByReset()
+  of weClosed: true
+  of weReset: false
 
 proc startRead(c: Conn): Future[string] =
   ## Begin one read, resuming the one a previous `recvWithin` parked rather than

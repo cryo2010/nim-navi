@@ -12,8 +12,9 @@ export response except oneReadErr
 export cookiejar
 # Without what only the engine, the backends and the included middleware use.
 export api except accepts, tlsName
-export headers except parseSeconds, contentEncoding, wireCap
+export headers except validateField, parseStatusLine, addFieldLine, parseSeconds, wireCap,
+                      connectionFields, contentEncoding
 export url except requireHttp, parseWsUrl, parsePort
-export request except exchangeOf, attach, raiseHttpError, isSafe, noteStart,
-                      noteRedirect, noteAnswer
+export request except contentLength, setOnExpiry, expireAttempt, armExpiry, exchangeOf,
+                      attach, raiseHttpError, isSafe, noteStart, noteRedirect, noteAnswer
 export cancel except armHook, disarmHook, CancelHook

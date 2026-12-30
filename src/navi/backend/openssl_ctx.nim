@@ -1239,33 +1239,41 @@ when defined(ssl):
     ## the register is then unspecified, so keep only the half the C ABI defines.
     cast[clong](SSL_get_verify_result(ssl))
 
-  proc isCertVerifyFailure*(err: culong, version: uint): bool {.raises: [].} =
-    ## Whether `err`, an OpenSSL error-queue entry, is libssl's "certificate verify
-    ## failed". `version` is the library's OPENSSL_VERSION_NUMBER: OpenSSL 3.0 moved
+  const
+    SSL_R_CERTIFICATE_VERIFY_FAILED* = 134
+    SSL_R_UNEXPECTED_EOF_WHILE_READING* = 294      # OpenSSL 3.0 and later
+
+  proc isSslFailure*(err: culong, version: uint, reason: uint): bool {.raises: [].} =
+    ## Whether `err`, an OpenSSL error-queue entry, is libssl's `reason`.
+    ## `version` is the library's OPENSSL_VERSION_NUMBER: OpenSSL 3.0 moved
     ## the library number and widened the reason, while LibreSSL (which reports
     ## 0x20000000) kept the older packing. Exported so that both can be unit-tested.
-    const
-      ERR_LIB_SSL = 20
-      SSL_R_CERTIFICATE_VERIFY_FAILED = 134
+    const ERR_LIB_SSL = 20
     let e = uint(err)
     if version >= 0x30000000'u:
       # Bit 31 marks a system errno, which has no library or reason.
       (e and 0x80000000'u) == 0 and ((e shr 23) and 0xFF) == ERR_LIB_SSL and
-        (e and 0x7FFFFF) == SSL_R_CERTIFICATE_VERIFY_FAILED
+        (e and 0x7FFFFF) == reason
     else:
       ((e shr 24) and 0xFF) == ERR_LIB_SSL and
-        (e and 0xFFF) == SSL_R_CERTIFICATE_VERIFY_FAILED
+        (e and 0xFFF) == reason
 
-  proc refusedCertificate(): bool {.raises: [].} =
-    ## Whether the SSL call that just failed did so because it refused the peer's
-    ## certificate. Drains the thread's error queue, which every caller emptied before
+  proc failedBecause(reason: uint): bool {.raises: [].} =
+    ## Whether the SSL call that just failed did so for `reason`.
+    ## Drains the thread's error queue, which every caller emptied before
     ## that call, so nothing older can be in it. The whole queue is searched because
-    ## sending the alert can queue an error after the one that matters.
+    ## sending an alert can queue an error after the one that matters.
     let version = osslVersionNumber()
     while true:
       let err = ERR_get_error()
       if err == 0: break
-      if isCertVerifyFailure(err, version): result = true
+      if isSslFailure(err, version, reason): result = true
+
+  proc transportEnded*(): bool {.raises: [].} =
+    ## Whether the SSL_read that just failed with SSL_ERROR_SSL only met the end of the
+    ## transport, without a close_notify. OpenSSL 3 reports that as a protocol error, all
+    ## others as SSL_ERROR_SYSCALL. Drains the error queue.
+    failedBecause(SSL_R_UNEXPECTED_EOF_WHILE_READING)
 
   proc certFailureReason(code: clong): string {.raises: [].} =
     ## The suffix every certificate failure carries, e.g. ": certificate verification
@@ -1531,10 +1539,10 @@ when defined(ssl):
     ##
     ## The verify result alone does not say that: `SSL_set_session` copies in the one
     ## stored with a cached session, so a reset during a resumption can carry the verdict
-    ## of an earlier connection. Hence `refusedCertificate`, which reads this handshake's
+    ## of an earlier connection. Hence `failedBecause`, which reads this handshake's
     ## error queue: call this right after the failed SSL call, and before `SSL_free`.
     result = newException(E, "navi: TLS handshake failed for " & host)
-    if verify and refusedCertificate():
+    if verify and failedBecause(SSL_R_CERTIFICATE_VERIFY_FAILED):
       let code = verifyResult(ssl)
       if code != X509_V_OK:
         result.msg.add certFailureReason(code)

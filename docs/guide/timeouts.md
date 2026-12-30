@@ -65,6 +65,9 @@ On the async clients the operation in flight ends: the HTTP/1.1 connection is cl
 reset, and nothing more of the request is sent. The server may still act on what it had received by then.
 If several requests to one origin are waiting for the same connect, it goes on for the others.
 
+After an `attempt` timeout, new requests, the retry included, no longer use that HTTP/2 or HTTP/3
+connection, since its server may be stuck. What others have under way on it can finish.
+
 ## Read timeouts in detail
 
 `timeouts.read` measures silence, not the length of the response. How that works out depends on what you
@@ -75,7 +78,8 @@ are doing:
   and macOS; elsewhere the wait starts with the last write.
 - **HTTP/2.** It is one bound per *connection*, taken from the config that opened it. A whole `read`
   without an inbound byte means the peer has gone dark, so navi retires the connection and replays its
-  requests on a fresh one. A peer that answers PINGs but never the request is caught by `total` or `attempt`.
+  requests on a fresh one. The sync client, which has one request at a time on a connection, raises
+  `TimeoutError`. A peer that answers PINGs but never the request is caught by `total` or `attempt`.
 - **HTTP/3.** It bounds each request by itself.
 - **WebSockets.** It ends a `receive` when nothing has arrived for that long, however much you send in the
   meantime. Nothing is lost and the socket stays open: the next `receive` goes on where this one stopped.

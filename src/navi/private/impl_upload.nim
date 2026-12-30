@@ -299,14 +299,14 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int,
   if up == nil: head.add req.body
   var sendErr: ref CatchableError
   var hungUp = false
-  try:
-    await sendAll(conn, head)
-    if expectMs > 0: hungUp = h1AwaitExpect(conn, parser, expectMs)
+  try: await sendAll(conn, head)
   except CatchableError as e:
     raiseCancellation(e)
     throwIfCancelled(req.abort)
     if e of TimeoutError: raise        # the peer stalled; that is no keep-alive race
     sendErr = e                        # it may have answered all the same: read on
+  # Not in the `try`: reading on after an answer that the parser refused never ends.
+  if sendErr == nil and expectMs > 0: hungUp = h1AwaitExpect(conn, parser, expectMs)
   if hungUp: raiseUnanswered(parser)   # (the producer is untouched, for a replay)
   if sendErr != nil or parser.headersReady or parser.finished:
     # A FINAL status instead of the 100 (413, 401, 417, ...): the server does not want the

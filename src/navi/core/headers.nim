@@ -75,17 +75,61 @@ proc hasCtlChars*(s: string): bool =
     if c in {'\r', '\n', '\0'}: return true
   false
 
+const blanks = {' ', '\t'}     # OWS, RFC 9110 5.6.3; `strip` takes VT, FF and more by default
+
+proc isToken(s: string): bool =
+  ## Whether `s` can be a field name (RFC 9110 5.6.2).
+  s.len > 0 and s.allCharsInSet({'!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^',
+                                 '_', '`', '|', '~'} + Digits + Letters)
+
+proc validateField*(what, name, value: string) =
+  ## Raise for a field that must not be sent: one that would start another field or
+  ## request, or that recipients read differently.
+  if not isToken(name):
+    raise newException(ValueError,
+      "navi: invalid " & what & " name '" & name & "' (not a token, RFC 9110 5.1)")
+  if hasCtlChars(value):
+    raise newException(ValueError,
+      "navi: invalid " & what & " '" & name & "' (value contains CR, LF, or NUL)")
+
 proc parseHeaderLine*(line: string): tuple[name, value: string, ok: bool] =
-  ## Split one HTTP/1.x field line ("Name: value") at the first colon, stripping
-  ## surrounding whitespace from both sides. `ok` is false when there is no colon
-  ## in a valid position (the colon must not be the first character, RFC 9112 5),
-  ## so the caller can skip a malformed line. Shared by the h1 parser (header and
-  ## trailer lines) and the WebSocket handshake validator.
+  ## Split one HTTP/1.x field line ("Name: value") at the first colon, without the blanks
+  ## around the value. `ok` is false when there is no colon, or no field name before it
+  ## (RFC 9112 5; a blank before the colon is not allowed either).
   let colon = line.find(':')
-  if colon > 0:
-    (line[0 ..< colon].strip(), line[colon + 1 .. ^1].strip(), true)
+  if colon > 0 and isToken(line[0 ..< colon]):
+    (line[0 ..< colon], line[colon + 1 .. ^1].strip(chars = blanks), true)
   else:
     ("", "", false)
+
+proc parseStatusLine*(line: string): tuple[version: string, status: int, reason: string] =
+  ## E.g. "HTTP/1.1 200 OK". Some servers leave out the blank after the status along with
+  ## the reason.
+  const digits = 9 .. 11
+  if line.len < 12 or not line.startsWith("HTTP/1.") or line[7] notin Digits or
+     line[8] != ' ' or not line[digits].allCharsInSet(Digits) or line[9] == '0' or
+     (line.len > 12 and line[12] != ' '):
+    raise newException(ValueError, "h1: malformed status line: " & line)
+  (line[0 .. 7], parseInt(line[digits]), line[min(13, line.len) .. ^1])
+
+proc addFieldLine*(fields: var Headers, held: var string, line: string) =
+  ## Take one line of an HTTP/1.x header or trailer section; "" ends the section. A line
+  ## goes into `fields` once the next one is there: `held` keeps it until then, as that one
+  ## may continue it. Such a fold (obs-fold, RFC 9112 5.2) becomes a blank in the value.
+  ## Taken by itself it would be a field of its own, one the sender did not write.
+  if line.len > 0 and line[0] in blanks:
+    if held.len == 0:
+      raise newException(ValueError, "h1: the first header line is a continuation")
+    held.setLen(held.strip(leading = false, chars = blanks).len)
+    held.add ' '
+    held.add line.strip(chars = blanks)
+    return
+  if held.len > 0:
+    let (name, value, ok) = parseHeaderLine(held)
+    if not ok:
+      raise newException(ValueError, "h1: malformed header line: " & held)
+    fields.add(name, value)
+  held = line
 
 proc parseSeconds*(s: string): int =
   ## The seconds of a field such as `Retry-After: 120` or `max-age=60`, or -1 if `s` is
@@ -174,6 +218,11 @@ proc merge*(base: Headers, overrides: Headers): Headers =
           break
     if repeated: result.add(k, v)
     else: result[k] = v
+
+const connectionFields* = ["connection", "keep-alive", "proxy-connection",
+                           "transfer-encoding", "upgrade"]
+  ## The fields of one HTTP/1.1 connection, which h2 and h3 forbid (RFC 9113 8.2.2, RFC
+  ## 9114 4.2).
 
 const forbiddenTrailerNames* = ["connection", "content-length", "host", "keep-alive",
                                 "proxy-authorization", "proxy-connection", "te", "trailer",

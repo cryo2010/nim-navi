@@ -207,8 +207,21 @@ type
                                 ## stream) registers a hook here that takes it down, and
                                 ## no new step may begin. On the request because every
                                 ## step has that at hand; set by the engine.
+    onExpiry: ref CancelHook    ## asyncdispatch and chronos only, nil elsewhere: what to
+                                ## do if this attempt times out. See `setOnExpiry`.
     exchange: Exchange          ## what the middleware wants to know about the sending of
                                 ## this request (see `exchangeOf`); set by `next`
+
+proc armExpiry*(req: var Request) = new(req.onExpiry)
+  ## Let `setOnExpiry` take effect on `req` and all copies of it that are made from now on.
+
+proc setOnExpiry*(req: Request, hook: CancelHook) =
+  ## What `expireAttempt` is to do. For the step that puts the request on a shared
+  ## connection; nil when it moves on.
+  if req.onExpiry != nil: req.onExpiry[] = hook
+
+proc expireAttempt*(req: Request) =
+  if req.onExpiry != nil and req.onExpiry[] != nil: req.onExpiry[]()
 
 proc isSafe*(verb: HttpVerb): bool = verb in {GET, HEAD, OPTIONS}
   ## Whether the method is safe (RFC 9110 9.2.1), i.e. asks for no change on the server.
@@ -259,6 +272,18 @@ proc carriesBody*(req: Request): bool =
   ## expectation for a request that actually has content -- sending it on a bodyless
   ## request would make the server wait for a body that never comes.
   req.body.len > 0 or req.bodyStream != nil or req.hasStreamedBody
+
+proc contentLength*(req: Request): int =
+  ## The Content-Length to send with `req`, or -1 for none. It is navi's to say, on every
+  ## protocol: a caller's value that is not the length of the body makes the server take the
+  ## rest of the body for the next request, or the next request for the rest of the body
+  ## (RFC 9110 8.6). A body from a producer has no length that is known here.
+  if req.bodyStream != nil or req.hasStreamedBody: return -1
+  # Without a body, a method that normally has one says so: servers and WAFs that require a
+  # length stall or answer 411 otherwise (#274). So does a caller who asked for a 0.
+  if req.body.len > 0 or req.verb in {POST, PUT, PATCH} or
+     req.headers.get("content-length") == "0": req.body.len
+  else: -1
 
 proc defaultRetryPolicy*(): RetryPolicy =
   ## Retry idempotent methods up to twice on transient statuses, backing off
@@ -411,32 +436,25 @@ proc toQuery*(t: Table[string, string]): seq[(string, string)] =
   for k, v in t: result.add (k, v)
 
 proc validateTrailers*(trailers: Headers) =
-  ## Reject CR, LF, or NUL in a trailer name or value. Part of `validateRequest`, and
+  ## Reject trailers that must not be sent (`validateField`). Part of `validateRequest`, and
   ## applied on its own to the fields a `TrailerProducer` returns after the body.
-  for (k, v) in trailers.pairs:
-    if hasCtlChars(k) or hasCtlChars(v):
-      raise newException(ValueError,
-        "navi: invalid trailer '" & k & "' (name or value contains CR, LF, or NUL)")
+  for (k, v) in trailers.pairs: validateField("trailer", k, v)
 
 proc validateRequest*(req: Request) =
-  ## Reject a URL that is not one for a request (`requireHttp`), and CR, LF, or NUL in
-  ## the target or any header name/value. On HTTP/1.1 such a character would let an
-  ## attacker-influenced header value (or a crafted redirect Location) split the request
-  ## into extra headers or a smuggled request; on h2/h3 the field is simply invalid.
-  ## Called on every dispatch, so both the initial request and each redirect hop are
-  ## checked, and so is a URL that a middleware has put in. The byte test itself is the
-  ## shared `hasCtlChars` (headers.nim), which the WebSocket handshake applies to its own
-  ## field set.
+  ## Reject a URL that is not one for a request (`requireHttp`), CR, LF, or NUL in the
+  ## target or any header value, and a header name that is not a token. On HTTP/1.1 such a
+  ## character would let an attacker-influenced header value (or a crafted redirect
+  ## Location) split the request into extra headers or a smuggled request; on h2/h3 the
+  ## field is simply invalid. Called on every dispatch, so both the initial request and
+  ## each redirect hop are checked, and so is a URL that a middleware has put in. The
+  ## WebSocket handshake applies `validateField` to its own field set (`checkHandshake`).
   req.url.requireHttp()
   # Other controls and spaces are escaped in the target, but these are more likely an
   # injection than a name, so the caller gets to know (#274).
   if hasCtlChars(req.url.requestTarget):
     raise newException(UrlError,
       "navi: invalid request target (path or query contains CR, LF, or NUL)")
-  for (k, v) in req.headers.pairs:
-    if hasCtlChars(k) or hasCtlChars(v):
-      raise newException(ValueError,
-        "navi: invalid header '" & k & "' (name or value contains CR, LF, or NUL)")
+  for (k, v) in req.headers.pairs: validateField("header", k, v)
   validateTrailers(req.trailers)
 
 type

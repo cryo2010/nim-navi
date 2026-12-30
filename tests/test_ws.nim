@@ -86,12 +86,35 @@ suite "websocket handshake response validation (RFC 6455 4.1)":
       "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n" &
       "sec-websocket-accept: " & acceptFor(clientKey) & "\r\n"), clientKey)
 
+  test "a folded line should not count as a field of the handshake (#520)":
+    let head = head101("X-Echo: a\r\n Connection: Upgrade\r\nUpgrade: websocket\r\n" &
+      "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n")
+    check not validate101(head, clientKey)
+    check head.headers.get("x-echo") == "a Connection: Upgrade"
+
+  test "a malformed handshake response should be refused (#525)":
+    let accept = "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n"
+    for bad in ["no colon\r\n", "X : a\r\n", "X: a\nY: b\r\n"]:
+      checkpoint bad
+      expect WsHandshakeError:
+        discard head101("Upgrade: websocket\r\nConnection: Upgrade\r\n" & bad & accept)
+    for status in ["HTTP/1.1 1011 x", "HTTP/1.1", ""]:
+      checkpoint status
+      expect WsHandshakeError: discard head101(accept, status)
+
+  test "a header name that is not a token should be refused in every handshake (#525)":
+    for (name, value) in {"": "a", "Q ": "a", "Q:Q": "a", "X\r\nY": "a", "X": "a\r\nY: b"}:
+      checkpoint name
+      let extra = initHeaders({name: value})
+      expect ValueError:
+        discard upgradeRequest(parseUrl("http://h/"), clientKey, extra)
+      expect ValueError: checkHandshake(parseUrl("http://h/"), extra)
+
   test "validate101 should take a 101 of HTTP/1.1 only":
     let fields = "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
                  "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n"
     for (status, ok) in [("HTTP/1.1 101", true), ("HTTP/1.1 200 OK", false),
-                         ("HTTP/1.0 101 Switching Protocols", false),
-                         ("HTTP/1.1 1011 x", false), ("HTTP/1.1", false), ("", false)]:
+                         ("HTTP/1.0 101 Switching Protocols", false)]:
       checkpoint status
       check validate101(head101(fields, status), clientKey) == ok
 
@@ -202,7 +225,11 @@ suite "websocket upgrade request (h1)":
       "Sec-WebSocket-Key": "AAAAAAAAAAAAAAAAAAAAAA==",
       "Sec-WebSocket-Version": "8",
       "Sec-WebSocket-Accept": "spoofed",
+      "Content-Length": "30",
+      "Transfer-Encoding": "chunked",
       "X-Keep": "yes"}))
+    check "Content-Length" notin req              # frames would count as a body (#517)
+    check "Transfer-Encoding" notin req
     check req.count("Host: ") == 1
     check "Host: example.test\r\n" in req
     check req.count("Connection: ") == 1
@@ -229,9 +256,9 @@ suite "Extended CONNECT handshake fields (RFC 8441 / 9220)":
     let f = wsExtraFields(initHeaders({
       "Host": "evil.test", "Connection": "Upgrade", "Upgrade": "websocket",
       "Keep-Alive": "timeout=5", "Proxy-Connection": "keep-alive",
-      "Transfer-Encoding": "chunked"}))
+      "Transfer-Encoding": "chunked", "Content-Length": "5"}))
     for (k, _) in f:
-      check k notin ["host", "connection", "upgrade", "keep-alive",
+      check k notin ["content-length", "host", "connection", "upgrade", "keep-alive",
                      "proxy-connection", "transfer-encoding"]
 
   test "wsExtraFields should drop a stray key, accept and http2-settings (#289)":

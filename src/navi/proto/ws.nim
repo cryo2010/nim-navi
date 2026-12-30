@@ -142,15 +142,16 @@ proc wsExtraFields*(headers: Headers): seq[(string, string)] =
   ## receiver (RFC 9110 5.2) and fail version negotiation.
   for (k, v) in headers.pairs:
     let lk = k.toLowerAscii
-    if lk in ["host", "connection", "keep-alive", "proxy-connection",
-              "proxy-authorization", "transfer-encoding", "upgrade", "http2-settings",
+    if lk in connectionFields or
+       lk in ["host", "proxy-authorization", "content-length", "http2-settings",
               "sec-websocket-key", "sec-websocket-accept",
               "sec-websocket-version"]: continue
     result.add((lk, v))
   result.add(("sec-websocket-version", wsVersion))
 
 proc checkHandshake*(u: Url, headers: Headers) =
-  ## Refuse a CR, LF or NUL in the caller's fields or in the URL's target or host, which
+  ## Refuse a field name that is no token, and a CR, LF or NUL in the caller's fields or in
+  ## the URL's target or host, which
   ## would splice extra headers, or a whole second request, into the connection. Over
   ## h2/h3 it would do so behind a gateway that translates to HTTP/1.1. The WebSocket path
   ## never builds a `Request`, so the engine's `validateRequest` never sees these: every
@@ -158,10 +159,7 @@ proc checkHandshake*(u: Url, headers: Headers) =
   if hasCtlChars(u.requestTarget) or hasCtlChars(u.authority):
     raise newException(UrlError,
       "navi: invalid WebSocket URL (target or host contains CR, LF, or NUL)")
-  for (k, v) in headers.pairs:
-    if hasCtlChars(k) or hasCtlChars(v):
-      raise newException(ValueError,
-        "navi: invalid WebSocket header (name or value contains CR, LF, or NUL)")
+  for (k, v) in headers.pairs: validateField("WebSocket header", k, v)
 
 # --- frame codec ---
 
@@ -608,14 +606,16 @@ proc offer*(a: var WsAssembler, f: sink Frame): WsOutcome =
 
 const wsHandshakeFields = ["host", "connection", "upgrade", "sec-websocket-key",
                            "sec-websocket-version", "sec-websocket-accept",
-                           "proxy-authorization"]
+                           "proxy-authorization", "content-length", "transfer-encoding"]
   ## Fields `upgradeRequest` writes itself (plus the response-only accept). A
   ## caller-supplied copy is dropped rather than appended: a second Host or
   ## Connection line is a request-smuggling primitive, and a second
   ## Sec-WebSocket-Key would leave the server answering an accept the client
   ## cannot verify. `proxy-authorization` is there because a WebSocket always goes
   ## end to end (direct or through a tunnel), so the origin would be the one to
-  ## receive it. This mirrors what `wsExtraFields` drops for h2/h3.
+  ## receive it. A handshake has no body, so `content-length` and `transfer-encoding`
+  ## would make the server take WebSocket frames for one. This mirrors what
+  ## `wsExtraFields` drops for h2/h3.
 
 proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
   ## The client's HTTP/1.1 Upgrade request for `u` with Sec-WebSocket-Key `key`. Any
@@ -651,7 +651,8 @@ proc listItems(headers: Headers, name: string): seq[string] =
   ## The elements of all the fields `name`, which are comma-separated lists.
   for value in headers.getAll(name):
     for part in value.split(','):
-      if part.strip.len > 0: result.add part.strip
+      let item = part.strip(chars = {' ', '\t'})
+      if item.len > 0: result.add item
 
 proc checkNegotiated*(offered: Headers, status: int, answer: Headers) =
   ## Refuse an answer to the handshake that selects what the client did not offer, or more
@@ -670,23 +671,24 @@ proc checkNegotiated*(offered: Headers, status: int, answer: Headers) =
         "websocket server selected an extension that was not offered: " & extension.escape)
 
 type WsHandshake* = object
-  ## The head of an HTTP/1.1 handshake response; `status` is 0 when its first line is not a
-  ## status line.
+  ## The head of an HTTP/1.1 handshake response.
   version*: string
   status*: int
   headers*: Headers
 
 proc parseHandshake*(responseHead: string): WsHandshake =
-  let lines = responseHead.splitLines
-  if lines.len == 0: return
-  let words = lines[0].split(' ', 2)
-  if words.len >= 2:
-    result.version = words[0]
-    try: result.status = parseInt(words[1])
-    except ValueError: discard
-  for line in lines[1 .. ^1]:
-    let (name, value, ok) = parseHeaderLine(line)
-    if ok: result.headers.add(name, value)
+  ## By the grammar of the h1 parser; raises `WsHandshakeError` for a head that breaks it.
+  var held = ""
+  try:
+    var first = true
+    for line in responseHead.split("\r\n"):
+      if hasCtlChars(line):
+        raise newException(ValueError, "h1: control character in a header line")
+      if first: (result.version, result.status, _) = parseStatusLine(line)
+      else: result.headers.addFieldLine(held, line)
+      first = false
+  except ValueError as e:
+    raise rejected(0, initHeaders(), "invalid websocket handshake response: " & e.msg)
 
 proc validate101*(answer: WsHandshake, key: string): bool =
   ## True when `answer` completes the opening handshake (RFC 6455 4.1): a 101 status, a
