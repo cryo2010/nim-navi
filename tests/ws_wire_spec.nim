@@ -81,3 +81,12 @@ suite "the wire of a WebSocket, " & backendName:
       check (await ws.receive()).data == "next"
       await ws.close()
     discard peer.ended
+
+  test "a tunnel that the answer to the handshake ends should read as 1006 (h2)":
+    let peer = startWsPeer(WsPeerPlan(h2: true, ends: peNoTunnel))
+    scenario:
+      let ws = await api(true, read = 5000).websocket(peer.url)
+      let last = await ws.receive()
+      check last.kind == wmClose
+      check last.closeCode == closeAbnormal
+    discard peer.ended

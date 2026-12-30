@@ -117,6 +117,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   not fit. A large frame also takes about its own size of memory, no longer four times that.
 
 ### Fixed
+- **sync: a WebSocket over h2 whose handshake answer also ends the tunnel no longer hangs.**
+  `receive` waited for good for an end that had already come. It now reports 1006 at once,
+  as the async clients do.
 - **A WebSocket frame over 64 MiB can be received.** It used to fail the connection whatever
   `maxMessageBytes` was, and `ws.stream()` as well, while the documentation called the default
   unlimited. A `maxMessageBytes` above 64 MiB now holds for a single frame too, and
