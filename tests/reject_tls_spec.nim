@@ -90,6 +90,20 @@ suite "certificate rejection, " & backendName:
         else: check e.isRejection("localhost.", 62)
         peer.stop()
 
+  test "a verify callback that fails should reject the certificate, whatever it raises":
+    for how in ["index", "raise"]:
+      let peer = startPeer(pkTls, "valid")
+      var cfg = trusting()
+      cfg.verifyCallback = proc(leafDer: string): bool =
+        if how == "raise": raise newException(KeyError, "no such key")
+        let at = leafDer.len + 1
+        leafDer[at] == 'x'
+      let e = failure("127.0.0.1", peer.port, cfg)
+      if how == "raise": check e of KeyError
+      else: check e of ValueError and "verify callback failed" in e.msg
+      check e.isCertRejection
+      peer.stop()                       # fails if the connection was left open
+
   test "a peer that hangs up should not be reported as a certificate problem":
     let peer = startPeer(pkDrop)
     let e = failure("127.0.0.1", peer.port, trusting())

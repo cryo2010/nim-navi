@@ -467,7 +467,7 @@ proc h3PostHandshakeVerify*(handle: pointer, host: string, cfg: TlsConfig)
     if cfg.verifyCallback != nil:
       let der = h3PeerCertDer(handle)
       if der.len == 0: h3TlsFail("server presented no certificate")
-      if not cfg.verifyCallback(der):
+      if not cfg.verifyCallback.accepts(der):
         h3TlsFail("the verify callback rejected the certificate for " & host)
   except CatchableError as e:
     navi_h3_reject_cert(handle)

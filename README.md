@@ -455,8 +455,8 @@ config.tls.verifyCallback = proc(leafDer: string): bool =
   leafDer.len > 0
 ```
 
-A non-matching pin, or a callback returning false, rejects the connection at
-connect time. Both are honored on the three native clients (`navi/js` defers TLS
+A non-matching pin, or a callback that returns false or fails (with a `Defect` too),
+rejects the connection at connect time. Both are honored on the three native clients (`navi/js` defers TLS
 to the runtime), on every protocol they speak: in a `-d:naviHttp3` build the
 HTTP/3 leg checks the pin and runs the callback on the QUIC peer's leaf right
 after the handshake, before the connection carries a request or enters the pool.

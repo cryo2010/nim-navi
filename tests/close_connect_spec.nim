@@ -172,6 +172,27 @@ suite "a closed client, " & backendName:
     check peer.accepts == 2
     peer.stop()
 
+  test "a verify callback with a bug should fail the requests, not repeat the connect":
+    # Its `Defect` ended nothing on asyncdispatch: the request connected again and again,
+    # and each time left a socket and a TLS session behind (#506).
+    let peer = startPeer(pkTls, "valid")
+    let api = client()
+    api.config.retry.limit = 0
+    api.config.tls.verifyCallback = proc(leafDer: string): bool =
+      let at = leafDer.len + 1
+      leafDer[at] == 'x'
+    let url = "https://127.0.0.1:" & $peer.port & "/"
+    let requests = @[api.get(url), api.get(url)]
+    for request in requests:
+      var got = "nothing within " & $promptMs & " ms"
+      if within(request, promptMs):
+        try: discard waitFor request
+        except CatchableError as e: got = e.msg
+      check "the verify callback failed: index" in got
+    check peer.accepts <= requests.len       # one, unless it failed before the second asked
+    waitFor api.close()
+    peer.stop()
+
   test "requests that share a connect should all end, and none connect again":
     let peer = startPeer(pkStall)
     let api = client()

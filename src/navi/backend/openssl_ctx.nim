@@ -1581,7 +1581,7 @@ when defined(ssl):
         if cert.isNil: fail("server presented no certificate")
         let der = certDer(cert)
         X509_free(cert)
-        if not cfg.verifyCallback(der):
+        if not cfg.verifyCallback.accepts(der):
           fail("the verify callback rejected the certificate for " & host)
     except CatchableError as e:
       rejectSession(slot)

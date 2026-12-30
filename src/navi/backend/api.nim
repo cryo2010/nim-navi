@@ -37,6 +37,8 @@ type
   CertVerifyProc* = proc(leafDer: string): bool {.closure, gcsafe, raises: [CatchableError].}
     ## User hook run after the built-in chain + hostname checks pass, receiving the
     ## peer's leaf certificate in DER form. Return false to reject the connection.
+    ## An error in it, a `Defect` such as an index out of bounds included, rejects the
+    ## connection as well.
     ## Use it for extra checks (custom pinning, CT, name policy). To replace
     ## verification entirely, set `insecureSkipVerify = true` and do all the
     ## checking here.
@@ -188,6 +190,16 @@ proc `verify=`*(tls: var TlsConfig, v: bool) =
   ## Compatibility setter for the old `verify` field: `tls.verify = false` is
   ## the same as `tls.insecureSkipVerify = true`.
   tls.insecureSkipVerify = not v
+
+proc accepts*(verify: CertVerifyProc, leafDer: string): bool
+    {.raises: [CatchableError].} =
+  ## The verdict of the user's hook. It reads what a server sent, so a bug in it can be
+  ## the server's to trigger. A `Defect` would pass all the cleanup of a failed connect on
+  ## its way out, and be taken for nobody's failure in a connect that requests share
+  ## (#506), so it becomes a `ValueError`, like any other rejection.
+  try: verify(leafDer)
+  except Defect as e:
+    raise newException(ValueError, "navi: the verify callback failed: " & e.msg)
 
 proc tlsName*(host: string): string =
   ## The name of `host` in TLS. A trailing dot makes a DNS name absolute and is not part

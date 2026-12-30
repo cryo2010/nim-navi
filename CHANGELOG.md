@@ -116,6 +116,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **A `verifyCallback` with a bug rejects the certificate.** An index out of bounds in it,
+  which a server's certificate may provoke, ended the program on the sync and chronos
+  clients. On asyncdispatch the request never ended: it connected again and again until
+  there were no file descriptors left (#506).
 - **chronos: `clearTlsSecrets` can be called in an `{.async.}` proc.** It was declared to
   raise any `Exception`, which chronos does not compile (#514).
 - **https to a host with a trailing dot works.** The dot of `https://example.com./` went
