@@ -1300,7 +1300,8 @@ anything of the client's;
 for any other request, and it is final: whatever still needs a new connection
 raises `ClientClosedError`, also a connect that was under way, and an event stream ends
 instead of reconnecting. On `navi/js` events go through `fetch`, so any method/headers
-work there too, and the client's `close()` ends its streams at once.
+work there too, and the client's `close()` ends its streams at once, a `stream()` with
+`ClientClosedError`. A request that the server already has goes on to its end.
 
 ### WebSocket
 

@@ -1012,6 +1012,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   requests their turn. They waited for up to 340 ms (#614).
 - `navi/js` in a page: `//host/path` goes to that host, and not to the page's own server, and
   `websocket()` takes a relative URL, as the other calls do (#615).
+- `navi/js`: `close()` lets a request that the server already has go on to its end, as on the
+  native clients. It raised `ClientClosedError`, which now only comes for what still has to be
+  sent, and for a `stream()` (#616).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

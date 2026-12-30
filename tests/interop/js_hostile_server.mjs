@@ -6,6 +6,7 @@ import { gzipSync } from 'node:zlib';
 
 const HOST = '127.0.0.1', PORT = 9540;
 const hits = {};                      // requests by path
+let held = [];                        // answers that wait for /release
 
 const answer = (status, headers = {}, body = '') => Buffer.from(`HTTP/1.1 ${status} X\r\n` +
   Object.entries({'content-length': body.length, ...headers})
@@ -77,6 +78,10 @@ const paths = {
   // to?STATUS LOCATION, with a cookie that is set on the way
   '/to': (c, r) => c.write(answer(r.query.split(' ')[0],
     {location: r.query.split(' ')[1], 'set-cookie': ['session=abc; Path=/', 'own=1; Path=/to']})),
+  // held?STATUS LOCATION: answers when /release is asked for
+  '/held': (c, r) => { held.push(() => c.write(answer(r.query.split(' ')[0],
+    {location: r.query.split(' ')[1], 'www-authenticate': 'Digest realm="a", nonce="b"'}, 'held'))); },
+  '/release': (c) => { held.forEach((go) => go()); held = []; c.write(answer(200)); },
   '/loop': (c, r) => c.write(answer(302, {location: `/loop?${Number(r.query || 0) + 1}`})),
   '/echo': (c, r) => c.write(answer(200, {}, JSON.stringify({method: r.method, host: r.headers.host,
     type: r.headers['content-type'], length: r.headers['content-length'],

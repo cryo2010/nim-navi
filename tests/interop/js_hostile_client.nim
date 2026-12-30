@@ -198,7 +198,11 @@ proc endings() {.async.} =                   # #580, #581
         discard failure(RequestCancelledError): await pending
       of byClose:
         api.close()
-        discard failure(ClientClosedError): await pending
+        if what in ["head", "body", "sink body", "sink"]:      # the server has it (#616)
+          discard await hits("")
+          token.cancel()
+          discard failure(RequestCancelledError): await pending
+        else: discard failure(ClientClosedError): await pending
         discard failure(ClientClosedError): discard await api.get(Base & "/ok")
       doAssert nowMs() - started < 1500, what & " by " & $ending
   doAssert (await hits("/busy")) == 3        # one request each, none after the end
@@ -272,6 +276,36 @@ proc endings() {.async.} =                   # #580, #581
   let child = parent.extend(initNaviConfig())
   parent.close()
   doAssert (await child.get(Base & "/ok?x")).body == "x"
+
+proc closing() {.async.} =                   # #616
+  # What the server has goes on to its end when the client is closed. Nothing is sent after.
+  for answer in ["200", "302 /after", "503", "401", "sink", "middleware"]:
+    doing = "close, " & answer
+    let api = newNavi()
+    api.config.auth = digestAuth("user", "pass")
+    var got = ""
+    let sink = proc (c: seq[byte]): Future[void] {.async.} = got.add c.toText
+    if answer == "middleware":
+      api.config.middleware = @[NaviMiddleware(proc (ctx: NaviContext): Future[void] {.async.} =
+        await ctx.next()
+        discard await hits("")               # (the close was before this)
+        ctx.res.body.add "!")]
+    let before = await hits("/held")
+    let status = if answer in ["sink", "middleware"]: "200" else: answer.replace(" ", "%20")
+    let pending = if answer == "sink": api.get(Base & "/held?" & status, sink = sink)
+                  else: api.get(Base & "/held?" & status)
+    {.emit: "`pending`.catch(() => {});".}
+    while (await hits("/held")) == before: await after(5)
+    api.close()
+    discard await newNavi().get(Base & "/release")
+    case answer
+    of "200": doAssert (await pending).body == "held"
+    of "sink":
+      discard await pending
+      doAssert got == "held", got
+    of "middleware": doAssert (await pending).body == "held!"
+    else: discard failure(ClientClosedError): discard await pending
+    doAssert (await hits("/held")) == before + 1 and (await hits("/after")) == 0
 
 proc onceOnly() {.async.} =                  # #613
   # A request with a producer is sent once, as on the native clients, though js holds its
@@ -800,6 +834,7 @@ proc main() {.async.} =
   check("bytes", byteExact())
   check("size cap", bodyCap())
   check("timeout, cancel, close", endings())
+  check("closed client", closing())
   check("sent once", onceOnly())
   check("uploads", uploads())
   check("event streams", eventStreams())

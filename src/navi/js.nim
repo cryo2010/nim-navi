@@ -34,6 +34,7 @@ from navi/core/url import parseWsUrl
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/[digest, redirect, retry]
 import navi/core/[sinkgate, exchange]
+from navi/core/cancel import armHook, disarmHook
 from navi/core/request import attach, exchangeOf, noteStart, noteRedirect, noteAnswer,
                               raiseHttpError
 import navi/backend/js
@@ -129,9 +130,11 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
   if not hasCookieStore(): result.jar = newCookieJar()
 
 proc close*(client: Navi) =
-  ## Close the client for good. Whatever is under way on it ends with `ClientClosedError`,
-  ## as every later request does, and an event stream ends without reconnecting. An open
-  ## WebSocket carries on. The connections are the runtime's.
+  ## Close the client for good. A request that the server already has goes on to its end,
+  ## but whatever still has to be sent raises `ClientClosedError`: a later request, a retry,
+  ## the next hop of a redirect. A `stream()` ends with that error at once, as does the
+  ## opening of a WebSocket, and an event stream ends without one. An open WebSocket
+  ## carries on. The connections are the runtime's.
   client.closing.cancel()
 
 proc clearTlsSecrets*(client: Navi) =
@@ -153,6 +156,7 @@ proc openReplayed(client: Navi, req: Request, upload: JsObject, scope: Scope,
   ## Send the request, a second time if the connection died before a response began.
   var replayed = false
   while true:
+    if client.closing.cancelled: rethrow closed()
     try: return await open(req, upload, scope, follow = client.jar.isNil, credentials, cap)
     except CatchableError as e:
       # The native engine replays a request whose pooled connection died before any
@@ -238,6 +242,9 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   ## runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
   ## the caller's gated sink.
   checkUnsupported(client.config)      # it may have been changed since `newNavi` (#587)
+  # From here on the server has the request, which goes on to its end when the client is
+  # closed, as on the native clients (#616). `openReplayed` sends no other after that.
+  scope.ignore(client.closing)
   var resp: Response
   var attempt = 0
   let policy = client.config.retry
@@ -265,7 +272,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
       # sink has been fed, propagate rather than retry.
       if gate != nil and gate.fed: rethrow e
       # The same request would be refused again, and get the same response.
-      if e of ValueError or e of ResponseTooLargeError: rethrow e
+      if e of ValueError or e.isFinal: rethrow e
       # The policy loop, as on native: an idempotent verb via `isRetryableVerb`, any verb
       # when `replayableAnyMethod` holds (a keyed keep-alive race).
       if not shouldRetryAfterError(attempt, replayable, replayableAnyMethod(req, e),
@@ -283,7 +290,12 @@ proc runCore(client: Navi, req: Request, scope: Scope,
     if backoff < 0:
       if not failed: break
       raiseTotalTimeout(client.config)
-    await scope.sleep(backoff)
+    var closing = 0                  # the client's `close` ends the wait, and the request
+    try:
+      await scope.sleep(backoff, proc (wake: proc ()) =
+        closing = client.closing.armHook(proc () {.gcsafe, raises: [].} =
+          {.cast(gcsafe), cast(raises: []).}: wake()))
+    finally: client.closing.disarmHook(closing)
   if client.config.wantsThrow and not resp.ok:
     raiseHttpError(req, resp)     # HttpError carries the buffered body
   # Delivery-rule fallback: deliver a surfaced final body that was buffered (a gate
