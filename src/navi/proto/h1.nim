@@ -225,6 +225,9 @@ type
                             ## before the final headers -- mirrors h2's `responseBegan`,
                             ## so a later drop is a truncation, not a keep-alive race
     continued: bool         ## one of them was a 100 Continue
+    lengthInDoubt: bool     ## there is a Content-Length next to a Transfer-Encoding that
+                            ## names no coding. Another recipient may take the response to
+                            ## run until the close, so nothing may follow it
     bodySkipped: bool       ## the request body was never put on the wire: an
                             ## `Expect: 100-continue` upload the server answered with a
                             ## final status instead of a 100. The peer may still be
@@ -452,13 +455,14 @@ proc finishHeaders(p: var H1Parser) =
     p.state = stDone
     return
   let hasCl = p.headers.contains("content-length")
+  let hasTe = p.headers.contains("transfer-encoding")
   # All fields of the name make one list (RFC 9110 5.3). `identity` is from RFC 2616 and
-  # stands for no coding.
+  # stands for no coding, but behind `chunked` it makes that not the last one.
   var codings: seq[string]
   for v in p.headers.getAll("transfer-encoding"):
     for coding in v.split(','):
       let name = coding.strip(chars = {' ', '\t'}).toLowerAscii    # not VT or FF
-      if name.len > 0 and name != "identity": codings.add name
+      if name.len > 0 and (name != "identity" or codings.len > 0): codings.add name
   if codings.len > 0:
     # navi sends no TE, so chunked, once, is all a server may use (RFC 9112 6.1, 7.4). A
     # body under any other coding is not the one that the headers describe.
@@ -487,6 +491,10 @@ proc finishHeaders(p: var H1Parser) =
       raise newException(ValueError, "h1: invalid Content-Length")
     p.remaining = parseInt(clVal)
     p.bodyMode = bmLength
+    # The length ought not to count next to a Transfer-Encoding, whatever that says (RFC
+    # 9112 6.3). Some old servers send `identity` with a length all the same, so it is read,
+    # but it does not decide where the next response begins.
+    p.lengthInDoubt = hasTe
     p.state = if p.remaining == 0: stDone else: stBody
   else:
     p.bodyMode = bmUntilClose
@@ -640,6 +648,17 @@ proc eof*(p: var H1Parser) =
   if p.state == stBody and p.bodyMode == bmUntilClose:
     p.state = stDone
 
+proc mayBeReused*(p: H1Parser): bool =
+  ## Whether the connection can be reused if the response ends as its headers say.
+  if p.bodyMode == bmUntilClose or p.lengthInDoubt: return false
+  # An expect-gated request whose body we never sent: see `markBodySkipped`.
+  if p.bodySkipped or p.closing: return false
+  # Only pool an HTTP/1.1 peer. HTTP/1.0 keep-alive (via `Connection: keep-alive`) is
+  # spec-permitted (RFC 9112 6.3) but notoriously ambiguous through proxies, so we
+  # deliberately decline to reuse a 1.0 connection rather than risk a desync (#274).
+  if p.version != "HTTP/1.1": return false
+  not p.headers.asksToClose()
+
 proc keepAliveAfter*(p: H1Parser): bool =
   ## Whether the connection can be reused once this response is fully read.
   ## Requires the response to be fully consumed (`stDone`) -- reusing a connection
@@ -650,14 +669,7 @@ proc keepAliveAfter*(p: H1Parser): bool =
   ## to close, and an HTTP/1.1 peer.
   if p.state != stDone: return false
   if p.pos < p.buf.len: return false   # more than the response: nobody asked for it
-  if p.bodyMode == bmUntilClose: return false
-  # An expect-gated request whose body we never sent: see `markBodySkipped`.
-  if p.bodySkipped or p.closing: return false
-  # Only pool an HTTP/1.1 peer. HTTP/1.0 keep-alive (via `Connection: keep-alive`) is
-  # spec-permitted (RFC 9112 6.3) but notoriously ambiguous through proxies, so we
-  # deliberately decline to reuse a 1.0 connection rather than risk a desync (#274).
-  if p.version != "HTTP/1.1": return false
-  not p.headers.asksToClose()
+  p.mayBeReused()
 
 proc trailers*(p: H1Parser): Headers =
   ## Trailing header fields received after a chunked body (empty if none).

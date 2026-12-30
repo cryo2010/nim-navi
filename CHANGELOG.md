@@ -999,6 +999,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   timed out, or was not heard when it refused the upload. That applied to the sync client,
   and to a sync producer on the others. Each chunk of such a producer is a write of its own
   now: return 16 KiB or more at a time when throughput matters (#627).
+- **http/1.1: a response with both `Transfer-Encoding: identity` and a `Content-Length`
+  ends its connection.** It is still read, by its length, but others may read it to the
+  close, so nothing else is sent on that connection. `chunked, identity` is refused, like
+  every coding that comes after `chunked` (#629).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as
