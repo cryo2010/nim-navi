@@ -566,6 +566,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **HTTP/2 works with a server that wants a smaller HPACK table.** One that sends a
   `SETTINGS_HEADER_TABLE_SIZE` below 4096, 0 for example, could end the connection with a
   COMPRESSION_ERROR at every second request, because navi did not confirm the size (#527).
+- **Content where a response can have none is ignored over HTTP/2.** What a server sent after a
+  HEAD, a 204 or a 304 was in `body` and went to the `sink`. (Over HTTP/3 it was an error
+  before, and still is.) (#529).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

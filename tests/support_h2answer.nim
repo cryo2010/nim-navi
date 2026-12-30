@@ -33,6 +33,10 @@ proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   of "/refused-200": ok & encodeData(sid, "fi", endStream = false) & refusal
   of "/goaway-200":
     ok & encodeData(sid, "fi", endStream = false) & encodeGoAway(0, errNoError)
+  # Responses that have no content, with some.
+  of "/204": head([(":status", "204")]) & body("junk")
+  of "/304": head([(":status", "304"), ("content-length", "9")]) & body("junk")
+  of "/204-on": head([(":status", "204")]) & encodeData(sid, "junk", endStream = false)
   # Here it is so.
   of "/refused-once": (if requests.load == 1: refusal else: ok & body("fine"))
   # The response is complete, whatever becomes of the connection.

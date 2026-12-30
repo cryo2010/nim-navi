@@ -402,6 +402,26 @@ proc testBegun() =
   now api.close()
   echo "a response that had begun was not asked for twice"
 
+proc testNoContent() =
+  ## Content where a response can have none. nghttp3 fails the connection for it, so the
+  ## caller gets an error, never the content, and the next request a new connection.
+  let api = client()
+  api.config.throwHttpErrors = false
+  api.config.timeouts.total = 5000     # the sync client may not hear of the failure (#548)
+  for (verb, path) in [(GET, "/early/204"), (GET, "/early/304"), (HEAD, "/early/200")]:
+    for streamed in [false, true]:
+      var failed = false
+      try:
+        if streamed:
+          let s = now api.stream(verb, origin & path)
+          doAssert (now s.readChunk()) == "", path
+        else: discard now api.request(verb, origin & path)
+      except CatchableError: failed = true
+      doAssert failed, path & ", streamed: " & $streamed
+      api.served("/ok")
+  now api.close()
+  echo "content where there can be none was refused"
+
 proc testUnwilling() =
   ## A server that sends a GOAWAY after every handshake costs one connection for all who
   ## wait for it, not one for each. The connection is closed once nobody can use it.
@@ -562,6 +582,7 @@ run testProducerFails
 run testLargeAnswer
 run testFlood
 run testBegun
+run testNoContent
 run testUnwilling
 run testUsedUp
 run testAbandoned

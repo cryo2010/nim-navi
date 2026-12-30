@@ -431,6 +431,10 @@ proc replenishRecv(c: H2Conn, sid: uint32, s: Stream, n: int, outbuf: var string
   c.replenishStream(sid, s, n, outbuf)
   c.replenishConn(n, outbuf)
 
+proc hasNoContent(s: Stream): bool =
+  ## Whether the response is one that never has content (RFC 9110 6.4.1).
+  s.isHead or s.resp.status in [204, 304]
+
 proc malformedResponse(s: Stream, sid: uint32, outbuf: var string) =
   ## RFC 9113 8.1.1: a malformed response is a STREAM error (RST_STREAM), not a
   ## connection error -- the header block was already HPACK-decoded, so the shared
@@ -656,6 +660,15 @@ proc handleData(c: H2Conn, h: FrameHeader, outbuf: var string) =
       var contentLen = h.length
       if (h.flags and flagPadded) != 0 and
          not c.stripPadding(contentOff, contentLen, outbuf): return
+      if contentLen > 0 and s.hasNoContent:
+        # It was complete with its headers, as over http/1.1, so drop this, and take no
+        # more of it: how much is coming, and whether it ever ends, nobody knows.
+        if s.endSent and (h.flags and flagEndStream) == 0:
+          outbuf.add encodeRstStream(h.streamId, errCancel)
+        s.ended = true
+        closeSendSide(h.streamId, s, outbuf)   # resets it too if the request is not all out
+        c.replenishConn(h.length, outbuf)
+        return
       if contentLen > 0 and s.resp.body.len == 0:
         # `takeBody` drains the body once per feed batch, so it restarts empty with
         # every batch and would regrow frame by frame. Size it once for the run of
@@ -1022,8 +1035,7 @@ proc streamLengthMismatch*(c: H2Conn, streamId: uint32): bool =
   ## HEAD, and 1xx / 204 / 304 statuses.
   let s = c.streams.getOrDefault(streamId)
   if s == nil or not s.ended or s.reset: return false
-  if s.isHead or s.resp.status < 200 or s.resp.status == 204 or s.resp.status == 304:
-    return false
+  if s.hasNoContent or s.resp.status < 200: return false
   s.contentLength >= 0 and s.contentLength != s.bodyTotal
 
 proc takeBody*(c: H2Conn, streamId: uint32): string =

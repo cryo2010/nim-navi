@@ -45,6 +45,20 @@ suite "h2 answers (" & answerBackend & ")":
           check api.outcome("/ok", streamed) == "200 fine"    # only the stream is gone
           await api.close()
 
+  test "content where there can be none is ignored, and the connection stays (#529)":
+    scenario:
+      for path in ["/204", "/304", "/204-on"]:             # the last one does not end it
+        for streamed in [false, true]:
+          checkpoint path & ", streamed: " & $streamed
+          let api = newApi()
+          api.config.throwHttpErrors = false
+          connections.store(0)
+          check api.outcome(path, streamed) == path[1 .. 3] & " "
+          check api.outcome("/ok", streamed) == "200 fine"
+          check (await api.head(answers & "/ok")).body == ""
+          check connections.load == 1
+          await api.close()
+
   test "a request whose answer had begun is not sent again, whatever the server says":
     scenario:
       for path in ["/refused-103", "/refused-200", "/goaway-200", "/short"]:
