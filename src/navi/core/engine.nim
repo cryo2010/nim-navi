@@ -471,6 +471,7 @@ template maybeDigest(client, rreq, resp, digestOrigin, attemptEnds: typed;
         $rreq.verb, rreq.url.requestTarget, chal.get)
       if auth.len > 0:                 # "" means the challenge algorithm is unsupported
         rreq.headers["authorization"] = auth
+        rreq.digestAnswered = true
         rreq.deadlineMs = attemptEnds.nextHopMs
         if gate != nil: gate.digestReady = false  # the replay's response is surfaced
         resp = run(client, rreq, BodySink(nil), nil, userSink, gate)

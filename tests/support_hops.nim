@@ -3,6 +3,10 @@
 ##
 ##   /hop/N    after 250 ms a redirect to /hop/N+1, for ever
 ##   /auth     after 250 ms a Digest challenge, or with an answer to one a redirect to itself
+##   /digest/N       a Digest challenge, or with an answer for this very path a redirect to
+##                   /digest/N+1, and from /digest/2 a 200
+##   /digest-to/PORT the same, with a redirect to /seen on that port
+##   /seen     200 with the Authorization field, or "none"
 ##   /silent   no answer
 ##   /drip     200 at once, then one byte of the body every 50 ms, for 10 s
 ##   /events   a stream of the events 1 and, 600 ms later, 2
@@ -38,6 +42,20 @@ proc serveConn(fd: SocketHandle) {.thread.} =
         sleep(hopMs)
         if "authorization: digest" in head.toLowerAscii: c.reply("302 Found\r\nLocation: /auth")
         else: c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"")
+      elif path.startsWith("/digest"):
+        if ("uri=\"" & path & "\"") notin head:
+          c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"" &
+                  path & "\", qop=\"auth\"")
+        elif path.startsWith("/digest-to/"):
+          c.reply("302 Found\r\nLocation: http://127.0.0.1:" & path[11 .. ^1] & "/seen")
+        elif path == "/digest/2": c.reply("200 OK", "in")
+        else: c.reply("307 Temporary Redirect\r\nLocation: /digest/" &
+                      $(parseInt(path[8 .. ^1]) + 1))
+      elif path == "/seen":
+        var seen = "none"
+        for line in head.splitLines:
+          if line.toLowerAscii.startsWith("authorization:"): seen = line
+        c.reply("200 OK", seen)
       elif path == "/silent": discard
       elif path == "/drip":
         c.send("HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n", flags = {})

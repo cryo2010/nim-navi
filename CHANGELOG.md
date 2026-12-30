@@ -167,6 +167,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   was an `OverflowDefect` on the sync client. A negative timeout now means 0, no limit, and
   a reconnect delay is cut to about 24 days, so that a server's `retry:` with a
   `maxRetryMs` as large cannot overflow the timer (#540).
+- **Digest: a redirect on the same origin is answered as well.** The next request repeated
+  the answer for the path before it, which no server accepts, and the new challenge was not
+  answered, so the call ended with a 401. It gets an answer of its own now, for `request()`
+  and `stream()`; none goes to another origin.
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
   request whose connection broke before an answer was still sent up to three times. Now
   no error leads to another try, neither a broken connection nor an expired

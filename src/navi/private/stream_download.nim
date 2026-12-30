@@ -307,6 +307,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
         if auth.len > 0:
           handle.close()
           rreq.headers["authorization"] = auth
+          rreq.digestAnswered = true
           continue
     let location = handle.headers.get("location")
     let keepsBody = preservesBody(handle.status, rreq.verb)

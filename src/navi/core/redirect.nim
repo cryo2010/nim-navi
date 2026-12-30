@@ -60,6 +60,11 @@ proc redirectRequest*(req: Request, status: int, location: string): Request =
     # proxy reaches directly, so its credentials must not leak downstream.
     result.headers.del("authorization")
     result.headers.del("proxy-authorization")
+  if req.digestAnswered:
+    # An answer to a digest challenge is made of the path, so the next one needs its own,
+    # and is challenged for it only if there is no Authorization.
+    result.headers.del("authorization")
+    result.digestAnswered = false
   case status
   of 303:
     # 303 See Other always continues with GET and no body.

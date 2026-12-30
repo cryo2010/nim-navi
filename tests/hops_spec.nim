@@ -122,3 +122,32 @@ suite "retry.noReplay (" & hopsBackend & ", #538)":
       check (await api.get(origin & "/busy")).status == 503
       check hits.load == 3
       await api.close()
+
+suite "digest auth across redirects (" & hopsBackend & ")":
+  template bothWays(api: Navi, target: string, wanted: string, requests: int) =
+    hits.store(0)
+    let r = await api.get(target)
+    check r.status == 200 and r.body == wanted and hits.load == requests
+    hits.store(0)
+    let s = await api.stream(GET, target)
+    var body = ""
+    while true:
+      let c = await s.readChunk()
+      if c.len == 0: break
+      body.add c
+    check s.status == 200 and body == wanted and hits.load == requests
+    await s.close()
+
+  test "each hop on the origin gets an answer of its own":
+    scenario:
+      let api = newApi()
+      api.config.auth = digestAuth("u", "p")
+      bothWays(api, origin & "/digest/0", "in", 6)
+      await api.close()
+
+  test "no answer goes to another origin":
+    scenario:
+      let api = newApi()
+      api.config.auth = digestAuth("u", "p")
+      bothWays(api, origin & "/digest-to/" & startHops().rsplit(':', 1)[1], "none", 3)
+      await api.close()
