@@ -561,10 +561,10 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
     while not got:
       ws.checkReceivable()
       # A malformed frame header (RSV set, reserved opcode, oversized control
-      # frame, bad length) is a protocol error like any other: fail the connection
+      # frame, bad length, a mask) is a protocol error like any other: fail the connection
       # instead of leaving the transport open with a desynced decoder.
       try:
-        got = ws.dec.next(f, ws.maxMessageBytes, ws.asmb.held)
+        got = ws.dec.next(f, ws.maxMessageBytes, ws.asmb.held, rejectMasked = true)
       except CatchableError as e:                # (or one that is too large)
         await ws.failClose(e)
         raise
@@ -580,12 +580,11 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
       # `move`: `offer` takes the frame as a sink and carries its payload into the
       # delivered message, so the message is never copied on the way out (#411).
       # `f` is refilled wholesale by the next `dec.next(f)`.
-      o = ws.asmb.offer(move(f), ws.maxMessageBytes, rejectMasked = true)
+      o = ws.asmb.offer(move(f))
     except CatchableError as e:
-      # A message that is too large, or a protocol error (a masked server frame, a
-      # bad close body or code, invalid UTF-8, broken fragmentation): tell the peer why
-      # and tear the transport down, else it leaks and the assembler stays
-      # desynced for the next receive.
+      # A protocol error (a bad close body or code, invalid UTF-8, broken
+      # fragmentation): tell the peer why and tear the transport down, else it leaks and
+      # the assembler stays desynced for the next receive.
       await ws.failClose(e)
       raise
     case o.reply
@@ -658,11 +657,6 @@ proc takeDataFrame(ws: WebSocket, f: var Frame): bool =
   ## The next non-control frame that has arrived (data/continuation/close), or a piece of a
   ## large one, answering pings.
   while ws.dec.nextPiece(f):
-    # RFC 6455 5.1: a server-to-client frame must never be masked. `receive` rejects
-    # one through `offer(rejectMasked = true)`; the streaming path checks it here so
-    # a masked frame cannot slip past (a masked close would otherwise be echoed back).
-    if f.masked:
-      raise newException(ValueError, "navi: masked WebSocket frame received from server")
     case f.opcode
     of opPing: ws.sendControl(opPong, f.payload)
     of opPong: discard

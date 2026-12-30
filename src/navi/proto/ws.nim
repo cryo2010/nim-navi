@@ -76,7 +76,7 @@ type
                        ## has arrived of the payload so far (see `next`)
     inFrame: bool      ## `head` is set: the payload, or the rest of it, is due next
     left: uint64       ## payload bytes still to be taken out of `buf`
-    key: array[4, byte]  ## for a masked frame, turned so that key[0] is for the next byte
+    key: array[4, byte]  ## of a masked frame
     room: int          ## capacity of `head.payload`
     buf: string
     pos: int           ## read cursor into `buf`: bytes consumed by `next` but not
@@ -277,7 +277,7 @@ proc tooLarge(maxMessageBytes: int): ref WsMessageTooLarge =
   newException(WsMessageTooLarge,
     "navi: WebSocket message exceeds maxMessageBytes (" & $maxMessageBytes & ")")
 
-proc readHeader(d: var WsDecoder): bool =
+proc readHeader(d: var WsDecoder, rejectMasked: bool): bool =
   ## Read a frame's header, and everything that can be told from it, into `head`. False
   ## when more bytes are required.
   if d.inFrame: return true
@@ -302,6 +302,8 @@ proc readHeader(d: var WsDecoder): bool =
       "navi: reserved WebSocket opcode 0x" & toHex(b0 and 0x0F, 1))
   let fin = (b0 and 0x80) != 0
   let masked = (b1 and 0x80) != 0
+  if masked and rejectMasked:   # RFC 6455 5.1: a server->client frame must not be masked
+    raise newException(ValueError, "navi: masked WebSocket frame received from server")
   # The length is a uint64 throughout: `int` is only 32 bits on some targets (32-bit
   # natives, and the js backend), where the high word would silently get lost and let the
   # peer under-declare a frame.
@@ -330,9 +332,9 @@ proc readHeader(d: var WsDecoder): bool =
   true
 
 proc take(d: var WsDecoder, n: int) =
-  ## Move `n` bytes of payload from the buffer to the end of `head.payload`, unmasking if
-  ## needed. Not with a `d.buf[a ..< b]` slice, which would add a second allocation and a
-  ## per-byte loop (Nim's string slice; see #400).
+  ## Move `n` bytes of payload from the buffer to the end of `head.payload`. Not with a
+  ## `d.buf[a ..< b]` slice, which would add a second allocation and a per-byte loop (Nim's
+  ## string slice; see #400).
   let have = d.head.payload.len
   if have + n > d.room:
     # Never more capacity than the frame needs, but only as the bytes arrive: the length
@@ -344,11 +346,7 @@ proc take(d: var WsDecoder, n: int) =
     bigger.add d.head.payload
     d.head.payload = move(bigger)
   d.head.payload.setLen(have + n)
-  if d.head.masked:
-    applyMask(d.head.payload, have, d.buf, d.pos, n, d.key)
-    let key = d.key
-    for i in 0 ..< 4: d.key[i] = key[(i + n) and 3]
-  elif n > 0:
+  if n > 0:
     when defined(js):                             # no copyMem on the js target
       for i in 0 ..< n: d.head.payload[have + i] = d.buf[d.pos + i]
     else:
@@ -362,9 +360,11 @@ proc takeFrame(d: var WsDecoder, f: var Frame): bool =
   if d.left > 0: return false
   f = move(d.head)
   d.inFrame = false
+  if f.masked: applyMask(f.payload, 0, f.payload, 0, f.payload.len, d.key)
   true
 
-proc next*(d: var WsDecoder, f: var Frame, maxMessageBytes = 0, held = 0): bool =
+proc next*(d: var WsDecoder, f: var Frame, maxMessageBytes = 0, held = 0,
+           rejectMasked = false): bool =
   ## Pop one complete frame from the buffer, unmasking if needed. Returns false
   ## when more bytes are required. Consuming a frame only advances the read
   ## cursor; those bytes are reclaimed by the next `feed`. The payload of a frame that has
@@ -372,8 +372,11 @@ proc next*(d: var WsDecoder, f: var Frame, maxMessageBytes = 0, held = 0): bool 
   ##
   ## Raises `WsMessageTooLarge` as soon as the header tells that the frame does not fit in
   ## a message of `maxMessageBytes`, of which there are `held` bytes already (see
-  ## `offer`). Without that limit a frame may have `maxFramePayload`.
-  if not d.readHeader(): return false
+  ## `WsAssembler`). Without that limit a frame may have `maxFramePayload`, and a peer can
+  ## grow a message for good with continuation frames.
+  ##
+  ## `rejectMasked` is for a client, to which nothing may be sent masked.
+  if not d.readHeader(rejectMasked): return false
   if d.head.opcode in {opContinuation, opText, opBinary}:
     let size = uint64(d.head.payload.len) + d.left
     if maxMessageBytes > 0:
@@ -385,10 +388,11 @@ proc next*(d: var WsDecoder, f: var Frame, maxMessageBytes = 0, held = 0): bool 
   d.takeFrame(f)
 
 proc nextPiece*(d: var WsDecoder, f: var Frame): bool =
-  ## Like `next`, but a frame over `maxPieceBytes` comes in pieces as it arrives, none of
-  ## them larger than that, so that it may have any size. The pieces look like the fragments
-  ## of a message: all but the first are continuations, and only the last can be final.
-  if not d.readHeader(): return false
+  ## Like `next` for a client, but a frame over `maxPieceBytes` comes in pieces as it
+  ## arrives, none of them larger than that, so that it may have any size. The pieces look
+  ## like the fragments of a message: all but the first are continuations, and only the last
+  ## can be final.
+  if not d.readHeader(rejectMasked = true): return false
   if uint64(d.head.payload.len) + d.left <= uint64(maxPieceBytes): return d.takeFrame(f)
   if d.head.payload.len == 0:                    # (else `next` has begun with the frame)
     let n = int(min(d.left, uint64(min(d.buf.len - d.pos, maxPieceBytes))))
@@ -396,7 +400,7 @@ proc nextPiece*(d: var WsDecoder, f: var Frame): bool =
     d.head.payload = newStringOfCap(n)
     d.room = n
     d.take(n)
-  let rest = Frame(opcode: opContinuation, fin: d.head.fin, masked: d.head.masked)
+  let rest = Frame(opcode: opContinuation, fin: d.head.fin)
   f = move(d.head)
   f.fin = f.fin and d.left == 0
   d.inFrame = d.left > 0
@@ -543,8 +547,7 @@ proc invalidText*(): ref WsInvalidUtf8 =
 proc held*(a: WsAssembler): int = a.buf.len
   ## The size so far of the fragmented message that is under way.
 
-proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
-            rejectMasked = false): WsOutcome =
+proc offer*(a: var WsAssembler, f: sink Frame): WsOutcome =
   ## Feed one decoded frame. Handles fragmentation (text/binary + continuation)
   ## and the control frames: a ping asks for a pong, a close both yields a
   ## `wmClose` message and asks for a close echo. No I/O -- the caller sends any
@@ -557,14 +560,7 @@ proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
   ## afterwards -- pass `move(f)` from a reused frame variable, as the backends do,
   ## and let the next `WsDecoder.next` refill it.
   ##
-  ## `maxMessageBytes` (0 = unlimited) bounds a *reassembled* message across its
-  ## fragments: the limit of `next` for one frame does not, so without it a peer can grow the
-  ## buffer without limit via a stream of continuation frames. When the next frame
-  ## would push the message past the cap, `offer` raises `WsMessageTooLarge` before
-  ## buffering it.
-  template guardSize(add: int) =
-    if maxMessageBytes > 0 and a.buf.len + add > maxMessageBytes:
-      raise tooLarge(maxMessageBytes)
+  ## Nothing here limits the size of a message: `next` does, given what is `held`.
   template finishMessage() =
     ## Complete the reassembled data message. A text message must be valid UTF-8
     ## (RFC 6455 8.1); a binary message is delivered as-is.
@@ -572,8 +568,6 @@ proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
       raise invalidText()
     result.ready = true
     result.message = WsMessage(kind: a.kind, data: move(a.buf))  # hand the buffer over
-  if rejectMasked and f.masked:     # RFC 6455 5.1: a server->client frame must not be masked
-    raise newException(ValueError, "navi: masked WebSocket frame received from server")
   case f.opcode
   of opPing:
     result.reply = wrPong
@@ -589,8 +583,6 @@ proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
   of opText, opBinary:
     if a.fragmented:                # RFC 6455 5.4: a new data frame mid-fragmentation
       raise newException(ValueError, "navi: new WebSocket data frame during a fragmented message")
-    a.buf.setLen(0)                 # a new message starts; the prior one's bytes must not
-    guardSize(f.payload.len)        # count against maxMessageBytes here
     a.kind = if f.opcode == opText: wmText else: wmBinary
     a.buf = move(f.payload)
     if f.fin:
@@ -600,7 +592,6 @@ proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
   of opContinuation:
     if not a.fragmented:            # RFC 6455 5.4: continuation with no message in progress
       raise newException(ValueError, "navi: WebSocket continuation with no open message")
-    guardSize(f.payload.len)
     a.buf.add f.payload
     if f.fin:
       a.fragmented = false
