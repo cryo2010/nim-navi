@@ -36,3 +36,9 @@ when defined(posix):
 
     test "a path with a NUL should be refused":
       expect ValueError: dial("/tmp/a\0b")
+
+    test "a path that nothing listens on should say so":
+      var why = ""
+      try: dial("/nonexistent/s")
+      except CatchableError as e: why = e.msg
+      check "No such file or directory" in why

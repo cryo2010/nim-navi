@@ -746,121 +746,213 @@ proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.
 proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
   socksConnectDriver(c, host, port, user, pass)
 
-proc unixConnect(path: string): Future[AsyncFD] {.async.} =
-  ## Connect a non-blocking AF_UNIX/SOCK_STREAM socket to `path`, awaiting
-  ## writability on EINPROGRESS just like the TCP async connect.
+# --- connecting ----------------------------------------------------------------
+#
+# Not with std's `connect`: its future is the only one that may close the socket, and it
+# ends when the system gives up, after two minutes for an address that does not answer
+# (#509). An `Attempt` can be dropped, and its socket closed, at any time.
+
+type Attempt = ref object
+  ## One connect under way.
+  fd: AsyncFD             ## `invalidFd` if there is no socket
+  settled: Future[void]   ## completes when it has connected or failed; never fails
+  why: string             ## why it failed, if that is known already
+  when epollWaits:
+    probe: AsyncFD        ## see `watch`
+
+proc newAttempt(): Attempt =
+  result = Attempt(fd: invalidFd, settled: newFuture[void]("navi.dial"))
+  when epollWaits: result.probe = invalidFd
+
+proc settle(a: Attempt) =
+  if not a.settled.finished: a.settled.complete()
+
+proc fail(a: Attempt, e: ref CatchableError) =
+  a.why = e.msg.splitLines[0]
+  a.settle()
+
+when defined(windows):
+  proc failure(a: Attempt): string = a.why
+    ## Of a settled attempt: why it did not connect, or "".
+
+  proc unwatch(a: Attempt) = discard
+
+  proc dial(ip: string, port: int): Attempt =
+    ## Start to connect to a numeric address.
+    let a = newAttempt()
+    let domain = if ':' in ip: Domain.AF_INET6 else: Domain.AF_INET
+    try:
+      a.fd = createAsyncNativeSocket(domain, SOCK_STREAM, IPPROTO_TCP)
+      if a.fd == osInvalidSocket.AsyncFD: raiseOSError(osLastError())
+      setNoDelay(a.fd.SocketHandle)
+      let connecting = connect(a.fd, ip, Port(port), domain)
+      connecting.addCallback(proc() {.gcsafe.} =
+        # Also after `drop`: the system reports the end of every connect.
+        if connecting.failed: a.fail(cast[ref CatchableError](connecting.error))
+        else: a.settle())
+    except CatchableError as e: a.fail(e)
+    a
+else:
+  proc failure(a: Attempt): string =
+    ## Of a settled attempt: why it did not connect, or "".
+    if a.why.len == 0:
+      let err = getSockOptInt(a.fd.SocketHandle, SOL_SOCKET.int, SO_ERROR.int)
+      if err != 0: a.why = osErrorMsg(OSErrorCode(err))
+      else:
+        # SO_ERROR tells an error once, so make sure that nobody else has asked for it.
+        var peer: Sockaddr_storage
+        var size = SockLen(sizeof(peer))
+        if getpeername(a.fd.SocketHandle, cast[ptr SockAddr](addr peer), addr size) != 0:
+          a.why = osErrorMsg(osLastError())
+    a.why
+
+  proc watch(a: Attempt) =
+    ## Settle `a` when its socket is writable or has failed.
+    when epollWaits:
+      # Through an epoll of its own. When epoll reports nothing but an error, as for an
+      # ICMP "no route to host", std reads SO_ERROR, which clears it, and tells nobody.
+      # The connect then looked like a success (#508).
+      let probe = epoll_create1(O_CLOEXEC)
+      if probe < 0: raiseOSError(osLastError())
+      try: register(probe.AsyncFD)
+      except CatchableError:
+        discard posix.close(probe)
+        raise
+      a.probe = probe.AsyncFD
+      var event = EpollEvent(events: EPOLLOUT)
+      if epoll_ctl(probe, EPOLL_CTL_ADD, a.fd.cint, addr event) != 0:
+        raiseOSError(osLastError())
+      addRead(a.probe, proc(_: AsyncFD): bool =
+        a.settle()
+        true)
+    else:
+      waitWrite(a.fd).addCallback(proc() {.gcsafe.} = a.settle())
+
+  proc unwatch(a: Attempt) =
+    when epollWaits:
+      if a.probe != invalidFd:
+        let probe = a.probe
+        a.probe = invalidFd
+        closeSocket(probe)                # calls the callback of `watch` if it still waits
+
+  proc start(a: Attempt, domain: Domain, protocol: cint, sa: ptr SockAddr,
+             size: SockLen) =
+    let sock = createNativeSocket(toInt(domain), SOCK_STREAM.toInt, protocol)
+    if sock == osInvalidSocket: raiseOSError(osLastError())
+    try:
+      sock.setBlocking(false)
+      if domain != Domain.AF_UNIX: setNoDelay(sock)
+      register(sock.AsyncFD)              # fails when there are too many descriptors
+    except CatchableError:
+      sock.close()
+      raise
+    a.fd = sock.AsyncFD
+    if cConnect(sock, sa, size) == 0: a.settle()
+    elif errno notin [EINPROGRESS, EINTR]: raiseOSError(osLastError())
+    else:
+      # A connect on this machine is often over by now.
+      var pfd = initPollFd(sock, pollWrite)
+      if pollWait(addr pfd, 1, 0) > 0: a.settle() else: a.watch()
+
+  proc dial(path: string): Attempt =
+    ## Start to connect to a Unix socket. Raises for a path that cannot be one.
+    var sa = unixAddr(path)
+    result = newAttempt()
+    try: result.start(Domain.AF_UNIX, 0, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa)))
+    except CatchableError as e: result.fail(e)
+
+  proc dial(ip: string, port: int): Attempt =
+    ## Start to connect to a numeric address.
+    result = newAttempt()
+    try:
+      let ai = getAddrInfo(ip, Port(port), AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP)
+      defer: freeAddrInfo(ai)
+      result.start((if ':' in ip: Domain.AF_INET6 else: Domain.AF_INET),
+                   posix.IPPROTO_TCP, ai.ai_addr, SockLen(ai.ai_addrlen))
+    except CatchableError as e: result.fail(e)
+
+proc drop(a: Attempt) =
+  ## Give up on an attempt, whatever its state.
+  a.unwatch()
+  if a.fd != invalidFd: closeSocket(a.fd)
+  a.fd = invalidFd
+
+proc connected(a: Attempt): AsyncFD =
+  ## The socket of an attempt that succeeded, which is the caller's now.
+  a.unwatch()
+  a.fd
+
+proc unixConnect(path: string, gaveUp: Future[void]): Future[AsyncFD] {.async.} =
   when not defined(posix): checkUnixPath(path)      # raises
   else:
-    var sa = unixAddr(path)
-    let sh = createNativeSocket(nativesockets.AF_UNIX, nativesockets.SOCK_STREAM,
-                                nativesockets.IPPROTO_IP)  # protocol 0
-    if sh == osInvalidSocket:
-      raise newException(IOError, "navi: could not create a Unix socket")
-    sh.setBlocking(false)
-    register(sh.AsyncFD)
-    let fd = sh.AsyncFD
-    if cConnect(fd.SocketHandle, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) != 0:
-      if errno != EINPROGRESS:
-        closeSocket(fd)
-        raise newException(IOError, "navi: could not connect to Unix socket " & path)
-      await waitWrite(fd)
-      let err = getSockOptInt(fd.SocketHandle, SOL_SOCKET.int, SO_ERROR.int)
-      if err != 0:
-        closeSocket(fd)
-        raise newException(IOError,
-          "navi: could not connect to Unix socket " & path & " (errno " & $err & ")")
-    return fd
+    let attempt = dial(path)
+    if not await withinMs(attempt.settled, 0, gaveUp):
+      attempt.drop()
+      raise newException(IOError, "navi: the connect was given up")
+    let why = attempt.failure
+    if why.len == 0: return attempt.connected
+    attempt.drop()
+    raise newException(IOError,
+      "navi: could not connect to Unix socket " & path & ": " & why)
 
-proc happyConnect*(ips: seq[string], port: int, stop: proc(): bool = nil):
+proc happyConnect*(ips: seq[string], port: int, gaveUp: Future[void] = nil):
     Future[tuple[fd: AsyncFD, idx: int]] {.async.} =
   ## Happy Eyeballs (RFC 8305): start non-blocking connects to `ips` (already
   ## interleaved by family) staggered by ~250ms, and return the (fd, index) of the
-  ## first to complete, so a slow or blackholed address does not stall the others.
-  ## Losing attempts are closed. The overall bound is applied by the caller
-  ## (`withinMs` on `establish`). asyncdispatch has no cancellation, so a loser's
-  ## connect future drains in the background once its fd is closed. Once `stop` answers
-  ## true no further address is dialled and the race fails.
+  ## first to complete, so a slow or blackholed address does not stall the others. The
+  ## others are closed at once, and so are all of them once `gaveUp` completes, which
+  ## fails the race. The overall bound is applied by the caller.
   if ips.len == 0:
     raise newException(IOError, "navi: no address to connect to")
   var
-    inflight: seq[tuple[fd: AsyncFD, fut: Future[void], idx: int]]
+    inflight: seq[tuple[attempt: Attempt, idx: int]]
     nextIdx = 0
     lastStart: MonoTime
     lastErr = "no address"
+    waker: Future[void]
 
-  proc reap(fd: AsyncFD, fut: Future[void]) =
-    ## Release a losing attempt's socket. Closing an fd that still has an in-flight
-    ## asyncdispatch connect from outside its callback corrupts the dispatcher
-    ## ("File descriptor not registered"), so if the connect is still pending we
-    ## defer the close to its own completion (a true blackhole resolves when the OS
-    ## connect times out); an already-finished attempt is closed at once.
-    if fut.finished:
-      closeSocket(fd)
-    else:
-      fut.callback = proc() = closeSocket(fd)
+  proc wake() {.closure, gcsafe.} =
+    if waker != nil and not waker.finished: waker.complete()
 
-  proc launch() =
-    let ip = ips[nextIdx]
-    let domain = if ':' in ip: Domain.AF_INET6 else: Domain.AF_INET
-    let idx = nextIdx
-    inc nextIdx
-    lastStart = getMonoTime()
-    let fd = createAsyncNativeSocket(domain, SOCK_STREAM, IPPROTO_TCP)
-    if fd == osInvalidSocket.AsyncFD:
-      lastErr = "could not create socket"; return
-    setNoDelay(fd.SocketHandle)
-    inflight.add (fd, connect(fd, ip, Port(port), domain), idx)
-
+  if gaveUp != nil: gaveUp.addCallback(wake)
   try:
     while true:
-      if stop != nil and stop():
+      if gaveUp != nil and gaveUp.finished:
         raise newException(IOError, "navi: the connect was given up")
+      # First success wins; failures are dropped.
+      var i = 0
+      while i < inflight.len:
+        let (attempt, idx) = inflight[i]
+        if not attempt.settled.finished: inc i
+        else:
+          inflight.delete(i)
+          let why = attempt.failure
+          if why.len == 0: return (attempt.connected, idx)
+          lastErr = why
+          attempt.drop()
       # Start the next attempt: the first at once; the rest when nothing is in
       # flight or the stagger window has elapsed.
-      if nextIdx < ips.len and
-         (inflight.len == 0 or
-          (getMonoTime() - lastStart).inMilliseconds >= heAttemptDelayMs):
-        launch()
+      let sinceLast = (getMonoTime() - lastStart).inMilliseconds.int
+      if nextIdx < ips.len and (inflight.len == 0 or sinceLast >= heAttemptDelayMs):
+        let idx = nextIdx
+        inc nextIdx
+        lastStart = getMonoTime()
+        let attempt = dial(ips[idx], port)
+        inflight.add (attempt, idx)
+        attempt.settled.addCallback(wake)
         continue
       if inflight.len == 0:
         break                       # nothing pending and nothing left to start
-      # Wake on any inflight connect finishing, or -- if attempts remain -- the
-      # stagger window, whichever is first.
-      let waker = newFuture[void]("navi.he.wake")
-      for e in inflight:
-        e.fut.callback = proc() =
-          if not waker.finished: waker.complete()
+      waker = newFuture[void]("navi.he.wake")
       var timer: Future[void] = nil
       if nextIdx < ips.len:
-        timer = sleepAsync(heAttemptDelayMs)
-        timer.callback = proc() =
-          if not waker.finished: waker.complete()
+        timer = sleepAsync(max(1, heAttemptDelayMs - sinceLast))
+        timer.callback = wake
       await waker
       if timer != nil: timer.clearCallbacks()
-      # Harvest finished attempts: first success wins; failures are dropped.
-      var i = 0
-      while i < inflight.len:
-        let e = inflight[i]
-        if e.fut.finished:
-          e.fut.clearCallbacks()
-          if e.fut.failed:
-            lastErr = e.fut.error.msg
-            closeSocket(e.fd)                        # finished: safe to close now
-            inflight.delete(i)
-          else:
-            for j in 0 ..< inflight.len:             # release the losing attempts
-              if j != i:
-                inflight[j].fut.clearCallbacks()
-                reap(inflight[j].fd, inflight[j].fut)
-            return (e.fd, e.idx)
-        else:
-          e.fut.clearCallbacks()                     # re-armed next iteration
-          inc i
-  except CatchableError:
-    for e in inflight:
-      e.fut.clearCallbacks()
-      reap(e.fd, e.fut)
-    raise
+  finally:
+    waker = nil
+    for e in inflight: e.attempt.drop()
   raise newException(IOError, "navi: could not connect: " & lastErr)
 
 proc closeSync*(c: Conn)      # forward decl: connect's timeout cleanup reclaims with it
@@ -890,26 +982,19 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   conn.parked = new(ParkedRead)       # empty; filled only by an expired `recvWithin`
   when defined(ssl):
     if tls or proxy.tls: conn.readEnd = new(TlsReadEnd)   # see closedCleanly
-  # Set by the path below that gives up on `establish`, for a connectMs that is up, a
-  # client that was closed or a request that was given up, and raises. asyncdispatch
-  # cannot cancel, so this cell is the
-  # only way to tell the still-running `establish` that its result has no owner any more
-  # (issue #443).
-  # A `ref` rather than a plain local so the value is shared no matter how the async
-  # transform captures the two closures, and an explicit flag rather than
-  # `conn.fd`/`conn.state` because the deadline can fire while `happyConnect` is still
-  # racing, when there is no fd to shut down and nothing else records the giving up.
-  let abandoned = new(bool)
+  # Completed by whatever gives up on `establish`: a connectMs that is up, a client that
+  # was closed or a request that was given up. asyncdispatch cannot cancel, so this is how
+  # the still-running `establish` learns that its result has no owner any more (#443), and
+  # closes the sockets it has under way (#509).
+  let gaveUp = newFuture[void]("navi.connect.gaveUp")
 
   proc abandonedNow(): bool =
-    ## Whether the caller has already stopped waiting for this connect. The flag
-    ## covers the timeout and the client's close, and `conn.state` covers a teardown
-    ## that flipped the shared state off csOpen (`shutdownConn` on the timeout path does
-    ## both). `establish`
+    ## Whether the caller has already stopped waiting for this connect. `conn.state`
+    ## covers a teardown that flipped the shared state off csOpen. `establish`
     ## checks this wherever it would otherwise start NEW work -- another
     ## Happy-Eyeballs race, another TLS handshake -- so an abandoned connect cannot
     ## keep hitting the origin behind the caller's back.
-    abandoned[] or (not conn.state.isNil and conn.state[] != csOpen)
+    gaveUp.finished or (not conn.state.isNil and conn.state[] != csOpen)
 
   proc abandonedErr(): ref response.TimeoutError =
     ## The error the abandoned `establish` fails with. Nobody awaits that future (the
@@ -937,10 +1022,9 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
 
   proc establish() {.async.} =
     if proxy.kind == pkUnix:
-      conn.fd = await unixConnect(proxy.host)
-      # The deadline can fire while the Unix connect is in flight, i.e. while there is
-      # no fd for `shutdownConn` to wake. Nothing owns this socket any more, so hand it
-      # back instead of running a TLS handshake (SSL_CTX, mTLS, pin checks) on it.
+      conn.fd = await unixConnect(proxy.host, gaveUp)
+      # Nothing owns this socket any more, so hand it back instead of running a TLS
+      # handshake (SSL_CTX, mTLS, pin checks) on it.
       if abandonedNow():
         tearDownAttempt(conn.fd)
         raise abandonedErr()
@@ -984,15 +1068,12 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       var fd: AsyncFD
       var idx: int
       try:
-        (fd, idx) = await happyConnect(pool, dialPort, abandonedNow)
+        (fd, idx) = await happyConnect(pool, dialPort, gaveUp)
       except CatchableError as e:
         # Nothing connected. An address that did answer and then failed says more
         # than the ones that never did.
         raise (if lastErr.isNil: e else: lastErr)
-      # The race itself is unbounded from here, so the deadline may well have fired
-      # while it ran -- with `conn.fd` still invalidFd, so `shutdownConn` had no socket
-      # to shut down and this freshly won one would otherwise proceed through the full
-      # handshake unowned. Close it and stop.
+      # It may have been given up just as it was won.
       if abandonedNow():
         closeSocket(fd)
         conn.fd = invalidFd
@@ -1074,22 +1155,17 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   let estFut = establish()
   # Closing the client, or giving the request up, is one more way for the wait to end,
   # handled like the timeout.
-  var closing: Future[void] = nil
-  if not cfg.contextStore.isNil or not abort.isNil:
-    closing = newFuture[void]("navi.connect.closing")
   let quit = proc() {.closure, gcsafe, raises: [].} =
     {.cast(raises: []).}:
-      # At once, because `establish` may run before we do.
-      abandoned[] = true
       shutdownConn(conn)
-      if not closing.finished: closing.complete()
+      if not gaveUp.finished: gaveUp.complete()
   let hook = onClose(cfg.contextStore, quit)
   let aborting = abort.armHook(quit)
   defer:
     forget(cfg.contextStore, hook)
     abort.disarmHook(aborting)
-  if (connectMs > 0 or closing != nil) and
-     not await withinMs(estFut, connectMs, closing):
+    if not gaveUp.finished: gaveUp.complete()     # lets go of who waited for it
+  if not await withinMs(estFut, connectMs, gaveUp):
     # The establish future is abandoned here (asyncdispatch has no cancellation). It
     # is typically parked in the TLS handshake against a peer too busy to answer -- an
     # h2 headerbomb flood can starve even loopback handshakes past connectMs -- and if
@@ -1100,13 +1176,13 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
     # is the backstop for the race where establish instead SUCCEEDS right at the
     # deadline, leaving a fully-built conn with no owner.
     #
-    # The flag goes first and is what actually stops the orphan: `shutdownConn` only
-    # wakes an attempt we already hold an fd for, and does nothing at all when the
-    # deadline lands while `happyConnect` is racing. With the flag set, `establish`
-    # stops at its next checkpoint instead of walking the remaining addresses with a
-    # full TCP race and TLS handshake each (issue #443).
-    abandoned[] = true
+    # `shutdownConn` only wakes an attempt we already hold an fd for. `gaveUp` ends a TCP
+    # race and closes its sockets, and `establish` stops at its next checkpoint instead of
+    # walking the remaining addresses with a race and a TLS handshake each (issue #443).
+    # Not `quit()`: kept past an `await`, that closure is in a cycle with what it captures,
+    # which `--mm:arc` never frees.
     shutdownConn(conn)
+    if not gaveUp.finished: gaveUp.complete()
     estFut.addCallback(proc() {.gcsafe.} =
       {.cast(gcsafe).}:
         # The orphan now fails by design, and an asyncdispatch future that fails with

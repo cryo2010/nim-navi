@@ -299,6 +299,11 @@ when defined(ssl):
 # `heAttemptDelayMs`, `interleaveFamilies`, and `resolveAddrs` are shared with the
 # async backends in ./happyeyeballs; `happyConnect` below is the sync racer.
 
+proc connectFailure(fd: SocketHandle): string =
+  ## Of a connect that is over: why it failed, or "".
+  let err = getSockOptInt(fd, SOL_SOCKET.int, SO_ERROR.int)
+  if err != 0: result = osErrorMsg(OSErrorCode(err))
+
 proc unixConnect(path: string, connectMs = 0): SocketHandle =
   ## Connect a blocking AF_UNIX/SOCK_STREAM socket to `path`, honoring `connectMs`
   ## (non-blocking connect + poll) exactly as `tcpConnect` does for TCP.
@@ -327,11 +332,13 @@ proc unixConnect(path: string, connectMs = 0): SocketHandle =
       close(fd)
       raise newException(response.TimeoutError,
         "navi: Unix socket connect timed out after " & $connectMs & " ms")
-    elif getSockOptInt(fd, SOL_SOCKET.int, SO_ERROR.int) != 0:
+    let failure = connectFailure(fd)
+    if failure.len > 0:
       close(fd)
-      raise newException(IOError, "navi: connection refused on Unix socket " & path)
-    else:
-      fd.setBlocking(true); return fd
+      raise newException(IOError,
+        "navi: could not connect to Unix socket " & path & ": " & failure)
+    fd.setBlocking(true)
+    return fd
 
 proc happyConnect(ips: seq[string], port: int,
                   connectMs = 0): (SocketHandle, int) =
@@ -389,13 +396,14 @@ proc happyConnect(ips: seq[string], port: int,
           inc i
           continue
         let ready = inflight[i].fd
-        if getSockOptInt(ready, SOL_SOCKET.int, SO_ERROR.int) == 0:
+        let failure = connectFailure(ready)
+        if failure.len == 0:
           ready.setBlocking(true)
           let idx = inflight[i].idx
           for j, e in inflight:
             if j != i: close(e.fd)        # cancel the losing attempts
           return (ready, idx)
-        lastErr = "connection refused"
+        lastErr = failure
         close(ready)
         inflight.delete(i)
         pfds.delete(i)                    # keep the two in step

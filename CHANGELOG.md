@@ -116,6 +116,15 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **asyncdispatch: a connect that is given up closes its socket.** After a timeout, a
+  cancelled token or `close`, a connect to an address that does not answer kept its file
+  descriptor until the system gave up, for about two minutes. A client that kept trying
+  such a host could run out of them (#509).
+- **asyncdispatch on Linux: "no route to host" is a failed connect.** It was taken for
+  success, so the request spun for a second and then failed as if the server might have
+  acted on it, and the next address of the host had to wait for that (#508).
+- **A failed connect says why** on the sync client and for a Unix socket, instead of
+  "connection refused" for every reason.
 - **A Unix socket path may be as long as the system allows.** On Linux the sync and
   asyncdispatch clients refused the longest one, of 107 bytes. On chronos a path that is
   too long was cut short, so navi dialled another socket; it now raises `ValueError`, as
