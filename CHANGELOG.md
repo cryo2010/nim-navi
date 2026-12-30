@@ -116,6 +116,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **chronos: `clearTlsSecrets` can be called in an `{.async.}` proc.** It was declared to
+  raise any `Exception`, which chronos does not compile (#514).
 - **https to a host with a trailing dot works.** The dot of `https://example.com./` went
   into SNI and was looked for in the certificate, so no server passed verification (#513).
 - **A proxy may send interim replies before it opens the tunnel.** A `100 Continue` or
