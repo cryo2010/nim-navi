@@ -296,23 +296,8 @@ proc storeResponse*(store: CacheStore, req: Request, resp: Response, who = "",
     etag: resp.headers.get("etag"), lastModified: resp.headers.get("last-modified"),
     vary: names, varyKey: varyKeyFor(req, names)))
 
-proc refreshOn304*(store: CacheStore, req: Request, resp304: Response,
-                   who = "", now = getTime()): Response =
-  ## Apply a 304 Not Modified: update the stored entry's freshness/validators from
-  ## the 304's headers and return the stored response to serve. Falls back to the
-  ## 304 itself if the entry vanished (should not happen in normal flow).
-  let key = entryKey(req, who)
-  let i = store.index.getOrDefault(key)
-  if i == 0: return resp304
-  var e = CacheEntry()
-  e[] = store.slots[i].entry[]
-  let cc = parseCacheControl(resp304.headers)
-  e.storedAt = now
-  e.lifetime = freshnessLifetime(resp304, cc)
-  e.noCache = cc.noCache
-  # A 304 may carry updated headers (e.g. a new ETag / Cache-Control); apply them.
-  e.headers = merge(e.headers, resp304.headers)
-  if resp304.headers.contains("etag"): e.etag = resp304.headers.get("etag")
-  store.drop(key)
-  store.insert(key, e)
-  initResponse(e.status, e.reason, e.httpVersion, e.headers, e.body)
+proc refreshed*(lk: Lookup, resp304: Response): Response =
+  ## The stored response, with the header fields that a 304 Not Modified updates.
+  doAssert lk.kind == fStale
+  initResponse(lk.entry.status, lk.entry.reason, lk.entry.httpVersion,
+               merge(lk.entry.headers, resp304.headers), lk.entry.body)

@@ -114,6 +114,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   (`config.auth` or the header), and `Vary` also sees the cookies the jar adds. A
   middleware that sets credentials (`mw.bearer`, `mw.basic`) must come before `mw.cache`:
   after it, nothing is reused (#543).
+- **`mw.cache` no longer stores the answer of a redirect's target under the original URL.**
+  A single `302`, `no-store` or not, could replace the page for as long as its target
+  liked. The answer to a redirected request is not stored at all now (#544).
 
 ### Fixed
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**

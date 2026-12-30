@@ -37,6 +37,10 @@ proc cacheWorks() {.async.} =
   doAssert (await api.get("/vary-cookie")) == anonymous
   discard await api.get("/login")
   doAssert (await api.get("/vary-cookie")) != anonymous
+  # a redirect (#544)
+  let first = await api.get("/redirect")
+  doAssert first.startsWith("/one ")
+  doAssert (await api.get("/redirect")) != first, "the redirect's target was stored"
   # revalidation
   let tagged = await api.get("/etag")
   doAssert (await api.get("/etag")) == tagged

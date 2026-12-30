@@ -65,6 +65,28 @@ suite "cache middleware (" & mwBackendName & ", end to end)":
     check api.body(s.url) == "private"
     check s.stop().len == 3
 
+  test "the answer of a redirect's target is not stored for the URL (#544)":
+    let s = startScript(answer(302, [("Location", "/b"), ("Cache-Control", "no-store")]),
+                        answer(200, [fresh60], "b"), answer(200, [fresh60], "a"))
+    let api = withMw(cache())
+    check api.body(s.url("/a")) == "b"
+    check api.body(s.url("/a")) == "a"
+    check api.body(s.url("/a")) == "a"
+    check s.stop().len == 3
+
+  test "a 304 of a redirect's target does not confirm the entry (#544)":
+    let etag = ("ETag", "\"1\"")
+    let s = startScript(answer(200, [etag], "a"),
+                        answer(302, [("Location", "/b")]), answer(304, [etag]),
+                        answer(302, [("Location", "/b")]), answer(200, [etag], "b"))
+    let api = withMw(cache())
+    check api.body(s.url("/a")) == "a"
+    check api.body(s.url("/a")) == "b"
+    let heads = s.stop()
+    check heads.len == 5
+    check "if-none-match" in heads[1].toLowerAscii
+    check "if-none-match" notin heads[3].toLowerAscii
+
   test "every factory builds a NaviMiddleware":
     var cfg = initNaviConfig()
     cfg.middleware = @[

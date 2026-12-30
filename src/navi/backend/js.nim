@@ -270,7 +270,8 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
   if req.exchange != nil and req.exchange.recording:
     let e = req.exchange
     e.answered = true
-    e.url = req.url
+    e.redirected = res["redirected"].to(bool)
+    e.url = if e.redirected: parseUrl($res["url"].to(cstring)) else: req.url
     e.headers = req.headers
     e.authorization = req.headers.getAll("authorization")
   if wantGated:

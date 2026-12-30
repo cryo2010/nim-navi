@@ -830,7 +830,8 @@ api.config.middleware = @[
   A response is only reused for the `Authorization` it was fetched with, and `Vary` sees the
   request as it is sent, jar cookies included. What else tells users apart (a client
   certificate, or a cookie or API key header that the server does not name in `Vary`) is
-  not known to the cache: give such clients a store each.
+  not known to the cache: give such clients a store each. The answer to a redirected
+  request is not stored.
 - **`rateLimit(perSec, burst = 0)`** — token bucket; over budget, a request waits
   its turn (async: awaits, in order of arrival; sync: blocks). The wait counts against
   `timeouts.total`, and a request that gives up while it waits uses up nothing of the

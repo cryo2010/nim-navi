@@ -67,7 +67,7 @@ suite "cache core (RFC 9111 subset)":
     let s = newCacheStore()
     s.storeResponse(req(GET, "http://x/g2"),
       resp(200, {"cache-control": "max-age=0", "etag": "\"v1\"", "link": "old"}, "stored"))
-    let served = s.refreshOn304(req(GET, "http://x/g2"),
+    let served = s.lookup(req(GET, "http://x/g2")).refreshed(
       resp(304, {"cache-control": "max-age=60", "link": "a", "link": "b"}, ""))
     check served.headers.getAll("link") == @["a", "b"]
 
@@ -76,9 +76,10 @@ suite "cache core (RFC 9111 subset)":
     s.storeResponse(req(GET, "http://x/g"),
       resp(200, {"cache-control": "max-age=0", "etag": "\"v1\""}, "stored"))
     check s.lookup(req(GET, "http://x/g")).kind == fStale
-    let served = s.refreshOn304(req(GET, "http://x/g"),
+    let served = s.lookup(req(GET, "http://x/g")).refreshed(
       resp(304, {"cache-control": "max-age=60", "etag": "\"v1\""}, ""))
     check served.body == "stored"
+    s.storeResponse(req(GET, "http://x/g"), served)
     check s.lookup(req(GET, "http://x/g")).kind == fFresh   # renewed
 
 suite "cache core (bounds, #545)":

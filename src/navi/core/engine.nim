@@ -37,7 +37,14 @@ proc noteStart(req: Request) =
   ## changes the header, so the caller's credentials are taken here.
   let e = req.exchange
   if e == nil or not e.recording: return
+  e.redirected = false
   e.authorization = req.headers.getAll("authorization")
+
+proc noteRedirect(req: Request) =
+  ## For `Request.exchange`: `req` was answered with a redirect that is followed.
+  let e = req.exchange
+  if e == nil or not e.recording: return
+  e.redirected = true
 
 proc noteAnswer(req: var Request) =
   ## For `Request.exchange`: `req`, as it was sent, has its response. Takes the header
@@ -548,6 +555,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
         break
       if not preservesBody(resp.status, rreq.verb):
         bodyDropped = true            # the producer goes with the body (#395)
+      noteRedirect(rreq)
       rreq = redirectRequest(rreq, resp.status, location)
       inc hops
     else:
