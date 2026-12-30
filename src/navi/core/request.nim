@@ -203,9 +203,19 @@ type
                                 ## stream) registers a hook here that takes it down, and
                                 ## no new step may begin. On the request because every
                                 ## step has that at hand; set by the engine.
-    onExpiry*: ref CancelHook   ## asyncdispatch and chronos only, nil elsewhere: what to
-                                ## do if this attempt times out. Set by the step that
-                                ## puts it on a shared connection.
+    onExpiry: ref CancelHook    ## asyncdispatch and chronos only, nil elsewhere: what to
+                                ## do if this attempt times out. See `setOnExpiry`.
+
+proc armExpiry*(req: var Request) = new(req.onExpiry)
+  ## Let `setOnExpiry` take effect on `req` and all copies of it that are made from now on.
+
+proc setOnExpiry*(req: Request, hook: CancelHook) =
+  ## What `expireAttempt` is to do. For the step that puts the request on a shared
+  ## connection; nil when it moves on.
+  if req.onExpiry != nil: req.onExpiry[] = hook
+
+proc expireAttempt*(req: Request) =
+  if req.onExpiry != nil and req.onExpiry[] != nil: req.onExpiry[]()
 
 proc carriesBody*(req: Request): bool =
   ## Whether this request will put content on the wire: a buffered body, a sync

@@ -1491,3 +1491,17 @@ suite "sync Expect: 100-continue gate (#392)":
     joinThread(th)
     check not sawExpect
     check bodyLen == "plain".len
+
+suite "public surface":
+  test "what only the engine and the backends use should not be exported":
+    check not declared(validateField)
+    check not declared(parseStatusLine)
+    check not declared(addFieldLine)
+    check not declared(wireCap)
+    check not declared(connectionFields)
+    check not declared(contentLength)
+    check not declared(setOnExpiry)
+    check not declared(expireAttempt)
+    check not declared(armExpiry)
+    var req: Request
+    check not compiles(req.onExpiry)

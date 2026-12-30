@@ -427,9 +427,6 @@ proc poolIdle(client: Navi, key: string, conn: Conn, keep: bool): bool =
 
 include navi/private/impl_upload
 
-proc setOnExpiry(req: Request, hook: CancelHook) =
-  if req.onExpiry != nil: req.onExpiry[] = hook
-
 proc muxRequest(client: Navi, mux: H2Mux, req: Request,
                 sink: BodySink,
                 asyncStream: AsyncBodyProducer = nil,
@@ -1022,7 +1019,7 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
     # Those that are under way may finish, and all that come now share one new connection.
     # Not when only `timeouts.total` ran out, which may be short on purpose, nor when a
     # producer may have been what took the time.
-    if client.isAttemptCap(attemptMs) and isReplayable(startReq): new(tryReq.onExpiry)
+    if client.isAttemptCap(attemptMs) and isReplayable(startReq): tryReq.armExpiry()
     let source = asyncStream.within(givenUp)
     if gate != nil: gate.abort = ending
     proc attemptOnce(): Future[Response] {.async.} =
@@ -1032,7 +1029,7 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
     try:
       resp = await guard(attemptMs, attemptOnce(), cancel, ending)
     except TimeoutError:
-      if tryReq.onExpiry != nil and tryReq.onExpiry[] != nil: tryReq.onExpiry[]()
+      tryReq.expireAttempt()
       raise
     finally: startReq.abort.disarmHook(link)
     if gate != nil: gate.abort = startReq.abort    # not after a failure: see `wrapSink`
