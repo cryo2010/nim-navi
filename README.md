@@ -304,7 +304,7 @@ let api = newNavi(config)
 | `prefixUrl` | `string` | `""` | Base URL that relative request targets are appended to. A query in it goes with every request. |
 | `proxy` | `string` | `""` | Proxy URL (`http://`, `https://`, or `socks5://`/`socks5h://`, with optional `user:pass@`); `""` falls back to `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`. Anything else raises `ValueError` in `newNavi`, as does any value on `navi/js`. |
 | `retry.limit` | `int` | `2` | Retry attempts; `0` disables. |
-| `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms. |
+| `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms; `0` retries at once. |
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs eligible for retry. |
 | `retry.noReplay` | `bool` | `false` | Never re-send a request that failed without an answer, whatever `retry.limit` is; the error is raised instead. See [Retries](#retries). |
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Response statuses that trigger a retry. |

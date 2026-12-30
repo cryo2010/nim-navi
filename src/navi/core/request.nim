@@ -59,7 +59,8 @@ type
     limit*: int                     ## retry attempts, 0 disables (default 2)
     methods*: set[HttpVerb]         ## verbs eligible for retry (idempotent by default)
     statuses*: seq[int]             ## response statuses that trigger a retry
-    maxDelay*: int                  ## upper bound on the wait between attempts, ms
+    maxDelay*: int                  ## upper bound on the wait between attempts, ms;
+                                    ## 0 (or less) retries at once
     noReplay*: bool                 ## never re-send a request that failed without an
                                     ## answer: the error of the first try is raised,
                                     ## whatever `limit` is. That covers the retries

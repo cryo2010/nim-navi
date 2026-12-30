@@ -53,12 +53,18 @@ suite "retry backoff (Retry-After)":
                 "Sun Nov  6 08:49:37 2094"]:
       check backoffMs(1, respWith(raw), policy) == 5000
 
-  test "without a maxDelay the wait is still one that a timer can take (#530)":
+  test "the longest maxDelay still gives a wait that a timer can take (#530)":
     # The timers add it to the clock, and that sum overflowed.
-    for delay in [0, high(int)]:
-      let unbounded = RetryPolicy(limit: 3, maxDelay: delay)
-      check backoffMs(1, respWith("9999999999999"), unbounded) == maxBudgetMs
-      check backoffMs(1, respWith("Sun, 06 Nov 2094 08:49:37 GMT"), unbounded) == maxBudgetMs
+    let longest = RetryPolicy(limit: 3, maxDelay: high(int))
+    check backoffMs(1, respWith("9999999999999"), longest) == maxBudgetMs
+    check backoffMs(1, respWith("Sun, 06 Nov 2094 08:49:37 GMT"), longest) == maxBudgetMs
+
+  test "a maxDelay of 0 or less means no wait, not one without a limit (#630)":
+    for delay in [0, -1, low(int)]:
+      let atOnce = RetryPolicy(limit: 3, maxDelay: delay)
+      for raw in ["5", "9999999999999", "Sun, 06 Nov 2094 08:49:37 GMT", ""]:
+        check backoffMs(1, respWith(raw), atOnce) == 0
+      check backoffMs(3, respWith(""), atOnce) == 0
 
   test "a negative Retry-After falls back to exponential backoff":
     check backoffMs(1, respWith("-5"), policy) == 100        # attempt 1: 100 * 2^0

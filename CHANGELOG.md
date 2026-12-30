@@ -1005,6 +1005,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   every coding that comes after `chunked` (#629).
 
 ### Changed
+- **`retry.maxDelay = 0` means no wait.** 0 or less used to mean no limit, so a server
+  could hold the client for 24 days with `Retry-After`. That includes a `RetryPolicy` built
+  by hand without a `maxDelay`; the default is still 10 s (#630).
 - **A closed native client opens no new connection.** A later request used to connect as
   if nothing had happened, on contexts that nobody freed. Now it raises
   `ClientClosedError` (an `IOError`, never retried), and on asyncdispatch and chronos so

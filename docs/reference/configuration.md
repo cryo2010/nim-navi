@@ -55,7 +55,7 @@ See [Retries](/guide/retries).
 | `retry.limit` | `int` | `2` | Attempts after the first. `0` disables retries. |
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs that may be retried. |
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Statuses that trigger a retry. |
-| `retry.maxDelay` | `int` | `10000` | Longest wait between attempts, in ms. |
+| `retry.maxDelay` | `int` | `10000` | Longest wait between attempts, in ms. `0` retries at once. |
 | `retry.noReplay` | `bool` | `false` | Never re-send a request that [failed without an answer](/guide/retries#at-most-once), whatever `retry.limit` is. Raise the error instead. |
 
 ## Timeouts
