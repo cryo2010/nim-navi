@@ -112,6 +112,9 @@ proc bodyCap() {.async.} =                   # #582
         if c.len > 0: raise newException(KeyError, "mine"))
   await closed()
 
+proc toText(bytes: seq[byte]): string =
+  for b in bytes: result.add char(b)
+
 proc never[T](t: typedesc[T]): Future[T] {.importjs: "((t) => new Promise(() => {}))(#)".}
 
 type
@@ -239,6 +242,50 @@ proc eventStreams() {.async.} =              # #585
     await ws.close()
     discard failure(IOError): discard await pending
 
+proc redirects() {.async.} =                 # #584
+  let api = newNavi()
+  # A login: the cookie comes with the redirect, and goes with the next hop already.
+  let home = (await api.post(Base & "/to?302%20/echo", body = "user=me")).data
+  doAssert home["method"].getStr == "GET" and home["body"].getStr == ""
+  doAssert home["cookie"].getStr == "session=abc"          # not `own`, whose path is /to
+  doAssert api.cookies.len == 2
+  let kept = (await api.post(Base & "/to?307%20/echo", body = "user=me")).data
+  doAssert kept["method"].getStr == "POST" and kept["body"].getStr == "user=me"
+  # Credentials stay with their origin, cookies with their host.
+  let auth = initHeaders({"authorization": "Bearer x"})
+  let same = (await api.get(Base & "/to?302%20/echo", headers = auth)).data
+  doAssert same["auth"].getStr == "Bearer x"
+  let other = (await api.get(Base & "/to?302%20http://localhost:9540/echo", headers = auth)).data
+  doAssert other["host"].getStr == "localhost:9540"
+  doAssert "auth" notin other and "cookie" notin other
+
+  # The other ways to send a request do the same.
+  let sr = await api.stream.post(Base & "/to?302%20/echo", body = "x")
+  doAssert "session=abc" in (await sr.readChunk()).toText
+  var got = ""
+  let res = await api.get(Base & "/to?302%20/echo",
+    sink = proc (c: seq[byte]): Future[void] {.async.} = got.add c.toText)
+  doAssert res.status == 200 and "session=abc" in got
+  let events = await api.sse(Base & "/to?302%20/events-echo", reconnect = false)
+  doAssert (await events.next()).get.data == "session=abc"
+
+  api.config.throwHttpErrors = false
+  api.config.maxRedirects = 0
+  let first = await api.get(Base & "/to?302%20/echo")
+  doAssert first.status == 302 and first.headers.get("location") == "/echo"
+  api.config.maxRedirects = 5
+  doAssert (await api.get(Base & "/loop")).headers.get("location") == "/loop?6"
+  discard failure(ValueError): discard await api.get(Base & "/to?302%20https:///x")
+
+  # A browser does not let a script set a Cookie header. It keeps cookies and redirects
+  # to itself, so navi leaves both to it.
+  {.emit: "const real = globalThis.Request; globalThis.Request = function () { return {headers: new Headers()}; };".}
+  let browser = newNavi()
+  {.emit: "globalThis.Request = real;".}
+  browser.config.maxRedirects = 0
+  doAssert (await browser.get(Base & "/to?302%20/echo")).status == 200
+  doAssert browser.cookies.len == 0
+
 proc errorTypes() {.async.} =                # #583
   let api = newNavi()
   block:                                     # every read has the type, the first one and
@@ -307,6 +354,7 @@ proc main() {.async.} =
   check("size cap", bodyCap())
   check("timeout, cancel, close", endings())
   check("event streams", eventStreams())
+  check("redirects", redirects())
   check("errors of the runtime", foreignErrors())
   echo "js hostile: all checks passed"
 

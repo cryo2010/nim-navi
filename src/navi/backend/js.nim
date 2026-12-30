@@ -1,9 +1,9 @@
 ## JavaScript transport: HTTP via the runtime's `fetch`.
 ##
-## `fetch` already performs TLS, HTTP-version negotiation, redirect following,
-## and content-decoding, so navi does none of that here. This module marshals a
+## `fetch` already performs TLS, HTTP-version negotiation and content-decoding, so navi
+## does none of that here. This module marshals a
 ## navi `Request` into a `fetch` call and the `Response` back, surfacing
-## Set-Cookie via getSetCookie() so the entry's opt-in cookie jar can read it.
+## Set-Cookie via getSetCookie() so the entry's cookie jar can read it.
 ## JavaScript-only: compiled solely through `import navi/js` under `nim js`.
 
 when not defined(js):
@@ -105,7 +105,7 @@ proc fetchTarget(req: Request): cstring =
   let target = result
   refuse("invalid URL '" & $target & "'"): checkUrl(target)
 
-proc buildInit(req: Request, signal: JsObject): JsObject =
+proc buildInit(req: Request, signal: JsObject, follow: bool): JsObject =
   result = newJsObject()
   result["method"] = cstring($req.verb)
   let h = newHeaders()
@@ -116,8 +116,8 @@ proc buildInit(req: Request, signal: JsObject): JsObject =
   result["headers"] = h
   if req.body.len > 0:
     result["body"] = bodyToU8(req.body)   # raw bytes, not a transcoded cstring
-  result["redirect"] = cstring("follow")      # the browser follows redirects
-  result["credentials"] = cstring("include")  # and owns the cookie jar
+  result["redirect"] = if follow: cstring("follow") else: cstring("manual")
+  result["credentials"] = cstring("include")  # a browser owns the cookie jar
   result["signal"] = signal
 
 proc readHeaders(res: JsObject): Headers =
@@ -151,13 +151,13 @@ proc abort*(f: Fetched) =
   f.finish()
   f.controller.abort()
 
-proc open*(req: Request, scope: Scope): Future[Fetched] {.async.} =
-  ## Send `req`; resolved with the response once its head has arrived. Redirects and
-  ## decoding are the runtime's.
+proc open*(req: Request, scope: Scope, follow: bool): Future[Fetched] {.async.} =
+  ## Send `req`; resolved with the response once its head has arrived. The runtime decodes
+  ## the body, and with `follow` it follows redirects.
   scope.check()
   let controller = newAbortController()
   let target = fetchTarget(req)
-  let init = buildInit(req, signalOf(controller))
+  let init = buildInit(req, signalOf(controller), follow)
   let f = Fetched(scope: scope, controller: controller)
   f.hook = scope.onEnd(proc () {.gcsafe, raises: [].} = controller.abort())
   try: f.res = await fetch(target, init)

@@ -9,11 +9,11 @@
 ##   discard main()
 ##
 ## Runs only on the JavaScript backend (`nim js`). `fetch` handles TLS, HTTP
-## version negotiation, redirects, and body decoding; navi layers on request
+## version negotiation, and body decoding; navi layers on request
 ## building, hooks, retries, and throw-on-non-2xx. There is no connection pool
 ## (the runtime owns connections). Cookies persist automatically: navi keeps a
-## jar wherever there is no browser cookie store (Node, Deno, Bun, Workers), and
-## leaves it to the browser otherwise. Nothing to configure.
+## jar, and follows redirects, wherever there is no browser cookie store (Node, Deno,
+## Bun, Workers), and leaves both to the browser otherwise. Nothing to configure.
 ##
 ## Limitations vs the native backends: `config.http` is ignored (the runtime picks
 ## the HTTP version, and may well use h2/h3), and `res.httpVersion` is always `""`
@@ -30,7 +30,7 @@ import navi/private/entryguard
 import navi/proto/sse
 import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs
-import navi/core/retry
+import navi/core/[redirect, retry]
 import navi/core/sinkgate
 import navi/backend/js
 import navi/backend/[jserrors, jsscope]
@@ -92,10 +92,12 @@ proc initNaviConfig*(): NaviConfig =
     h2StreamWindow: 0, h2ConnWindow: 0,
     timeouts: Timeouts(), resolvedProxy: nil, middleware: @[])
 
-# A browser owns the cookie store (and hides Set-Cookie from fetch); Node, Deno,
-# Bun, and Workers do not, so navi keeps the jar there. `document` exists only in
-# a browser document context.
-proc inBrowser(): bool {.importjs: "(typeof document !== 'undefined')".}
+# A browser owns the cookie store. It hides Set-Cookie from fetch, and the redirects as
+# well, and does not let a script set a Cookie header. Node, Deno, Bun, and Workers have no
+# store and do none of this, so navi keeps the jar there and follows redirects itself:
+# fetch would lose the cookies that a hop sets.
+proc hasCookieStore(): bool {.importjs: """(() =>
+  !new Request('http://localhost/', {headers: {cookie: 'a=b'}}).headers.has('cookie'))(@)""".}
 
 proc checkUnsupported(cfg: NaviConfig) =
   ## The js backend uses `fetch`, which can neither dial a Unix socket path nor be
@@ -112,14 +114,14 @@ proc checkUnsupported(cfg: NaviConfig) =
 proc newNavi*(config = initNaviConfig()): Navi =
   checkUnsupported(config)
   result = Navi(config: config, closing: newCancelToken())
-  if not inBrowser(): result.jar = newCookieJar()
+  if not hasCookieStore(): result.jar = newCookieJar()
 
 proc extend*(client: Navi, config: NaviConfig): Navi =
   var merged = mergeBase(client.config, config)
   merged.middleware = client.config.middleware & config.middleware
   checkUnsupported(merged)
   result = Navi(config: merged, closing: newCancelToken())
-  if not inBrowser(): result.jar = newCookieJar()
+  if not hasCookieStore(): result.jar = newCookieJar()
 
 proc close*(client: Navi) =
   ## Close the client for good. Whatever is under way on it ends with `ClientClosedError`,
@@ -148,17 +150,11 @@ proc maybeThrow(client: Navi, req: Request, resp: Response) =
     e.response = resp
     rethrow e
 
-proc exchange(client: Navi, req0: Request, scope: Scope): Future[Fetched] {.async.} =
-  ## Send the request and return the response with its body unread. The cookies are those of
-  ## the jar at that moment.
-  var req = req0
-  if not client.jar.isNil: applyCookies(client.jar, req)
+proc openReplayed(client: Navi, req: Request, scope: Scope): Future[Fetched] {.async.} =
+  ## Send the request, a second time if the connection died before a response began.
   var replayed = false
-  var fetched: Fetched
   while true:
-    try:
-      fetched = await open(req, scope)
-      break
+    try: return await open(req, scope, follow = client.jar.isNil)
     except CatchableError as e:
       scope.check()
       # The native engine replays a request whose pooled connection died before any
@@ -171,21 +167,38 @@ proc exchange(client: Navi, req0: Request, scope: Scope): Future[Fetched] {.asyn
       if replayed or not isReplayClassError(e) or not replayableAfterError(req, e):
         rethrow e
       replayed = true
-  if not client.jar.isNil: storeCookies(client.jar, req.url, fetched.head)
-  return fetched
+
+proc exchange(client: Navi, req0: Request, scope: Scope): Future[Fetched] {.async.} =
+  ## Send the request and return the response with its body unread. Without a cookie store
+  ## of the runtime this is where cookies are applied and stored, and redirects followed.
+  if client.jar.isNil: return await client.openReplayed(req0, scope)
+  var req = req0
+  var hops = 0
+  while true:
+    var sent = req                       # with the cookies the jar has for it by now
+    applyCookies(client.jar, sent)
+    let fetched = await client.openReplayed(sent, scope)
+    let head = fetched.head
+    storeCookies(client.jar, req.url, head)
+    let location = head.headers.get("location")
+    if not shouldFollowRedirect(head.status, hops, client.config.redirectLimit, location):
+      return fetched
+    fetched.abort()
+    req = redirectRequest(req, head.status, location)
+    inc hops
 
 proc runCore(client: Navi, req: Request, scope: Scope,
              userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
   ## The innermost `next`: buffered request with the policy navi owns here (cookie
-  ## jar, retries with backoff, size cap, throw-on-non-2xx). Redirects and decoding
-  ## are the runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
+  ## jar, redirects, retries with backoff, size cap, throw-on-non-2xx). Decoding is the
+  ## runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
   ## the caller's gated sink.
   var resp: Response
   var attempt = 0
   let policy = client.config.retry
   if gate != nil:
     # js uploads are buffered (fetch cannot stream), so a js request body is always
-    # replayable; redirects/digest are the runtime's, so those mirrors stay inert.
+    # replayable. The redirect mirror stays inert: `exchange` returns the last hop.
     gate.retryReplayable = true
     gate.retryVerb = req.verb
     gate.policy = policy
@@ -474,8 +487,8 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
                 trailersAtEnd: TrailerProducer = nil): Future[StreamResponse] =
   ## Open a streaming response: fetch and resolve status/headers, returning a
   ## handle whose body streams on demand via `each`/`drain`. Does NOT throw on a
-  ## non-2xx status (inspect `status`), and middleware is not applied. Redirects,
-  ## body decoding, and the cookie store are the runtime's here, as for `request`.
+  ## non-2xx status (inspect `status`), and middleware is not applied. Body
+  ## decoding is the runtime's here, as for `request`.
   ##
   ## The verb-named sugar `api.stream.get(target)` (and the six other verbs) forwards
   ## here; this verb-as-argument form is the full-control layer, as `request` is to
@@ -623,8 +636,8 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## up front (a non-200 or non `text/event-stream` response raises). Consume with
   ## `next` (none at end) or `each` (a real loop, so break/return work). Reconnects
   ## transparently on a drop, resending Last-Event-ID and honoring the server's
-  ## retry: (backoff to `maxRetryMs`), unless `reconnect` is false. Redirects,
-  ## cookies, and decoding are the runtime's, as elsewhere on js.
+  ## retry: (backoff to `maxRetryMs`), unless `reconnect` is false. Decoding is
+  ## the runtime's, as elsewhere on js.
   ##
   ## The stream runs on the caller's client (it always has here, since `fetch` owns
   ## connections and the runtime pools them), so it shares the client's config and

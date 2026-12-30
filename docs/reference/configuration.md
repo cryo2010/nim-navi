@@ -35,7 +35,7 @@ request on.
 | `headers` | `Headers` | empty | [Headers](/guide/requests#headers) sent with every request. |
 | `auth` | `Auth` | none | [Credentials](/guide/authentication) for every request, from `basicAuth`, `bearerAuth` or `digestAuth`. |
 | `middleware` | `seq[NaviMiddleware]` | `@[]` | [Steps](/guide/middleware) that wrap each request. |
-| `maxRedirects` | `int` | `20` | [Redirects](/guide/requests#redirects) to follow. `0` disables them. |
+| `maxRedirects` | `int` | `20` | [Redirects](/guide/requests#redirects) to follow. `0` disables them. No effect in a browser. |
 | `expectContinueMs` | `int` | `0` | How long to wait for a [`100 Continue`](/guide/uploads#ask-before-sending) before sending an HTTP/1.1 body, in ms. `0` disables it. |
 
 ## Responses
@@ -137,4 +137,4 @@ It takes `prefixUrl`, `auth` and `proxy` from the config you pass if they are se
 
 `navi/js` has the same config, but the runtime owns the connection. `tls`, `http`, `decompress`, `expectContinueMs`,
 `timeouts.connect`, `timeouts.read` and everything about pooling have no effect. `proxy` and `unixSocket` raise a
-`ValueError`.
+`ValueError`. In a browser `fetch` follows redirects by itself, so `maxRedirects` has no effect there.

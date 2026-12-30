@@ -48,6 +48,14 @@ const paths = {
     `data: ${hits['/events']}\n\n`),       // and nothing more
   '/events-once': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
     'retry: 20000\ndata: one\n\n')),
+  // to?STATUS LOCATION, with a cookie that is set on the way
+  '/to': (c, r) => c.write(answer(r.query.split(' ')[0],
+    {location: r.query.split(' ')[1], 'set-cookie': ['session=abc; Path=/', 'own=1; Path=/to']})),
+  '/loop': (c, r) => c.write(answer(302, {location: `/loop?${Number(r.query || 0) + 1}`})),
+  '/echo': (c, r) => c.write(answer(200, {}, JSON.stringify({method: r.method, host: r.headers.host,
+    cookie: r.headers.cookie, auth: r.headers.authorization, body: r.body.toString('latin1')}))),
+  '/events-echo': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
+    `data: ${r.headers.cookie}\n\n`)),
   '/ok': (c, r) => c.write(answer(200, {}, r.query)),
 };
 

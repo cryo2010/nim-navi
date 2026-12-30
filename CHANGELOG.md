@@ -247,6 +247,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   `ClientClosedError`, also those under way, and its event streams end. An open WebSocket
   carries on. A second `events.next()` or `ws.receive()` while one is waiting raises a
   `ValueError`; it left the first one waiting for ever (#585).
+- **js: off a browser navi follows redirects itself**, as on the native clients. The
+  runtime did, which lost every cookie that a redirect set, so a login failed, sent cookies
+  on to paths they are not for, and ignored `maxRedirects`. In a browser it still does (#584).
+- **js: a web worker uses the cookie store of its browser.** navi took it for a runtime
+  that has none.
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now

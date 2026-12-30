@@ -218,16 +218,17 @@ Two clients carry caveats:
   `-d:ssl` build (plaintext `http` does not). HTTP/3 (opt-in via `-d:naviHttp3`)
   is available here too, as on the other OpenSSL clients.
 - **`navi/js` runs on `fetch`/`WebSocket`,** so the platform owns connections,
-  cookies, redirects, decompression, and TLS; navi keeps request building,
+  decompression, and TLS; navi keeps request building,
   retries, throw-on-non-2xx, and middleware. Its WebSocket wraps the native one, so
   custom handshake headers are ignored and the runtime handles ping/pong. On a
   runtime with no cookie store (Node, Deno, Bun, Workers), navi keeps its own
-  cookie jar automatically so cookies persist across requests; in a browser the
-  store handles that. Either way it needs no configuration.
+  cookie jar and follows redirects itself, as on the native clients; in a browser
+  both are the platform's, and `maxRedirects` has no effect. Either way it needs no
+  configuration.
 
 ### The browser client (`navi/js`)
 
-`import navi/js` compiles with `nim js` and runs over the runtime's `fetch`, so the platform handles TLS, HTTP-version negotiation, redirects, cookies, and decompression. navi keeps the request building, retries, throw-on-non-2xx, and (async) middleware. It has no connection pool, streaming uploads are unavailable, and `res.httpVersion` is empty because `fetch` does not expose it. Cookies persist automatically with no configuration: in a browser the store handles them, and on a runtime without one (Node, Deno, Bun, Workers) navi keeps its own jar. Middleware is async, as on the other async clients.
+`import navi/js` compiles with `nim js` and runs over the runtime's `fetch`, so the platform handles TLS, HTTP-version negotiation, and decompression. navi keeps the request building, retries, throw-on-non-2xx, and (async) middleware. It has no connection pool, streaming uploads are unavailable, and `res.httpVersion` is empty because `fetch` does not expose it. Cookies persist automatically with no configuration: in a browser the store handles them, and on a runtime without one (Node, Deno, Bun, Workers) navi keeps its own jar. The same goes for redirects: a browser follows them out of sight, whatever `maxRedirects` says, and elsewhere navi does. Middleware is async, as on the other async clients.
 
 ```nim
 import navi/js
@@ -297,7 +298,7 @@ let api = newNavi(config)
 | `idleConnTimeout` | `int` | `0` | Evict and close an idle pooled connection after this many ms; `0` = no timeout. |
 | `maxIdleConns` | `int` | `0` | Global cap on idle pooled connections; `0` = unlimited. |
 | `maxIdleConnsPerHost` | `int` | `0` | Idle pooled connections kept per origin; `0` = default (8). |
-| `maxRedirects` | `int` | `20` | Redirects to follow; `0` disables. |
+| `maxRedirects` | `int` | `20` | Redirects to follow; `0` disables. No effect in a browser, which follows them itself. |
 | `maxResponseBytes` | `int` | `0` | Max response body size in bytes; `0` is unlimited. |
 | `middleware` | `seq[NaviMiddleware]` | `@[]` | Onion-style steps wrapping each request. |
 | `prefixUrl` | `string` | `""` | Base URL that relative request targets resolve against. |
