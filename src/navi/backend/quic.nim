@@ -713,6 +713,10 @@ proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
                       (if sni.len > 0: sni else: host), authority, tls)
   QuicConn(handle: h)
 
+proc accepts*(c: QuicConn): bool =
+  ## Whether the connection takes requests, going by what has been read from it so far.
+  c.handle != nil and navi_h3_accepts(c.handle) != 0
+
 proc alive*(c: QuicConn): bool =
   ## Whether the connection is still usable: the handle is open, and among what has
   ## arrived since the last request there was no error, CONNECTION_CLOSE or GOAWAY. The
@@ -721,8 +725,7 @@ proc alive*(c: QuicConn): bool =
   ## that has been idle for as long as the peer allows, or nearly, is over as well. Of any
   ## other that the peer dropped silently it cannot know: callers re-open on the
   ## `QuicError` that the next request then gets.
-  c.handle != nil and navi_h3_accepts(c.handle) != 0 and navi_h3_service(c.handle) == 0 and
-    navi_h3_accepts(c.handle) != 0 and navi_h3_flush(c.handle) == 0
+  c.accepts and navi_h3_service(c.handle) == 0 and c.accepts and navi_h3_flush(c.handle) == 0
 
 # A handshake does not show that an endpoint works: there may be nothing behind it, or a
 # path that drops larger packets. So the callers report how each request went.
@@ -823,8 +826,8 @@ proc close*(c: QuicConn) =
     c.handle = nil
 
 proc busy*(c: QuicConn): bool = c.busy
-proc idleMs*(c: QuicConn): int = int((getMonoTime() - c.idleSince).inMilliseconds)
   ## Whether a request is under way, as its body producer sees it.
+proc idleMs*(c: QuicConn): int = int((getMonoTime() - c.idleSince).inMilliseconds)
 
 proc sendResets(c: QuicConn) =
   ## Send the reset of a stream that was let go. There is no background task to do it, and

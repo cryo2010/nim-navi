@@ -5,7 +5,7 @@
 include ./clients
 from navi/core/headers as naviheaders import nil
 when isSync:
-  import std/locks
+  import std/[locks, tables]
   from std/posix import exitnow, fork, waitpid, SIGKILL, WNOHANG
   from navi/backend/quic {.all.} import idleLock, openWsH3, wsClose, wsRecv, wsSend, WsH3Pump
 
@@ -170,6 +170,21 @@ proc testBusyProducer() =
         "bbb"))
     except ClientClosedError: why = "closed"
     doAssert why == "closed" and asked == 1, why & " " & $asked
+    # The answer to what it asks may be that h3 is elsewhere. The connection that is in use
+    # then ends after the request, not in the middle of it.
+    for (path, then) in [("/moved/" & $hasty, $hasty), ("/clear", "tcp")]:
+      let api = client()
+      proc where(): string = api.get(twoWay & "/where").body
+      doAssert where() == $port
+      asked = 0
+      let r = api.post(twoWay & "/ok", body = BodyProducer(proc(): string =
+        inc asked
+        if asked == 1: discard api.get(twoWay & path)
+        if asked < 3: "bbb" else: ""))
+      doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok"), path
+      doAssert waitUntil(seen("left") == seen("joined")), path & ": the old one was left open"
+      doAssert where() == then, path
+      api.close()
   else:
     var inner: seq[Future[Response]]
     var asked = 0
@@ -645,6 +660,12 @@ proc testIdle() =
     doAssert ms < 1000, $ms
     doAssert seen("joined") == round
     os.sleep(if round == 1: 1100 else: 2000)        # the event loops sleep as well
+  when isSync:                 # Nor is it kept while the client is used for other origins.
+    privateAccess(typeof(api[]))
+    doAssert api.h3conns.len == 1
+    api.altSvc.record("https", "localhost", port + 1, "clear")
+    doAssert api.get(twoWay & "/").body == "tcp"
+    doAssert api.h3conns.len == 0
   now api.close()
   echo "a connection that was idle for too long was not used"
 
