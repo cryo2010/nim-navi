@@ -333,7 +333,7 @@ HOSTILE = [
 """, "", where(["testUnwilling"], backends=("asyncdispatch", "chronos"))),
     ("a connection that nobody can use is left open", COMMON,
      "  if qc.unread.len == 0:\n    qc.alive = false\n    wake(qc)\n", "",
-     where(["testUnwilling"], backends=("asyncdispatch", "chronos"))),
+     where(["testUnwilling", "testExpiry", "testDropped"], backends=("asyncdispatch", "chronos"))),
     ("an acknowledgement is no progress", CPP,
      "  if (auto it = c->streams.find(stream_id); it != c->streams.end()) ++it->second.moved;\n"
      "  if (c->h3) nghttp3_conn_add_ack_offset",
