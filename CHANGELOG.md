@@ -200,6 +200,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   1009 and raises `WsMessageTooLarge` as soon as a frame's header tells that the message will
   not fit. A large frame also takes about one and a half times its size of memory with the sync
   client and two and a half with the async ones, no longer four, and only as it arrives.
+- **`navi/js`: a WebSocket server can no longer end a Node program.** Node's `WebSocket`
+  throws where nothing can catch it when the server selects a subprotocol that nobody
+  offered. The opening now fails with an `IOError`, as in a browser. The guide lists what
+  else navi cannot keep the runtime from ("What the runtime decides") (#617).
 
 ### Fixed
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
@@ -989,6 +993,11 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`mw.cache` leaves alone what it cannot answer.** A GET with a body got the answer to an
   earlier one with another body, and a request with its own condition (`If-None-Match` and
   the like) got one that ignored it. Both go to the server now.
+- `navi/js`: an exception in a `ws.stream(writer)` block or in the reader's `each` closes the
+  WebSocket, as documented. It stayed open and kept a Node program running, and after a
+  Defect the half message was sent (#611).
+- `navi/js`: the `data` of a `wmClose` message is the reason that the peer gave. It was
+  always empty (#612).
 - `navi/js` in a page: `//host/path` goes to that host, and not to the page's own server, and
   `websocket()` takes a relative URL, as the other calls do (#615).
 

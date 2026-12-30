@@ -79,6 +79,11 @@ proc byteExact() {.async.} =                 # #579
   let why = failure(ValueError): await ws.send("\xFF")
   doAssert "UTF-8" in why, why
   await ws.send("\xFF", binary = true)
+  # Node would throw for this one where nothing can catch it (#617).
+  discard failure(IOError): discard await api.websocket("ws://" & Host & "/ws-protocol?x")
+  let offer = await api.websocket("ws://" & Host & "/ws-offer")
+  doAssert (await offer.receive()).data == "nothing"
+  await offer.close()
   await ws.send("\xEF\xBB\xBFok")
   await ws.close()
 
@@ -684,6 +689,9 @@ proc run() {.async.} =
   setTimeout(proc () =
     echo "failed: a call hangs: ", doing
     {.emit: "process.exit(1);".}, 60_000)
+  # Node 26 can leave a request on an idle connection for seconds while nothing else wakes
+  # its event loop, a bare `fetch` too.
+  {.emit: "setInterval(() => {}, 5).unref();".}
   check("errors awaited later", raisedLater())             # with no `try` around it
   try: await main()
   except Defect as e: echo "failed: ", e.msg               # node shows no Nim message

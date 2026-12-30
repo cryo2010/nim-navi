@@ -40,7 +40,23 @@ type
                                     ## backends rather than a memory guard
 
 # --- native WebSocket bindings ---
-proc jsNewSocket(url: cstring): JsObject {.importjs: "new WebSocket(#)".}
+proc jsNewSocket(url: cstring): JsObject {.importjs: """((url) => {
+  const native = WebSocket.prototype instanceof EventTarget;    // no `ws` or the like
+  const dispatcher = () => globalThis[Symbol.for('undici.globalDispatcher.2')] ??
+    globalThis[Symbol.for('undici.globalDispatcher.1')];
+  if (!native || !globalThis.process?.versions?.undici || !dispatcher()?.dispatch)
+    return new WebSocket(url);
+  const field = 'sec-websocket-protocol';
+  return new WebSocket(url, {headers: {[field]: 'none'}, dispatcher: {
+    dispatch: (options, handler) => {
+      const {[field]: _, ...headers} = options.headers;
+      return dispatcher().dispatch({...options, headers}, handler);
+    }}});
+})(#)""".}
+  ## Node's WebSocket (undici) looks a subprotocol that the server has selected up among
+  ## those that were offered, and if none were, it throws where nothing can catch it: the
+  ## server ends the program (#617). So it is told of an offer, which is taken out again
+  ## before the request is sent, and the opening fails as it does in a browser.
 proc jsSetBinary(s: JsObject) {.importjs: "#.binaryType = 'arraybuffer'".}
 proc jsAddOpen(s: JsObject, cb: proc()) {.importjs: "#.addEventListener('open', #)".}
 proc jsAddError(s: JsObject, cb: proc()) {.importjs: "#.addEventListener('error', #)".}
@@ -65,6 +81,7 @@ proc jsReadyState(s: JsObject): int {.importjs: "#.readyState".}
 proc dataIsString(ev: JsObject): bool {.importjs: "(typeof #.data === 'string')".}
 proc dataAsString(ev: JsObject): cstring {.importjs: "#.data".}
 proc evCode(ev: JsObject): int {.importjs: "#.code".}
+proc evReason(ev: JsObject): cstring {.importjs: "#.reason".}
 
 proc bytesOf(ev: JsObject): string
   {.importjs: "Array.prototype.slice.call(new Uint8Array(#.data))".}
@@ -90,6 +107,14 @@ proc finish(ws: WebSocket) =
   ws.over = true
   ws.queue.clear()
 
+proc drop(ws: WebSocket) =
+  ## Give the connection up. The runtime has no way to do so without a close frame, and
+  ## none to send 1009 or the like either.
+  if ws.open:
+    ws.open = false
+    ws.raw.jsCloseCodeless()
+  ws.finish()
+
 proc checkReceivable(ws: WebSocket) =
   ## Raise if there is nothing more to receive.
   if ws.failure != nil: rethrow ws.failure
@@ -111,7 +136,7 @@ proc openWebSocket*(url: string, maxMessageBytes: int, scope: Scope): Future[Web
       ws.deliver(WsMessage(kind: wmBinary, data: bytesOf(ev))))
   jsAddClose(raw, proc(ev: JsObject) =
     ws.open = false
-    ws.deliver(WsMessage(kind: wmClose, closeCode: uint16(evCode(ev)))))
+    ws.deliver(WsMessage(kind: wmClose, closeCode: uint16(evCode(ev)), data: $evReason(ev))))
   try:
     await scope.run(proc(): Future[void] = newPromise(proc(resolve: proc()) =
       jsAddOpen(raw, proc() = resolve())
@@ -154,12 +179,9 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
   if m.kind == wmClose: ws.over = true
   if ws.maxMessageBytes > 0 and m.kind != wmClose and
      m.data.len > ws.maxMessageBytes:
-    if ws.open:
-      ws.open = false
-      ws.raw.jsCloseCodeless()      # (the runtime does not let a script send 1009)
     ws.failure = newError(WsMessageTooLarge,
       "navi: WebSocket message exceeds maxMessageBytes (" & $ws.maxMessageBytes & ")")
-    ws.finish()
+    ws.drop()
     rethrow ws.failure
   return m
 
@@ -228,8 +250,16 @@ proc readChunk*(r: WsReader): Future[string] {.async.} =
   return r.msg
 
 proc drain*(r: WsReader, sink: WsSink): Future[void] {.async.} =
+  ## Give the message to `sink`. An exception of its own closes the connection.
   let c = await r.readChunk()
-  if c.len > 0: await sink(c)
+  if c.len == 0: return
+  var taken = false
+  try:
+    await sink(c)
+    taken = true
+  except: rethrow caught("navi: sink failed: ")     # noqa: bare - the caller's code
+  finally:
+    if not taken: r.ws.drop()
 
 template each*(r: WsReader; chunk, body: untyped): untyped =
   await r.drain(proc(chunk: string): Future[void] {.async.} = body)
@@ -248,17 +278,26 @@ proc write*(w: WsWriter, data: string): Future[void] {.async.} =
   if w.done: fail(IOError, "navi: write after the end of the message")
   w.buf.add data
 
-proc abandon(w: WsWriter) = w.done = true
+proc abandon(w: WsWriter) =
+  ## The block has failed, which closes the connection.
+  w.done = true
+  w.ws.drop()
 
 proc finishWrite(w: WsWriter): Future[void] {.async.} =
   if w.done: return
   w.done = true
-  await w.ws.send(w.buf, binary = w.binary)
+  try: await w.ws.send(w.buf, binary = w.binary)
+  except CatchableError as e:
+    w.ws.drop()
+    rethrow e
 
 template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped) =
   block:
     let writer {.inject.} = openWriter(ws, isBinary)
     try: body
+    except Defect as e:                      # which the next branch lets pass
+      writer.abandon()
+      rethrow e
     except:  # noqa: bare - the body is the caller's code
       writer.abandon()
       rethrow caught("navi: stream block failed: ")

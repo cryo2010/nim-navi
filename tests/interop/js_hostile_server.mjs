@@ -20,13 +20,16 @@ const paths = {
       'data: one\n\n');
     setTimeout(() => c.destroy(), 50);
   },
-  '/ws': (c, r) => {
+  '/ws': (c, r, fields = '') => {
     const accept = createHash('sha1').update(r.headers['sec-websocket-key'] +
       '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     c.write('HTTP/1.1 101 X\r\nupgrade: websocket\r\nconnection: upgrade\r\n' +
-      `sec-websocket-accept: ${accept}\r\n\r\n`);
+      `sec-websocket-accept: ${accept}\r\n${fields}\r\n`);
     c.write(Buffer.concat([Buffer.from([0x81, r.query.length]), Buffer.from(r.query, 'latin1')]));
   },
+  // A subprotocol that nobody offered. And one that tells what was offered.
+  '/ws-protocol': (c, r) => paths['/ws'](c, r, 'sec-websocket-protocol: surprise\r\n'),
+  '/ws-offer': (c, r) => paths['/ws'](c, {...r, query: r.headers['sec-websocket-protocol'] ?? 'nothing'}),
   '/status': (c, r) => c.write(answer(r.query)),
   '/bytes': (c, r) => c.write(answer(200, {'x-latin': 'caf\xe9 \xff', 'set-cookie': 'a=\xe9'},
     Buffer.from(r.query, 'hex').toString('latin1'))),

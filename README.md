@@ -224,7 +224,8 @@ Two clients carry caveats:
   runtime with no cookie store (Node, Deno, Bun, Workers), navi keeps its own
   cookie jar and follows redirects itself, as on the native clients; in a browser
   both are the platform's, and `maxRedirects` has no effect. Either way it needs no
-  configuration.
+  configuration. What else the runtime decides is in
+  [What the runtime decides](docs/guide/choosing-a-client.md#what-the-runtime-decides).
 
 ### The browser client (`navi/js`)
 
@@ -1359,7 +1360,7 @@ is already closed by then, so nothing is sent.
 Text has to be UTF-8, and the reason of a close as well, with at most 123 bytes: `send` and
 `close` raise `ValueError` for anything else, since the peer would have to end the connection.
 Send other data with `binary = true`. Text from the peer that is not UTF-8 raises `ValueError`
-too, and closes with 1007.
+too, and closes with 1007. (On `navi/js` the runtime does the closing, and tells of it as 1006.)
 
 To negotiate a subprotocol, offer it in the `headers` argument and read the server's
 choice from `ws.protocol` ("" for none); `ws.headers` has the whole handshake response.

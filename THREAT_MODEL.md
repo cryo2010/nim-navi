@@ -330,4 +330,5 @@ These are documented boundaries, not open holes:
   error rather than silently falling back.
 - **navi/js** dials through the runtime's `fetch`, so the TLS handshake,
   certificate verification, and redirect mechanics are the browser's or Node's;
-  navi's body cap there counts wire bytes, since the runtime owns decoding.
+  navi's body cap there counts decoded bytes, as elsewhere. A WebSocket has no bound on
+  what the runtime buffers: a peer that floods one can use up the memory.

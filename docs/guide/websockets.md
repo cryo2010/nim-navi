@@ -87,7 +87,8 @@ except WsHandshakeError as e:
 
 A server that refuses the handshake, or selects a subprotocol or an extension that you did not offer, raises
 `WsHandshakeError`, an `IOError` with its `status` and `headers`. This
-section applies to the native clients: on `navi/js` the runtime does the handshake and ignores custom headers.
+section applies to the native clients: on `navi/js` the runtime does the handshake, custom headers are ignored, and a
+handshake that fails is a plain `IOError`. [More on that](/guide/choosing-a-client#what-the-runtime-decides).
 
 ## Limits
 
@@ -167,7 +168,8 @@ task. That is an `IOError` which says that the WebSocket is fine: try again afte
 closed, and the next `send` or `receive` raises.
 
 On `navi/js` the runtime owns the framing: a streamed read gives you the message as one chunk, and a streamed write
-is buffered until the block ends, where `return` and `break` raise if it cannot be sent.
+is buffered until the block ends, where `return` and `break` raise if it cannot be sent. After an exception the
+connection is closed with a frame that has no code.
 
 ## Over HTTP/2 and HTTP/3
 
