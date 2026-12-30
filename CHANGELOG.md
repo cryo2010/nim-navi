@@ -117,6 +117,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   not fit. A large frame also takes about its own size of memory, no longer four times that.
 
 ### Fixed
+- **`ws.stream(writer):` compiles whatever the WebSocket is called.** With a variable of any
+  other name than `ws` it was an error about an undeclared field, on all four clients, and
+  so was `streamBinary`.
 - **The WebSocket handshake over http/1.1 passes over a 100 or 103**, which it took for the
   server's refusal. Over h2 and h3 it always has.
 - **A WebSocket handshake that selects what you did not offer fails**, as RFC 6455 demands:

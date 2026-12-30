@@ -243,6 +243,11 @@ template stream*(ws: WebSocket): untyped =
   ## Receive the next message as a (single-chunk) stream; see the note above.
   openStreamReader(ws)
 
+proc openWriter(ws: WebSocket, binary: bool): WsWriter =
+  ## Not constructed in the `stream` templates, whose `ws` parameter would replace the
+  ## name of the field as well.
+  WsWriter(ws: ws, binary: binary)
+
 proc write*(w: WsWriter, data: string): Future[void] {.async.} =
   ## Buffer a fragment; the whole message is sent when the `stream` block exits.
   w.buf.add data
@@ -252,7 +257,7 @@ proc finishWrite(w: WsWriter): Future[void] {.async.} =
 
 template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped) =
   block:
-    var writer {.inject.} = WsWriter(ws: ws, binary: isBinary)
+    let writer {.inject.} = openWriter(ws, isBinary)
     body
     await writer.finishWrite()
 

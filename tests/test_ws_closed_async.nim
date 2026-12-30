@@ -1,6 +1,6 @@
 ## The asyncdispatch client after its own close: ws_closed_spec.nim.
 import unittest
-import std/[monotimes, os, strutils]
+import std/[monotimes, os, sequtils, strutils]
 from std/times import inMilliseconds
 import std/asyncdispatch
 import navi/asyncdispatch

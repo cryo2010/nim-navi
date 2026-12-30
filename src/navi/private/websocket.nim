@@ -851,6 +851,11 @@ template each*(r: WsReader; chunk, body: untyped): untyped =
   ## cannot escape it; raise to stop early (which closes the connection).
   r.drain(proc(chunk: string) {.raises: [CatchableError].} = body)
 
+proc openWriter(ws: WebSocket, binary: bool): WsWriter =
+  ## Not constructed in the `stream` templates, whose `ws` parameter would replace the
+  ## name of the field as well.
+  WsWriter(ws: ws, binary: binary)
+
 proc write*(w: WsWriter, data: string) =
   ## Append a fragment to the message being streamed out. Raises `IOError` once the
   ## WebSocket is closed (or closing), like `send`, rather than writing a fragment
@@ -861,6 +866,8 @@ proc write*(w: WsWriter, data: string) =
     w.started = true
   else:
     w.ws.sendRaw(encodeFrame(opContinuation, data, fin = false))
+
+proc leaveMessage(w: WsWriter) = w.ws.leaveMessage()
 
 proc finishWrite(w: WsWriter) =
   ## Send the terminating fin frame (an empty continuation, or an empty text/binary
@@ -883,12 +890,12 @@ template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped
   ## Shared body of `stream`/`streamBinary` (called internally, so the block-syntax
   ## last-arg rule doesn't apply and the `isBinary` middle param is fine here).
   block:
-    var writer {.inject.} = WsWriter(ws: ws, binary: isBinary)
+    let writer {.inject.} = openWriter(ws, isBinary)
     try:
       body
       writer.finishWrite()
     except CatchableError:
-      ws.leaveMessage()
+      writer.leaveMessage()
       raise
 
 template stream*(ws: WebSocket; writer, body: untyped): untyped =

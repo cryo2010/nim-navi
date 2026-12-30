@@ -124,6 +124,18 @@ suite "the wire of a WebSocket, " & backendName:
       await ws.close()
     check peer.ended.request.startsWith("GET /api/chat?room=1 HTTP/1.1")
 
+  test "a message should be streamed out whatever the WebSocket and the writer are called":
+    let peer = startWsPeer(WsPeerPlan())
+    scenario:
+      let sock = await api(false).websocket(peer.url)
+      sock.stream(writer): await writer.write("a")
+      sock.streamBinary(binary): await binary.write("b")
+      await sock.close()
+    let frames = peer.ended.frames
+    check frames.mapIt(it.payload)[0 .. 3] == @["a", "", "b", ""]
+    check frames.mapIt(it.opcode)[0 .. 3] ==
+      @[opText, opContinuation, opBinary, opContinuation]
+
   test "a tunnel that the answer to the handshake ends should read as 1006 (h2)":
     let peer = startWsPeer(WsPeerPlan(h2: true, ends: peNoTunnel))
     scenario:

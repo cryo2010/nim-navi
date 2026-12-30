@@ -59,27 +59,34 @@ proc binaryRound(api: Navi) {.async.} =
   await ws.close()
 
 proc echoRound() {.async.} =
+  # (`sock`, since `stream` once compiled with a variable called `ws` only)
   let prefixed = newNavi()
   prefixed.config.prefixUrl = base
-  let ws = await prefixed.websocket("/chat")
+  let sock = await prefixed.websocket("/chat")
 
-  await ws.send("hello from navi/js")
-  let m1 = await ws.receive()
+  sock.stream(writer): await writer.write("hello from navi/js")
+  let m1 = await sock.receive()
   doAssert m1.kind == wmText, "expected text"
   doAssert m1.data == "hello from navi/js", "text echo mismatch: " & m1.data
 
-  await ws.send("\x01\x02\x03\xff", binary = true)
-  let m2 = await ws.receive()
+  await sock.send("\x01\x02\x03\xff", binary = true)
+  let m2 = await sock.receive()
   doAssert m2.kind == wmBinary, "expected binary"
   doAssert m2.data.len == 4, "binary length mismatch: " & $m2.data.len
 
+  sock.streamBinary(writer):             # (the server echoes frames, and this is one)
+    await writer.write("ab")
+    await writer.write("cd")
+  let m3 = await sock.receive()
+  doAssert m3.kind == wmBinary and m3.data == "abcd", "streamed out: " & m3.data
+
   # The reserved local-use codes may never be sent, as on the native clients.
   var raised = false
-  try: await ws.close(closeNoStatus)
+  try: await sock.close(closeNoStatus)
   except ValueError: raised = true
   doAssert raised, "close(closeNoStatus) must raise while the socket is open"
 
-  await ws.close()
+  await sock.close()
 
 proc closeCodeRound(api: Navi, path: string, want: uint16) {.async.} =
   ## Open `path`, poke the server so it runs its close scenario, and assert the
