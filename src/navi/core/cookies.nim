@@ -3,7 +3,8 @@
 ## Stores cookies from Set-Cookie and replays matching ones. Honors Max-Age and
 ## Expires (Max-Age wins), host-only vs Domain matching, path matching with
 ## default-path derivation, and the Secure attribute; it rejects a Set-Cookie
-## whose Domain the request host is not within. Replayed cookies are ordered per
+## whose Domain the request host is not within, or that is a top-level domain or
+## part of an IP address. There is no public suffix list. Replayed cookies are ordered per
 ## RFC 6265 5.4 (longer paths first). The jar is in-memory and
 ## per-client -- persistence across process restarts is a separate feature,
 ## intentionally not implemented here.
@@ -87,6 +88,16 @@ proc domainMatches(host, domain: string): bool =
   let h = host.toLowerAscii
   h == domain or h.endsWith("." & domain)
 
+proc isIpAddress(host: string): bool =
+  ## Whether `host` is an IPv4 or IPv6 literal, which has no subdomains. As in the URL
+  ## standard, a name whose last label is a number is an IPv4 address in some notation.
+  ## (By hand, since `std/net` does not exist on js.)
+  if ':' in host: return true
+  let name = host.strip(leading = false, chars = {'.'})
+  let last = name[name.rfind('.') + 1 .. ^1]
+  last.len > 0 and (last.allCharsInSet(Digits) or
+                    (last.startsWith("0x") and last[2 .. ^1].allCharsInSet(HexDigits)))
+
 proc defaultPath(reqPath: string): string =
   ## RFC 6265 5.1.4: the request path up to (excluding) its last '/'.
   if not reqPath.startsWith("/"): return "/"
@@ -118,7 +129,8 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
   ## must be wholly ignored (its Domain attribute is not one the request host is
   ## within, or a `__Host-`/`__Secure-` prefix violation), `scDelete` when it is
   ## already expired (so a matching stored cookie is evicted), else `scStore`.
-  var c = Cookie(hostOnly: true, domain: host.toLowerAscii,
+  let host = host.toLowerAscii
+  var c = Cookie(hostOnly: true, domain: host,
                  path: defaultPath(reqPath))
   var maxAge = none(int)
   var expiresAt = none(Time)
@@ -136,11 +148,16 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
         let d = val.strip(chars = {'.'}).toLowerAscii
         if d.len > 0:
           # RFC 6265 5.3.5-6: a server may only scope a cookie to a domain the
-          # request host is within; reject otherwise. (No public-suffix check.)
+          # request host is within; reject otherwise. An address is within nothing
+          # but itself, and a single label (a top-level domain, "localhost") is no
+          # scope to share either: both name the host alone or are rejected. There is
+          # no public suffix list, so "co.uk" is taken for an ordinary domain.
           # Rejected, not deleted: the store must be left untouched.
-          if not domainMatches(host, d): return (c, scReject)
+          let alone = '.' notin d or isIpAddress(host)
+          if (if alone: host != d else: not domainMatches(host, d)):
+            return (c, scReject)
           c.domain = d
-          c.hostOnly = false
+          c.hostOnly = alone
       of "path": (if val.startsWith("/"): c.path = val)
       of "secure": c.secure = true
       of "max-age":

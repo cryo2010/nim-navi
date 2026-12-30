@@ -738,6 +738,8 @@ is sent as ever. (Native clients only.)
 
 > [!NOTE]
 > `__Host-` and `__Secure-` name-prefixed cookies are enforced per RFC 6265bis (rejected unless Secure over https, and for `__Host-` also host-only with `Path=/`).
+>
+> A `Domain` that is a top-level domain or part of an IP address is refused. There is no public suffix list, so `Domain=co.uk` from `shop.co.uk` is accepted.
 
 ### Middleware
 

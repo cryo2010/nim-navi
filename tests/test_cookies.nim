@@ -97,6 +97,27 @@ suite "cookie domain and path matching (RFC 6265)":
     check jar.replayed("http://x.test/") == ""
     check jar.replayed("http://evil.test/") == ""
 
+  test "a Domain on an IP address must be that address, and is host-only (#535)":
+    for (host, domain) in [("127.0.0.1", "0.0.1"), ("127.0.0.1", "1"), ("10.0.0.1", ".0.1"),
+                           ("[::1]", "1"), ("0x7f.1", "1"), ("127.0.0.1", "127.0.0.2")]:
+      checkpoint host & " " & domain
+      check stored("a=1; Domain=" & domain, "http://" & host & "/").len == 0
+    let jar = stored("a=1; Domain=127.0.0.1", "http://127.0.0.1/")
+    check jar.replayed("http://127.0.0.1/") == "a=1"
+    check jar.replayed("http://sub.127.0.0.1/") == ""
+
+  test "a single-label Domain must be the host itself, and is host-only (#535)":
+    check stored("a=1; Domain=test", "http://x.test/").len == 0
+    check stored("a=1; Domain=.test.", "http://x.test/").len == 0
+    let jar = stored("a=1; Domain=localhost", "http://LOCALHOST/")
+    check jar.replayed("http://localhost/") == "a=1"
+    check jar.replayed("http://sub.localhost/") == ""
+
+  test "a Domain of several labels is taken, public suffix or not":
+    let jar = stored("a=1; Domain=b.x.test; Domain=.X.Test", "http://a.b.x.test/")
+    check jar.replayed("http://c.x.test/") == "a=1"
+    check stored("a=1; Domain=co.test", "http://x.co.test/").replayed("http://y.co.test/") == "a=1"
+
   test "path-matching should respect '/' boundaries (RFC 6265)":
     let jar = stored("a=1; Path=/foo", "http://x.test/foo")
     check jar.replayed("http://x.test/foo") == "a=1"

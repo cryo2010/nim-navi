@@ -191,7 +191,8 @@ should not receive it.
   `navi/js`, which cannot honor `proxy`, refuses it.
 - **Cookie scoping.** The jar enforces RFC 6265 domain and path matching
   (`src/navi/core/cookies.nim`): a host-only cookie is not sent to a subdomain, a
-  `Domain` cookie is, a `Set-Cookie` for an unrelated domain is rejected, path
+  `Domain` cookie is, a `Set-Cookie` for an unrelated domain, for a top-level
+  domain or for part of an IP address is rejected, path
   matching respects `/` boundaries, and the `Secure` attribute is honored (a
   Secure cookie is never sent over plaintext).
 - **Session-cache scoping.** TLS session resumption is scoped per origin
@@ -204,6 +205,8 @@ routing), `tests/interop/http3/proxy_test.nim`.
 
 **Residual risk:** a secret placed directly in a URL (query string) is the
 application's to manage; navi re-scopes headers and cookies, not URL contents.
+There is no public suffix list: a server under `co.uk` can set a cookie that is sent
+to every other host under `co.uk`.
 
 ### Denial of Service (can a hostile server exhaust the client?)
 

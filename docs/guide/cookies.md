@@ -43,5 +43,7 @@ api.jar = nil   # native clients only
 - `Max-Age` wins over `Expires`, and longer paths are sent first (RFC 6265).
 - `__Host-` and `__Secure-` cookies are enforced per RFC 6265bis: they are rejected unless they are Secure
   and set over https. `__Host-` cookies must also be host-only with `Path=/`.
+- A `Domain` that is a top-level domain or part of an IP address is refused. navi has no public suffix list, so it
+  does accept `Domain=co.uk` from `shop.co.uk`. Give clients for sites that do not trust each other their own jars.
 - The jar is not saved between runs.
 - In a browser, `navi/js` leaves cookies to the browser's own store.

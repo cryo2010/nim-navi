@@ -104,6 +104,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   reads dates with a parser of its own that cannot raise, and takes all three forms of
   RFC 9110. A long `Retry-After` with `retry.maxDelay = 0` overflowed the timer in the same
   way; the wait is cut to about 24 days. An `Alt-Svc` port over 65535 is ignored (#530).
+- **A cookie can no longer be set for a whole top-level domain or for parts of an IP
+  address.** `Domain=com` was accepted, and so was `Domain=0.0.1` from 127.0.0.1, whose
+  cookie then went to 10.0.0.1. Such a cookie is refused, unless the attribute names the
+  host itself: then it is sent to that host only. navi has no public suffix list, so a
+  `Domain=co.uk` is still taken (#535).
 - **sync: nothing is written to a WebSocket's connection after `close`.** A `receive` after
   your own `close` still worked through what had arrived before, and answered a ping among
   it. The pong went to the closed descriptor, which may have been another socket of the
