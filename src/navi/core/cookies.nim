@@ -9,7 +9,7 @@
 ## per-client -- persistence across process restarts is a separate feature,
 ## intentionally not implemented here.
 
-import std/[strutils, sequtils, algorithm, heapqueue, tables, times, options]
+import std/[strutils, sequtils, algorithm, tables, times, options]
 import ./headers, ./url, ./request, ./response, ./httpdate
 
 type
@@ -220,17 +220,9 @@ proc site(domain: string, labels: int): string =
   if isIpAddress(domain): return domain
   var at = domain.len
   for _ in 1 .. labels:
-    if at > 0: at = domain.rfind('.', last = at - 1)
-    if at < 0: return domain
+    at = domain.rfind('.', last = at - 1)
+    if at <= 0: return domain
   domain[at + 1 .. ^1]
-
-type
-  Standing = tuple[order, fewer, next, group: int]
-    ## Where a group of cookies stands among those that have to give one up; the lowest is
-    ## the one to do so. `next` is the rank of the cookie that would go.
-  Site = object
-    size: int
-    groups: HeapQueue[Standing]
 
 proc evict(jar: CookieJar) =
   ## Bring the jar back within its limits: expired cookies go first, then for each domain
@@ -252,47 +244,36 @@ proc evict(jar: CookieJar) =
   let now = getTime()
   jar.cookies.keepItIf(it.live(now))
   if jar.cookies.len == 0 or not isOver(): return
-  # The order in which cookies go; the sort is stable, so the older one of two is first.
+  # The best first: set over TLS, then the most recently used, then the newest.
+  proc better(a, b: int): int =
+    cmp((jar.cookies[a].inClear, jar.cookies[b].lastUse, b),
+        (jar.cookies[b].inClear, jar.cookies[a].lastUse, a))
   var order = toSeq(0 .. jar.cookies.high)
-  order.sort(proc (a, b: int): int =
-    result = cmp(jar.cookies[b].inClear, jar.cookies[a].inClear)
-    if result == 0: result = cmp(jar.cookies[a].lastUse, jar.cookies[b].lastUse))
-  var gone = newSeq[bool](jar.cookies.len)
-  var left = jar.cookies.len
-  template drop(i: int) =
-    gone[i] = true
-    dec left
-  for i in order:
-    if count[jar.cookies[i].domain] > maxCookiesPerDomain:
-      count.inc(jar.cookies[i].domain, -1)
-      drop i
-  if left > maxCookies:
-    var members: OrderedTable[string, seq[int]]     # by three labels: ranks, last to go first
-    for rank in countdown(order.high, 0):
-      if not gone[order[rank]]:
-        members.mgetOrPut(jar.cookies[order[rank]].domain.site(3), @[]).add rank
-    var groups = toSeq(members.values)
-    proc standing(group: int): Standing =
-      let next = groups[group][^1]
-      (ord(not jar.cookies[order[next]].inClear), -groups[group].len, next, group)
-    var sites: OrderedTable[string, Site]
-    for group in 0 .. groups.high:
-      let two = jar.cookies[order[groups[group][0]]].domain.site(2)
-      sites.mgetOrPut(two, Site()).size += groups[group].len
-      sites[two].groups.push standing(group)
-    var bySize = toSeq(sites.values)
-    var largest: HeapQueue[Standing]
-    proc standing(s: Site, at: int): Standing = (0, -s.size, s.groups[0].next, at)
-    for at in 0 .. bySize.high: largest.push bySize[at].standing(at)
-    while left > maxCookies:
-      let at = largest.pop().group
-      let group = bySize[at].groups.pop().group
-      drop order[groups[group].pop()]
-      dec bySize[at].size
-      if groups[group].len > 0: bySize[at].groups.push standing(group)
-      if bySize[at].size > 0: largest.push bySize[at].standing(at)
+  order.sort(better)
+  proc places(labels = high(int)): seq[int] =
+    ## The place of each cookie, in `order`, among those whose domains share the last
+    ## `labels` labels.
+    result.setLen(jar.cookies.len)
+    var seen: CountTable[string]
+    for i in order:
+      let group = jar.cookies[i].domain.site(labels)
+      result[i] = seen[group]
+      seen.inc group
+  let inDomain = places()
+  order.keepItIf(inDomain[it] < maxCookiesPerDomain)
+  if order.len > maxCookies:
+    let inGroup = places(3)
+    order.sort(proc (a, b: int): int =
+      cmp((jar.cookies[a].inClear, inGroup[a]), (jar.cookies[b].inClear, inGroup[b])))
+    let inSite = places(2)
+    order.sort(proc (a, b: int): int =
+      result = cmp(inSite[a], inSite[b])
+      if result == 0: result = better(a, b))
+    order.setLen(maxCookies)
+  var stays = newSeq[bool](jar.cookies.len)
+  for i in order: stays[i] = true
   var at = 0
-  jar.cookies.keepItIf((inc at; not gone[at - 1]))
+  jar.cookies.keepItIf((inc at; stays[at - 1]))
 
 proc sharedTail(domain, host: string): int =
   ## How long a domain of `host` may be for a cookie on it to meet one on `domain`, that

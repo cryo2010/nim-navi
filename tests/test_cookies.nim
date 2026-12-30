@@ -259,6 +259,12 @@ suite "a Secure cookie and an origin without TLS (#537)":
     check jar.replayed("http://a.x.test/app") == "lang=en; sid=1"
     check jar.replayed("http://b.x.test/app") == "sid=2"
 
+  test "one that has expired guards nothing":
+    let jar = jarWithSecure("; Path=/; Max-Age=1")
+    sleep(1100)
+    storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("sid=1; Path=/"))
+    check jar.replayed("http://a.x.test/") == "sid=1"
+
   test "a Secure cookie from an origin without TLS is refused":
     check stored("a=1; Secure", "http://x.test/").len == 0
 
@@ -278,7 +284,7 @@ suite "cookie jar limits (#532)":
   test "a domain holds 180 cookies, and the least recently used go first":
     let jar = newCookieJar()
     let x = parseUrl("http://x.test/")
-    var lines = @["old=1; Path=/unused", "used=1; Path=/used"]
+    var lines = @["used=1; Path=/used", "old=1; Path=/unused"]
     for i in 0 ..< 178: lines.add "c" & $i & "=" & $i
     storeCookies(jar, x, setCookies(lines))
     check jar.len == 180
@@ -402,28 +408,23 @@ suite "cookie jar limits (#532)":
     check jar.len == 180
 
   test "so it is over http, with many stored Secure cookies of the same names":
-    # A comparison of each with each takes minutes.
     let jar = newCookieJar()
     let labels = (deep & "x.test").split('.')
+    let dir = "n=; Path=/" & 'p'.repeat(40)
     for d in 0 .. 16:
-      let domain = labels[d .. ^1].join(".")
       var lines: seq[string]
-      for k in 1 .. 176:
-        lines.add "n=; Secure; Domain=" & domain & "; Path=" & "/".repeat(d * 50 + k)
+      for k in 0 ..< 176:
+        lines.add dir & toHex(d * 176 + k, 4) & "; Secure; Domain=" & labels[d .. ^1].join(".")
       storeCookies(jar, parseUrl("https://" & deep & "x.test/"), setCookies(lines))
     check jar.len == 17 * 176
-    var same, short, long, names: seq[string]
-    for i in 0 ..< 7000:
-      same.add "n="
-      short.add "n=; Path=/" & toHex(i, 4)
-      names.add "m" & $i & "="
-    for i in 0 ..< 1000: long.add "n=; Path=" & "/".repeat(i + 1)
+    var lines: seq[string]
+    for i in 0 ..< 10_000: lines.add dir & "z" & toHex(i, 4)      # none of them is guarded
+    let resp = setCookies(lines)
     let start = getMonoTime()
-    for host in ["other.test", deep & "x.test", "l.x.test", "y.x.test"]:
-      for lines in [same, short, long, names]:
-        for path in ["/", "/".repeat(1024), "/".repeat(9000)]:
-          storeCookies(jar, parseUrl("http://" & host & path), setCookies(lines))
-    check (getMonoTime() - start).inSeconds < 60
+    storeCookies(jar, parseUrl("http://" & deep & "x.test/"), resp)
+    # About 0.1 s in a debug build; a comparison of each with each took 7 s.
+    check (getMonoTime() - start).inMilliseconds < 1500
+    check jar.len == 17 * 176 + 4          # the domain already had 176 of its 180
 
 suite "cookie jar inspection (#374)":
   test "len and items should reflect every stored cookie":
