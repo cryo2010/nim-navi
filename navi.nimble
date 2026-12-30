@@ -438,6 +438,10 @@ task jsCookieJar, "navi/js opt-in cookie jar runtime test (Node)":
   # Verifies the opt-in jar replays cookies across requests on Node/undici.
   exec "bash tests/interop/js_cookiejar.sh"
 
+task jsMw, "navi/js included middleware runtime test (Node)":
+  # mw.cache and mw.rateLimit on js, against a server that numbers its answers.
+  exec "bash tests/interop/js_mw.sh"
+
 task jsSink, "navi/js response-sink runtime test (Node)":
   # Verifies the gated response sink on js: chunked delivery, bool-stop truncation,
   # the void form, the delivery rule, and throw-on-non-2xx never calling the sink.
@@ -480,6 +484,11 @@ task jsHostile, "navi/js against a server that does its worst (Node)":
   # Broken, endless and missing bodies, silence, redirects, digest: every failure is an
   # error of the documented type, in time.
   exec "bash tests/interop/js_hostile.sh"
+
+task jsPolicy, "navi/js deadline and retry policy runtime test (Node)":
+  # `timeouts.total` spans the retries and the middleware of a call, `timeouts.attempt`
+  # bounds a stream, `retry.noReplay` sends once, and a retry sends the current cookies.
+  exec "bash tests/interop/js_policy.sh"
 
 task jsReplay, "navi/js keep-alive race replay + fetch error cause runtime test (Node)":
   # A request whose socket drops before any response is replayed when safe (GET, or a

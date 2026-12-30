@@ -182,6 +182,10 @@ proc endings() {.async.} =                   # #580, #581
       if ending != byTotal: await after(40)
       case ending
       of byTotal:
+        if what == "backoff":                # no time for another try: this one counts
+          discard failure(HttpError): await pending
+          doAssert nowMs() - started < 1500
+          continue
         let why = failure(TimeoutError): await pending
         doAssert why == "navi: request timed out after " & $Total & " ms", what & ": " & why
       of byCancel:

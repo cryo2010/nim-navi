@@ -111,7 +111,7 @@ proc md5hex(s: string): string =
     if evpAvailable(): return evpMd5Hex(s)
   $toMD5(s)
 
-proc sha256hex(s: string): string =
+proc sha256hex*(s: string): string =
   when defined(ssl) and not defined(js):
     if evpAvailable(): return evpSha256Hex(s)
   var h = initSha_256()

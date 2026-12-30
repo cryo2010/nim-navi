@@ -31,7 +31,7 @@ request on.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `prefixUrl` | `string` | `""` | Base URL that relative targets resolve against. |
+| `prefixUrl` | `string` | `""` | Base URL that relative targets are appended to. A query in it goes with every request. |
 | `headers` | `Headers` | empty | [Headers](/guide/requests#headers) sent with every request. |
 | `auth` | `Auth` | none | [Credentials](/guide/authentication) for every request, from `basicAuth`, `bearerAuth` or `digestAuth`. |
 | `middleware` | `seq[NaviMiddleware]` | `@[]` | [Steps](/guide/middleware) that wrap each request. |
@@ -56,7 +56,7 @@ See [Retries](/guide/retries).
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs that may be retried. |
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Statuses that trigger a retry. |
 | `retry.maxDelay` | `int` | `10000` | Longest wait between attempts, in ms. |
-| `retry.noReplay` | `bool` | `false` | Never re-send a request whose connection broke before an answer. Raise the error instead. |
+| `retry.noReplay` | `bool` | `false` | Never re-send a request that [failed without an answer](/guide/retries#at-most-once), whatever `retry.limit` is. Raise the error instead. |
 
 ## Timeouts
 

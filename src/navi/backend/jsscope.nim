@@ -11,7 +11,7 @@ when not defined(js):
   {.error: "navi/backend/jsscope is JavaScript-only; compile with `nim js` via `import navi/js`.".}
 
 import std/[asyncjs, jsffi]
-import ../core/[cancel, response]
+import ../core/[cancel, response, retry]
 import ./jserrors
 
 proc setTimeout(cb: proc (), ms: int): JsObject {.importjs: "setTimeout(#, #)".}
@@ -30,10 +30,14 @@ type Scope* = ref object
   why: ref CatchableError      ## what has ended it, or nil
   ended: CancelToken           ## holds what to do then
   timer: JsObject
+  deadline: RetryDeadline      ## when the time is up, to see what still fits in
   outer: seq[tuple[token: CancelToken, id: int]]    ## what may end it
 
 proc why*(s: Scope): ref CatchableError = s.why
   ## What has ended the scope, or nil.
+
+proc deadline*(s: Scope): RetryDeadline = s.deadline
+  ## The limit that the scope was made with.
 
 proc check*(s: Scope) =
   ## Raise what has ended the scope, if anything has.
@@ -69,7 +73,7 @@ proc closed(): ref CatchableError = newError(ClientClosedError, "navi: the clien
 proc newScope*(cancel, closing: CancelToken, ms = 0): Scope =
   ## A scope that ends when `cancel` or `closing`, the end of the client, is tripped, and
   ## after `ms` (0 = no limit). `done` has to follow.
-  let s = Scope(ended: newCancelToken())
+  let s = Scope(ended: newCancelToken(), deadline: initRetryDeadline(ms))
   s.outer.add (cancel, cancel.armHook(proc () {.gcsafe, raises: [].} = s.giveUp(cancelled())))
   s.outer.add (closing, closing.armHook(proc () {.gcsafe, raises: [].} = s.giveUp(closed())))
   s.startTimer(ms)
@@ -125,12 +129,14 @@ proc sleep*(ms: int): Future[void] =
   ## A pause, resolved by the runtime's timer.
   newPromise(proc (resolve: proc ()) = discard setTimeout(resolve, ms))
 
-proc sleep*(s: Scope, ms: int): Future[void] {.async.} =
-  ## A pause that the end of the scope cuts short.
+proc sleep*(s: Scope, ms: int, onWake: proc (wake: proc ()) = nil): Future[void] {.async.} =
+  ## A pause of `ms`, or without a limit if that is below zero. The end of the scope cuts it
+  ## short, and so does a call of the `wake` that `onWake` is given.
   var timer: JsObject
   var hook = 0
   await newPromise(proc (resolve: proc ()) =
-    timer = setTimeout(resolve, ms)
+    if ms >= 0: timer = setTimeout(resolve, ms)
+    if onWake != nil: onWake(resolve)
     hook = s.onEnd(proc () {.gcsafe, raises: [].} =
       {.cast(gcsafe), cast(raises: []).}: resolve()))
   clearTimeout(timer)

@@ -5,7 +5,6 @@
 
 when defined(js):
   import navi/js
-  import navi/backend/js          # sleep (not re-exported by navi/js)
 else:
   import navi/chronos
   import pkg/chronos               # Future / newFuture for the concurrency limiter

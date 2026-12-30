@@ -279,6 +279,11 @@ jobs:
       - name: navi/js cookie jar + middleware runtime test
         run: bash tests/interop/js_cookiejar.sh
 
+      # The included middleware under Node: what `fetch` tells `mw.cache` about cookies
+      # and redirects, and the wait of `mw.rateLimit`, which only ends itself on js.
+      - name: navi/js included middleware runtime test
+        run: bash tests/interop/js_mw.sh
+
       # Response sink under Node: chunked delivery, bool-stop truncation, the void
       # form, the delivery rule, and throw-on-non-2xx never calling the sink. Guards
       # the navi/js gated-sink path at runtime (nim check -b:js is not enough).
@@ -300,6 +305,11 @@ jobs:
       # exception, so it would end the program.
       - name: navi/js hostile server runtime test
         run: bash tests/interop/js_hostile.sh
+
+      # Deadlines and retries under Node: `timeouts.total` spans a whole call and
+      # `timeouts.attempt` a stream, both as a TimeoutError; `retry.noReplay` sends once.
+      - name: navi/js deadline and retry policy runtime test
+        run: bash tests/interop/js_policy.sh
 
       # Keep-alive race replay under Node: a socket dropped before any response is
       # replayed for a GET or a keyed POST, not for an unkeyed POST, and every fetch

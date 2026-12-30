@@ -210,6 +210,9 @@ proc announcedBytes(res: JsObject): float {.importjs: """((res) =>
   ## The size of the body if its head tells: not for a compressed one, which arrives here
   ## decoded. A `float`, since an `int` has 32 bits.
 
+proc url*(f: Fetched): Url = parseUrl($f.res["url"].to(cstring))
+  ## Where the response came from.
+
 proc pull(f: Fetched): Future[JsObject] {.async.} =
   ## The next chunk of the body, a `Uint8Array` that is not empty, or nil at its end. The
   ## cap counts after decoding, and raises before the first read if the head announces more.

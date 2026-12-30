@@ -229,3 +229,6 @@ jobs:
       - name: Hostile server
         shell: bash
         run: bash tests/interop/js_hostile.sh
+      - name: Included middleware
+        shell: bash
+        run: bash tests/interop/js_mw.sh

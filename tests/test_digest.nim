@@ -79,6 +79,10 @@ suite "digest computation":
     # The realm boundary after the escaped username stays intact.
     check ", realm=\"r\"" in header
 
+  test "digestAuthHeader should escape a quote in the request target":
+    let ch = parseChallenge("Digest realm=\"r\", nonce=\"n\"")
+    check "uri=\"/a\\\"b\"" in digestAuthHeader("u", "p", "GET", "/a\"b", ch.get)
+
   test "digestAuthHeader should omit qop, nc, and cnonce when the challenge has no qop":
     let ch = parseChallenge("Digest realm=\"r\", nonce=\"n\"")
     let header = digestAuthHeader("u", "p", "GET", "/", ch.get)

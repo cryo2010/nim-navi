@@ -31,7 +31,9 @@ import navi/proto/sse
 import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/[digest, redirect, retry]
-import navi/core/sinkgate
+import navi/core/[sinkgate, exchange]
+from navi/core/request import attach, exchangeOf, noteStart, noteRedirect, noteAnswer,
+                              raiseHttpError
 import navi/backend/js
 import navi/backend/[jserrors, jsscope]
 import navi/backend/jsws
@@ -56,6 +58,7 @@ type
     idx: int                 ## index of the next middleware to run
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call)
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
+    exchange: Exchange       ## for navi's own middleware
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.closure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -143,13 +146,6 @@ proc clearTlsSecrets*(client: Navi) =
   clearTlsSecrets(client.config.tls)
 
 # --- request core (wrapped by middleware in request/stream) ---
-proc maybeThrow(client: Navi, req: Request, resp: Response) =
-  if client.config.wantsThrow and not resp.ok:
-    let e = newError(HttpError,
-      $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason)
-    e.response = resp
-    rethrow e
-
 proc openReplayed(client: Navi, req: Request, scope: Scope, cap: int): Future[Fetched] {.async.} =
   ## Send the request, a second time if the connection died before a response began.
   var replayed = false
@@ -175,6 +171,7 @@ proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetch
   var req = req0
   req.url = runtimeUrl(req.url)
   let origin = originKey(req.url)
+  noteStart(req)
   var hops = 0
   var answer = ""                        # to the digest challenge of this hop
   while true:
@@ -184,6 +181,8 @@ proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetch
     let fetched = await client.openReplayed(sent, scope, cap)
     let head = fetched.head
     if not client.jar.isNil: storeCookies(client.jar, req.url, head)
+    noteAnswer(sent)
+    if fetched.redirected: noteRedirect(req, fetched.url)        # by the browser
     # Only the origin that the credentials were configured for gets an answer.
     if answer.len == 0 and originKey(req.url) == origin and not fetched.redirected:
       answer = digestAnswer(client.config.auth, req, head)
@@ -196,13 +195,24 @@ proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetch
       return fetched
     fetched.abort()
     let target = runtimeUrl(location, req.url)
+    noteRedirect(req, target)
     req = redirectRequest(req, head.status, $target)
     req.url = target
     answer = ""                          # it was for the target of that hop
     inc hops
 
+proc deliverWhole(resp: Response, sink: BodySink): Future[Response] {.async.} =
+  ## `resp` after the caller's sink got its buffered body in one call. As with one that
+  ## was streamed, `body` is empty then, and `bodyTruncated` set if the sink stopped.
+  var resp = resp
+  let bytes = asBytes(resp.body)
+  resp.body = ""
+  try: await sink(bytes)
+  except SinkStopSignal: resp.bodyTruncated = true
+  return resp
+
 proc runCore(client: Navi, req: Request, scope: Scope,
-             userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
+             userSink: BodySink, gate: SinkGate): Future[Response] {.async.} =
   ## The innermost `next`: buffered request with the policy navi owns here (cookie
   ## jar, redirects, retries with backoff, size cap, throw-on-non-2xx). Decoding is the
   ## runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
@@ -246,17 +256,19 @@ proc runCore(client: Navi, req: Request, scope: Scope,
        not shouldRetryAfterResponse(attempt, resp.status, true, req.verb, policy):
       break
     inc attempt
-    await scope.sleep(backoffMs(attempt, resp, policy))
-  client.maybeThrow(req, resp)      # HttpError carries the buffered body
+    # When the budget does not reach for another try: the last response if there is one.
+    let backoff = backoffWithinDeadline(scope.deadline, backoffMs(attempt, resp, policy))
+    if backoff < 0:
+      if not failed: break
+      raiseTotalTimeout(client.config)
+    await scope.sleep(backoff)
+  if client.config.wantsThrow and not resp.ok:
+    raiseHttpError(req, resp)     # HttpError carries the buffered body
   # Delivery-rule fallback: deliver a surfaced final body that was buffered (a gate
   # miss, e.g. a retry-budget-exhausted final with throwHttpErrors off) to the sink in
   # one call, then clear it. Mirrors the native engine fallback.
   if not userSink.isNil and resp.body.len > 0 and not resp.bodyTruncated:
-    try:
-      await userSink(asBytes(resp.body))
-    except SinkStopSignal:
-      discard
-    resp.body = ""
+    resp = await resp.deliverWhole(userSink)
   return resp
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
@@ -277,6 +289,7 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
   ctx.scope.check()            # a middleware may have taken its time
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
+    ctx.req.attach ctx.exchange
     ctx.res = await runCore(ctx.clientv, ctx.req, ctx.scope, ctx.userSink, ctx.gate)
   else:
     let m = mws[ctx.idx]
@@ -285,6 +298,10 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()
+  # The sink gets a body that a middleware put there, `mw.cache` for one, as it would
+  # one from the network (the engine's `deliverRest` on the native clients).
+  if not ctx.userSink.isNil and not ctx.gate.fed and ctx.res.body.len > 0:
+    ctx.res = await ctx.res.deliverWhole(ctx.userSink)
   return ctx.res
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
@@ -358,7 +375,8 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
       if client.config.middleware.len == 0:
         return await runCore(client, req, scope, userSink, gate)
       return await runChain(NaviContext(req: req, clientv: client, scope: scope,
-                                        userSink: userSink, gate: gate)))
+                                        userSink: userSink, gate: gate,
+                                        exchange: newExchange(nil, not userSink.isNil))))
   finally:
     scope.done()
 
@@ -477,7 +495,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
   # A stream is one attempt, to the end of its body.
   let scope = newScope(cancel, client.closing,
-                       effectiveAttemptMs(client.config.totalMs, client.config.attemptMs))
+                       client.config.streamMs)
   try:
     let fetched = await scope.run(proc (): Future[Fetched] {.async.} =
       let resolved = await bufferBody(body, asyncStream, scope)

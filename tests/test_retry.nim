@@ -1,6 +1,8 @@
 ## Retry backoff unit tests, focused on Retry-After parsing (RFC 9110).
 import unittest
+from std/os import sleep
 import navi/core/[headers, response, retry, request]
+import navi/backend/timing
 
 proc respWith(retryAfter: string): Response =
   var h = initHeaders()
@@ -32,12 +34,54 @@ suite "retry backoff (Retry-After)":
   test "an HTTP-date Retry-After far away is capped (#577)":
     check backoffMs(1, respWith("Fri, 31 Dec 9999 23:59:59 GMT"), policy) == 5000
 
+  test "a malformed HTTP-date Retry-After falls back to exponential backoff (#530)":
+    # Each of these raised a Defect in `times.parse`, which ends the program.
+    for raw in ["Sun, 06 Nov 2094 08:49:61 GMT", "Sun, 06 Nov 2094 08:60:00 GMT"]:
+      check backoffMs(1, respWith(raw), policy) == 100
+    # This one can be read: the zone is always GMT.
+    check backoffMs(1, respWith("Sun, 06 Nov 2094 08:49:37 GM"), policy) == 5000
+
+  test "a budget that has just run out is not taken for no budget":
+    let ends = initRetryDeadline(1)
+    sleep(5)
+    check ends.isSpent
+    check ends.attemptBudgetMs == 1              # 0 would mean without a limit
+    check initRetryDeadline(0).attemptBudgetMs == 0
+
+  test "all three date forms of RFC 9110 are honored":
+    for raw in ["Sun, 06 Nov 2094 08:49:37 GMT", "Sunday, 06-Nov-44 08:49:37 GMT",
+                "Sun Nov  6 08:49:37 2094"]:
+      check backoffMs(1, respWith(raw), policy) == 5000
+
+  test "without a maxDelay the wait is still one that a timer can take (#530)":
+    # The timers add it to the clock, and that sum overflowed.
+    for delay in [0, high(int)]:
+      let unbounded = RetryPolicy(limit: 3, maxDelay: delay)
+      check backoffMs(1, respWith("9999999999999"), unbounded) == maxBudgetMs
+      check backoffMs(1, respWith("Sun, 06 Nov 2094 08:49:37 GMT"), unbounded) == maxBudgetMs
+
   test "a negative Retry-After falls back to exponential backoff":
     check backoffMs(1, respWith("-5"), policy) == 100        # attempt 1: 100 * 2^0
 
   test "no Retry-After uses exponential backoff":
     check backoffMs(1, respWith(""), policy) == 100
     check backoffMs(2, respWith(""), policy) == 200
+
+suite "retry.noReplay (#538)":
+  test "it rules out a retry after an error, whatever the limit and the method":
+    for anyMethod in [false, true]:
+      for verb in [GET, POST]:
+        var p = defaultRetryPolicy()
+        p.limit = 5
+        check shouldRetryAfterError(0, true, anyMethod, verb, p) == (verb == GET or anyMethod)
+        p.noReplay = true
+        check not shouldRetryAfterError(0, true, anyMethod, verb, p)
+
+  test "a status is an answer and still retried":
+    var p = defaultRetryPolicy()
+    p.noReplay = true
+    check shouldRetryAfterResponse(0, 503, true, GET, p)
+    check not shouldRetryAfterResponse(p.limit, 503, true, GET, p)
 
 suite "per-attempt budget (#375)":
   test "the smaller of the per-attempt cap and the remaining total wins":
