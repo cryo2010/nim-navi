@@ -116,6 +116,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **A proxy may send interim replies before it opens the tunnel.** A `100 Continue` or
+  another 1xx ahead of the 200 to a `CONNECT` was taken for a refusal (#512).
 - **A space or another byte that a request line cannot carry is escaped in the target.**
   `/a b` went out as it was, and a server could read it as another path, or as the end of
   the line. It is now `/a%20b` in the request, a digest `uri`, the cookie path match, the
