@@ -16,7 +16,11 @@ template checkEnds(api: Navi, base: string) =
         # The sync client drives each connection with a thread, which has to go with it.
         when declared(threads):
           if i == 1: pumps = threads()
-          else: doAssert threads() <= pumps, $threads() & " threads, not " & $pumps
+          else:
+            for _ in 1 .. 200:       # /proc may still list a thread that was joined
+              if threads() <= pumps: break
+              sleep(10)
+            doAssert threads() <= pumps, $threads() & " threads, not " & $pumps
     for how in ["reset", "half", "bye"]:
       let ws = await api.websocket(base & "/send/" & how)
       let last = await ws.receive()
