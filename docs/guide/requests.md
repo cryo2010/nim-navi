@@ -29,10 +29,11 @@ api.config.prefixUrl = "https://api.example.com"
 discard api.get("users/42")   # https://api.example.com/users/42
 ```
 
-::: info URLs need a host
-A target that names a scheme navi dials (`http`, `https`, `ws`, `wss`) but has no host, such as
-`https:///path`, raises `ValueError`. There is no name to dial or to check a certificate against. The same
-goes for a redirect hop and for `websocket()`. A relative target is unaffected.
+::: info Which URLs are accepted
+`request`, `stream`, `sse` and `parallel` take `http` and `https`; `websocket` takes `ws` and `wss` as well.
+The URL must name a host, which `https:///path` does not, and a port must be a number from 1 to 65535.
+Anything else raises `UrlError`, a `ValueError`, before anything is dialled, and is not retried. The same goes
+for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is not followed.
 :::
 
 ## Bodies

@@ -603,12 +603,13 @@ let api = newNavi()
 api.config.throwHttpErrors = false
 ```
 
-A target that names a scheme navi dials (`http`, `https`, `ws`, `wss`) but carries no host
-raises `ValueError` when the request is built, on every backend: `https:///path` parses to
-an empty hostname, which is not dialable and, over TLS, would mean no SNI and no
-certificate identity to check. The same rejection applies to a redirect hop and to the
-WebSocket openers. A schemeless relative target (`/path`, resolved against `prefixUrl`) is
-unaffected.
+A URL that navi cannot send a request to raises `UrlError`, a `ValueError`, before anything
+is dialled, and is not retried. `request`, `stream`, `sse` and `parallel` take `http` and
+`https`; `websocket` takes `ws` and `wss` as well. The URL must name a host (`https:///path`
+does not), and a port must be a number from 1 to 65535. The same goes for a URL that a
+middleware sets and for a redirect: one to `ftp://` is an error and is not followed. A
+target without a scheme is resolved against `prefixUrl`; without that, only a web page's
+own URL can complete it (`navi/js`).
 
 ### Retries
 

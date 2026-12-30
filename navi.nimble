@@ -456,6 +456,10 @@ task jsWsCodec, "navi/proto/ws frame codec under Node (js is the 32-bit `int` ta
   exec "nim js --path:src --hints:off -o:tests/js_ws_codec.js tests/js_ws_codec.nim"
   exec "node tests/js_ws_codec.js"
 
+task jsUrl, "which URLs navi/js refuses, and the form of the others (Node)":
+  exec "nim js --path:src --hints:off -o:tests/js_url.js tests/js_url.nim"
+  exec "node tests/js_url.js"
+
 task jsSseRetry, "navi/js SSE reconnect-delay runtime test (Node)":
   # Verifies the floor under the SSE reconnect delay and the empty-connect backoff
   # on js: a `retry: 0` server, and one that answers 200 and closes with no events,

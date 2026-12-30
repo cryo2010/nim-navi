@@ -45,6 +45,15 @@ type
     ## the next chunk, or "" at end of body.
 
 # --- fetch / DOM bindings ---
+proc hasBaseUrl(): bool {.importjs: "(typeof location !== 'undefined')".}
+
+proc fetchUrl(req: Request): cstring =
+  ## The URL for `fetch`. A target without a scheme is resolved by the runtime
+  ## where that has something to resolve it against, such as a page; elsewhere it raises
+  ## `UrlError`, as does every URL that the native clients refuse.
+  req.url.requireHttp(relativeOk = hasBaseUrl())
+  if req.url.scheme.len == 0: cstring($req.url) else: cstring(req.url.absoluteTarget)
+
 proc fetch(url: cstring, init: JsObject): Future[JsObject] {.importjs: "fetch(#, #)".}
 proc newHeaders(): JsObject {.importjs: "new Headers()".}
 proc append(h: JsObject, name, value: cstring) {.importjs: "#.append(#, #)".}
@@ -242,6 +251,7 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
   ## the body is buffered for the policy layer. To make the early-stop abort possible
   ## an AbortController is always created when `userSink` is set (folded into the
   ## signal combination), even without a cancel token or timeout.
+  let url = fetchUrl(req)
   var controller: JsObject
   let wantCancel = cancel != nil
   var hook = 0
@@ -257,7 +267,7 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
   elif timeout > 0:                  signal = abortAfter(timeout)
   var res: JsObject
   try:
-    res = await fetch(cstring(req.url.absoluteTarget),
+    res = await fetch(url,
                       buildInit(req, signal, haveController or timeout > 0))
   except:  # noqa: bare - a fetch rejection is a native JS error (no Nim m_type),
            # so a typed `except` would re-raise it. Surface it as a Nim exception
@@ -299,13 +309,14 @@ proc fetchOpen*(req: Request, timeout = 0,
   ## without draining it. Redirects and decoding are the runtime's, as in
   ## `fetchExchange`. A nonzero `timeout` aborts the fetch after that many ms, and
   ## `cancel` aborts it on demand.
+  let url = fetchUrl(req)
   let controller = newAbortController()
   let signal = if timeout > 0: anySignal(signalOf(controller), abortAfter(timeout))
                else: signalOf(controller)
   let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = controller.abort())
   var res: JsObject
   try:
-    res = await fetch(cstring(req.url.absoluteTarget), buildInit(req, signal, true))
+    res = await fetch(url, buildInit(req, signal, true))
   except:  # noqa: bare - a fetch rejection is a native JS error (see fetchExchange).
     throwIfCancelled(cancel)
     raise fetchRejected()
