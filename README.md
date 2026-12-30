@@ -823,7 +823,10 @@ api.config.middleware = @[
 - **`cache(store = newCacheStore())`** — serves fresh GET/HEAD responses from an
   in-memory store, revalidates stale ones with `If-None-Match`/`If-Modified-Since`
   (refreshing on `304`), and stores cacheable responses. Honors `Cache-Control`
-  (`max-age`, `no-store`, `no-cache`, `private`), `Expires`, and `Vary`. Pass a
+  (`max-age`, `no-store`, `no-cache`, `private`, `must-revalidate`), `Expires`, `Age` and
+  `Vary`, and `Cache-Control` on the request (`no-store`, `no-cache`, `max-age`,
+  `min-fresh`, `max-stale`, and `only-if-cached`, which gives a 504 on a miss). A
+  successful PUT, POST, PATCH or DELETE drops what is stored for its URL. Pass a
   shared `store` to reuse a cache across clients. `newCacheStore(maxBytes = 64 MiB,
   maxEntries = 10_000)` sets its limits: beyond them the least recently used responses are
   dropped, and one over a quarter of `maxBytes` is not stored.

@@ -45,6 +45,7 @@ proc noteRedirect(req: Request) =
   let e = req.exchange
   if e == nil or not e.recording: return
   e.redirected = true
+  if not req.verb.isSafe: e.changed.add req.url
 
 proc noteAnswer(req: var Request) =
   ## For `Request.exchange`: `req`, as it was sent, has its response. Takes the header

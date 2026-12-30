@@ -87,6 +87,56 @@ suite "cache middleware (" & mwBackendName & ", end to end)":
     check "if-none-match" in heads[1].toLowerAscii
     check "if-none-match" notin heads[3].toLowerAscii
 
+  test "a successful unsafe request drops what is stored for its URL (#546)":
+    for verb in [PUT, POST, PATCH, DELETE]:
+      let s = startScript(answer(200, [fresh60], "v1"), answer(204),
+                          answer(200, [fresh60], "v2"), answer(409))
+      let api = withMw(cache())
+      check api.body(s.url) == "v1"
+      check (waitFor api.request(verb, s.url)).status == 204
+      check api.body(s.url) == "v2"
+      check (waitFor api.request(verb, s.url)).status == 409      # changed nothing
+      check api.body(s.url) == "v2"
+      check s.stop().len == 4
+
+  test "an unsafe request that is redirected drops both URLs (#546)":
+    let s = startScript(answer(200, [fresh60], "a1"), answer(200, [fresh60], "b1"),
+                        answer(303, [("Location", "/b")]), answer(200, [fresh60], "seen"),
+                        answer(200, [fresh60], "a2"), answer(200, [fresh60], "b2"))
+    let api = withMw(cache())
+    check api.body(s.url("/a")) == "a1"
+    check api.body(s.url("/b")) == "b1"
+    check (waitFor api.post(s.url("/a"))).body == "seen"
+    check api.body(s.url("/a")) == "a2"
+    check api.body(s.url("/b")) == "b2"
+    check s.stop().len == 6
+
+  test "Cache-Control: no-cache and only-if-cached on the request (#546)":
+    let s = startScript(answer(200, [fresh60, ("ETag", "\"1\"")], "v1"), answer(304),
+                        answer(200, [fresh60], "v2"))
+    let api = withMw(cache())
+    check (waitFor api.get(s.url, {"Cache-Control": "only-if-cached"}.initHeaders)).status == 504
+    check api.body(s.url) == "v1"
+    check api.body(s.url, {"Cache-Control": "no-cache"}) == "v1"
+    check api.body(s.url, {"Cache-Control": "no-cache"}) == "v2"
+    check api.body(s.url, {"Cache-Control": "only-if-cached"}) == "v2"
+    let heads = s.stop()
+    check heads.len == 3
+    check "if-none-match" in heads[1].toLowerAscii
+    api.config.throwHttpErrors = true
+    expect HttpError:
+      discard waitFor api.get("http://mw.test/", {"Cache-Control": "only-if-cached"}.initHeaders)
+
+  test "a new error answer replaces the stored one, and throws from the store too":
+    let s = startScript(answer(200, [fresh60], "v1"), answer(410, [fresh60], "gone"))
+    let api = withMw(cache())
+    api.config.throwHttpErrors = true
+    check api.body(s.url) == "v1"
+    for fields in [{"Cache-Control": "no-cache"}.initHeaders, initHeaders()]:
+      expect HttpError: discard waitFor api.get(s.url, fields)
+    check s.stop().len == 2
+
+suite mwBackendName & " factory instantiation":
   test "every factory builds a NaviMiddleware":
     var cfg = initNaviConfig()
     cfg.middleware = @[

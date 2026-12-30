@@ -24,6 +24,7 @@ type
     url*: Url                   ## the request that got the response
     headers*: Headers           ## its header fields as they were sent
     authorization*: seq[string] ## the caller's credentials, without a digest answer
+    changed*: seq[Url]          ## targets of unsafe requests that led to a redirect
 
 when defined(js):
   # `std/monotimes` wants `window`, which Node does not have.

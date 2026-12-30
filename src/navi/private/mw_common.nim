@@ -19,7 +19,7 @@ import std/base64
 import navi/private/mw/httpcache
 export httpcache.CacheStore, httpcache.newCacheStore
 
-proc settle(store: CacheStore, ctx: NaviContext) =
+proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch) =
   ## Store what the network (or an inner middleware) answered.
   let ex = ctx.exchange
   let sent = ctx.req.asSent(ctx.client.jar, ex)
@@ -27,40 +27,78 @@ proc settle(store: CacheStore, ctx: NaviContext) =
   if ex.redirected:
     # It is the answer of another URL, and what the redirect said about caching is gone.
     store.drop(entryKey(ctx.req, who))
+  elif store.overtaken(fetch):
+    discard
   elif defined(js) and ctx.client.jar.isNil and "cookie" in varyNames(ctx.res):
     store.drop(entryKey(sent, who))       # the browser does not tell which cookies it sent
   else:
-    store.storeResponse(sent, ctx.res, who)
+    store.storeResponse(sent, ctx.res, who, began = fetch.at)
+
+proc settleUnsafe(store: CacheStore, ctx: NaviContext, target: Url) =
+  ## Invalidate what an unsafe request changed: the targets it had, unless the answer was
+  ## an error, and what the response names.
+  let ex = ctx.exchange
+  for url in ex.changed: store.invalidate(url)
+  if ex.redirected or ctx.res.status in 200 .. 399:
+    store.invalidate(target)
+    let final = if ex.answered: ex.url else: ctx.req.url
+    store.invalidate(final)
+    store.invalidateNamed(final, ctx.res)
+
+proc checkServed(ctx: NaviContext) =
+  ## For a response from the store, what the engine does for one from the network.
+  if ctx.client.config.wantsThrow and not ctx.res.ok:
+    raise (ref HttpError)(msg: $ctx.req.verb & " " & $ctx.req.url & " -> " &
+                               $ctx.res.status & " " & ctx.res.reason,
+                          response: ctx.res)
 
 proc cache*(store = newCacheStore()): NaviMiddleware =
   ## Serve fresh responses from `store`, revalidate stale ones (If-None-Match /
   ## If-Modified-Since, refreshing on 304), and store cacheable responses. GET/HEAD
-  ## only; honors Cache-Control no-store/no-cache/private and Vary. A response is only
+  ## only; honors Cache-Control in both directions, Age and Vary. A response is only
   ## reused for the credentials (`Authorization`) it was fetched with, so a middleware
-  ## that sets them belongs before this one. The answer to a redirected request is not
-  ## stored. Buffered `request()` only -- streamed responses bypass middleware and are
-  ## not cached.
+  ## that sets them belongs before this one. A successful unsafe request drops what is
+  ## stored for its URL. The answer to a redirected request is not stored. Buffered
+  ## `request()` only: streamed responses bypass middleware and are not cached.
   mkMw(ctx):
     let ex = ctx.exchange
     ex.recording = true
     ex.answered = false
-    let who = identity(ctx.client.config, ctx.req.credentials(ex))
-    let key = entryKey(ctx.req, who)
-    var lk = store.lookup(ctx.req.asSent(ctx.client.jar, ex), who)
+    ex.changed.setLen 0
+    let target = ctx.req.url
+    let safe = ctx.req.verb.isSafe
+    let cacheable = isCacheableRequest(ctx.req)
+    var lk = Lookup(kind: fMiss)
+    var key: string
+    if cacheable:
+      let who = identity(ctx.client.config, ctx.req.credentials(ex))
+      key = entryKey(ctx.req, who)
+      lk = store.lookup(ctx.req.asSent(ctx.client.jar, ex), who)
     if lk.kind == fFresh:
       ctx.res = lk.toResponse                       # short-circuit: no request
+      checkServed(ctx)
+    elif onlyIfCached(ctx.req):
+      ctx.res = gatewayTimeout()
+      checkServed(ctx)
     else:
+      let fetch = store.begin(target)
+      var failure: ref HttpError
+      var confirmed = false       # by a 304
       while true:
+        failure = nil
         ex.answered = false
         ex.redirected = false
         for (k, v) in lk.revalidationHeaders: ctx.req.headers[k] = v
         try:
           chainNext(ctx)
         except HttpError as e:
-          # A 304 to our conditional request is the success case, but navi's
-          # throw-on-non-2xx fires first; convert it. Other errors still propagate.
-          if lk.kind == fStale and e.response.status == 304: ctx.res = e.response
-          else: raise
+          # navi's throw-on-non-2xx fires first; the answer counts all the same.
+          failure = e
+          ctx.res = e.response
+        except CatchableError:
+          # The server may have done it nevertheless.
+          if not safe: store.invalidate(target)
+          raise
         finally:
           for (k, _) in lk.revalidationHeaders: ctx.req.headers.del(k)
         if lk.kind != fStale or ctx.res.status != 304: break
@@ -68,11 +106,16 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
         if not ex.redirected and
            entryKey(ctx.req.asSent(ctx.client.jar, ex), who) == key:
           ctx.res = lk.refreshed(ctx.res)
+          confirmed = true
+          failure = nil
           break
         # The 304 came from another URL (or for other credentials), whose validator only
         # looks the same. Ask again, without the condition.
         lk = Lookup(kind: fMiss)
-      settle(store, ctx)
+      if cacheable: settle(store, ctx, fetch)
+      if not safe: settleUnsafe(store, ctx, target)
+      if failure != nil: raise failure
+      if confirmed: checkServed(ctx)
 
 proc bearer*(token: string): NaviMiddleware =
   ## Set `Authorization: Bearer <token>` on every request.

@@ -41,6 +41,15 @@ proc cacheWorks() {.async.} =
   let first = await api.get("/redirect")
   doAssert first.startsWith("/one ")
   doAssert (await api.get("/redirect")) != first, "the redirect's target was stored"
+  # invalidation and request directives (#546)
+  let now = await api.get("/one", "cache-control", "no-cache")
+  doAssert now != one
+  doAssert (await api.get("/one")) == now
+  discard await api.request(PUT, base & "/one", body = "x")
+  doAssert (await api.get("/one")) != now, "a PUT did not invalidate"
+  let miss = await api.request(GET, base & "/never", headers =
+    {"cache-control": "only-if-cached"}.initHeaders)
+  doAssert miss.status == 504
   # revalidation
   let tagged = await api.get("/etag")
   doAssert (await api.get("/etag")) == tagged

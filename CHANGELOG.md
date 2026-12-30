@@ -529,6 +529,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   middleware, counts against `timeouts.total`, which it used to ignore.
   `mw.concurrencyLimit` could run more requests than its limit when one was given up, or
   one that came at the right moment overtook the queue.
+- **`mw.cache` no longer returns outdated responses** (#546). A PUT, POST, PATCH or DELETE
+  that succeeds drops what is stored for its URL. `Age` and `Date` count toward the age.
+  `Cache-Control` on a request is honored: `no-cache`, `max-age`, `min-fresh`, `max-stale`
+  and `only-if-cached`, which gives a 504 on a miss. An error response replaces the stored
+  one, a 304 without `Cache-Control` renews the entry for its old lifetime, and a hit
+  carries an `Age` header. A stored error raises `HttpError` as one from the network does.
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

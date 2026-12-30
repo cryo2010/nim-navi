@@ -207,6 +207,9 @@ type
     exchange*: Exchange         ## what the middleware wants to know about the sending
                                 ## of this request; nil without middleware. Set by `next`.
 
+proc isSafe*(verb: HttpVerb): bool = verb in {GET, HEAD, OPTIONS}
+  ## Whether the method is safe (RFC 9110 9.2.1), i.e. asks for no change on the server.
+
 proc carriesBody*(req: Request): bool =
   ## Whether this request will put content on the wire: a buffered body, a sync
   ## `bodyStream` producer, or an async producer (flagged `hasStreamedBody`). The
