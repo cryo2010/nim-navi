@@ -402,29 +402,27 @@ proc finishHeaders(p: var H1Parser) =
     p.bodyMode = bmLength     # self-delimited (zero length): stays keep-alive reusable
     p.state = stDone
     return
-  let te = p.headers.get("transfer-encoding")
   let hasCl = p.headers.contains("content-length")
-  if te.len > 0:
-    # RFC 9112 6.1: chunked must be the *final* transfer coding. A value that merely
-    # contains "chunked" as a substring, or where chunked is not last, is not chunk-
-    # framed -- treating it as chunked (the old substring test) would misframe the
-    # body. Tokenize and only trust chunked when it is the final coding.
-    var codings: seq[string]
-    for tok in te.toLowerAscii.split(','): codings.add tok.strip()
-    if codings.len > 0 and codings[^1] == "chunked":
-      # RFC 9112 6.1/6.3: chunked framing together with a Content-Length is the
-      # classic request-smuggling ambiguity. Reject rather than silently prefer one
-      # and pool a possibly-poisoned connection.
-      if hasCl:
-        raise newException(ValueError, "h1: both Transfer-Encoding: chunked and Content-Length")
-      p.bodyMode = bmChunked
-      p.state = stChunkSize
-    else:
-      # Transfer-Encoding present but chunked is not final: RFC 9112 6.3 says the body
-      # runs until the connection closes (Transfer-Encoding overrides Content-Length),
-      # and such a connection is not reusable (keepAliveAfter rejects bmUntilClose).
-      p.bodyMode = bmUntilClose
-      p.state = stBody
+  # All fields of the name make one list (RFC 9110 5.3). `identity` is from RFC 2616 and
+  # stands for no coding.
+  var codings: seq[string]
+  for v in p.headers.getAll("transfer-encoding"):
+    for coding in v.split(','):
+      let name = coding.strip().toLowerAscii
+      if name.len > 0 and name != "identity": codings.add name
+  if codings.len > 0:
+    # navi sends no TE, so chunked, once, is all a server may use (RFC 9112 6.1, 7.4). A
+    # body under any other coding is not the one that the headers describe.
+    if codings != ["chunked"]:
+      raise newException(ValueError,
+        "h1: unsupported Transfer-Encoding: " & codings.join(", "))
+    # RFC 9112 6.1/6.3: chunked framing together with a Content-Length is the classic
+    # request-smuggling ambiguity. Reject rather than silently prefer one and pool a
+    # possibly-poisoned connection.
+    if hasCl:
+      raise newException(ValueError, "h1: both Transfer-Encoding: chunked and Content-Length")
+    p.bodyMode = bmChunked
+    p.state = stChunkSize
   elif hasCl:
     # RFC 9112 6.3: multiple Content-Length values must agree (a conflict is a framing
     # error / smuggling vector); collapse duplicates, reject a conflict.

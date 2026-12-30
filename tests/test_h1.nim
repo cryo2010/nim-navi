@@ -444,16 +444,32 @@ suite "h1 parse":
     except ValueError as e: msg = e.msg
     check "Content-Length" in msg
 
-  test "the h1 parser should not treat a substring 'chunked' as chunked framing (#271)":
-    # "not-chunked" is a single (unknown) coding, not the chunked framing: RFC 9112
-    # 6.3 says read until close, so the whole remainder is the body, not a chunk size.
-    let r = parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: not-chunked\r\n\r\n5\r\nhello")
-    check r.body == "5\r\nhello"
-    check not parseKA("HTTP/1.1 200 OK\r\nTransfer-Encoding: not-chunked\r\n\r\n5\r\nhello")
+  test "the h1 parser should refuse a transfer coding other than chunked (#271, #519)":
+    # Each of these was a good 200, with the coded bytes or the chunk framing as its body.
+    for te in ["not-chunked", "chunked, gzip", "gzip, chunked", "foo", "chunked, chunked",
+               "chunked;q=1", "gzip\r\nTransfer-Encoding: chunked",
+               "chunked\r\nTransfer-Encoding: gzip"]:
+      checkpoint escape(te)
+      var msg = ""
+      try:
+        discard parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: " & te &
+                         "\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+      except ValueError as e: msg = e.msg
+      check "unsupported Transfer-Encoding" in msg
 
-  test "the h1 parser should read until close when chunked is not the final coding (#271)":
-    let r = parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\nrawbytes")
-    check r.body == "rawbytes"
+  test "the h1 parser should read every Transfer-Encoding line (#519)":
+    const chunks = "\r\n5\r\nhello\r\n0\r\n\r\n"
+    for te in ["\r\nTransfer-Encoding: chunked", ", Chunked ,", "identity, chunked"]:
+      checkpoint escape(te)
+      check parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: " & te & "\r\n" &
+                     chunks).body == "hello"
+    expect ValueError:         # an empty first line hid the ambiguity from the check
+      discard parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n" &
+        "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n" & chunks)
+    check parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n" &
+      "Content-Length: 5\r\n\r\nhello").body == "hello"
+    # A response without content is not framed at all.
+    check parseAll("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip\r\n\r\n").status == 304
 
   test "untilCloseBody should mark only a body delimited by the close itself (#426)":
     # The engine keys the unclean-EOF rejection off this: a body with no framing of

@@ -109,6 +109,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   that `10000000000000005` counted as 5, and `0x5`, `#5` and `0_5` were sizes too. Behind a
   proxy that reads them otherwise, a server could make navi take part of one response for
   the next (#518).
+- **An HTTP/1.1 response with a transfer coding that navi cannot undo is refused.** Of several
+  `Transfer-Encoding` lines only the first counted, and any coding but `chunked` was
+  ignored: the coded bytes, or the chunk framing, came back as the body of a good response,
+  and an empty first line went around the check that refuses `chunked` beside a
+  `Content-Length` (#519).
 
 ### Fixed
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
