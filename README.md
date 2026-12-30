@@ -606,13 +606,15 @@ api.config.throwHttpErrors = false
 A URL that navi cannot send a request to raises `UrlError`, a `ValueError`, before anything
 is dialled, and is not retried. `request`, `stream`, `sse` and `parallel` take `http` and
 `https`; `websocket` takes `ws` and `wss` as well. The URL must name a host (`https:///path`
-does not), and a port must be a number from 1 to 65535. The same goes for a URL that a
-middleware sets and for a redirect: one to `ftp://` is an error and is not followed. A
-target without a scheme is resolved against `prefixUrl`; without that, only a web page's
+does not), and a port must be a number from 1 to 65535. A host must not contain a blank, a
+control character or any of `\ % " < > @ ^ { | }` or a backtick, only an IPv6 address may
+stand in brackets, and a user name or password needs `%5B` and `%5D` for its own. The same
+goes for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is
+not followed. A target without a scheme is resolved against `prefixUrl`; without that, only a web page's
 own URL can complete it (`navi/js`).
 
 A space, a control character or a non-ASCII byte in the path or the query is sent as `%XX`,
-and what is escaped already stays as it is. CR, LF and NUL raise `ValueError`. Escape what
+and what is escaped already stays as it is. CR, LF and NUL raise `UrlError`. Escape what
 has a meaning in a URL, such as `?` or `&` in a name, yourself or use `params`.
 
 ### Retries
@@ -1496,7 +1498,11 @@ listen on a socket file (the Docker daemon, systemd-activated services, local
 sidecars). The URL still carries the host (used for the `Host` header and, over
 https, the TLS SNI/verification name) and the path; only where the bytes go
 changes. Proxies are bypassed. Supported on the native clients on POSIX
-(`navi/js` and Windows raise a clear error).
+(`navi/js` and Windows raise a clear error). The path can have 107 bytes on Linux, and 103
+on macOS and the BSDs; a longer one raises `ValueError`, as does one with a NUL.
+
+`api.config.unixSocket` can be changed on a client. It applies from the next request on,
+which opens a connection of its own; `""` goes back to TCP.
 
 The URL must name a host. A URL with no authority (`https:///path`, which
 `std/uri` parses to an empty hostname) is rejected with a `ValueError`, because

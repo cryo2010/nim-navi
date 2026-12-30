@@ -1135,7 +1135,7 @@ suite "empty-host identity guard (#435)":
   # verifyPeer used to downgrade to chain-only verification when `host` was "":
   # no SNI, no X509_check_host / X509_check_ip_asc, so any certificate chaining to
   # a trusted CA was accepted for whatever answered on the socket. The guard is
-  # pure logic that runs before any OpenSSL call (in `bindExpectedIdentity` before
+  # pure logic that runs before any OpenSSL call (in `newClientSsl` before
   # the handshake, and again in `verifyPeer` after it), so it is unit-testable
   # here without a live TLS peer.
   test "verification on with no host should fail closed":

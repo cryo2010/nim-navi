@@ -2,7 +2,7 @@
 ##
 ## With verification on and an empty host there is no identity to check the
 ## certificate against, so `newClientSsl` / `newClientSslMem` refuse to build one.
-## That refusal used to be raised from `bindExpectedIdentity`, which both
+## That refusal used to be raised from what is `nameTo` now, which both
 ## constructors call AFTER `SSL_new` -- and on that path they return nothing, so the
 ## SSL (plus, in the memory-BIO variant, the two BIOs it had taken ownership of) was
 ## abandoned with no owner: a middleware rewriting `ctx.req.url` to an authority-less
