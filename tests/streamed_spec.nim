@@ -32,6 +32,7 @@ template ask(origin, path: string): string =
 
 type How = enum buffered, streamed, sunk
 
+var peakSeen = false
 const shownBytes = 100            ## of a body: there is one of 1 GiB
 let shortMs = if h3Origin.len > 0: 300 else: 50
 
@@ -69,11 +70,14 @@ suite "streamed responses (" & streamedBackend & ")":
     # The first test, and one request, as each raises the peak. The buffer in which the body
     # grows takes four times its size, with what it has outgrown. Copies made that six to
     # seven on the async clients.
+    # What came before counts too, so when the tests run again in one process, the first
+    # run decides.
     scenario:
       let api = newApi()
       check (await api.get(origins[^1] & "/large")).body.len == largeSize
       when not defined(useMalloc):           # which does not count what is in use
-        check getMaxMem() < 5 * largeSize
+        if not peakSeen: check getMaxMem() < 5 * largeSize
+        peakSeen = true
       await api.close()
 
   test "a small body that expands to a large one should arrive in small pieces (#553)":
