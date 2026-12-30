@@ -818,15 +818,21 @@ proc finishWrite(w: WsWriter) =
   ## Send the terminating fin frame (an empty continuation, or an empty text/binary
   ## frame for a message with no `write`s), unless the block has failed. Raises `IOError`
   ## on a closed WebSocket (see `write`).
+  ##
+  ## Not after a `return` or a `break` in the block, like the async clients, which cannot.
+  ## The connection is closed all the same, and a later `receive` raises the error.
   if w.done: return
   w.done = true
   try:
     if not w.ws.open: raise newException(IOError, "navi: write on a closed WebSocket")
     w.ws.sendRaw(w.message.last)
     w.ws.streaming = false
-  except CatchableError:
+  except CatchableError as e:
+    if w.whole:
+      w.leaveMessage()
+      raise
+    if not w.ws.over and w.ws.failure == nil: w.ws.failure = e
     w.leaveMessage()
-    raise
 
 template stream*(ws: WebSocket): WsReader =
   ## Begin receiving the next message as a stream of chunks (one per frame, or several of
@@ -840,7 +846,9 @@ template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped
   ## last-arg rule doesn't apply and the `isBinary` middle param is fine here).
   block:
     let writer {.inject.} = openWriter(ws, isBinary)
-    try: body
+    try:
+      if writer != nil: body       # (without the `if`, a `return` in it gives a warning)
+      writer.bodyDone()
     except CatchableError:
       writer.leaveMessage()
       raise

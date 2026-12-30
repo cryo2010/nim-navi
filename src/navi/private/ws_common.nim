@@ -4,7 +4,8 @@
 
 export ws.WsMessage, ws.WsMessageKind, ws.closeNormal, ws.closeGoingAway,
        ws.closeProtocolError, ws.closeInvalidPayload, ws.closeMessageTooBig,
-       ws.closeNoStatus, ws.closeAbnormal, ws.WsMessageTooLarge, ws.WsHandshakeError
+       ws.closeNoStatus, ws.closeAbnormal, ws.WsMessageTooLarge, ws.WsHandshakeError,
+       ws.WsBusyError
 
 type
   WsReader* = ref object
@@ -27,6 +28,7 @@ type
     ws: WebSocket
     message: WsFragmenter
     done: bool               ## the `stream` block has ended
+    whole: bool              ## it ran to its end, and was not left early
 
 proc protocol*(ws: WebSocket): string =
   ## The subprotocol the server selected from those offered in the
@@ -44,7 +46,7 @@ proc checkNoWriter(ws: WebSocket) =
   ## peer fails the connection (RFC 6455 5.4). Raise instead of waiting for the end of the
   ## block: the caller may be in that block itself, which nothing here can tell.
   if ws.streaming:
-    raise newException(IOError, "navi: a stream(writer) block is open on this WebSocket")
+    raise newException(WsBusyError, "navi: a stream(writer) block is open on this WebSocket")
 
 proc openWriter(ws: WebSocket, binary: bool): WsWriter =
   ## Not constructed in the `stream` templates, whose `ws` parameter would replace the
@@ -53,8 +55,13 @@ proc openWriter(ws: WebSocket, binary: bool): WsWriter =
   ws.streaming = true
   WsWriter(ws: ws, message: WsFragmenter(binary: binary))
 
-proc abandon(w: WsWriter) = w.done = true
+proc bodyDone(w: WsWriter) = w.whole = true
+  ## The block has run to its end.
+
+proc abandon(w: WsWriter) =
   ## After a Defect: the message must not look complete, and the connection takes no other.
+  w.done = true
+  w.ws.open = false
 
 proc protocolFailed(r: WsReader, e: ref CatchableError) =
   ## Record that a protocol error ended this stream. Every rejection on the reading

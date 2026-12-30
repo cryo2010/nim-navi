@@ -1394,8 +1394,14 @@ streaming read -- you bound your own sink.
 A message that a close or a lost connection cuts off raises `IOError` from `each` and
 `readChunk`, and `reader.closeCode` tells why.
 While a `ws.stream(writer)` block is open no other message can start: `send` and a second
-`stream(writer)` raise `IOError`, in the block and in any other task. Pings, pongs and
-`close` pass. (`navi/js` sends the message whole when the block ends, and refuses nothing.)
+`stream(writer)` raise `WsBusyError`, in the block and in any other task. That is an
+`IOError` which says that the WebSocket is fine, so a heartbeat task can skip a beat. Pings,
+pongs and `close` pass. (`navi/js` sends the message whole when the block ends, and refuses
+nothing.)
+
+`return` and `break` leave the block and finish the message as well. They never raise: if the
+message cannot be finished, the connection is closed, the next `send` raises, and so does
+`receive`. (On `navi/js` they raise the error themselves.)
 
 ```nim
 let reader = ws.stream()               # sync; `await ws.stream()` on the async clients
@@ -1412,10 +1418,7 @@ A close can end a streamed read instead of a message: the reader's `kind` is the
 (1005) when it sent none, or `closeAbnormal` (1006) when the transport just ended with
 no close frame. The same three codes come back from `receive` as `msg.closeCode`, and
 `closeNormal`/`closeGoingAway`/`closeProtocolError`/`closeInvalidPayload`/
-`closeMessageTooBig`/`closeNoStatus`/`closeAbnormal` are exported by all four clients. 1005, 1006 and 1015 are reserved for
-local use (RFC 6455 7.4.1), so `close()` refuses to send them -- but only while a frame
-would actually go out, which makes mirroring a reported code back (`ws.close(msg.closeCode)`)
-a safe no-op after the peer has already closed.
+`closeMessageTooBig`/`closeNoStatus`/`closeAbnormal` are exported by all four clients.
 
 ```nim
 let reader = ws.stream()

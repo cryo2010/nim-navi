@@ -802,20 +802,31 @@ proc finishWrite(w: WsWriter): Future[void] {.async.} =
   ## Send the terminating fin frame (an empty continuation, or an empty text/binary
   ## frame for a message with no `write`s), unless the block has failed. Raises `IOError`
   ## on a closed WebSocket (see `write`).
+  ##
+  ## Not after a `return` in the block, though. asyncdispatch completes the caller's future
+  ## before it runs a `finally`, so an error would go to the event loop and end the program.
+  ## Nor after a `break`, which looks the same from here. The connection is closed all the
+  ## same, and a later `receive` raises the error.
   if w.done: return
   w.done = true
   try:
     if not w.ws.open: raise newException(IOError, "navi: write on a closed WebSocket")
-    await w.ws.sendRaw(w.message.last)
-    w.ws.streaming = false
-  except CatchableError:
+    let sending = w.ws.sendRaw(w.message.last)
+    w.ws.streaming = false                   # what is sent from now on queues behind it
+    await sending
+  except CatchableError as e:
+    let known = w.whole or w.ws.over or w.ws.failure != nil
     await w.leaveMessage()
-    raise
+    raiseCancellation(e)
+    if w.whole: raise
+    if not known: w.ws.failure = e
 
 template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped) =
   block:
     let writer {.inject.} = openWriter(ws, isBinary)
-    try: body
+    try:
+      if writer != nil: body       # (without the `if`, a `return` in it gives a warning)
+      writer.bodyDone()
     except CatchableError:
       await writer.leaveMessage()
       raise
@@ -830,7 +841,7 @@ template stream*(ws: WebSocket; writer, body: untyped): untyped =
   ## the partial message cannot be completed, so the connection is closed.
   ##
   ## Nothing else can be sent until the block ends: `send` and a second `stream(writer)`
-  ## raise `IOError`, whichever task they are called from. Pings, pongs and `close` pass.
+  ## raise `WsBusyError`, whichever task they are called from. Pings, pongs and `close` pass.
   streamOut(ws, writer, false, body)
 
 template streamBinary*(ws: WebSocket; writer, body: untyped): untyped =

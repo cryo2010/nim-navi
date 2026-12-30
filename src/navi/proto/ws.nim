@@ -275,6 +275,9 @@ type
   WsMessageTooLarge* = object of CatchableError
     ## A message would exceed the caller's `maxMessageBytes`. The caller should close with
     ## `closeMessageTooBig` (1009).
+  WsBusyError* = object of IOError
+    ## Nothing was sent, because a `stream(writer)` block has a message under way. The
+    ## WebSocket is fine: try again after the block.
 
 proc tooLarge(maxMessageBytes: int): ref WsMessageTooLarge =
   newException(WsMessageTooLarge,

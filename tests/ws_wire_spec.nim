@@ -164,7 +164,7 @@ suite "the wire of a WebSocket, " & backendName:
         try:
           call
           check false
-        except IOError as e: check e.msg.splitLines[0] == refusal
+        except WsBusyError as e: check e.msg.splitLines[0] == refusal
       var late: WsWriter
       ws.stream(writer):
         refused(await ws.send("x"))                        # before anything is written, too
@@ -187,18 +187,11 @@ suite "the wire of a WebSocket, " & backendName:
     let peer = startWsPeer(WsPeerPlan())
     scenario:
       let ws = await api(false).websocket(peer.url)
-      when backendName == "sync":
-        proc leaves(): string =
-          ws.stream(writer):
-            await writer.write("one")
-            if ws.headers.len > 0: return "early"
-          "late"
-      else:
-        proc leaves(): Future[string] {.async.} =
-          ws.stream(writer):
-            await writer.write("one")
-            if ws.headers.len > 0: return "early"
-          return "late"
+      proc leaves(): Future[string] {.async.} =
+        ws.stream(writer):
+          await writer.write("one")
+          if ws.headers.len > 0: return "early"
+        return "late"
       check (await leaves()) == "early"
       for i in 1 .. 2:
         ws.stream(writer):
@@ -207,6 +200,51 @@ suite "the wire of a WebSocket, " & backendName:
           await writer.write("more")
       await ws.close()
     check peer.sentBy == "one|.1|.2|more|.<opClose>"
+
+  for h2 in [false, true]:
+    test "a block that is left early should never raise, h2: " & $h2:
+      # asyncdispatch would raise it in the event loop, out of reach of the caller.
+      type How = enum byReturn, byBreak, byEnd
+      for how in How:
+        for (text, ok) in [("one", true), ("\xe2\x82", false)]:
+          checkpoint $(how, ok)
+          let peer = startWsPeer(WsPeerPlan(h2: h2))
+          scenario:
+            let ws = await api(h2).websocket(peer.url)
+            proc leaves(): Future[string] {.async.} =
+              ws.stream(writer):
+                await writer.write(text)
+                if how == byReturn: return "returned"
+                if how == byBreak: break
+              return "went on"
+            var got = ""
+            let failed = errorOf((got = await leaves(); true))
+            check failed == (if ok or how != byEnd: "" else: "ValueError")
+            if failed == "": check got == (if how == byReturn: "returned" else: "went on")
+            # At once, while the end of the message may still be on its way.
+            check errorOf((await ws.send("two"); true)) == (if ok: "" else: "IOError")
+            if ok:
+              ws.stream(writer): await writer.write("three")
+            when backendName != "sync": await sleepAsync(20.ms)
+            if not ok:
+              check errorOf(await ws.receive()) == (if how == byEnd: "IOError" else: "ValueError")
+            await ws.close()
+          check peer.sentBy == (if ok: "one|.two.three|.<opClose>" else: "\xe2\x82")
+
+    test "a block that is left after the server has closed should not raise, h2: " & $h2:
+      let peer = startWsPeer(WsPeerPlan(h2: h2,
+        parts: says(part(opClose, closePayload(closeGoingAway)))))
+      scenario:
+        let ws = await api(h2).websocket(peer.url)
+        proc leaves(): Future[bool] {.async.} =
+          ws.stream(writer):
+            await writer.write("one")
+            if (await ws.receive()).kind == wmClose: return true
+        check await leaves()
+        when backendName != "sync": await sleepAsync(20.ms)
+        check errorOf((await ws.send("two"); true)) == "IOError"
+        await ws.close()
+      discard peer.ended
 
   test "a streamed message should not be finished when its block raises":
     for defect in [false, true]:
@@ -223,7 +261,7 @@ suite "the wire of a WebSocket, " & backendName:
         check "own" in got
         check errorOf((await ws.send("x"); true)) == "IOError"
         await ws.close()
-      check peer.sentBy == (if defect: "one<opClose>" else: "one")
+      check peer.sentBy == "one"
 
   when backendName != "sync":
     test "writes that are not waited for should make one message":

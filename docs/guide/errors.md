@@ -43,6 +43,7 @@ raise for a status, whatever this setting says. Check `ok` or `status` on what t
 | `KeepAliveRaceError` | The connection closed after the request was sent and before a response began. The server may have acted on it. An `IOError`. |
 | `ClientClosedError` | The request needs a new connection and the client is closed. An `IOError`. |
 | `WsHandshakeError` | The server refused a [WebSocket](/guide/websockets) handshake, or selected what was not offered. An `IOError`, with `status` and `headers`. |
+| `WsBusyError` | Nothing was sent, since a `ws.stream(writer)` block has a message under way. An `IOError`, but the WebSocket is fine. |
 | `WsMessageTooLarge` | A WebSocket message is over `maxMessageBytes`. |
 | `ValueError` | The request or the configuration is invalid: a URL without a host, a line break in a header, a bad proxy URL. |
 | `JsonParsingError` | `res.data` on a body that is not JSON. |

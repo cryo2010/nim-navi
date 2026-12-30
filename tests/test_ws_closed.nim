@@ -11,6 +11,8 @@ import ./support_ws
 import ./support_wspeer
 
 const backendName = "sync"
+type Future[T] = T
+template async(p: untyped): untyped = p
 template scenario(body: untyped) =
   template await(x: untyped): untyped = x
   body

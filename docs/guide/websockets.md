@@ -157,10 +157,14 @@ connection.
 
 **Writing.** Leaving the block sends the final frame. Use `ws.streamBinary(writer)` for a binary message. An
 exception inside the block closes the connection, since half a message cannot be completed. While the block is open
-no other message can start: `send` and a second `stream(writer)` raise `IOError`, in the block and in any other task.
+no other message can start: `send` and a second `stream(writer)` raise `WsBusyError`, in the block and in any other
+task. That is an `IOError` which says that the WebSocket is fine: try again after the block.
+
+`return` and `break` finish the message as well. They never raise: if the message cannot be finished, the connection is
+closed, and the next `send` or `receive` raises.
 
 On `navi/js` the runtime owns the framing: a streamed read gives you the message as one chunk, and a streamed write
-is buffered until the block ends.
+is buffered until the block ends, where `return` and `break` raise if it cannot be sent.
 
 ## Over HTTP/2 and HTTP/3
 
