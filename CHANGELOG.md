@@ -135,6 +135,14 @@ onward (pre-1.0, minor versions may include breaking changes).
   in `Content-Encoding: gzip, br`, they delivered the encoded bytes, while a buffered call
   decoded them. Codings on header lines of their own were missed by both. More than five
   raise a `ValueError` (#554).
+- **`maxResponseBytes` counts decoded bytes only, on every protocol.** HTTP/2 and HTTP/3
+  held the encoded size against it as well, so a small body that got larger by compression,
+  or a step of a stacked encoding, could fail there and pass on HTTP/1.1. A compressed body
+  that goes on without decoding to anything raises a `ValueError` after 16 MiB (#564).
+- **A `204` in answer to a reconnect ends an `sse()` stream**, as the standard has it:
+  `next()` returns `none` instead of asking again and again (#564).
+- **A second `readChunk()` while one is pending raises an `IOError`.** On HTTP/2 it took the
+  place of the first, which then never returned (#564).
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends

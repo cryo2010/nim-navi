@@ -72,6 +72,8 @@ other connections.
   and `close()` does nothing.
 :::
 
+A server ends a stream for good by answering a reconnect with `204 No Content`: `next()` then returns `none`.
+
 Closing the *client* ends its event streams instead of letting them reconnect. On `navi/js`, `events.close()` returns
 nothing, so leave out the `await`.
 

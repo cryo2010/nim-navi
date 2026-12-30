@@ -1,5 +1,6 @@
 ## Streamed responses on the chronos client: streamed_spec.nim.
 import unittest
+import std/[atomics, options]
 import navi/chronos
 import ./support_streamed
 

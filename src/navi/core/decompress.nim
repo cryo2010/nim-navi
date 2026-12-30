@@ -215,6 +215,7 @@ type
     scratch: string          ## reused decode-output buffer (grown once, not per chunk)
     lastOut: int             ## size of the previous decode output, to pre-reserve the
                              ## next one and avoid growing it from empty every chunk
+    barren: int              ## input used up since the last output
     unsure: bool             ## a `deflate` body that has yet to show its first two
                              ## bytes, which tell zlib from raw; see `isWrapped`
     case kind: DecoderKind
@@ -223,7 +224,11 @@ type
     of dkZstd: zds: ZstdDStream
   StreamDecoder* = ref StreamDecoderObj
 
-const decodeScratchSize = 16384
+const
+  decodeScratchSize = 16384
+  maxBarren = 16 * 1024 * 1024
+    ## Most input to take that decodes to nothing: headers without end, or empty blocks. No
+    ## cap on the plaintext would ever stop it.
 
 proc `=destroy`(d: var StreamDecoderObj) =
   # A custom `=destroy` suppresses the compiler's field destruction, so the managed
@@ -344,10 +349,14 @@ proc step(d: StreamDecoder, limit: int): string =
   var plain = newStringOfCap(min(limit, max(decodeScratchSize, d.lastOut)))
   while d.pending and plain.len < limit:
     let room = min(d.scratch.len, limit - plain.len)
+    let before = d.at
     let produced = case d.kind
                    of dkZlib: d.decodeZlib(room)
                    of dkBrotli: d.decodeBrotli(room)
                    of dkZstd: d.decodeZstd(room)
+    d.barren = if produced > 0: 0 else: d.barren + d.at - before
+    if d.barren > maxBarren:
+      raise newException(ValueError, "navi: compressed body without content")
     plain.addBytes(d.scratch, produced)
   if not d.pending and not d.unsure:
     d.input = ""

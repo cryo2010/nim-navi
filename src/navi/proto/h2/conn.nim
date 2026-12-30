@@ -22,7 +22,7 @@
 import std/[deques, strutils, tables]
 import ./frame, ./hpack
 from ../../core/headers import maxHeaderListBytes,   # the cross-protocol header cap
-                               contentEncoding
+                               contentEncoding, wireCap
 
 type
   H2Response* = object
@@ -43,6 +43,8 @@ type
     sawFinal: bool        ## the final (non-1xx) response HEADERS block has arrived
     began: bool           ## anything of a response has arrived, a 1xx interim say, so the
                           ## peer demonstrably took up the request even before `sawFinal`
+    encoded: bool         ## with a Content-Encoding: `bodyCap` is then for the decoded
+                          ## body, which the caller sees to
     contentLength: int    ## as declared by the final response, or -1
     recvPending: int      ## received bytes not yet acked with a WINDOW_UPDATE
     recvWindow: int       ## receive window still granted to the peer for this stream;
@@ -508,6 +510,7 @@ proc applyHeaders(c: H2Conn, s: Stream, sid: uint32, outbuf: var string) =
   s.resp.status = status
   s.contentLength = length
   for h in headers: s.resp.headers.add(h)
+  s.encoded = s.resp.headers.contentEncoding.len > 0
   if s.hdrEndStream:
     s.ended = true
     closeSendSide(sid, s, outbuf)    # complete response: abort an unsent body (8.1)
@@ -655,7 +658,9 @@ proc handleData(c: H2Conn, h: FrameHeader, outbuf: var string) =
       c.frames.appendPayload(s.resp.body, contentOff, contentLen)
       s.bodyTotal += contentLen
       let bodyLimit = if s.bodyCap >= 0: s.bodyCap else: c.maxBodyBytes
-      if bodyLimit > 0 and s.bodyTotal > bodyLimit:           # over the size cap: RST
+      let over = if s.encoded: s.resp.body.len > wireCap(bodyLimit)
+                 else: s.bodyTotal > bodyLimit
+      if bodyLimit > 0 and over:               # over the size cap: RST
         outbuf.add encodeRstStream(h.streamId, errCancel)
         s.reset = true; s.ended = true; s.tooLarge = true
         closeSendSide(h.streamId, s, outbuf)   # drop any queued body; no DATA after RST

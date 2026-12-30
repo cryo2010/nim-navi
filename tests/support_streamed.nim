@@ -10,6 +10,7 @@ type Answer = object
   status: int
   fields: seq[(string, string)]
   pieces: seq[string]          ## each sent in a write of its own
+  gapMs: int                   ## how long to wait before each piece but the first
   open: bool                   ## the body does not end; the client has to
 
 const bombSize* = 4 shl 20
@@ -39,6 +40,12 @@ proc answerTo(path: string): Answer =
   of "/stacked-cut": encoded("gzip, br", stackedCut)
   of "/five": encoded("gzip, gzip, gzip, gzip, gzip", five)
   of "/six": encoded("gzip, gzip, gzip, gzip, gzip, gzip", five)
+  of "/slow": Answer(status: 200, pieces: @["one", "two"], gapMs: 200)
+  of "/events-once":                # then nothing more: do not come back
+    if hits.load == 0:
+      Answer(status: 200, fields: @[("content-type", "text/event-stream")],
+             pieces: @["data: last\n\n"])
+    else: Answer(status: 204)
   of "/unknown": encoded("gzip, compress", "as it is")
   else: Answer(status: 200, pieces: @["ok"])
 
@@ -62,7 +69,9 @@ proc serveH1(c: Socket) =
     for (k, v) in a.fields: lines.add k & ": " & v & "\r\n"
     let bodiless = a.status == 204
     c.send(lines & (if bodiless: "\r\n" else: "transfer-encoding: chunked\r\n\r\n"), {})
-    for p in a.pieces: c.send(toHex(p.len) & "\r\n" & p & "\r\n", {})
+    for i, p in a.pieces:
+      if i > 0: sleep(a.gapMs)
+      c.send(toHex(p.len) & "\r\n" & p & "\r\n", {})
     if a.open:
       discard c.recv(1)
       return
@@ -98,7 +107,9 @@ proc serveH2(c: Socket) =
       let last = a.pieces.len == 0 and not a.open
       c.send(encodeHeaders(f.streamId, enc.encode(@[(":status", $a.status)] & a.fields),
                            endStream = last, endHeaders = true), {})
-      for p in a.pieces: c.send(encodeData(f.streamId, p, endStream = false), {})
+      for i, p in a.pieces:
+        if i > 0: sleep(a.gapMs)
+        c.send(encodeData(f.streamId, p, endStream = false), {})
       if not last and not a.open:
         c.send(encodeData(f.streamId, "", endStream = true), {})
 

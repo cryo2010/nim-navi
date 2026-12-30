@@ -1020,6 +1020,17 @@ suite "h2 incremental response body":
     discard c.feed(encodeData(sid, repeat("x", 8), endStream = false))  # total 16 > 10
     check c.streamTooLarge(sid)                     # cap tracks the running total, not the buffer
 
+  test "the cap should leave room for what an encoded body decodes to (#564)":
+    let c = newServerConn(maxBody = 10)
+    let sid = c.openStream()
+    discard c.encodeRequest(sid, head, "")
+    discard c.feed(serverHeaders(sid, @[("content-encoding", "gzip")]))
+    let frame = repeat('x', 16384)
+    for _ in 1 .. 4: discard c.feed(encodeData(sid, frame, endStream = false))
+    check not c.streamTooLarge(sid)                 # whoever decodes it applies the cap
+    discard c.feed(encodeData(sid, frame, endStream = false))
+    check c.streamTooLarge(sid)                     # but nobody seems to
+
 proc hasStreamWindowUpdate(s: string, sid: uint32): bool =
   for f in allFrames(s):
     if f.typ == uint8(ftWindowUpdate) and f.streamId == sid: return true

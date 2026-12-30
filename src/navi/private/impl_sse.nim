@@ -57,6 +57,10 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   if s.closed:                     # while it was opening
     await handle.close()
     raise newException(IOError, "navi: SSE stream closed")
+  if s.started and handle.status == 204:   # how a server says not to come back
+    s.closed = true
+    await handle.close()
+    return
   if handle.status != 200:
     await handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
@@ -328,6 +332,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       if s.closed: return none(SseEvent)    # closed during the backoff: do not reconnect
       try:
         await s.openConn()
+        if s.closed: return none(SseEvent)
       except RequestCancelledError as e:
         await s.giveUp(e)
         raise e

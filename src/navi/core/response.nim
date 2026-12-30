@@ -4,6 +4,8 @@ import std/json
 import ./headers, ./charset
 export json
 
+const oneReadErr* = "navi: another read of this response is still under way"
+
 type
   StreamPhase* = enum
     ## Lifecycle of a pull-based streaming-download handle (`StreamResponse`), one

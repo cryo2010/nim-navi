@@ -217,6 +217,8 @@ struct Stream {
   bool buffered = false;          // the response is taken as a whole. (A streaming read
                                   // drains it incrementally, and navi caps it.)
   unsigned long long max_body = 0;  // the most body to buffer for it (0 = unlimited)
+  bool encoded = false;           // with a Content-Encoding: max_body is then for the
+                                  // decoded body, which navi sees to
   int too_large = 0;              // 1: the body exceeded max_body,
                                   // 2: a header section exceeded kMaxFields. Nothing
                                   // more is taken in, nor waited for: navi raises
@@ -659,6 +661,7 @@ int on_recv_header(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
         if (!vs.empty() && end && *end == '\0' && cl >= 0)
           s->content_length = cl;   // ignore a malformed value (stays -1)
       }
+      if (nm == "content-encoding" && s->status >= 200) s->encoded = true;
     }
   } catch (...) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -727,7 +730,10 @@ int on_recv_data(nghttp3_conn *, std::int64_t stream_id, const std::uint8_t *dat
     // buffering (so a hostile/huge body cannot grow C memory without bound, matching
     // the h1/h2 cap) and flag it -- navi raises ResponseTooLargeError and frees the
     // stream. Flow control is still credited below so the peer is not stalled meanwhile.
-    if (s.buffered && s.max_body > 0 && s.body_total > s.max_body && !s.too_large)
+    // (What an encoded one may take is `wireCap` in headers.nim.)
+    const unsigned long long limit =
+        s.encoded ? 2 * std::min(s.max_body, 1ULL << 62) + 64 * 1024 : s.max_body;
+    if (s.buffered && s.max_body > 0 && s.body_total > limit && !s.too_large)
       s.too_large = 1;
     if (!s.too_large)
       s.body.append(reinterpret_cast<const char *>(data), datalen);

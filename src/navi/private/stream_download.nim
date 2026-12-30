@@ -21,6 +21,7 @@ type
     cancel: CancelToken
     phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
                                ## spClosed (disposed without draining); see StreamPhase
+    reading: bool              ## a read is under way (its producer may call back)
     failed: ref CatchableError ## the error that ended the exchange; see `fail`
     guard: StreamGuard         ## closes the connection if the handle is dropped
                                ## before drain/close (see navi/private/streamguard)
@@ -382,6 +383,9 @@ proc readChunk*(sr: StreamResponse): string =
   if sr.phase != spOpen:
     if sr.failed != nil: raise sr.failed.again
     return ""
+  if sr.reading: raise newException(IOError, oneReadErr)
+  sr.reading = true
+  defer: sr.reading = false
   try:
     throwIfCancelled(sr.cancel)
     case sr.kind

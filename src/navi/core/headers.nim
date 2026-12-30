@@ -57,6 +57,13 @@ proc contentEncoding*(fields: openArray[(string, string)]): string =
 
 proc contentEncoding*(h: Headers): string = h.fields.contentEncoding
 
+proc wireCap*(cap: int): int =
+  ## How much of a compressed body to hold as it came from the server, for a
+  ## `maxResponseBytes` of `cap`, which counts what it decodes to. That is usually more, but
+  ## a body which does not compress is a bit larger encoded.
+  if cap > (int.high - 64 * 1024) div 2: int.high
+  else: 2 * cap + 64 * 1024
+
 proc hasCtlChars*(s: string): bool =
   ## True when `s` carries a CR, LF, or NUL. Such a character in a header name or
   ## value (or in the request target or Host) splits an HTTP/1.1 message: the peer

@@ -1196,7 +1196,8 @@ Because `next()` is a pull (it returns `none` at end), `each` is a real loop, so
 `break`/`continue`/`return` work inside it. Parameters: `verb`/`body`/`headers`/
 `params` (POST-SSE, auth), `lastEventId` (resume a prior stream), `reconnect`
 (default true), and `retryMs`/`minRetryMs`/`maxRetryMs` (reconnect backoff). The
-initial response must be `200 text/event-stream`, or `sse()` raises.
+initial response must be `200 text/event-stream`, or `sse()` raises. A server that
+answers a reconnect with `204` ends the stream for good: `next()` returns `none`.
 
 `minRetryMs` (default 100, capped by `maxRetryMs`) is a **floor under every
 reconnect delay**, including one the server asked for with `retry:`, so a `retry: 0`

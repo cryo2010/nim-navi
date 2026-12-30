@@ -1,5 +1,6 @@
 ## Streamed responses on the sync client: streamed_spec.nim.
 import unittest
+import std/[atomics, options]
 import navi
 import ./support_streamed
 

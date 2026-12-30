@@ -587,6 +587,9 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   if lid.len > 0: req.headers["last-event-id"] = lid
   let (res, controller) = await fetchOpen(req, 0, s.cancel)   # no total timeout: long-lived
   let snap = headerSnapshot(res)
+  if s.started and snap.status == 204:     # how a server says not to come back
+    s.closed = true
+    return
   if snap.status != 200:
     abortBody(controller)
     raise newException(IOError, "navi: SSE got status " & $snap.status &
@@ -701,6 +704,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       try:
         throwIfCancelled(s.cancel)
         await s.openConn()
+        if s.closed: return none(SseEvent)
       except RequestCancelledError as e:
         s.giveUp(e)
         raise e

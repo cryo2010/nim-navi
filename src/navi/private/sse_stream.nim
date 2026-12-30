@@ -40,6 +40,10 @@ proc openConn(s: SseStream) =
   let lid = s.parser.lastEventId()
   if lid.len > 0: h["last-event-id"] = lid
   let handle = s.client.stream(s.verb, s.target, h, s.params, s.cancel, s.body)
+  if s.started and handle.status == 204:   # how a server says not to come back
+    s.closed = true
+    handle.close()
+    return
   if handle.status != 200:
     handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
@@ -256,6 +260,7 @@ proc next*(s: SseStream): Option[SseEvent] =
       sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
       try:
         s.openConn()
+        if s.closed: return none(SseEvent)
       except RequestCancelledError as e:
         s.giveUp(e)
         raise

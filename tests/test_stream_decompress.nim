@@ -384,6 +384,15 @@ suite "output that fills the decode scratch buffer exactly (#405)":
       ("deflate/raw", "deflate", zdeflate(plain, "raw")),
       ("zstd", "zstd", zstdify(plain))]
 
+  test "input without end that decodes to nothing should raise (#564)":
+    var cd = initCappedDecoder(true, 0)
+    cd.feed("\x1f\x8b\x08\x08\0\0\0\0\0\0", "gzip")   # a file name comes next
+    let name = repeat('a', 1 shl 20)
+    expect ValueError:
+      for _ in 1 .. 20:
+        cd.feed(name, "")
+        while cd.pending: check cd.step() == ""
+
   test "a body should come out in steps, however little input it takes (#553)":
     # Sizes around the step as well: what a step leaves in the codec is not lost.
     for n in [decodeStepSize - 1, decodeStepSize, decodeStepSize + 1, 1_000_000]:

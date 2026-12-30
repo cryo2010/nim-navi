@@ -24,6 +24,7 @@ type
     bounded: bool              ## whether `deadline` is active (totalMs configured)
     phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
                                ## spClosed (disposed without draining); see StreamPhase
+    reading: bool              ## a read is under way
     failed: ref CatchableError ## the error that ended the exchange; see `fail`
     guard: StreamGuard         ## closes/resets if the handle is dropped before
                                ## drain/close (see navi/private/streamguard)
@@ -518,6 +519,8 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
   ## disarmed. It stays armed across the incremental reads, so a handle dropped before
   ## that is still cleaned up by it.
   if sr.phase != spOpen: raise sr.unreadable
+  sr.reading = true
+  defer: sr.reading = false
   try:
     case sr.kind
     of skH2:
@@ -584,6 +587,9 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
   ## only ever the real end of the body: a read after an error raises that error again. A
   ## handle that the caller has closed gives "".
   ##
+  ## One read at a time: a second one while the first is pending raises `IOError`, and
+  ## changes nothing for the first.
+  ##
   ## Each read is bounded by what remains of the stream's total deadline (set from
   ## `totalMs` at open), so a wedged peer trips TimeoutError rather than hanging the
   ## body forever -- matching the sync backend, whose `Conn` deadline persists from
@@ -591,6 +597,7 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
   if sr.phase != spOpen:
     if sr.failed != nil: raise sr.failed.again
     return ""
+  if sr.reading: raise newException(IOError, oneReadErr)
   try:
     let budget = if sr.bounded: sr.remainingMs() else: 0
     if sr.bounded and budget <= 0 or sr.cancel.cancelled:
@@ -609,6 +616,7 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## stream just finishes on the shared connection. Consumes the handle: call once.
   ## On error the connection is closed/reset and the error re-raised. Prefer `each`.
   if sr.phase != spOpen: raise sr.unreadable
+  if sr.reading: raise newException(IOError, oneReadErr)
   # Bound the whole body drain by what remains of the total deadline (sync parity):
   # guard the draining future by the remaining budget, and by the stream's token.
   let budget = if sr.bounded: max(sr.remainingMs(), 1) else: 0    # 0 is no limit

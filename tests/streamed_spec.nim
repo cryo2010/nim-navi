@@ -81,6 +81,46 @@ suite "streamed responses (" & streamedBackend & ")":
             check api.outcome(origin & path, how) == want
             await api.close()
 
+  test "maxResponseBytes should count decoded bytes only (#564)":
+    scenario:
+      for origin in origins:
+        for path in ["/stacked", "/five"]:           # 11 bytes; larger on the wire
+          for how in How:
+            for (cap, want) in {11: """200 {"ok":true}""", 10: "ResponseTooLargeError"}:
+              checkpoint origin & path & " " & $how & " " & $cap
+              let api = newApi(cap)
+              check api.outcome(origin & path, how) == want
+              await api.close()
+
+  when streamedBackend != "sync":
+    test "a second readChunk while one is pending should raise, not take its place (#564)":
+      scenario:
+        for origin in origins:
+          checkpoint origin
+          let api = newApi()
+          let sr = await api.stream(GET, origin & "/slow")
+          check (await sr.readChunk()) == "one"
+          let pending = sr.readChunk()
+          expect IOError: discard await sr.readChunk()
+          check (await pending) == "two"
+          check (await sr.readChunk()) == ""
+          await api.close()
+
+  test "a 204 should end an event stream for good (#564)":
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        hits.store(0)
+        let api = newApi()
+        let s = await api.sse(origin & "/events-once", retryMs = 1, minRetryMs = 1)
+        let ev = await s.next()
+        check ev.isSome and ev.get.data == "last"
+        check (await s.next()).isNone
+        check (await s.next()).isNone
+        check hits.load == 2
+        await s.close()
+        await api.close()
+
   test "maxResponseBytes should end it in between (#553)":
     scenario:
       for origin in origins:
