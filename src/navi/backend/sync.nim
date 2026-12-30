@@ -8,7 +8,7 @@
 ## `await`-shaped body compiles to straight-line blocking code.
 
 import std/[os, strutils, nativesockets, monotimes, times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./unsent,
+import ./api, ./openssl_ctx, ./happyeyeballs, ./resolver, ./tls_store, ./lifetime, ./tunnel, ./timing, ./unsent,
   ./readiness, ./unixpath
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
@@ -295,8 +295,14 @@ when defined(ssl):
       if not result:
         raise newException(response.TimeoutError, connectTimeoutMsg(budget.ms))
 
+proc resolve(host: string, budget: EstablishBudget): seq[string] =
+  let found = lookUp(host, budget.leftMs())
+  discard budget.leftMs()           # raises if that took it all
+  if found.why.len > 0: raise unresolved(host, found.why)
+  found.ips
+
 # --- Happy Eyeballs (RFC 8305) -----------------------------------------
-# `heAttemptDelayMs`, `interleaveFamilies`, and `resolveAddrs` are shared with the
+# `heAttemptDelayMs` and `interleaveFamilies` are shared with the
 # async backends in ./happyeyeballs; `happyConnect` below is the sync racer.
 
 proc connectFailure(fd: SocketHandle): string =
@@ -570,9 +576,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   elif proxy.isSet:
     # The same address fallback as a direct connection (`connectAcross`): race the
     # proxy's addresses, and drop one whose handshake or tunnel failed.
-    var pool = resolveAddrs(proxy.host, proxy.port)
-    if pool.len == 0:
-      raise newException(IOError, "navi: could not resolve " & proxy.host)
+    var pool = resolve(proxy.host, budget)
     var lastErr: ref CatchableError
     while true:
       if pool.len == 0: raise lastErr
@@ -604,7 +608,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # below; free `ctx` here (only if we own it) on failure, before `result` is
       # assigned (the connect-cleanup defer cannot see it yet).
       try:
-        result = connectAcross(ctx, resolveAddrs(host, port), host, port,
+        result = connectAcross(ctx, resolve(host, budget), host, port,
                                cfg.wantsVerify, slot, budget.leftMs())
       except CatchableError:
         if owned: ctx.destroyContext()
@@ -617,7 +621,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
     else:
       raise newException(ValueError, "navi: https requires compiling with -d:ssl")
   else:
-    result.fd = happyConnect(resolveAddrs(host, port), port, budget.leftMs())[0]
+    result.fd = happyConnect(resolve(host, budget), port, budget.leftMs())[0]
   when defined(ssl):
     # SPKI pinning + the user's verify callback (no-op unless configured). Runs
     # before `established`, so a rejection cleans up the fd/SSL via the defer.

@@ -13,7 +13,7 @@ api.config.timeouts.total = 5_000   # the whole request, retries included
 
 | Field | Bounds | Clients |
 | --- | --- | --- |
-| `timeouts.connect` | TCP connect and TLS handshake | native |
+| `timeouts.connect` | Name lookup, TCP connect and TLS handshake | native |
 | `timeouts.read` | Waiting for the next response chunk, or for the peer to take more data | native |
 | `timeouts.attempt` | One attempt, with its redirect hops | all |
 | `timeouts.total` | The whole request, with retries, backoff and redirects | all |
@@ -43,6 +43,13 @@ api.config.timeouts.total   = 10_000   # but never spend more than 10 s overall
 ```
 
 The budget for one try is the smaller of `attempt` and what is left of `total`.
+
+## Name lookups
+
+A host name is looked up on a thread, so a name server that does not answer cannot outlast your timeouts or
+hold up the event loop. The lookup itself cannot be stopped: it ends in the background, and later requests for
+the same name share it. A program built with `--threads:off` has no such threads. There a lookup blocks until
+the system gives up, whatever the timeouts are.
 
 ## What a timed-out request leaves behind
 

@@ -116,6 +116,16 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **A name server that does not answer no longer holds up a client.** The lookup of a host
+  name blocked for up to half a minute whatever the timeouts, and on asyncdispatch and
+  chronos nothing else in the event loop ran meanwhile. Names are now looked up on threads,
+  for HTTP/3 and proxies too, and `timeouts`, a cancel token and `close` end the wait. With
+  `--threads:off` a lookup still blocks (#510).
+- **A name that cannot be resolved raises `IOError` with the resolver's reason** on all
+  native clients. The message used to start with an unrelated system error, such as
+  "Operation now in progress".
+- The sync client no longer connects for longer than `timeouts.total` when
+  `timeouts.connect` is the larger one.
 - **asyncdispatch: a connect that is given up closes its socket.** After a timeout, a
   cancelled token or `close`, a connect to an address that does not answer kept its file
   descriptor until the system gave up, for about two minutes. A client that kept trying

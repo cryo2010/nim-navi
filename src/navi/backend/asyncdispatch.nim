@@ -11,7 +11,7 @@
 
 import std/[asyncdispatch, deques, nativesockets, oserrors, strutils, tables, monotimes,
             times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness,
+import ./api, ./openssl_ctx, ./happyeyeballs, ./resolver, ./resolve_async, ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness,
   ./unsent, ./readiness, ./unixpath
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
@@ -1052,9 +1052,10 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       return
     let dialHost = if proxy.isSet: proxy.host else: host
     let dialPort = if proxy.isSet: proxy.port else: port
-    var pool = resolveAddrs(dialHost, dialPort)
-    if pool.len == 0:
-      raise newException(IOError, "navi: could not resolve " & dialHost)
+    let found = await lookUpAsync(dialHost, gaveUp)
+    if abandonedNow(): raise abandonedErr()
+    if found.why.len > 0: raise unresolved(dialHost, found.why)
+    var pool = found.ips
     var lastErr: ref CatchableError
     # Happy-Eyeballs TCP race, then proxy/TLS on the winner; on a *handshake*
     # failure drop that address and re-race the rest (as sync's connectAcross does).

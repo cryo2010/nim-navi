@@ -309,7 +309,7 @@ let api = newNavi(config)
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Response statuses that trigger a retry. |
 | `throwHttpErrors` | `bool` | `true` | Raise `HttpError` on a non-2xx response. |
 | `unixSocket` | `string` | `""` | Dial this Unix socket path instead of TCP (POSIX; native clients); the URL host is used only for the Host header and TLS SNI. Bypasses proxies. |
-| `timeouts.connect` | `int` | `0` | TCP connect + TLS handshake deadline (ms); `0` disables. |
+| `timeouts.connect` | `int` | `0` | Name lookup + TCP connect + TLS handshake deadline (ms); `0` disables. With `--threads:off` a name lookup [cannot be interrupted](#happy-eyeballs). |
 | `timeouts.read` | `int` | `0` | Per-read idle deadline (ms), which also ends a send once the peer has taken nothing for that long; `0` disables. On a shared HTTP/2 connection it bounds the connection: an expiry retires it and replays its in-flight requests on a fresh one. Over HTTP/3 it bounds each request by itself. |
 | `timeouts.total` | `int` | `0` | Whole-request deadline including retries/redirects (ms); `0` disables. |
 | `timeouts.attempt` | `int` | `0` | Per-attempt deadline, `min(attempt, remaining total)` (ms); retryable on expiry. `0` disables. |
@@ -667,7 +667,7 @@ For finer control, set `config.timeouts` (a `Timeouts`) to bound individual phas
 
 ```nim
 let api = newNavi()
-api.config.timeouts.connect = 2_000   # TCP connect + TLS handshake
+api.config.timeouts.connect = 2_000   # name lookup + TCP connect + TLS handshake
 api.config.timeouts.read    = 5_000   # stall waiting for a response chunk, or for the peer to take data
 api.config.timeouts.total   = 30_000  # whole request, including retries/redirects
 ```
@@ -1557,6 +1557,8 @@ let results = api.parallel(@[
 ### Happy Eyeballs
 
 When a host resolves to several addresses (typical of dual-stack IPv4/IPv6 hosts and CDN pools), navi follows [RFC 8305](https://www.rfc-editor.org/rfc/rfc8305): it interleaves the address families and **races** the connection attempts, staggered by ~250ms, using whichever completes first. At most 16 addresses are tried. A slow or blackholed address no longer stalls the whole connect for the full timeout before the next is tried. If the TLS handshake then fails on the winning address, the remaining addresses are re-raced (handshake-aware fallback). Over HTTP/3 the whole QUIC handshake, certificate check included, is what is raced, because a UDP connect on its own says nothing about whether the address answers.
+
+The name itself is looked up on a thread, so a name server that does not answer cannot outlast the timeouts or hold up the event loop. The lookup ends in the background, and later requests for the same name share it. A program built with `--threads:off` has no such threads: there a lookup blocks until the system gives up, whatever the timeouts are.
 
 > [!NOTE]
 > `navi/js` delegates connection setup to the host runtime's `fetch`.

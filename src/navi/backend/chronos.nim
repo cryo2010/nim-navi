@@ -13,7 +13,7 @@ import pkg/chronos, pkg/chronos/transports/stream
 import pkg/chronos/streams/asyncstream
 import ./api
 import ./tls_store, ./lifetime, ./tunnel, ./timing, ./fairness, ./chronos_write, ./chronos_timers, ./unsent,
-  ./chronos_idle, ./unixpath
+  ./chronos_idle, ./unixpath, ./resolver, ./resolve_chronos
 import ../core/response  # for navi's TimeoutError
 import ../core/cancel
 import ../core/socks
@@ -21,7 +21,7 @@ import ../core/socks
 const shutdownGraceMs = 1000
   ## upper bound on the FIN handshake `gracefulShutdown` waits for before `close`
   ## falls through to `closesocket` anyway
-from ./happyeyeballs import heAttemptDelayMs, heMaxAddresses, keepFailure
+from ./happyeyeballs import heAttemptDelayMs, keepFailure
 when defined(ssl):
   import ./openssl_ctx, ./chronos_tls
 
@@ -150,21 +150,6 @@ proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.
 
 proc socksConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
   socksConnectDriver(c, host, port, user, pass)
-
-proc interleaveTAddr(addrs: seq[TransportAddress]): seq[TransportAddress] =
-  ## RFC 8305 §4 family interleaving over resolved transport addresses, leading
-  ## with the family the resolver put first, up to `heMaxAddresses`.
-  var v6, v4: seq[TransportAddress]
-  for a in addrs:
-    if a.family == AddressFamily.IPv6: v6.add a else: v4.add a
-  let (x, y) =
-    if addrs.len > 0 and addrs[0].family == AddressFamily.IPv6: (v6, v4) else: (v4, v6)
-  var i = 0
-  while i < x.len or i < y.len:
-    if i < x.len: result.add x[i]
-    if i < y.len: result.add y[i]
-    inc i
-  if result.len > heMaxAddresses: result.setLen(heMaxAddresses)
 
 proc unixTAddress(path: string): TransportAddress =
   ## Not `initTAddress`, which cuts a long path short, and so dials another socket.
@@ -305,9 +290,10 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       return
     let dialHost = if proxy.isSet: proxy.host else: host
     let dialPort = if proxy.isSet: proxy.port else: port
-    var pool = interleaveTAddr(resolveTAddress(dialHost, Port(dialPort)))
-    if pool.len == 0:
-      raise newException(IOError, "navi: could not resolve " & dialHost)
+    let found = await lookUpChronos(dialHost)
+    if found.why.len > 0: raise unresolved(dialHost, found.why)
+    var pool: seq[TransportAddress]
+    for ip in found.ips: pool.add initTAddress(ip, Port(dialPort))
 
     when not defined(ssl):
       if tls or proxy.tls:

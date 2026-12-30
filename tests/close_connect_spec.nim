@@ -93,9 +93,9 @@ suite "closing a client during a connect, " & backendName:
     check gate.finish().gone
 
   test "no further address should be dialled":
-    if not (hasIpv6Loopback() and resolveAddrs("localhost", 1).len >= 2): skip()
+    if not (hasIpv6Loopback() and lookUp("localhost").ips.len >= 2): skip()
     else:
-      let first = if ':' in resolveAddrs("localhost", 1)[0]: Domain.AF_INET6
+      let first = if ':' in lookUp("localhost").ips[0]: Domain.AF_INET6
                   else: Domain.AF_INET
       let second = startPeerBesideStall(otherFamily(first), "valid")
       let cfg = trusting()
