@@ -423,14 +423,17 @@ when defined(naviHttp3):
         "navi: a WebSocket over h3 cannot use the configured proxy or Unix socket; " &
         "allow H1 or H2 in config.http")
     # WS frames stream via read_body, so no buffered body cap.
-    let qc = await openQuicConn(u.host, u.port, u.host, client.config.tls,
-                                client.config.connectMs, client.config.totalMs,
-                                u.authority)
+    let limit = initWsH3Limit(client.config.connectMs, client.config.readMs,
+                              client.config.totalMs)
+    let qc = try: await openQuicConn(u.host, u.port, u.host, client.config.tls,
+                                     limit.budgetMs, 0, u.authority)
+             except QuicError as e: raise limit.openFailure(e)
     let hook = onAbort(abort, client.trackOrphan(closeOrphanQuic(qc)))
     defer: abort.disarmHook(hook)
     try:
-      let (sid, status, fields) = await qc.openConnect(u.requestTarget,
-                                               wsExtraFields(headers), "websocket")
+      let (sid, status, fields) = await guard(limit.answerMs,
+        qc.openConnect(u.requestTarget, wsExtraFields(headers), "websocket",
+                       limit.readMs), nil)
       if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
         raise rejected(status, initHeaders(fields),
           "WebSocket over h3 rejected with :status " & $status)
@@ -438,8 +441,9 @@ when defined(naviHttp3):
                                                readMs: client.config.readMs),
                                    client.orphanGuard(qc), initHeaders(fields),
                                    maxMessageBytes, keepAlive)
-    except CatchableError:
+    except CatchableError as e:
       await qc.closeConn()
+      if e of TimeoutError and limit.spent: raise limit.timeoutError()
       raise
 
 proc doWebsocket(client: Navi, url: string,

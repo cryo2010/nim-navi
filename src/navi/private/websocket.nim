@@ -236,10 +236,10 @@ proc recvWithinRaw(ws: WebSocket, ms: int): tuple[timedOut: bool, data: string] 
   of wkH3: h3RecvWithin(ws, ms)
 
 proc closeRaw(ws: WebSocket) =
-  ## Tear down the transport exactly once (h3: stop + join the pump thread, then free
+  ## Tear down the transport exactly once (h3: stop the pump, then free
   ## the connection). Idempotent, so every close path -- explicit close, a peer-close
   ## EOF, and the streaming error handlers -- can call it freely without a double
-  ## joinThread / free.
+  ## free.
   if ws.closed: return
   ws.closed = true
   disarm(ws.guard)
@@ -248,7 +248,7 @@ proc closeRaw(ws: WebSocket) =
 
 proc transportGuard(tr: WsTransport): StreamGuard =
   ## Backstop: a WebSocket dropped without close() still releases its transport. For
-  ## h3 that means joining the pump thread and freeing the connection + shared state
+  ## h3 that means ending the pump and freeing the connection + shared state
   ## (a raw pointer the GC will not reclaim).
   newStreamGuard(proc() {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:

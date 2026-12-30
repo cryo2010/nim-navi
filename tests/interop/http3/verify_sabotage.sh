@@ -138,7 +138,8 @@ ALERT = "      c->close_tls_alert = verify_alert(vr);\n"
 STARTED = "  if not d.canStart or (inFlight > 0 and d.staggerMs > 0): return \"\"\n"
 IO_ERROR = "  if (c->peer_answered || transient(err)) return 0;\n"
 REFUSAL = "    result = h3Refusal(c, name, tls)  #"
-WS_CONNECTED = "    let h = h3Connect(dial, port, name, authority, tls)\n"
+WS_CONNECTED = ("    let h = try: h3Connect(dial, port, name, authority, tls)\n"
+                "            except QuicError as e: raise limit.openFailure(e)\n")
 LOSERS = "    for a in live: await a.abandon()\n"
 
 # (what is broken, file, text, replacement, the checks that must fail: on every backend,
@@ -349,6 +350,9 @@ HOSTILE = [
      {"sync": ["testProducerFails"]}),
     ("a connection that was idle for too long is used", CPP,
      "used_up(c) ||\n         idled_out(c)", "used_up(c)", ["testIdle"]),
+    ("the answer to a WebSocket is waited for without limit", QUIC,
+     "answerToo: connectMs > 0 or totalMs > 0 or readMs <= 0", "answerToo: false",
+     ["testSilentWebSocket"]),
     ("each WebSocket has a thread of its own", QUIC,
      "        p.worker = idleWorkers\n", "        p.worker = nil\n",
      {"sync": ["testManyWebSockets"]}),

@@ -116,6 +116,12 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **HTTP/3: a request no longer goes out on a connection that the server has dropped for
   being idle.** It failed after 10 s, and a POST could not be sent again. navi now looks at
   the idle timeout that both sides agreed on before it uses a connection again (#549).
+- **The open of a WebSocket over HTTP/3 always ends.** A server that never answered it held
+  the call for good on asyncdispatch and chronos if only `timeouts.connect` or
+  `timeouts.read` was set, and on the sync client with only `read`. The limit is `connect`
+  or `total`, whichever is less, 30 s without any, and `read` bounds each wait for the
+  server. It raises a `TimeoutError`, no longer a `QuicError`, and the sync client no longer
+  ignores a `total` below `connect` (#550).
 - **sync: a WebSocket over HTTP/3 no longer hangs when its connection fails while it is
   opened.** A `receive` without a timeout waited for good (#568).
 - **sync: opening one WebSocket over HTTP/3 after the other no longer costs memory each

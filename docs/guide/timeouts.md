@@ -79,6 +79,9 @@ one step and answer.
 `attempt` and `total` leave, so that on a network that drops UDP the request can still fall back to HTTP/2
 or HTTP/1.1 in time. With none of the three set, the limit is 30 seconds.
 
+The open of a WebSocket over HTTP/3, with the server's answer, gets `connect` or `total`, whichever is less.
+`read` bounds each wait for the server after the handshake.
+
 ::: info
 Every timeout is cut to about 24 days, so a very large number means "practically never".
 :::

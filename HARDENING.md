@@ -434,7 +434,9 @@ raced 250 ms apart, so a dead one does not use up the budget. The bound is
 half of what `timeouts.attempt` and `timeouts.total` leave, so that a network that drops
 UDP still has time for the h2/h1 fallback; with none of them set it is 30 s.
 `timeouts.read` does not bound the handshake, as it does not bound a TCP connect. A
-WebSocket over h3 has no fallback, so its open gets all of `connect`, else `total`.
+WebSocket over h3 has no fallback, so its open, with the server's answer, gets all of
+`connect` or `total`, whichever is less, else 30 s. `read` also bounds each wait for the
+server there, and alone replaces the 30 s once the handshake is done.
 
 At most 16 addresses of an endpoint are tried, each with one UDP socket, since an origin
 chooses them through Alt-Svc and DNS. Once one of them has presented a certificate navi

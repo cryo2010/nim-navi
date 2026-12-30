@@ -1117,6 +1117,36 @@ proc h3Get*(host: string, port: int, sni = "", path = "/", caFile = "",
   defer: c.close()
   result = c.get(path)
 
+# --- how long the open of a WebSocket over h3 may take ------------------------
+
+type WsH3Limit* = object
+  ## One budget for all of it: `connect` or `total`, whichever is less, else
+  ## `h3HandshakeDefaultMs`. Within it `read` bounds each wait for the server once the
+  ## QUIC handshake is done. If that is the only one set it replaces the default there.
+  budgetMs*, readMs*: int
+  ends: MonoTime
+  answerToo: bool               ## the budget covers the wait for the server's answer
+
+proc initWsH3Limit*(connectMs, readMs, totalMs: int): WsH3Limit =
+  let budgetMs = if connectMs > 0 and totalMs > 0: min(connectMs, totalMs)
+                 else: establishMs(connectMs, totalMs, h3HandshakeDefaultMs)
+  WsH3Limit(budgetMs: budgetMs, readMs: readMs, ends: deadlineAfter(budgetMs),
+            answerToo: connectMs > 0 or totalMs > 0 or readMs <= 0)
+
+proc answerMs*(l: WsH3Limit): int =
+  ## What the budget leaves for the answer, 0 if that is not bounded by it.
+  if l.answerToo: max(1, remainingMs(l.ends)) else: 0
+
+proc spent*(l: WsH3Limit): bool = l.answerToo and remainingMs(l.ends) <= 0
+
+proc timeoutError*(l: WsH3Limit): ref response.TimeoutError =
+  newException(response.TimeoutError, connectTimeoutMsg(l.budgetMs))
+
+proc openFailure*(l: WsH3Limit, e: ref QuicError): ref CatchableError =
+  ## What the failure `e` of the QUIC handshake is to the caller, who has no fallback: a
+  ## timeout like any other, if it is one.
+  if remainingMs(l.ends) <= 0 and not (e of QuicTlsError): l.timeoutError() else: e
+
 # --- WebSocket-over-h3, sync (a background pump thread) -----------------------
 # QUIC needs its timers serviced continuously or the connection idle-times-out, but
 # a sync app only calls in during send/receive. So a WebSocket has a pump thread
@@ -1287,30 +1317,37 @@ when compileOption("threads"):
     ## (single) thread, then hand the connection to a pump thread. Returns the pump
     ## and the response :status and fields (the caller checks 200). `tls` is navi's full TLS
     ## policy, honoured exactly as in `h3Open` (trust store, client credential,
-    ## cipher bounds, SPKI pins and verify callback). ONE budget, `connectMs` (or,
-    ## falling back like the sync `connect`, `totalMs`; 0 = a 30s default), covers
-    ## everything: the QUIC handshake, the wait for the peer's SETTINGS, and the wait
-    ## for the CONNECT response, so neither a black-holed UDP path nor a server that
-    ## stalls after QUIC completes can hang the caller past it.
-    ## `readMs` (0 = block indefinitely) is carried to the pump as the per-read stall
+    ## cipher bounds, SPKI pins and verify callback). `WsH3Limit` bounds everything: the
+    ## QUIC handshake, the wait for the peer's SETTINGS, and the wait for the CONNECT
+    ## response, so neither a black-holed UDP path nor a server that stalls after QUIC
+    ## completes can hang the caller past it.
+    ## `readMs` (0 = block indefinitely) is also carried to the pump as the per-read stall
     ## bound `wsRecv` enforces, mirroring h1/h2 where each read is bounded by the
     ## configured readMs.
     let name = if sni.len > 0: sni else: host
-    let dial = initH3Dial(h3Addrs(host, port, tls), connectMs, totalMs, tls)
-    let h = h3Connect(dial, port, name, authority, tls)
-    template failWs(msg: string) =
-      # `msg` first: navi_h3_close is free to record a reason of its own.
-      let e = newException(QuicError, msg)
+    let limit = initWsH3Limit(connectMs, readMs, totalMs)
+    let dial = initH3Dial(h3Addrs(host, port, tls), limit.budgetMs, 0, tls)
+    let h = try: h3Connect(dial, port, name, authority, tls)
+            except QuicError as e: raise limit.openFailure(e)
+    template failWs(e: ref CatchableError) =
+      let failure = e        # first: navi_h3_close is free to record a reason of its own
       navi_h3_close(h)
-      raise e
+      raise failure
+    template failWs(msg: string) = failWs(newException(QuicError, msg))
     var ended = ""
+    var stalled = deadlineAfter(readMs)
     template pumpWs(waitingFor: string) =
-      ## One cycle, within what the connect has left of the budget. A connection that ends
+      ## One cycle, within what is left of the limits. A connection that ends
       ## is reported by the next call: the server may have closed it right behind what the
       ## caller waits for, so that is looked for once more.
       if ended.len > 0: failWs(ended)
-      let leftMs = remainingMs(dial.deadline)
-      if leftMs <= 0: failWs("navi: h3 WebSocket handshake timed out")
+      if limit.spent: failWs(limit.timeoutError())
+      var leftMs = if limit.answerMs > 0: limit.answerMs else: maxBudgetMs
+      if readMs > 0:
+        let ms = remainingMs(stalled)
+        if ms <= 0:
+          failWs(newException(response.TimeoutError, readTimeoutMsg(readMs)))
+        leftMs = min(leftMs, ms)
       if navi_h3_pump(h, cint(leftMs)) != 0:
         ended = h3Reason("navi: the HTTP/3 connection failed before " & waitingFor)
       elif navi_h3_draining(h) != 0:
@@ -1328,6 +1365,7 @@ when compileOption("threads"):
     let reqHdr = encodeH3Fields(headers)
     let sid = navi_h3_open_connect(h, path.cstring, reqHdr.cstring, "websocket".cstring)
     if sid < 0: failWs(h3Reason("navi: h3 Extended CONNECT failed"))
+    stalled = deadlineAfter(readMs)
     var status: clong
     var hbuf = newString(16 * 1024)
     var ready: cint

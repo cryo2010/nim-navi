@@ -414,17 +414,21 @@ const settingsWaitId = -1'i64
   ## never negative, so it cannot collide with one (and a WebSocket owns a dedicated
   ## connection, so there is only ever one waiter).
 
-proc awaitPeerSettings(qc: QuicConn) {.async.} =
+proc awaitPeerSettings(qc: QuicConn, readMs: int) {.async.} =
   ## Park until the peer's SETTINGS frame has been received (RFC 9114 7.2.4). The
   ## reader completes every parked progress future on each cycle that moved bytes, and
   ## SETTINGS can only arrive on such a cycle, so this re-checks the C-side flag
   ## exactly like a parked header/body pull. Returns early if the connection dies; the
-  ## caller re-checks `alive`.
+  ## caller re-checks `alive`. Waits for `readMs` at most, unless that is 0.
+  if readMs > 0: qc.limits[settingsWaitId] = H3ReadLimit(ms: readMs)
+  qc.startWait(settingsWaitId)
+  defer: qc.limits.del(settingsWaitId)
   while qc.alive and navi_h3_peer_settings_seen(qc.c) == 0:
+    qc.checkExpired(settingsWaitId)
     await waitProgress(qc, settingsWaitId)
 
 proc openConnect*(qc: QuicConn, path: string, headers: seq[(string, string)],
-                  protocol: string): Future[tuple[sid: int64, status: int,
+                  protocol: string, readMs = 0): Future[tuple[sid: int64, status: int,
                                 headers: seq[(string, string)]]] {.async.} =
   ## Open an Extended CONNECT tunnel with `:protocol` and await its response head. The
   ## stream is left open for tunnelSend/tunnelRecv.
@@ -433,10 +437,10 @@ proc openConnect*(qc: QuicConn, path: string, headers: seq[(string, string)],
   ## first (RFC 9220 / RFC 8441 3): a server that does not support Extended CONNECT
   ## then fails fast with a clear `ProtocolError` instead of late via a stream reset
   ## (#393). The h2 mux gates the same way (h2mux_common.openConnect), with the same
-  ## error type and wording. The whole open is bounded by the caller's timeout guard
-  ## (`config.totalMs`), as on h2.
+  ## error type and wording. Each wait for the server is bounded by `readMs`, and the
+  ## whole open by the caller's timeout guard, as on h2.
   if not qc.alive: raise newException(QuicError, "navi HTTP/3 connection closed")
-  await qc.awaitPeerSettings()
+  await qc.awaitPeerSettings(readMs)
   if not qc.alive:
     raise newException(QuicError,
       "navi HTTP/3 connection closed before the server's SETTINGS")
@@ -446,9 +450,11 @@ proc openConnect*(qc: QuicConn, path: string, headers: seq[(string, string)],
   let sid = navi_h3_open_connect(qc.c, path.cstring, reqHdr.cstring, protocol.cstring)
   if sid < 0: raise newException(QuicError, "navi: HTTP/3 Extended CONNECT failed to open")
   qc.unread.incl sid
+  qc.limitReads(sid, readMs)
   wake(qc)
   try:
     let (status, fields) = await qc.awaitHeaders(sid)
+    qc.limits.del(sid)   # `receive` has its own
     return (sid, status, fields)
   except CatchableError:
     qc.freeStream(sid)   # reset before headers (#277): free the C stream, don't leak it

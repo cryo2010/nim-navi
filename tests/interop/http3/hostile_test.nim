@@ -24,6 +24,7 @@ let stingy = port + 6          # allows five requests, and ends none that is giv
 let careless = port + 7        # allows any number, and ends none that is given up either
 let slow = port + 5            # a relay that lets about 1 MB a second through
 let hasty = port + 8           # drops a connection that was idle for a second
+let mute = port + 9            # says nothing after the handshake
 
 proc logged(start: string): int =
   for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
@@ -575,6 +576,25 @@ proc testIdle() =
 proc ws(api: Navi, path: string): auto =
   now api.websocket("wss" & origin[5 .. ^1] & path)
 
+proc testSilentWebSocket() =
+  ## The open of a WebSocket ends with a `TimeoutError`, whichever limit there is and
+  ## whatever the server leaves out.
+  for via in [port, mute]:
+    for (connect, read, total) in [(300, 0, 0), (0, 300, 0), (0, 0, 300), (300, 5000, 0),
+                                   (5000, 300, 0), (5000, 0, 300)]:
+      let api = client(total = total, read = read, http = {H3})
+      api.config.timeouts.connect = connect
+      let left = seen("left")
+      var why = ""
+      let ms = timed:
+        try: discard now api.websocket("wss://localhost:" & $via & "/never")
+        except naviresp.TimeoutError as e: why = e.msg
+      doAssert why.len > 0 and ms in 290 .. 1500,
+        $via & " " & $(connect, read, total) & ": \"" & why & "\" after " & $ms & " ms"
+      if via == port: doAssert waitUntil(seen("left") == left + 1), "left open"
+      now api.close()
+  echo "a WebSocket open ran into its limits"
+
 proc testBrokenWebSocket() =
   ## A connection that fails with the datagram that accepts the WebSocket delivers what it
   ## has, and then its end.
@@ -638,5 +658,6 @@ run testCapChanges
 run testRefusedBody
 run testLateError
 run testIdle
+run testSilentWebSocket
 run testBrokenWebSocket
 run testManyWebSockets
