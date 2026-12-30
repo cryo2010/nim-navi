@@ -755,6 +755,7 @@ proc scanUtf8*(v: var WsUtf8Scanner, chunk: string): bool =
     let want = utf8SeqLen(uint8(v.carry[0]))
     let take = min(want - v.carryLen, chunk.len)
     for i in 0 ..< take:
+      if (uint8(chunk[i]) and 0xC0'u8) != 0x80'u8: return false   # not to wait for the rest
       v.carry[v.carryLen] = chunk[i]
       inc v.carryLen
     start = take
@@ -775,3 +776,32 @@ proc scanUtf8*(v: var WsUtf8Scanner, chunk: string): bool =
     for i in 0 ..< v.carryLen: v.carry[i] = chunk[stop + i]
   if stop <= start: return true
   isValidUtf8(chunk.toOpenArray(start, stop - 1))
+
+# --- a message sent in fragments ---
+
+type
+  WsFragmenter* = object
+    ## The frames of a message that is sent as it is produced: any number of `fragment`s
+    ## and then `last`. Both raise `ValueError` for text that is not UTF-8, which a
+    ## fragment may cut in the middle of a code point.
+    binary*: bool
+    started: bool
+    utf8: WsUtf8Scanner
+
+proc next(m: var WsFragmenter, data: string, fin: bool): string =
+  let opcode = if m.started: opContinuation elif m.binary: opBinary else: opText
+  m.started = true
+  encodeFrame(opcode, data, fin = fin)
+
+proc fragment*(m: var WsFragmenter, data: string): string =
+  ## The frame that carries `data`.
+  if not m.binary:
+    var utf8 = m.utf8                    # which stays as it is when `data` is refused
+    if not utf8.scanUtf8(data): raise newException(ValueError, notText)
+    m.utf8 = utf8
+  m.next(data, fin = false)
+
+proc last*(m: var WsFragmenter): string =
+  ## The empty frame that ends the message.
+  if m.utf8.midCodePoint: raise newException(ValueError, notText)
+  m.next("", fin = true)

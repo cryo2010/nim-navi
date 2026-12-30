@@ -560,6 +560,33 @@ suite "websocket message assembly":
       else:
         expect WsMessageTooLarge: discard d.next(f, max, a.held)
 
+  test "the fragmenter should make one message of what it is given":
+    template assembled(m: WsFragmenter, parts: openArray[string]): WsMessage =
+      var d: WsDecoder
+      var a: WsAssembler
+      var f: Frame
+      for part in parts: d.feed(m.fragment(part))
+      d.feed(m.last)
+      var o: WsOutcome
+      while d.next(f):
+        check not o.ready
+        o = a.offer(move(f))
+      check o.ready
+      o.message
+    var text, empty: WsFragmenter
+    check text.assembled(["a\xe2", "", "\x82\xac"]).data == "a\u20ac"
+    check empty.assembled([""]).kind == wmText
+    var binary = WsFragmenter(binary: true)
+    check binary.assembled(["\xff"]) == WsMessage(kind: wmBinary, data: "\xff")
+
+  test "the fragmenter should refuse text that is not UTF-8":
+    var m: WsFragmenter
+    discard m.fragment("\xe2")
+    expect ValueError: discard m.fragment("a")       # and that has not been taken in
+    expect ValueError: discard m.last
+    discard m.fragment("\x82\xac")
+    discard m.last
+
 suite "websocket message copy path (#411)":
   # `offer` takes the frame as a `sink` and moves the payload through the
   # assembler into the delivered message, so a received message is no longer
