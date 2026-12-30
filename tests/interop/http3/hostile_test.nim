@@ -23,6 +23,7 @@ let unwilling = port + 4       # sends a GOAWAY after each handshake
 let stingy = port + 6          # allows five requests, and ends none that is given up
 let careless = port + 7        # allows any number, and ends none that is given up either
 let slow = port + 5            # a relay that lets about 1 MB a second through
+let hasty = port + 8           # drops a connection that was idle for a second
 
 proc logged(start: string): int =
   for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
@@ -557,6 +558,20 @@ proc testLateError() =
   now api.close()
   echo "an error was not lost behind the data it came with"
 
+proc testIdle() =
+  ## A request that follows a pause goes out on a new connection if the server must have
+  ## dropped the old one by then. A POST could not be sent again.
+  let api = client(via = hasty)
+  for round in 1 .. 3:
+    let ms = timed:
+      let r = now api.post(origin & "/ok", body = "b")
+      doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
+    doAssert ms < 1000, $ms
+    doAssert seen("joined") == round
+    os.sleep(if round == 1: 1100 else: 2000)        # the event loops sleep as well
+  now api.close()
+  echo "a connection that was idle for too long was not used"
+
 proc ws(api: Navi, path: string): auto =
   now api.websocket("wss" & origin[5 .. ^1] & path)
 
@@ -600,4 +615,5 @@ run testCappedDrip
 run testCapChanges
 run testRefusedBody
 run testLateError
+run testIdle
 run testBrokenWebSocket

@@ -312,6 +312,7 @@ struct H3Conn {
   std::unordered_map<int64_t, Stream> streams;   // by id; see Stream for how long
   std::size_t held = 0;     // memory that is kept for released streams only
   std::uint64_t opened = 0;   // when the last stream was opened on it, 0 = none was
+  std::uint64_t last_io = 0;  // when a datagram last went out or was taken in
   // The first error on the connection (`fail`). It is of no use after that, though ngtcp2
   // does not say so: it would go on waiting for a peer that has been told nothing.
   bool failed = false;
@@ -347,6 +348,9 @@ struct H3Conn {
     if (fd >= 0) ::close(fd);
   }
 };
+
+// The idle timeout we advertise (see navi_h3_new).
+constexpr std::uint64_t kMaxIdle = 30 * NGTCP2_SECONDS;
 
 // Released streams may keep this much of their requests before the connection gets no new
 // ones: a server that acknowledges nothing must not make a client hoard bodies.
@@ -1763,7 +1767,9 @@ int navi_h3_handshake_done(H3Conn *c) {
 }
 
 ngtcp2_ssize navi_h3_send(H3Conn *c, std::uint8_t *buf, std::size_t buflen) {
-  return send_step(c, {buf, buflen});
+  const ngtcp2_ssize n = send_step(c, {buf, buflen});
+  if (n > 0) c->last_io = now_ns();
+  return n;
 }
 
 // Returns 0 on success, 1 if the peer closed the connection gracefully (a clean end,
@@ -1777,7 +1783,10 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
   g_authentic = false;
   int rv = ngtcp2_conn_read_pkt(c->conn, &c->path, &pi, pkt, len, now_ns());
   if (g_authentic) c->peer_answered = true;
-  if (rv == 0) return 0;
+  if (rv == 0) {
+    c->last_io = now_ns();
+    return 0;
+  }
   // A received CONNECTION_CLOSE (closing/draining) or a drop-connection signal is the
   // peer ending the connection, not an I/O failure. Flag it and report it distinctly;
   // do not log it as an error.
@@ -1814,10 +1823,25 @@ static bool used_up(H3Conn *c) {
   return !wanted || (unended && now_ns() - c->opened > NGTCP2_SECONDS);
 }
 
+// Whether the server has dropped the connection by now, without a word: it does so when the
+// lesser of the two idle timeouts has passed (RFC 9000 10.1). What we send needs time to
+// get there, so a little earlier too. ngtcp2 would not tell: its own idle timer starts anew
+// with a datagram that has been waiting in the socket all the while.
+static bool idled_out(H3Conn *c) {
+  std::uint64_t limit = kMaxIdle;
+  const auto *peer = ngtcp2_conn_get_remote_transport_params(c->conn);
+  if (peer && peer->max_idle_timeout > 0) limit = std::min(limit, peer->max_idle_timeout);
+  const std::uint64_t margin = std::min({3 * ngtcp2_conn_get_pto(c->conn),
+                                         std::uint64_t{NGTCP2_SECONDS}, limit / 2});
+  return now_ns() - c->last_io >= limit - margin;
+}
+
 // 1 if a new request may start, as far as is known: not closed, no GOAWAY, not too much
-// kept for old ones (kMaxHeld), and not used up.
+// kept for old ones (kMaxHeld), not used up, and not idle for too long. Ask before
+// navi_h3_service, which would take in what is no sign of life any more.
 int navi_h3_accepts(H3Conn *c) {
-  return c->draining || c->goaway || c->failed || c->held > kMaxHeld || used_up(c) ? 0 : 1;
+  return c->draining || c->goaway || c->failed || c->held > kMaxHeld || used_up(c) ||
+         idled_out(c) ? 0 : 1;
 }
 
 // 1 if a stream was reset and navi_h3_flush has not been called since.
@@ -2246,7 +2270,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
 
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
-    settings.initial_ts = now_ns();
+    settings.initial_ts = c->last_io = now_ns();
     // Bound the QUIC handshake by navi's connect budget. ngtcp2 defaults this to
     // UINT64_MAX, so a black-holed UDP port used to stall until the 30s idle timer
     // fired no matter what connectMs said (#432); with it set, ngtcp2 fails the
@@ -2276,7 +2300,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
     // lost close datagram, a killed process) instead of leaving that entirely to the
     // server's policy. 30 s is comfortably above the 15 s keep-alive PING below, so a
     // pooled-but-idle connection is kept alive by the PINGs and never trips this.
-    params.max_idle_timeout = 30 * NGTCP2_SECONDS;
+    params.max_idle_timeout = kMaxIdle;
 
     ngtcp2_cid dcid, scid;
     dcid.datalen = 16;

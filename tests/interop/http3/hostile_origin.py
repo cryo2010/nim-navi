@@ -30,8 +30,8 @@ what /hole wants lost) and <port> + 3 (every eighth, in both directions). The on
 + 5 loses nothing, but takes a millisecond for each datagram of the client. The origin on
 <port> + 4 sends a GOAWAY after each handshake. Those on <port> + 6 and + 7
 ignore that the client gives a request up. The first allows five on a connection, never more,
-the other as many as one likes. <port> + 1 is http/1.1 over TCP, which
-answers "tcp".
+the other as many as one likes. The one on <port> + 8 drops a connection that was idle for a
+second. <port> + 1 is http/1.1 over TCP, which answers "tcp".
 Usage: hostile_origin.py <port> <cert> <key>"""
 import asyncio
 import os
@@ -328,6 +328,9 @@ async def main(port, cert, key):
     await serve("127.0.0.1", port + 4, configuration=config, create_protocol=Unwilling)
     await serve("127.0.0.1", port + 6, configuration=config, create_protocol=Stingy)
     await serve("127.0.0.1", port + 7, configuration=config, create_protocol=Careless)
+    hasty = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN, idle_timeout=1.0)
+    hasty.load_cert_chain(cert, key)
+    await serve("127.0.0.1", port + 8, configuration=hasty, create_protocol=Origin)
     await loop.create_datagram_endpoint(lambda: SlowRelay(("127.0.0.1", port)),
                                         local_addr=("127.0.0.1", port + 5))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

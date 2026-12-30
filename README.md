@@ -847,7 +847,7 @@ Connection reuse is automatic. Each client keeps an idle-connection pool keyed b
 
 An idle HTTP/1.1 connection has to be quiet: navi looks at it when the response has been read and again right before the next request, and closes it instead if the server has closed it or if anything at all is waiting to be read. HTTP/1.1 has no request ids, so bytes that nobody asked for would otherwise pass for the answer to the next request on that connection. The look cannot be airtight, as such bytes (or the close) may also arrive just after it. Where one connection carries the requests of different users and the origin is not trusted to answer each exactly once, send `Connection: close`, or use HTTP/2, where every frame names its stream.
 
-On an idle HTTP/2 or HTTP/3 connection the server may send frames at any time. The async clients read them as they come. The sync client takes them in before it uses the connection again, without waiting: it answers pings and SETTINGS, and closes the connection if the server closed it or sent a GOAWAY.
+On an idle HTTP/2 or HTTP/3 connection the server may send frames at any time. The async clients read them as they come. The sync client takes them in before it uses the connection again, without waiting: it answers pings and SETTINGS, and closes the connection if the server closed it or sent a GOAWAY. An HTTP/3 connection whose negotiated idle timeout has passed, or is about to, is replaced on every client.
 
 Pool sizing is configurable: `maxIdleConnsPerHost` caps idle connections per origin (default 8), `maxIdleConns` caps them globally, and `idleConnTimeout` evicts and closes a connection that has sat idle too long (never handing out a stale one). All default to no limit beyond the per-host cap.
 

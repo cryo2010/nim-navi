@@ -304,7 +304,7 @@ HOSTILE = [
     ("a response that is too large is read to its end", CPP,
      "{ return s.done || s.too_large; }", "{ return s.done; }", ["testCappedDrip", "testCapChanges"]),
     ("a connection without a stream left is kept", CPP,
-     "|| used_up(c) ? 0 : 1;", "? 0 : 1;",
+     "|| used_up(c) ||\n         idled_out(c)", "||\n         idled_out(c)",
      where(["testUsedUp"], backends=("asyncdispatch", "chronos"))),
     ("abandoned requests count for nothing", CPP,
      "s.held = kStreamCost + s.head + s.req_body.size();", "s.held = s.req_body.size();",
@@ -347,6 +347,8 @@ HOSTILE = [
     ("a body whose trailers come after the deadline is ended", QUIC,
      "    let ms = remainingMs(c.deadline)\n", "    let ms = max(1, remainingMs(c.deadline))\n",
      {"sync": ["testProducerFails"]}),
+    ("a connection that was idle for too long is used", CPP,
+     "used_up(c) ||\n         idled_out(c)", "used_up(c)", ["testIdle"]),
 ]
 SUITES = {"verify.sh": MUTANTS, "hostile.sh": HOSTILE}
 

@@ -43,7 +43,8 @@ when defined(naviHttp3):
     ## Reusing it past that point would submit a request onto a connection that is
     ## already gone -- an indeterminate, non-replayable failure for a POST. Below the
     ## threshold, re-open pre-emptively instead: a cold connect is provably
-    ## pre-submit, so every method stays safe.
+    ## pre-submit, so every method stays safe. (Of a server that allows less than 30 s
+    ## the driver knows: see `alive`.)
 export sse.SseEvent, sse.defaultSseMinRetryMs
 
 claimEntry("navi")

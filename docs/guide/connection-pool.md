@@ -56,7 +56,8 @@ where every frame names its stream.
 
 **HTTP/2 and HTTP/3.** The server may send frames on an idle connection. The async clients read them as they come. The
 sync client takes them in before it uses the connection again: it answers pings and settings, and closes the connection
-if the server has closed it or sent a GOAWAY.
+if the server has closed it or sent a GOAWAY. An HTTP/3 connection whose negotiated idle timeout has passed, or is about
+to, is replaced on every client.
 :::
 
 ## HTTP/2 keepalive

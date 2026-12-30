@@ -204,9 +204,10 @@ proc navi_h3_recv*(c: pointer, pkt: pointer, len: csize_t): cint {.importc, cdec
 proc navi_h3_draining*(c: pointer): cint {.importc, cdecl.}
   ## 1 once the peer has gracefully closed the connection (CONNECTION_CLOSE / draining).
 proc navi_h3_accepts*(c: pointer): cint {.importc, cdecl.}
+  ## 0 once the peer has closed the connection, sent a GOAWAY or must have dropped it
+  ## because it was idle for too long
 proc navi_h3_reset_waiting*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_writing*(c: pointer): cint {.importc, cdecl.}
-  ## 0 once the peer has closed the connection or sent a GOAWAY
 proc navi_h3_max_datagrams*(): cint {.importc, cdecl.}
 proc navi_h3_timeout_ms*(c: pointer): uint64 {.importc, cdecl.}
 proc navi_h3_handle_timeout*(c: pointer): cint {.importc, cdecl.}
@@ -685,10 +686,11 @@ proc alive*(c: QuicConn): bool =
   ## Whether the connection is still usable: the handle is open, and among what has
   ## arrived since the last request there was no error, CONNECTION_CLOSE or GOAWAY. The
   ## sync backend runs no background pump, so this takes that in, and answers it; it never
-  ## waits, so a pool can call it before handing the connection to the next request. It
-  ## cannot see a connection the peer dropped silently: callers re-open on the `QuicError`
-  ## that the next request then gets.
-  c.handle != nil and navi_h3_service(c.handle) == 0 and
+  ## waits, so a pool can call it before handing the connection to the next request. One
+  ## that has been idle for as long as the peer allows, or nearly, is over as well. Of any
+  ## other that the peer dropped silently it cannot know: callers re-open on the
+  ## `QuicError` that the next request then gets.
+  c.handle != nil and navi_h3_accepts(c.handle) != 0 and navi_h3_service(c.handle) == 0 and
     navi_h3_accepts(c.handle) != 0 and navi_h3_flush(c.handle) == 0
 
 type H3Leftover* = object

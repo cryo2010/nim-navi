@@ -113,6 +113,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   request. Every later use now raises the error, or goes out on a new connection. On all
   three native clients this includes a server that closes a stream HTTP/3 cannot do without
   (#548).
+- **HTTP/3: a request no longer goes out on a connection that the server has dropped for
+  being idle.** It failed after 10 s, and a POST could not be sent again. navi now looks at
+  the idle timeout that both sides agreed on before it uses a connection again (#549).
 - **sync: a WebSocket over HTTP/3 no longer hangs when its connection fails while it is
   opened.** A `receive` without a timeout waited for good (#568).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
