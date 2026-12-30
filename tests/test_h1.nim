@@ -344,6 +344,18 @@ suite "h1 parse":
     except ValueError as e: msg = e.msg
     check "chunk size" in msg
 
+  test "the h1 parser should take a chunk size for what it says, or refuse it (#518)":
+    # Each was read as a size: the first two wrapped around, to 5 and to the last chunk.
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    for size in ["10000000000000005", "10000000000000000", "0x5", "#5", "0_5", "5_",
+                 "+5", "-5", " 5", "5 5", "", ";a=b"]:
+      checkpoint size
+      expect ValueError:
+        discard parseAll(head & size & "\r\nhello\r\n0\r\n\r\n")
+    for size in ["5", "00000000000000000005", "5 ", "5;a=b", "5 \t;a"]:
+      checkpoint size
+      check parseAll(head & size & "\r\nhello\r\n0\r\n\r\n").body == "hello"
+
   test "the h1 parser should reject chunk data not terminated by CRLF (#244)":
     # The two bytes after chunk-data must be CRLF (RFC 9112 7.1). A missing CRLF is
     # a framing desync: without the check it is silently consumed, a corrupted body

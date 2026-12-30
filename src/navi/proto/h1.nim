@@ -446,6 +446,28 @@ proc finishHeaders(p: var H1Parser) =
     p.bodyMode = bmUntilClose
     p.state = stBody
 
+proc parseChunkSize(line: string): int =
+  ## The size in a chunk-size line, without its extensions (RFC 9112 7.1): hex digits and
+  ## nothing else, unlike `parseHexInt`, which takes `0x5`, `#5` and `0_5` as well and
+  ## wraps around. A size that another recipient reads differently desynchronises the
+  ## connection. Some servers pad the digits with blanks on the right.
+  const maxChunkSize = min(1'i64 shl 40, high(int).int64 - 2)
+    ## Far above any real chunk; `remaining + 2` must not overflow (#274).
+  let semi = line.find(';')
+  let hex = (if semi < 0: line else: line[0 ..< semi]).strip(leading = false,
+                                                             chars = {' ', '\t'})
+  var size = 0'i64
+  for c in hex:
+    let digit = case c
+      of '0' .. '9': ord(c) - ord('0')
+      of 'a' .. 'f': ord(c) - ord('a') + 10
+      of 'A' .. 'F': ord(c) - ord('A') + 10
+      else: raise newException(ValueError, "h1: invalid chunk size")
+    size = size shl 4 or digit
+    if size > maxChunkSize: raise newException(ValueError, "h1: invalid chunk size")
+  if hex.len == 0: raise newException(ValueError, "h1: invalid chunk size")
+  size.int
+
 proc step(p: var H1Parser): bool =
   ## Advance one unit of work; returns false when it needs more bytes.
   case p.state
@@ -484,17 +506,7 @@ proc step(p: var H1Parser): bool =
   of stChunkSize:
     var line: string
     if not p.takeLine(line): return false
-    let semi = line.find(';')
-    let hex = (if semi < 0: line else: line[0 ..< semi]).strip()
-    p.remaining = parseHexInt(hex)
-    # parseHexInt wraps on overflow; a negative or absurd size would slice out
-    # of bounds (RangeDefect) or overflow `remaining + 2`. Reject it as a
-    # catchable error (fuzz-found). The bound is far above any real chunk; use an
-    # int64 literal so it is valid on a 32-bit `int` build too (`1 shl 40` overflows
-    # a 32-bit int) (#274).
-    const maxChunkSize = 1'i64 shl 40
-    if p.remaining < 0 or p.remaining.int64 > maxChunkSize:
-      raise newException(ValueError, "h1: invalid chunk size")
+    p.remaining = parseChunkSize(line)
     p.lineBytes = 0   # each chunk-size line is capped on its own, and the trailer
                       # section that a zero-size chunk opens starts a fresh count
     p.state = if p.remaining == 0: stTrailers else: stChunkData

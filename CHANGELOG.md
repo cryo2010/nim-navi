@@ -105,6 +105,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
+- **An HTTP/1.1 chunk size is read as it is, or refused.** One over 64 bits wrapped around, so
+  that `10000000000000005` counted as 5, and `0x5`, `#5` and `0_5` were sizes too. Behind a
+  proxy that reads them otherwise, a server could make navi take part of one response for
+  the next (#518).
 
 ### Fixed
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
