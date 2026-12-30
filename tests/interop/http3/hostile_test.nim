@@ -398,6 +398,59 @@ proc testRefusedBody() =
       discard now api.stream(POST, origin & "/refuse", body = stuck))
   echo "a refused body kept no request alive"
 
+proc testBegun() =
+  ## A GET is not sent again, over h2 or h1, once its response has begun.
+  let api = client()
+  template sentOnce(path: string, call: untyped) =
+    var failure: ref CatchableError
+    try: discard call
+    except CatchableError as e: failure = e
+    doAssert failure of IOError, path
+    doAssert not (failure of QuicError), path & ": " & $failure.name & ": " & failure.msg
+    doAssert waitUntil(seen("open " & path) == 1), path
+    doAssert logged("tcp") == 0, path
+  for what in ["interim", "head"]:
+    sentOnce("/begun/" & what & "?1", now api.get(twoWay & "/begun/" & what & "?1"))
+  sentOnce("/begun/interim?2", now api.stream.get(twoWay & "/begun/interim?2"))
+  now api.close()
+  echo "a response that had begun was not asked for twice"
+
+proc testStuck() =
+  ## A server that acknowledges everything but answers nothing: an attempt that times out
+  ## takes no later request with it.
+  let api = client()
+  api.served("/ok")
+  let before = logged("joined")
+  api.config.timeouts.attempt = 500
+  var error = ""
+  try: discard now api.get(origin & "/refuse")
+  except CatchableError as e: error = $e.name
+  doAssert error == "TimeoutError", error
+  api.config.timeouts.attempt = 0
+  api.served("/ok")
+  doAssert logged("joined") == before + 1
+  now api.close()
+  echo "an attempt that timed out left the connection to nobody else"
+
+proc testNoContent() =
+  ## Content where a response can have none. nghttp3 fails the connection for it, so the
+  ## caller gets an error, never the content, and the next request a new connection.
+  let api = client()
+  api.config.throwHttpErrors = false
+  for (verb, path) in [(GET, "/early/204"), (GET, "/early/304"), (HEAD, "/early/200")]:
+    for streamed in [false, true]:
+      var failed = false
+      try:
+        if streamed:
+          let s = now api.stream(verb, origin & path)
+          doAssert (now s.readChunk()) == "", path
+        else: discard now api.request(verb, origin & path)
+      except CatchableError: failed = true
+      doAssert failed, path & ", streamed: " & $streamed
+      api.served("/ok")
+  now api.close()
+  echo "content where there can be none was refused"
+
 proc testUnwilling() =
   ## A server that sends a GOAWAY after every handshake costs one connection for all who
   ## wait for it, not one for each. The connection is closed once nobody can use it, and
@@ -629,10 +682,9 @@ proc testUnanswered() =
         now s.close()
       else: result = (now api.request(POST, twoWay & path, body = "b")).httpVersion
     except naviresp.TimeoutError: result = "timeout"
-    except QuicSubmittedError: result = "lost"
+    except IOError, QuicError: result = "lost"     # after the response had begun, or before
   for limit in ["read", "attempt", "total"]:
     for streamed in [false, true]:
-      if streamed and limit == "attempt": continue   # (which is not for a stream())
       let api = client(via = mute)
       case limit
       of "read": api.config.timeouts.read = 2000
@@ -688,7 +740,7 @@ proc testUnanswered() =
   when not isSync:
     # What the caller gives up says nothing, unless it took half of the time there was.
     for (total, attempt, streamed, ms, counts) in [
-        (0, 0, false, 200, false), (0, 300, true, 200, false),     # (that is no limit of it)
+        (0, 0, false, 200, false), (0, 2000, true, 200, false), (0, 2000, true, 1300, true),
         (2000, 0, false, 200, false), (2000, 0, true, 200, false),
         (2000, 0, false, 1300, true), (2000, 0, true, 1300, true)]:
       let api = client(total = total)
@@ -873,16 +925,17 @@ proc testManyWebSockets() =
   proc threads(): seq[string] =
     when defined(linux):
       for kind, path in walkDir("/proc/self/task"): result.add path
-  let before = threads()
   proc open(n: int) =
     var sockets: seq[typeof(api.ws(""))]
     for _ in 1 .. n: sockets.add api.ws("/chat")
     for socket in sockets:
       doAssert (now socket.receive()).closeCode == 1000
       now socket.close()
+  open(1)                        # (which also starts the thread that looks names up)
+  let before = threads()
   open(3)
   let started = threads()
-  when isSync and defined(linux): doAssert started.len == before.len + 3
+  when isSync and defined(linux): doAssert started.len == before.len + 2
   for _ in 1 .. 10: open(3)
   doAssert threads() == started, "new threads"
   now api.close()
@@ -966,6 +1019,66 @@ proc testFork() =
     api.chat()
     api.close()
   echo "a child process opened WebSockets"
+proc testExpiry() =
+  ## A connection that was idle for `idleConnTimeout` is closed: by itself on async, with
+  ## the next request to any origin on sync.
+  let api = client(idle = 300)
+  api.served("/ok")
+  api.served("/ok")
+  doAssert (seen("joined"), seen("left")) == (1, 0)
+  when isSync:
+    pause(500)
+    doAssert (now api.get(twoWay & "/ok")).body == "ok"
+    doAssert waitUntil(seen("left") == 1)
+    doAssert seen("joined") == 2                 # (the other origin's)
+  else:
+    doAssert waitUntil(seen("left") == 1)
+  let before = seen("joined")
+  api.served("/ok")
+  doAssert seen("joined") == before + 1
+  now api.close()
+  echo "idle connections were closed"
+
+proc testDropped() =
+  ## A client that is dropped without `close` closes its connections.
+  proc one() = client().served("/ok")
+  one()
+  doAssert waitUntil(block:
+    GC_fullCollect()
+    seen("left") == 1)
+  echo "a dropped client closed its connection"
+
+when not isSync:
+  proc testSlowHandshake() =
+    ## A connection is there for its first request, though the handshake took longer than
+    ## `idleConnTimeout`, or the event loop is slow to get to the request.
+    for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
+      if line.startsWith("pid "):
+        let pid = Pid(parseInt(line[4 .. ^1]))
+        let api = client(idle = 100)
+        doAssert kill(pid, SIGSTOP) == 0
+        let r = api.get(origin & "/ok")
+        try: pause(700)
+        finally: discard kill(pid, SIGCONT)
+        doAssert (now r).httpVersion == "HTTP/3"
+        now api.close()
+    var done = false
+    proc hog() {.async.} =
+      while not done:
+        os.sleep(60)
+        await sleepAsync(when defined(useChronos): chronos.milliseconds(1) else: 1)
+    let hogging = hog()
+    for i in 0 ..< 40:
+      let api = client(idle = 1)
+      # In use, so that the task which looks for idle connections runs all along.
+      let busy = now api.stream(GET, twoWay & "/drip")
+      doAssert (now api.get(origin & "/ok")).httpVersion == "HTTP/3", $i
+      now busy.close()
+      now api.close()
+    done = true
+    now hogging
+    doAssert seen("joined") == 81
+    echo "new connections saw their first request"
 
 let all = commandLineParams()
 template run(name: untyped) =
@@ -979,6 +1092,9 @@ run testBusyProducer
 run testProducerFails
 run testLargeAnswer
 run testFlood
+run testBegun
+run testStuck
+run testNoContent
 run testUnwilling
 run testUsedUp
 run testAbandoned
@@ -1004,3 +1120,6 @@ run testManyWebSockets
 run testUnread
 run testEndedThread
 run testFork
+run testExpiry
+run testDropped
+when not isSync: run testSlowHandshake

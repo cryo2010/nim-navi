@@ -3,17 +3,17 @@
 ## so a TLS write lost the read its notifications, and the end of a wait whose connection
 ## was closed took the registration of whatever socket had the number by then.
 import unittest
-import std/[atomics, heapqueue, importutils, nativesockets, net, os]
+import std/[atomics, heapqueue, importutils, nativesockets, net, os, sequtils]
 from std/openssl import SSL_shutdown
 import navi/backend/asyncdispatch as be
-import navi/backend/openssl_ctx
+import navi/backend/[fairness, openssl_ctx]
 import ./support_port, ./support_tls
 when defined(windows):
   from std/winlean import shutdown, Handle, getCurrentProcess, closeHandle, DWORD, WINBOOL
   proc getProcessHandleCount(process: Handle, count: ptr DWORD): WINBOOL
     {.stdcall, importc: "GetProcessHandleCount", dynlib: "kernel32".}
 else:
-  from std/posix import shutdown
+  from std/posix import shutdown, fcntl, F_DUPFD
 
 privateAccess(be.Conn)         # for the number of its socket
 
@@ -36,12 +36,15 @@ type
     cert, key: string
     step: ptr Atomic[int]
     amount, got: ptr Atomic[int]
+    accepted: ptr Atomic[bool]
 
   StepPeer = ref object
     ## A peer that does one thing at a time, when told to.
     port: int
     tls: bool
     step, amount, got: Atomic[int]
+    accepted: Atomic[bool]   ## the thread opens and closes no more sockets of its own
+    done: bool
     thread: Thread[StepCtx]
 
 const sayEvery = 1 shl 16
@@ -50,11 +53,15 @@ var running: seq[StepPeer]     # the threads use their peer's memory, whatever h
 
 proc serveSteps(ctx: StepCtx) {.thread.} =
   {.cast(gcsafe).}:
+    # Before the port is known: a test that ends early takes the files with it.
+    let tls = if ctx.tls: newContext(verifyMode = CVerifyNone, certFile = ctx.cert,
+                                     keyFile = ctx.key)
+              else: nil
     let listener = listenAnywhere(rcvBuf)
     var client: Socket
     listener.accept(client)
     listener.close()
-    let tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert, keyFile = ctx.key)
+    ctx.accepted[].store(true)
     var buf = newString(sayEvery)
     var byte = '.'
     try:
@@ -83,7 +90,7 @@ proc serveSteps(ctx: StepCtx) {.thread.} =
     except CatchableError: discard             # the client left; the test counts bytes
     # Without a close_notify, and with bytes unread that makes it a reset.
     client.getFd.close()
-    tls.destroyContext()
+    if tls != nil: tls.destroyContext()
 
 proc startSteps(tls = true): StepPeer =
   result = StepPeer(tls: tls)
@@ -91,7 +98,7 @@ proc startSteps(tls = true): StepPeer =
   let pki = testPki()
   createThread(result.thread, serveSteps, StepCtx(tls: tls, cert: pki.path("valid"),
     key: pki.dir / "leaf.key", step: addr result.step, amount: addr result.amount,
-    got: addr result.got))
+    got: addr result.got, accepted: addr result.accepted))
   result.port = awaitPort()
 
 proc tell(peer: StepPeer, step: Step, amount = 1) =
@@ -104,12 +111,31 @@ proc tell(peer: StepPeer, step: Step, amount = 1) =
 proc finish(peer: StepPeer) =
   peer.step.store(stFinish.ord)
   joinThread(peer.thread)
+  peer.done = true
   when defined(windows): discard closeHandle(peer.thread.handle)   # Nim leaves it open
 
 proc dial(peer: StepPeer): Conn =
   var cfg = defaultTls()
   cfg.caFile = testPki().path("ca")
   waitFor be.connect("127.0.0.1", peer.port, peer.tls, cfg, ProxyTarget())
+
+proc taking(peer: StepPeer, conn: Conn): SocketHandle =
+  ## Close `conn`, and give its number to a new connection to `peer`, without a turn of the
+  ## event loop. Windows cannot be told which number to use.
+  when defined(windows):
+    conn.closeSync()
+    result = net.dial("127.0.0.1", Port(peer.port)).getFd
+  else:
+    let next = net.dial("127.0.0.1", Port(peer.port)).getFd
+    for _ in 1 .. patienceMs:              # until no thread can take the number first
+      if running.allIt(it.done or it.accepted.load): break
+      os.sleep(1)
+    result = conn.fd.SocketHandle
+    conn.closeSync()
+    # (fails if the number is not free, where `dup2` would take it from its owner)
+    let got = fcntl(next, F_DUPFD, result.cint)
+    doAssert got == result.cint, "the number " & $result.cint & " is in use"
+    next.close()
 
 proc pause(ms: int) = waitFor sleepAsync(ms)
 proc within[T](fut: Future[T], ms = patienceMs): bool = waitFor be.withinMs(fut, ms)
@@ -184,6 +210,28 @@ suite "waits on a connection, asyncdispatch":
       echo "  ", (if tls: "TLS " else: "plain "), (if writing: "write" else: "read"),
            ": number reused ", reused, "/10"
       check reused > 0
+
+  test "a read that waits for its turn should not take the bytes of the next socket":
+    for tls in [false, true]:
+      let peer = startSteps(tls)
+      let conn = peer.dial()
+      os.sleep(naviFairSliceUs div 1000 + 1)     # the slice is spent: it yields first
+      let read = conn.recvSome()
+      check not read.finished
+      let other = startSteps(tls = false)
+      let next = other.taking(conn)
+      next.setBlocking(false)
+      register(next.AsyncFD)
+      other.tell(stSay, 5)
+      os.sleep(50)
+      check within(read, 5000)
+      check read.failed and read.error of IOError
+      let bytes = recv(next.AsyncFD, 100)
+      check within(bytes, 5000)
+      check bytes.finished and bytes.read.len == 5
+      closeSocket(next.AsyncFD)
+      peer.finish()
+      other.finish()
 
   test "a read should go on while a write is parked, and after it":
     let peer = startSteps()

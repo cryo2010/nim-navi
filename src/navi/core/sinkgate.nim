@@ -24,9 +24,7 @@
 ## the sink. A false positive (it streams a body that later turns out NOT to be
 ## final) would be a correctness bug, so `wantsDelivery` errs toward `false`.
 
-import ./headers, ./request, ./redirect, ./retry, ./cancel
-when not defined(js):
-  import ./digest
+import ./headers, ./request, ./redirect, ./retry, ./cancel, ./digest
 
 type
   SinkGate* = ref object
@@ -85,11 +83,9 @@ proc wantsDelivery*(g: SinkGate, httpVersion: string, status: int,
     # is not the final response.
     if g.hopReplayable or not preservesBody(status, g.hopVerb):
       return false
-  when not defined(js):
-    if g.digestReady and status == 401:
-      let chal = bestChallenge(headers.getAll("www-authenticate"))
-      if chal.isSome:
-        return false
+  if g.digestReady and status == 401 and
+     bestChallenge(headers.getAll("www-authenticate")).isSome:
+    return false
   if shouldRetryAfterResponse(g.attempt, status, g.retryReplayable, g.retryVerb,
                               g.policy):
     return false

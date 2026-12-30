@@ -4,10 +4,6 @@
 
 # --- WebSocket (RFC 6455) ---
 
-export ws.WsMessage, ws.WsMessageKind, ws.closeNormal, ws.closeGoingAway,
-       ws.closeProtocolError, ws.closeMessageTooBig, ws.closeNoStatus,
-       ws.closeAbnormal, ws.WsMessageTooLarge, ws.WsHandshakeError
-
 type
   WsKind = enum wkH1, wkH2, wkH3
   WsH2 = ref object
@@ -57,15 +53,24 @@ type
     sendMs: int               ## `timeouts.total` at the open: the bound on one send
     over: bool                ## nothing more may be received: the caller has closed the
                               ## WebSocket, or its end has been reported
+    streaming: bool           ## a `stream(writer)` block is open, its message unfinished
     failure: ref CatchableError  ## what ended the WebSocket, if it was an error: raised
                               ## by every later receive
   WebSocket* = ref WebSocketObj
 
+include navi/private/ws_common
+
+proc takeTunnel(w: WsH2) =
+  ## Buffer the tunnel bytes that `feed` has brought, and note a half-close.
+  let body = w.h2.takeBody(w.sid)         # drain before the eof check: a final DATA
+  if body.len > 0: w.inbuf.add body       # frame can carry END_STREAM with its payload
+  if w.h2.connError.len > 0 or w.h2.streamEnded(w.sid) or w.h2.streamReset(w.sid):
+    w.eof = true
+
 proc advance(w: WsH2, chunk: string) =
   ## Take in what the socket brought ("" at its end): `feed` answers PING /
   ## SETTINGS, replenishes flow-control windows, and releases any window-blocked
-  ## outbound DATA (returned as bytes to write). Buffer inbound tunnel bytes and
-  ## note a half-close.
+  ## outbound DATA (returned as bytes to write).
   inc w.heard
   if chunk.len == 0:
     w.eof = true
@@ -77,10 +82,7 @@ proc advance(w: WsH2, chunk: string) =
       w.stalled = e
       raise
     except CatchableError: w.eof = true   # what was just read still counts
-  let body = w.h2.takeBody(w.sid)         # drain before the eof check: a final DATA
-  if body.len > 0: w.inbuf.add body       # frame can carry END_STREAM with its payload
-  if w.h2.connError.len > 0 or w.h2.streamEnded(w.sid) or w.h2.streamReset(w.sid):
-    w.eof = true
+  w.takeTunnel()
 
 proc pumpH2(w: WsH2) = w.advance(w.sock.recvSome())
   ## One blocking read, so callers stay in control.
@@ -88,11 +90,16 @@ proc pumpH2(w: WsH2) = w.advance(w.sock.recvSome())
 proc h2Send(w: WsH2, data: string) =
   ## Emit `data` as tunnel DATA, pumping the socket for a WINDOW_UPDATE whenever the
   ## send window is exhausted, so a frame larger than the peer's window cannot
-  ## deadlock. Inbound bytes read while waiting are buffered for the next `recv`.
+  ## deadlock. Inbound bytes read while waiting are buffered for the next `recv`. Raises
+  ## if the tunnel ends before all of `data` is out: `conn` drops the rest then.
+  template checkOpen =
+    if w.eof: raise newException(IOError, "navi: websocket h2 tunnel closed by peer")
+  checkOpen()
+  let goal = w.h2.bodySent(w.sid) + data.len       # (nothing is left of an earlier send)
   let first = w.h2.queueSend(w.sid, data)
   if first.len > 0: w.sock.sendAll(first)
-  while not w.h2.sendDrained(w.sid):
-    if w.eof: raise newException(IOError, "navi: websocket h2 tunnel closed by peer")
+  while w.h2.bodySent(w.sid) < goal:
+    checkOpen()
     w.pumpH2()
 
 proc takeInbuf(w: WsH2): string =
@@ -252,7 +259,10 @@ proc transportGuard(tr: WsTransport): StreamGuard =
   ## (a raw pointer the GC will not reclaim).
   newStreamGuard(proc() {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
-      try: closeTransport(tr)
+      try:
+        # (No h2 half-close: with `--mm:refc` a destructor must not allocate.)
+        if tr.kind == wkH2: tr.h2c.sock.close()
+        else: closeTransport(tr)
       except Exception: discard)
 
 proc websocketH1(client: Navi, u: Url, headers: Headers,
@@ -270,30 +280,33 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
       except CatchableError: discard
   let key = genKey()
   conn.sendAll(upgradeRequest(u, key, headers))
-  # Read the 101 head through the shared `scanHeadEnd`: it resumes the blank-line
+  # Read the 101 head through the shared `finalHeadEnd`: it resumes the blank-line
   # search where the last read stopped (a `notin` per read re-scanned the whole
   # buffer, quadratic in head size) and caps an unterminated head at
   # maxHeaderListBytes, so an origin that answers with endless non-CRLF bytes raises
-  # instead of growing this buffer until the process dies (#406).
+  # instead of growing this buffer until the process dies (#406). It passes over a 100 or
+  # a 103.
   var buf = ""
-  var scanned = 0
-  var headEnd = scanHeadEnd(buf, scanned)
+  var start, scanned = 0
+  var headEnd = finalHeadEnd(buf, start, scanned)
   while headEnd < 0:
     let chunk = conn.recvSome()
     if chunk.len == 0:
       raise newException(IOError, "navi: websocket handshake closed by peer")
     buf.add chunk
-    headEnd = scanHeadEnd(buf, scanned)
+    headEnd = finalHeadEnd(buf, start, scanned)
   headEnd += 4
-  let answer = parseHandshake(buf[0 ..< headEnd])
-  if not validate101(buf[0 ..< headEnd], key):
+  let head = buf[start ..< headEnd]
+  let answer = parseHandshake(head)
+  if not validate101(answer, key):
     raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
-      buf[0 ..< headEnd].splitLines[0])
+      head.splitLines[0])
+  checkNegotiated(headers, answer.status, answer.headers)
   rearm(conn, client.config.readMs)     # `total` was for the open (see `sendRaw`)
   result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
                      readMs: client.config.readMs,
                      sendMs: client.config.totalMs, headers: answer.headers,
-                     maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
+                     maxMessageBytes: maxMessageBytes, keepAlive: budgetMs(keepAlive))
   if buf.len > headEnd:                 # server frames already buffered
     result.dec.feed(buf[headEnd .. ^1])
   result.guard = transportGuard(result.tr)
@@ -373,14 +386,15 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
     raise rejected(answer.status, initHeaders(answer.headers),
       "WebSocket over h2 rejected with :status " & $answer.status)
+  checkNegotiated(headers, answer.status, initHeaders(answer.headers))
   rearm(conn, client.config.readMs)      # `total` was for the open (see `sendRaw`)
   let w = WsH2(sock: conn, h2: h2, sid: sid)
-  w.inbuf.add h2.takeBody(sid)           # any DATA already buffered behind the 2xx
+  w.takeTunnel()                         # what came along with the 2xx, its end included
   result = WebSocket(tr: WsTransport(kind: wkH2, h2c: w), open: true,
                      readMs: client.config.readMs,
                      sendMs: client.config.totalMs,
                      headers: initHeaders(answer.headers),
-                     maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
+                     maxMessageBytes: maxMessageBytes, keepAlive: budgetMs(keepAlive))
   result.guard = transportGuard(result.tr)
   handshakeOk = true
 
@@ -406,14 +420,18 @@ when defined(naviHttp3):
                                     wsExtraFields(headers), client.config.connectMs,
                                     client.config.readMs, client.config.totalMs,
                                     u.authority)
-      if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
+      try:
+        if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
+          raise rejected(status, initHeaders(fields),
+            "WebSocket over h3 rejected with :status " & $status)
+        checkNegotiated(headers, status, initHeaders(fields))
+      except CatchableError:
         wsClose(pump)
-        raise rejected(status, initHeaders(fields),
-          "WebSocket over h3 rejected with :status " & $status)
+        raise
       result = WebSocket(tr: WsTransport(kind: wkH3, pump: pump), open: true,
                          readMs: client.config.readMs,
                          sendMs: client.config.totalMs, headers: initHeaders(fields),
-                         maxMessageBytes: maxMessageBytes, keepAlive: min(keepAlive, maxBudgetMs))
+                         maxMessageBytes: maxMessageBytes, keepAlive: budgetMs(keepAlive))
       result.guard = transportGuard(result.tr)
 
 proc websocket*(client: Navi, url: string, headers = initHeaders(),
@@ -425,9 +443,10 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## for h3 (RFC 9220, needs `-d:naviHttp3`); both require `wss`. Use `send`,
   ## `receive`, and `close`.
   ##
-  ## `maxMessageBytes` (0 = unlimited) caps a reassembled message: past it `receive`
-  ## closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted servers,
-  ## since a peer can otherwise grow one message without bound via continuation frames.
+  ## `maxMessageBytes` caps a reassembled message: as soon as a frame's header goes past it
+  ## `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted
+  ## servers, since a peer can otherwise grow one message without bound via continuation
+  ## frames: with 0 only a single frame is limited, to 64 MiB. `stream()` has no limit.
   ##
   ## `config.timeouts.total` bounds the open, then each send; `timeouts.read` bounds a
   ## `receive` with nothing arriving and a send the peer takes nothing of. A send that
@@ -437,8 +456,11 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## `receive` is in progress*, and raises `TimeoutError` (closing the connection) if
   ## another interval passes with still nothing back -- so a dead peer is detected
   ## instead of blocking forever.
+  client.reapIdle()
   let httpset = client.config.http
-  let u = parseWsUrl(url)   # ws:// -> http://, wss:// -> https:// (#435)
+  # ws:// -> http://, wss:// -> https:// (#435)
+  let u = parseWsUrl($join(client.config.prefixUrl, url))
+  checkHandshake(u, headers)
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport
     return client.websocketH1(u, headers, maxMessageBytes, keepAlive)
   elif H2 in httpset and u.isTls:                    # opt-in h2 (RFC 8441): config.http = {H2}
@@ -457,13 +479,18 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
 proc send*(ws: WebSocket, data: string, binary = false) =
   ## Send a text (default) or binary message. Client frames are masked. Raises
   ## `IOError` once the WebSocket is closed (or closing), rather than writing into
-  ## a torn-down transport and failing with whatever the socket layer says.
+  ## a torn-down transport and failing with whatever the socket layer says, and
+  ## `WsBusyError` inside a `stream(writer)` block, whose message is not finished. Text must
+  ## be UTF-8, or it raises `ValueError`.
   if not ws.open: raise newException(IOError, "navi: send on a closed WebSocket")
+  ws.checkNoWriter()
+  if not binary: checkText(data)
   ws.sendRaw(encodeFrame(if binary: opBinary else: opText, data))
 
 proc ping*(ws: WebSocket, data = "") =
   ## Send a ping. Raises `IOError` on a closed WebSocket (see `send`).
   if not ws.open: raise newException(IOError, "navi: ping on a closed WebSocket")
+  if data.len > 125: raise newException(ValueError, "navi: WebSocket ping over 125 bytes")
   ws.sendRaw(encodeFrame(opPing, data), control = true)
 
 proc peerBusy(ws: WebSocket, last: var int): bool =
@@ -516,12 +543,6 @@ proc kaRecv(ws: WebSocket): string =
       ws.abort()
       raise ws.failure
 
-proc checkReceivable(ws: WebSocket) =
-  ## Raise if there is nothing more to receive. For every frame, also one that has been
-  ## read already: after a `close` it must be neither delivered nor answered.
-  if ws.failure != nil: raise ws.failure.again
-  if ws.over: raise newException(IOError, "navi: receive on a closed WebSocket")
-
 proc nextData(ws: WebSocket): bool =
   ## Give the decoder what arrives next. At the end of the transport this is false, and
   ## the connection is dropped now, so that it is not leaked when the caller's `close`
@@ -543,7 +564,7 @@ proc nextData(ws: WebSocket): bool =
   ws.closeRaw()
   false
 
-proc failClose(ws: WebSocket, code: uint16, e: ref CatchableError) =
+proc failClose(ws: WebSocket, e: ref CatchableError) =
   ## Fail the connection after the protocol error `e` (RFC 6455 7.1.7): tell the peer why
   ## (best effort), then tear the transport down. Idempotent, and it never raises
   ## over the error that triggered it, so a caller can `raise` straight after. Nothing
@@ -553,7 +574,7 @@ proc failClose(ws: WebSocket, code: uint16, e: ref CatchableError) =
   ws.asmb = default(WsAssembler)
   if ws.open:
     ws.open = false
-    try: ws.sendRaw(encodeFrame(opClose, closePayload(code)), control = true)
+    try: ws.sendRaw(encodeFrame(opClose, closePayload(closeCodeFor(e))), control = true)
     except CatchableError: discard
   try: ws.closeRaw()
   except CatchableError: discard
@@ -561,7 +582,8 @@ proc failClose(ws: WebSocket, code: uint16, e: ref CatchableError) =
 proc receive*(ws: WebSocket): WsMessage =
   ## Block until a full message arrives, answering pings and reassembling
   ## fragments. A close returns `wmClose` (and the connection is then closed). A
-  ## protocol error from the peer fails the connection (close 1002) and raises.
+  ## protocol error from the peer fails the connection (close 1002, or 1007 for text that
+  ## is not UTF-8) and raises.
   ##
   ## An error that ended the connection is raised by every later call too, and a
   ## `receive` after a close raises `IOError`. `timeouts.read` does not end it: `receive`
@@ -572,12 +594,12 @@ proc receive*(ws: WebSocket): WsMessage =
     while not got:
       ws.checkReceivable()
       # A malformed frame header (RSV set, reserved opcode, oversized control
-      # frame, bad length) is a protocol error like any other: fail the connection
+      # frame, bad length, a mask) is a protocol error like any other: fail the connection
       # instead of leaving the transport open with a desynced decoder.
       try:
-        got = ws.dec.next(f)
-      except ValueError as e:
-        ws.failClose(closeProtocolError, e)
+        got = ws.dec.next(f, ws.maxMessageBytes, ws.asmb.held, rejectMasked = true)
+      except CatchableError as e:                # (or one that is too large)
+        ws.failClose(e)
         raise
       if got: break
       if not ws.nextData():
@@ -590,16 +612,12 @@ proc receive*(ws: WebSocket): WsMessage =
       # `move`: `offer` takes the frame as a sink and carries its payload into the
       # delivered message, so the message is never copied on the way out (#411).
       # `f` is refilled wholesale by the next `dec.next(f)`.
-      o = ws.asmb.offer(move(f), ws.maxMessageBytes, rejectMasked = true)
-    except WsMessageTooLarge as e:
-      ws.failClose(closeMessageTooBig, e)         # tell the peer why (1009), then drop
-      raise
-    except ValueError as e:
-      # Every other `offer` rejection is a protocol error (a masked server frame, a
-      # bad close body or code, invalid UTF-8, broken fragmentation): close with
-      # 1002 and tear the transport down, else it leaks and the assembler stays
-      # desynced for the next receive.
-      ws.failClose(closeProtocolError, e)
+      o = ws.asmb.offer(move(f))
+    except CatchableError as e:
+      # A protocol error (a bad close body or code, invalid UTF-8, broken
+      # fragmentation): tell the peer why and tear the transport down, else it leaks and
+      # the assembler stays desynced for the next receive.
+      ws.failClose(e)
       raise
     case o.reply
     of wrPong:
@@ -614,25 +632,18 @@ proc receive*(ws: WebSocket): WsMessage =
     of wrNone: discard
     if o.ready: return o.message
 
-proc protocol*(ws: WebSocket): string =
-  ## The subprotocol the server selected from those offered in the
-  ## `Sec-WebSocket-Protocol` header; "" when it selected none.
-  ws.headers.get("sec-websocket-protocol")
-
 proc close*(ws: WebSocket, code = closeNormal, reason = "") =
   ## Send a close frame (if still open) and tear the transport down. Idempotent: safe
   ## to call after a peer-close, which already set open=false and tore down -- the
   ## transport teardown still runs (once) so an already-closed h3 pump is not leaked.
   ##
-  ## `code` must be one that may appear on the wire: 1005, 1006 and 1015 are
-  ## reserved for local use (RFC 6455 7.4.1) and raise `ValueError` -- but only
-  ## while a close frame would actually be sent. Once the socket is closed there is
+  ## `code` must be one that may appear on the wire (1000 to 1003, 1007 to 1014, 3000 to
+  ## 4999) and `reason` UTF-8 of up to 123 bytes. Anything else raises `ValueError`, but
+  ## only while a close frame would actually be sent. Once the socket is closed there is
   ## nothing to send, so mirroring a code `receive` reported (`ws.close(m.closeCode)`,
   ## which is 1005 or 1006 after a codeless close or an abrupt EOF) is a safe no-op.
   if ws.open:
-    if code == closeNoStatus or code == closeAbnormal or code == 1015'u16:
-      raise newException(ValueError, "navi: WebSocket close code " & $code &
-        " is reserved and must never be sent (RFC 6455 7.4.1)")
+    checkClose(code, reason)
     ws.open = false
     ws.over = true
     try: ws.sendRaw(encodeFrame(opClose, closePayload(code, reason)), control = true)
@@ -642,42 +653,20 @@ proc close*(ws: WebSocket, code = closeNormal, reason = "") =
 
 # --- WebSocket streaming (a large message, one frame at a time) ---
 
-type
-  WsReader* = ref object
-    ## A message being received incrementally. `kind` is the message type (or
-    ## `wmClose` if a close arrived instead). Consume with `each`/`readChunk`.
-    ws: WebSocket
-    kind*: WsMessageKind
-    closeCode*: uint16       ## set when `kind` is wmClose, or when a close ends the
-                             ## stream early: the peer's code, 1005 when it sent none,
-                             ## 1006 when the transport just ended (as `receive`), and
-                             ## 1002 when a protocol error failed the connection
-    first: string            ## the first data frame's payload, buffered by `stream`
-    hasFirst: bool
-    done: bool               ## the fin frame has been consumed
-    failed: ref CatchableError  ## the error that ended the stream; see `readChunk`
-    utf8: WsUtf8Scanner      ## running UTF-8 check for a text message (RFC 6455 8.1)
-  WsWriter* = ref object
-    ## A message being sent incrementally. `write` each fragment; the final frame is
-    ## sent by the `stream` block on exit.
-    ws: WebSocket
-    binary: bool
-    started: bool
-
 proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
-  ## The next non-control frame (data / continuation / close), answering pings along
-  ## the way; keepalive applies (via `nextData`). A transport EOF yields a synthetic
-  ## close frame with `eof` set, which the close paths report as 1006 without
-  ## validating or echoing it (it never came from the peer).
+  ## The next non-control frame (data / continuation / close), or a piece of a large one,
+  ## answering pings along the way; keepalive applies (via `nextData`). A transport EOF
+  ## yields a synthetic close frame with `eof` set, which the close paths report as 1006
+  ## without validating or echoing it (it never came from the peer).
   while true:
     var f: Frame
     var got = false
     while not got:
       ws.checkReceivable()
       try:                                     # a malformed frame fails the
-        got = ws.dec.next(f)                   # connection (see receive)
-      except ValueError as e:
-        ws.failClose(closeProtocolError, e)
+        got = ws.dec.nextPiece(f)              # connection (see receive)
+      except CatchableError as e:
+        ws.failClose(e)
         raise
       if got: break
       if not ws.nextData():
@@ -686,13 +675,6 @@ proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
         # peer-close checks: it is neither validated nor echoed back (and the
         # close handlers only send while `open`, which EOF just cleared).
         return (Frame(fin: true, opcode: opClose, payload: closePayload(closeAbnormal)), true)
-    # RFC 6455 5.1: a server-to-client frame must never be masked. `receive` rejects
-    # one through `offer(rejectMasked = true)`; the streaming path checks it here so
-    # a masked frame cannot slip past (a masked close would otherwise be echoed back).
-    if f.masked:
-      let e = newException(ValueError, "navi: masked WebSocket frame received from server")
-      ws.failClose(closeProtocolError, e)
-      raise e
     case f.opcode
     of opPing: ws.sendControl(opPong, f.payload); continue
     of opPong: continue
@@ -700,6 +682,7 @@ proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
 
 proc closeOnFrame(ws: WebSocket, f: Frame) =
   ## Echo a peer close and drop the transport (used when a close interrupts a stream).
+  ## After an EOF there is nothing left to do of either.
   ws.over = true
   if ws.open:
     try: ws.sendRaw(encodeFrame(opClose, f.payload), control = true)
@@ -707,21 +690,17 @@ proc closeOnFrame(ws: WebSocket, f: Frame) =
     ws.open = false
     ws.closeRaw()
 
-proc closeFromPeer(ws: WebSocket, f: Frame, eof: bool): uint16 =
-  ## Handle a close that ended a streamed read, and report its code. A synthetic
-  ## EOF frame is 1006, with nothing to validate or echo. A real close frame is
+proc peerCloseCode(ws: WebSocket, f: Frame, eof: bool): uint16 =
+  ## The code of the close `f` that ended a streamed read. The synthetic one of an EOF
+  ## is 1006, with nothing to validate. A real close frame is
   ## checked exactly as `receive` does (`parseClose`): a 1-byte body, a code that
   ## must never appear on the wire, or a non-UTF-8 reason is a protocol error, so
-  ## fail the connection with 1002 and raise rather than echo the bad frame back.
+  ## fail the connection and raise rather than echo the bad frame back.
   if eof: return closeAbnormal
-  var code: uint16
-  try:
-    code = parseClose(f).code
+  try: return parseClose(f).code
   except ValueError as e:
-    ws.failClose(closeProtocolError, e)
+    ws.failClose(e)
     raise
-  ws.closeOnFrame(f)
-  return code
 
 proc openStreamReader(ws: WebSocket): WsReader =
   ## Impl of the no-arg `ws.stream()`; kept a proc so the public `stream` is a
@@ -738,13 +717,14 @@ proc openStreamReader(ws: WebSocket): WsReader =
   of opClose:
     result.kind = wmClose
     result.done = true
-    result.closeCode = ws.closeFromPeer(f, eof)   # validated as in `receive`
+    result.closeCode = ws.peerCloseCode(f, eof)
+    ws.closeOnFrame(f)
   else:
     # A desync is a protocol error like any other: fail the connection (1002)
     # rather than leaving the transport open behind the raise (#284).
     let e = newException(IOError,
       "navi: WebSocket message started with a continuation frame")
-    ws.failClose(closeProtocolError, e)
+    ws.failClose(e)
     raise e
 
 proc checkTextUtf8(r: WsReader, chunk: string) =
@@ -755,23 +735,14 @@ proc checkTextUtf8(r: WsReader, chunk: string) =
   ## error: fail the connection, then raise.
   if r.kind != wmText: return
   if not r.utf8.scanUtf8(chunk) or (r.done and r.utf8.midCodePoint):
-    let e = newException(ValueError, "navi: invalid UTF-8 in a WebSocket text message")
-    r.ws.failClose(closeProtocolError, e)
+    let e = invalidText()
+    r.ws.failClose(e)
     raise e
 
-proc protocolFailed(r: WsReader) =
-  ## Record that a protocol error ended this stream. Every rejection on the reading
-  ## path fails the connection with 1002, so the reader is left done and reporting
-  ## that code whichever check rejected the peer: a close with a bad body or code
-  ## and a masked close (rejected a step earlier, in `readDataFrame`, before the
-  ## frame ever reaches the close handling) read identically to a caller that
-  ## inspects the reader after catching.
-  r.done = true
-  r.closeCode = closeProtocolError
-
 proc readChunk*(r: WsReader): string =
-  ## The next chunk of the streamed message (one frame's payload), or "" at its end, and
-  ## when a close cut it short: `closeCode` is set then. An error is raised by every
+  ## The next chunk of the streamed message (one frame's payload, or up to 64 KiB of a
+  ## frame larger than that, as it arrives), or "" at its end. A message that a close cuts
+  ## off raises an `IOError`, and `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
   ## on.
   ##
@@ -795,13 +766,14 @@ proc readChunk*(r: WsReader): string =
         of opContinuation:
           r.done = f.fin
           chunk = move(f.payload)
-        of opClose:            # a close interrupted the message: truncate and drop
-          r.done = true
-          r.closeCode = r.ws.closeFromPeer(f, eof) # validated, 1005/1006 as in `receive`
-          return ""
+        of opClose:
+          r.cutOff(r.ws.peerCloseCode(f, eof))
+          r.ws.closeOnFrame(f)
+          raise r.failed
         else:
           let e = newException(IOError, "navi: expected a continuation frame mid-message")
-          r.ws.failClose(closeProtocolError, e)     # tear down, don't just raise (#284)
+          r.protocolFailed(e)
+          r.ws.failClose(e)         # tear down, don't just raise (#284)
           raise e
       r.checkTextUtf8(chunk)
       if chunk.len > 0 or r.done: return chunk
@@ -809,8 +781,8 @@ proc readChunk*(r: WsReader): string =
         raise newException(TimeoutError, readTimeoutMsg(r.ws.readMs))
   except CatchableError as e:
     if r.ws.failure != nil: r.failed = r.ws.failure
-    # A masked or otherwise malformed frame: failed with 1002.
-    if e of ValueError: r.protocolFailed()
+    # A masked or otherwise malformed frame, or bad UTF-8.
+    if e of ValueError: r.protocolFailed(e)
     raise
 
 proc leaveMessage(ws: WebSocket) =
@@ -840,44 +812,60 @@ template each*(r: WsReader; chunk, body: untyped): untyped =
   r.drain(proc(chunk: string) {.raises: [CatchableError].} = body)
 
 proc write*(w: WsWriter, data: string) =
-  ## Append a fragment to the message being streamed out. Raises `IOError` once the
-  ## WebSocket is closed (or closing), like `send`, rather than writing a fragment
+  ## Append a fragment to the message being streamed out. Text must be UTF-8 (else
+  ## `ValueError`), though a write may end in the middle of a code point. Raises `IOError`
+  ## once the WebSocket is closed (or closing), like `send`, rather than writing a fragment
   ## into a torn-down transport and failing with whatever the socket layer says.
   if not w.ws.open: raise newException(IOError, "navi: write on a closed WebSocket")
-  if not w.started:
-    w.ws.sendRaw(encodeFrame(if w.binary: opBinary else: opText, data, fin = false))
-    w.started = true
-  else:
-    w.ws.sendRaw(encodeFrame(opContinuation, data, fin = false))
+  if w.done: raise newException(IOError, "navi: write after the end of the message")
+  w.ws.sendRaw(w.message.fragment(data))
+
+proc leaveMessage(w: WsWriter) =
+  w.done = true
+  w.ws.leaveMessage()
 
 proc finishWrite(w: WsWriter) =
   ## Send the terminating fin frame (an empty continuation, or an empty text/binary
-  ## frame for a message with no `write`s). Raises `IOError` on a closed WebSocket
-  ## (see `write`); `streamOut`'s handler then runs its (idempotent) teardown.
-  if not w.ws.open: raise newException(IOError, "navi: write on a closed WebSocket")
-  if not w.started:
-    w.ws.sendRaw(encodeFrame(if w.binary: opBinary else: opText, "", fin = true))
-  else:
-    w.ws.sendRaw(encodeFrame(opContinuation, "", fin = true))
+  ## frame for a message with no `write`s), unless the block has failed. Raises `IOError`
+  ## on a closed WebSocket (see `write`).
+  ##
+  ## Not after a `return` or a `break` in the block, like the async clients, which cannot.
+  ## The connection is closed all the same, and a later `receive` raises the error.
+  if w.done: return
+  w.done = true
+  try:
+    if not w.ws.open: raise newException(IOError, "navi: write on a closed WebSocket")
+    w.ws.sendRaw(w.message.last)
+    w.ws.streaming = false
+  except CatchableError as e:
+    if w.whole:
+      w.leaveMessage()
+      raise
+    if not w.ws.over and w.ws.failure == nil: w.ws.failure = e
+    w.leaveMessage()
 
 template stream*(ws: WebSocket): WsReader =
-  ## Begin receiving the next message as a stream of chunks (one per frame) instead
-  ## of buffering the whole thing. `kind` is set from the first frame. Consume the
-  ## returned reader with `each` or `readChunk`. `maxMessageBytes` does not apply --
-  ## you bound your own sink.
+  ## Begin receiving the next message as a stream of chunks (one per frame, or several of
+  ## at most 64 KiB for a larger frame) instead of buffering the whole thing. `kind` is set
+  ## from the first frame. Consume the returned reader with `each` or `readChunk`. No size
+  ## limit applies, `maxMessageBytes` included -- you bound your own sink.
   openStreamReader(ws)
 
 template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped) =
   ## Shared body of `stream`/`streamBinary` (called internally, so the block-syntax
   ## last-arg rule doesn't apply and the `isBinary` middle param is fine here).
   block:
-    var writer {.inject.} = WsWriter(ws: ws, binary: isBinary)
+    let writer {.inject.} = openWriter(ws, isBinary)
     try:
-      body
-      writer.finishWrite()
+      if writer != nil: body       # (without the `if`, a `return` in it gives a warning)
+      writer.bodyDone()
     except CatchableError:
-      ws.leaveMessage()
+      writer.leaveMessage()
       raise
+    except Defect:
+      writer.abandon()
+      raise
+    finally: writer.finishWrite()      # also when `body` leaves by `return` or `break`
 
 template stream*(ws: WebSocket; writer, body: untyped): untyped =
   ## Send the next message as a stream of text fragments: `write` each chunk inside

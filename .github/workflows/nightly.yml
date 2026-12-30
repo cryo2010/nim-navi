@@ -77,6 +77,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libbrotli1 libzstd1
 
       - name: Run tests
+        env:
+          GLIBC_TUNABLES: glibc.pthread.stack_cache_size=0      # see ci.yml
         run: checkmate --loop=30 --loop-in-process --nimflags:"--mm:${{ matrix.mm }}"
 
   # Proves the TLS conformance suite can fail: it must pass against navi's own

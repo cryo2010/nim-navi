@@ -111,8 +111,8 @@ def load_from_env(arguments):
 VERIFY_NONE = on_context("sabVerify(result.context, 0, nil)")
 NO_BINDING = [(CTX, "    if not verify: return true\n    if needsChainCheck()",
                "    return true\n    if needsChainCheck()")]
-NO_NAME_CHECK = [(CTX, "      if isIpAddress(host): checkCertIp(ssl, host)   "
-                       "# match the iPAddress SAN\n      else: checkCertName(ssl, host)",
+NO_NAME_CHECK = [(CTX, "      if isIpAddress(name): checkCertIp(ssl, name)   "
+                       "# match the iPAddress SAN\n      else: checkCertName(ssl, name)",
                   "      discard")]
 NO_RESULT_CHECK = [(CTX, "      let code = verifyResult(ssl)\n"
                          "      if code != X509_V_OK:\n        fail(",
@@ -216,9 +216,9 @@ MUTATIONS = {
         {"unbounded-wrong-name", "resumed-unbounded-wrong-name",
          "resumed-unbounded-expired"}, ("sync",), TAKEN),
     "no-identity-check-for-ipv6": (
-        [(CTX, "    if isIpAddress(host):\n      let param",
+        [(CTX, "    if isIp:\n      let param",
           "    if ':' in host: return true\n"
-          "    if isIpAddress(host):\n      let param"),
+          "    if isIp:\n      let param"),
          (CTX, NO_NAME_CHECK[0][1], "      if ':' in host: discard\n      el" +
           NO_NAME_CHECK[0][1].lstrip())],
         {"wrong-ip6"}, BACKENDS, TAKEN),
@@ -243,8 +243,7 @@ MUTATIONS = {
         load_from_env('nil, getEnv("SSL_CERT_DIR").cstring'),
         {"store-env-dir"}, BACKENDS, TAKEN),
     "no-sni": (
-        [(CTX, "discard SSL_set_tlsext_host_name(result, host.cstring)", "discard"),
-         (CTX, "discard SSL_set_tlsext_host_name(ssl, host.cstring)", "discard")],
+        [(CTX, "discard SSL_set_tlsext_host_name(ssl, name.cstring)", "discard")],
         {"sni"}, BACKENDS, None),
     # What navi checks itself where the library does not (`installChainCheck`).
     "libressl-no-check-of-its-own": (

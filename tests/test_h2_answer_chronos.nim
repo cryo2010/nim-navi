@@ -1,6 +1,6 @@
 ## Malformed and contradictory h2 responses on the chronos client: h2_answer_spec.nim.
 import unittest
-import std/atomics
+import std/[atomics, options, strutils]
 import navi/chronos
 import ./support_h2answer
 

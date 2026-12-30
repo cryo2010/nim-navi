@@ -9,7 +9,7 @@
 ##   * `maxIdlePerHost` -- idle connections kept per origin (default 8).
 ##   * `maxIdle`        -- idle connections kept across all origins.
 ##   * `idleTimeoutMs`  -- how long an idle connection may be pooled before it is
-##     evicted. Eviction is lazy: `popIdle` skips expired entries and `reapExpired`
+##     evicted. The pool has no timer: `popIdle` skips expired entries, and `reapExpired`
 ##     hands them back so the backend (which owns closing) can close them.
 ##
 ## A connection must also be quiet: open, with nothing waiting to be read. Bytes that
@@ -41,7 +41,10 @@ proc newPool*[C](maxIdlePerHost = 8, maxIdle = 0, idleTimeoutMs = 0,
           maxIdlePerHost: maxIdlePerHost, maxIdle: maxIdle,
           idleTimeoutMs: idleTimeoutMs, quiet: quiet)
 
-proc totalIdle[C](pool: Pool[C]): int =
+proc idleTimeoutMs*[C](pool: Pool[C]): int = pool.idleTimeoutMs
+
+proc totalIdle*[C](pool: Pool[C]): int =
+  ## Number of pooled idle connections, expired ones among them.
   for conns in pool.idle.values: result += conns.len
 
 proc idleCount*[C](pool: Pool[C], key: string): int =
@@ -113,3 +116,13 @@ iterator drain*[C](pool: Pool[C]): C =
     for e in entries: conns.add e.conn
   pool.idle.clear()
   for c in conns: yield c
+
+iterator drainInPlace*[C](pool: Pool[C]): var C =
+  ## `drain` for a caller that does not wait in between. It allocates nothing, so that a
+  ## destructor can use it with `--mm:refc`.
+  pool.closed = true
+  for c in pool.expired.mitems: yield c
+  pool.expired.setLen(0)
+  for entries in pool.idle.mvalues:
+    for e in entries.mitems: yield e.conn
+  pool.idle.clear()

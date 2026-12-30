@@ -2,6 +2,7 @@
 ## client. Instantiated by test_h2_answer.nim, test_h2_answer_async.nim and
 ## test_h2_answer_chronos.nim, which import their client and define `answerBackend` and the
 ## shim `scenario`.
+from std/os import nil
 let answers = startAnswers()
 
 proc newApi(): Navi =
@@ -45,6 +46,20 @@ suite "h2 answers (" & answerBackend & ")":
           check api.outcome("/ok", streamed) == "200 fine"    # only the stream is gone
           await api.close()
 
+  test "content where there can be none is ignored, and the connection stays (#529)":
+    scenario:
+      for path in ["/204", "/304", "/204-on"]:             # the last one does not end it
+        for streamed in [false, true]:
+          checkpoint path & ", streamed: " & $streamed
+          let api = newApi()
+          api.config.throwHttpErrors = false
+          connections.store(0)
+          check api.outcome(path, streamed) == path[1 .. 3] & " "
+          check api.outcome("/ok", streamed) == "200 fine"
+          check (await api.head(answers & "/ok")).body == ""
+          check connections.load == 1
+          await api.close()
+
   test "a request whose answer had begun is not sent again, whatever the server says":
     scenario:
       for path in ["/refused-103", "/refused-200", "/goaway-200", "/short"]:
@@ -69,6 +84,60 @@ suite "h2 answers (" & answerBackend & ")":
         check requests.load == 2
         await api.close()
 
+  when answerBackend != "sync":           # which has one request on a connection
+    test "after timeouts.attempt all share one new connection, the others finish (#528)":
+      scenario:
+        connections.store(0)
+        let api = newApi()
+        check api.outcome("/ok", false) == "200 fine"
+        let other = await api.stream(GET, answers & "/begun")
+        api.config.timeouts.attempt = 400
+        var asked: seq[Future[Response]]
+        for _ in 1 .. 3: asked.add api.get(answers & "/stuck")
+        for r in asked: check (await r).body == "fine"
+        check connections.load == 2
+        var rest = ""
+        while (let c = await other.readChunk(); c.len > 0): rest.add c
+        check rest == "fine"
+        await api.close()
+
+    test "a timeout that says nothing about the connection should leave it in use (#528)":
+      proc slow(): string =
+        os.sleep(300)
+        ""
+      for why in ["total", "a producer", "another hop"]:
+        checkpoint why
+        scenario:
+          connections.store(0)
+          let api = newApi()
+          api.config.retry.limit = 0
+          check api.outcome("/ok", false) == "200 fine"
+          if why == "total": api.config.timeouts.total = 200
+          else: api.config.timeouts.attempt = 200
+          expect TimeoutError:
+            case why
+            of "total": discard await api.get(answers & "/stuck")
+            of "a producer": discard await api.post(answers & "/ok", body = BodyProducer(slow))
+            else: discard await api.get(answers & "/away")
+          api.config.timeouts.total = 10_000
+          api.config.timeouts.attempt = 0
+          check api.outcome("/ok", false) == "200 fine"
+          check connections.load == 1
+          await api.close()
+
+    test "a connection that the server retires should not be written to any more":
+      # Nim keeps the memory of an error that is raised in an async proc: up to 2 KB for
+      # each such connection.
+      var raised {.threadvar.}: int
+      scenario:
+        let api = newApi()
+        raised = 0
+        globalRaiseHook = proc(e: ref Exception): bool = (inc raised; true)
+        for _ in 1 .. 20: check api.outcome("/last", false) == "200 fine"
+        globalRaiseHook = nil
+        check raised < 10
+        await api.close()
+
   test "a complete response is returned, whatever comes after it in the same read":
     scenario:
       for path in ["/then-error", "/then-goaway", "/late-headers"]:
@@ -80,3 +149,40 @@ suite "h2 answers (" & answerBackend & ")":
           check api.outcome("/ok", streamed) == "200 fine"
           check requests.load == 2
           await api.close()
+
+  test "what arrives in the same read as a reset is handed out first":
+    scenario:
+      for i in 0 ..< 5:
+        let api = newApi()
+        let sr = await api.stream(GET, answers & "/reset")
+        check sr.status == 200
+        check (await sr.readChunk()) == "fi"
+        expect IOError: discard await sr.readChunk()
+        let events = await api.sse(answers & "/reset-event")
+        let event = await events.next()
+        check event.isSome and event.get.data == "one"
+        await events.close()
+        let ws = await api.websocket(answers.replace("https", "wss") & "/reset-ws")
+        check (await ws.receive()).data == "hi"
+        await ws.close()
+        check (await api.get(answers & "/ok")).body == "fine"
+        await api.close()
+
+  test "so is the head, if there is nothing else":
+    scenario:
+      let api = newApi()
+      let sr = await api.stream(GET, answers & "/reset-head")
+      check sr.status == 200
+      expect IOError: discard await sr.readChunk()
+      let ws = await api.websocket(answers.replace("https", "wss") & "/reset-head")
+      try: check (await ws.receive()).kind == wmClose
+      except IOError: discard
+      await api.close()
+
+  test "of a response over maxResponseBytes nothing is":
+    scenario:
+      let api = newApi()
+      api.config.maxResponseBytes = 1
+      check api.outcome("/reset", streamed = true) ==
+        (if answerBackend == "sync": "body: " else: "") & "ResponseTooLargeError"
+      await api.close()

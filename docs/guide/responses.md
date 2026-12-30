@@ -47,14 +47,19 @@ echo api.get("users/42").data.to(User)
 ## Text and charsets
 
 `res.body` holds the bytes as they came. `res.text` decodes them to UTF-8, from a byte order mark or the
-charset in `Content-Type`. It knows UTF-8, US-ASCII, Latin-1, Windows-1252 and UTF-16 LE/BE, and returns
-the raw bytes for any other charset.
+charset in `Content-Type`. It knows UTF-8, US-ASCII, Latin-1, Windows-1252 and UTF-16 LE/BE, and puts
+U+FFFD in place of what cannot be decoded, so the result is valid UTF-8. For any other charset it returns
+the raw bytes.
 
 ## Decompression
 
 navi sends `Accept-Encoding: gzip, deflate, br, zstd` and decodes the body transparently. gzip and deflate
 use the system zlib. `br` and `zstd` use `libbrotlidec` and `libzstd`, which load only when a server sends
 those encodings.
+
+Several codings on one response, as in `Content-Encoding: gzip, br`, are all undone, in the same way for
+`stream()`, sinks and buffered calls. A response with a coding that navi does not know is left as it came,
+`Content-Encoding` header included. More than five are an error (`ValueError`).
 
 To get the encoded bytes instead:
 
@@ -72,8 +77,14 @@ On `navi/js` the runtime decodes bodies.
 api.config.maxResponseBytes = 10 * 1024 * 1024   # 10 MiB; 0, the default, is unlimited
 ```
 
-On the native clients the cap counts decompressed bytes, so it also stops decompression bombs. A streamed
-body is checked chunk by chunk.
+On the native clients the cap counts decompressed bytes, so it also stops decompression bombs. It is
+checked as the body arrives: the request ends as soon as the cap is passed, or at once if `Content-Length`
+says that it will be. A compressed body is decoded in steps of 64 KiB, so that a few bytes which expand to
+gigabytes never do so at once.
+
+A body that is not streamed is held in a single buffer. Each time it outgrows that, it is moved to a larger
+one, which can stop the event loop for tens of milliseconds at 200 MB. For a body of that size, use
+[a sink or `stream()`](/guide/downloads).
 
 ::: warning Set a cap for servers you do not trust
 Without one, a server can send as much as it likes. The cap does not cover WebSockets, which have

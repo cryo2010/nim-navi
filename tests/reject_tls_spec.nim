@@ -28,11 +28,15 @@ proc isRejection(e: ref CatchableError, host: string, code: int): bool =
     "(" & $code & ")" in e.msg
   if not result: echo "  got ", e.name, ": ", e.msg
 
+proc resolves(host: string): bool =
+  try: lookUp(host).ips.len > 0
+  except CatchableError: false
+
 proc dualHomed(): bool =
   ## Whether `localhost` gives the two addresses a fallback needs. On a host without
   ## them the case is reported as skipped, not as passed; CI has them, and must not
   ## drop these cases quietly if that ever changes.
-  result = hasIpv6Loopback() and resolveAddrs("localhost", 1).len >= 2
+  result = hasIpv6Loopback() and lookUp("localhost").ips.len >= 2
   if not result:
     doAssert getEnv("CI").len == 0,
       "localhost is single-homed here, so CI would skip the address fallback tests"
@@ -40,7 +44,7 @@ proc dualHomed(): bool =
 
 proc firstFamily(): Domain =
   ## The family of the `localhost` address that is dialled first.
-  if ':' in resolveAddrs("localhost", 1)[0]: Domain.AF_INET6 else: Domain.AF_INET
+  if ':' in lookUp("localhost").ips[0]: Domain.AF_INET6 else: Domain.AF_INET
 
 when defined(posix):
   import std/posix
@@ -75,6 +79,30 @@ suite "certificate rejection, " & backendName:
     let peer = startPeer(pkTls, "wrongname")
     check failure("localhost", peer.port, trusting()).isRejection("localhost", 62)
     peer.stop()
+
+  test "a host with a trailing dot should be verified by its name":
+    if not resolves("localhost."): skip()
+    else:
+      for (cert, ok) in {"valid": true, "wrongname": false}:
+        let peer = startPeer(pkTls, cert)
+        let e = failure("localhost.", peer.port, trusting())
+        if ok: check e.isNil
+        else: check e.isRejection("localhost.", 62)
+        peer.stop()
+
+  test "a verify callback that fails should reject the certificate, whatever it raises":
+    for how in ["index", "raise"]:
+      let peer = startPeer(pkTls, "valid")
+      var cfg = trusting()
+      cfg.verifyCallback = proc(leafDer: string): bool =
+        if how == "raise": raise newException(KeyError, "no such key")
+        let at = leafDer.len + 1
+        leafDer[at] == 'x'
+      let e = failure("127.0.0.1", peer.port, cfg)
+      if how == "raise": check e of KeyError
+      else: check e of ValueError and "verify callback failed" in e.msg
+      check e.isCertRejection
+      peer.stop()                       # fails if the connection was left open
 
   test "a peer that hangs up should not be reported as a certificate problem":
     let peer = startPeer(pkDrop)

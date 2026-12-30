@@ -1,7 +1,8 @@
 ## Timeouts near high(int) on the chronos client: big_timeouts_spec.nim.
 import unittest
+from std/options import get
 import navi/chronos
-import ./support_duplex, ./support_ws
+import ./support_duplex, ./support_ws, ./support_hops
 
 const bigBackend = "chronos"
 

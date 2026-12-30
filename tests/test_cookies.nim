@@ -1,6 +1,6 @@
 ## Cookie jar expiry unit tests (Max-Age and Expires).
 import unittest
-import std/[options, strutils]
+import std/[options, strutils, os, monotimes, times]
 import navi/core/[headers, url, request, response, cookies]
 import navi   # the sync entry, for the client-level `cookies` accessor
 import ./support
@@ -50,6 +50,28 @@ suite "cookie expiry":
       setCookieResp("a=1; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Max-Age=3600"))
     check jar.replayed("http://x.test/") == "a=1"
 
+  test "every common form of a past date deletes the cookie (#536)":
+    for attr in ["Expires=Thu, 01-Jan-70 00:00:01 GMT", "Expires=Thu, 1 Jan 1970 00:00:00 GMT",
+                 "Expires=Thu, 01 Jan 1970 00:00:00 UTC", "Expires=Thu, 01 Jan 1970 00:00:00 +0000",
+                 "Expires=Thu, 01 Jan 1970 00:00:00", "Expires=01 Jan 1970 00:00:00 GMT",
+                 "expires = thu, 01 jan 1970 00:00:00 gmt", "Expires=Thu Jan  1 00:00:00 1970",
+                 "Expires=Thursday, 01-Jan-70 00:00:00 GMT", "Expires=1970 1 January 0:0:0",
+                 "Max-Age=-1", "Max-Age = 0", "Max-Age=-99999999999999999999999999"]:
+      checkpoint attr
+      let jar = newCookieJar()
+      storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("sid=1; Path=/"))
+      storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("sid=gone; Path=/; " & attr))
+      check jar.len == 0
+
+  test "an unusable Expires or Max-Age is ignored (#536)":
+    for attr in ["Expires=0", "Expires=never", "Expires=", "Max-Age=", "Max-Age=-",
+                 "Max-Age=+0", "Max-Age=0x0", "Max-Age=1.5"]:
+      checkpoint attr
+      let jar = newCookieJar()
+      storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("sid=1; " & attr))
+      check jar.len == 1
+      for c in jar.items: check c.expires.isNone
+
   test "a session cookie should be replayed when it has no expiry":
     let jar = newCookieJar()
     storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("a=1"))
@@ -74,6 +96,27 @@ suite "cookie domain and path matching (RFC 6265)":
     let jar = stored("a=1; Domain=evil.test", "http://x.test/")
     check jar.replayed("http://x.test/") == ""
     check jar.replayed("http://evil.test/") == ""
+
+  test "a Domain on an IP address must be that address, and is host-only (#535)":
+    for (host, domain) in [("127.0.0.1", "0.0.1"), ("127.0.0.1", "1"), ("10.0.0.1", ".0.1"),
+                           ("[::1]", "1"), ("0x7f.1", "1"), ("127.0.0.1", "127.0.0.2")]:
+      checkpoint host & " " & domain
+      check stored("a=1; Domain=" & domain, "http://" & host & "/").len == 0
+    let jar = stored("a=1; Domain=127.0.0.1", "http://127.0.0.1/")
+    check jar.replayed("http://127.0.0.1/") == "a=1"
+    check jar.replayed("http://sub.127.0.0.1/") == ""
+
+  test "a single-label Domain must be the host itself, and is host-only (#535)":
+    check stored("a=1; Domain=test", "http://x.test/").len == 0
+    check stored("a=1; Domain=.test.", "http://x.test/").len == 0
+    let jar = stored("a=1; Domain=localhost", "http://LOCALHOST/")
+    check jar.replayed("http://localhost/") == "a=1"
+    check jar.replayed("http://sub.localhost/") == ""
+
+  test "a Domain of several labels is taken, public suffix or not":
+    let jar = stored("a=1; Domain=b.x.test; Domain=.X.Test", "http://a.b.x.test/")
+    check jar.replayed("http://c.x.test/") == "a=1"
+    check stored("a=1; Domain=co.test", "http://x.co.test/").replayed("http://y.co.test/") == "a=1"
 
   test "path-matching should respect '/' boundaries (RFC 6265)":
     let jar = stored("a=1; Path=/foo", "http://x.test/foo")
@@ -180,11 +223,214 @@ proc snapshot(jar: CookieJar): seq[StoredCookie] =
   # (its expression capture resolves `jar.len` as a field, not the proc).
   for c in items(jar): result.add c
 
+suite "a Secure cookie and an origin without TLS (#537)":
+  proc jarWithSecure(attrs = "; Path=/"): CookieJar =
+    stored("sid=GOOD; Secure" & attrs, "https://a.x.test/")
+
+  test "it neither replaces nor deletes the cookie":
+    for value in ["sid=EVIL; Path=/", "sid=EVIL; Path=/; Secure", "sid=; Path=/; Max-Age=0"]:
+      checkpoint value
+      let jar = jarWithSecure()
+      storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp(value))
+      check jar.replayed("https://a.x.test/") == "sid=GOOD"
+
+  test "it does not set one of that name beside it either":
+    for value in ["sid=EVIL; Path=/app", "sid=EVIL; Path=/; Domain=x.test",
+                  "sid=EVIL; Path=/; Domain=a.x.test"]:
+      checkpoint value
+      let jar = jarWithSecure()
+      storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp(value))
+      check jar.replayed("https://a.x.test/app") == "sid=GOOD"
+    let jar = jarWithSecure("; Path=/; Domain=x.test")
+    storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("sid=EVIL; Path=/"))
+    check jar.replayed("https://a.x.test/") == "sid=GOOD"
+
+  test "it cannot push the cookie out with others":
+    let jar = jarWithSecure()
+    for i in 0 ..< 200:
+      storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("c" & $i & "=1"))
+    check "sid=GOOD" in jar.replayed("https://a.x.test/")
+
+  test "it still sets a cookie of another name, path or domain":
+    let jar = jarWithSecure("; Path=/app")
+    storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("sid=1; Path=/"))
+    storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("lang=en; Path=/app"))
+    storeCookies(jar, parseUrl("http://b.x.test/"), setCookieResp("sid=2; Path=/app"))
+    check jar.replayed("http://a.x.test/app") == "lang=en; sid=1"
+    check jar.replayed("http://b.x.test/app") == "sid=2"
+
+  test "one that has expired guards nothing":
+    let jar = jarWithSecure("; Path=/; Max-Age=1")
+    sleep(1100)
+    storeCookies(jar, parseUrl("http://a.x.test/"), setCookieResp("sid=1; Path=/"))
+    check jar.replayed("http://a.x.test/") == "sid=1"
+
+  test "a Secure cookie from an origin without TLS is refused":
+    check stored("a=1; Secure", "http://x.test/").len == 0
+
+  test "over https the cookie is replaced and deleted as ever":
+    let jar = jarWithSecure()
+    storeCookies(jar, parseUrl("https://a.x.test/"), setCookieResp("sid=NEW; Path=/"))
+    check jar.replayed("https://a.x.test/") == "sid=NEW"
+    storeCookies(jar, parseUrl("https://a.x.test/"), setCookieResp("sid=; Path=/; Max-Age=0"))
+    check jar.len == 0
+
+proc setCookies(lines: seq[string]): Response =
+  var h = initHeaders()
+  for line in lines: h.add("set-cookie", line)
+  initResponse(200, "OK", "HTTP/1.1", h, "")
+
+suite "cookie jar limits (#532)":
+  test "a domain holds 180 cookies, and the least recently used go first":
+    let jar = newCookieJar()
+    let x = parseUrl("http://x.test/")
+    var lines = @["used=1; Path=/used", "old=1; Path=/unused"]
+    for i in 0 ..< 178: lines.add "c" & $i & "=" & $i
+    storeCookies(jar, x, setCookies(lines))
+    check jar.len == 180
+    check jar.replayed("http://x.test/used").startsWith("used=1; ")
+    storeCookies(jar, x, setCookies(@["new=1"]))
+    check jar.len == 180
+    check jar.replayed("http://x.test/unused").startsWith("c0=0; ")    # `old` is gone
+    check jar.replayed("http://x.test/used").startsWith("used=1; ")
+
+  test "an expired cookie makes room before a live one has to go":
+    let jar = newCookieJar()
+    let x = parseUrl("http://x.test/")
+    var lines = @["first=1"]
+    for i in 0 ..< 178: lines.add "c" & $i & "=" & $i
+    lines.add "short=1; Max-Age=1"
+    storeCookies(jar, x, setCookies(lines))
+    sleep(1100)
+    storeCookies(jar, x, setCookies(@["new=1"]))
+    check jar.len == 180
+    check jar.replayed("http://x.test/").startsWith("first=1; ")
+
+  test "one domain's cookies do not push out another's":
+    let jar = newCookieJar()
+    storeCookies(jar, parseUrl("http://y.test/"), setCookies(@["y=1"]))
+    var lines: seq[string]
+    for i in 0 ..< 1000: lines.add "c" & $i & "=" & $i
+    storeCookies(jar, parseUrl("http://x.test/"), setCookies(lines))
+    check jar.len == 181
+    check jar.replayed("http://y.test/") == "y=1"
+    check jar.replayed("http://x.test/").startsWith("c820=820; ")      # the last 180
+
+  test "the whole jar holds 3000, and the sites with the most give way":
+    let jar = newCookieJar()
+    var lines: seq[string]
+    for i in 0 ..< 180: lines.add "c" & $i & "=" & $i
+    for h in 0 ..< 20:
+      storeCookies(jar, parseUrl("http://h" & $h & ".test/"), setCookies(lines))
+    check jar.len == 3000
+    # 20 sites of 180, cut to the same size; the least recently used of each have gone.
+    for h in 0 ..< 20:
+      check jar.replayed("http://h" & $h & ".test/").count('=') in 149 .. 152
+
+  proc flood(host, attrs: string; perDomain = 180): seq[string] =
+    ## As many cookies as `host` may set for itself and each domain above it.
+    let labels = host.split('.')
+    for d in 0 .. labels.len - 2:
+      for i in 0 ..< perDomain:
+        result.add "f" & $i & "=" & attrs & "; Domain=" & labels[d .. ^1].join(".")
+
+  let deep = "l.".repeat(18)
+
+  test "no site can push out the cookies of another":
+    for (scheme, victim, evil) in [("https", "bank.test", "evil.test"),
+                                   ("https", "bank.co.uk", "evil.co.uk"),
+                                   ("http", "bank.co.uk", "evil.co.uk")]:
+      for attrs in ["", "; Secure"]:
+        checkpoint scheme & " " & evil & attrs
+        let jar = newCookieJar()
+        storeCookies(jar, parseUrl(scheme & "://www." & victim & "/"), setCookies(@["sid=1"]))
+        for _ in 0 .. 1:
+          storeCookies(jar, parseUrl(scheme & "://" & deep & evil & "/"),
+                       setCookies(flood(deep & evil, attrs)))
+        check jar.len == (if scheme == "https": 3000 elif attrs.len > 0: 1 else: 3000)
+        # (Without a public suffix list, those for "co.uk" are sent along.)
+        check jar.replayed(scheme & "://www." & victim & "/").startsWith("sid=1")
+
+  test "no origin without TLS can push out a cookie that was set with it":
+    let jar = newCookieJar()
+    storeCookies(jar, parseUrl("https://x.test/"), setCookies(@["a=1; Secure", "b=1"]))
+    for i in 0 ..< 40:                              # as many groups as it likes
+      let host = "h" & $i & ".x.test"
+      storeCookies(jar, parseUrl("http://" & host & "/"), setCookies(flood(host, "", 90)))
+    check jar.len == 3000
+    check jar.replayed("https://x.test/").count("a=1; b=1") == 1
+
+  test "a cookie over 4096 bytes is not stored and leaves the old one alone":
+    let jar = newCookieJar()
+    let x = parseUrl("http://x.test/")
+    storeCookies(jar, x, setCookies(@["a=1", "b=" & 'v'.repeat(4095)]))
+    check jar.len == 2
+    storeCookies(jar, x, setCookies(@["a=" & 'v'.repeat(4096)]))
+    check jar.len == 2
+    check jar.replayed("http://x.test/").startsWith("a=1; b=v")
+
+  test "a Path attribute over 1024 bytes is ignored":
+    let jar = stored("a=1; Path=/" & 'p'.repeat(1024), "http://x.test/")
+    check jar.replayed("http://x.test/") == "a=1"
+
+  test "a long request path loses no cookie":
+    let dir = "/cb/" & 't'.repeat(1100)
+    let jar = stored("a=1", "http://x.test" & dir & "/x")
+    check jar.replayed("http://x.test" & dir & "/y") == "a=1"
+    check jar.replayed("http://x.test/cb/z") == "a=1"      # the nearest one that is kept
+    check jar.replayed("http://x.test/") == ""
+
+  test "the Cookie line stays within 8190 bytes":
+    let jar = newCookieJar()
+    var lines: seq[string]
+    for i in 0 ..< 10: lines.add "c" & $i & "=" & 'v'.repeat(4000)
+    lines.add "small=1"
+    storeCookies(jar, parseUrl("http://x.test/"), setCookies(lines))
+    let sent = jar.replayed("http://x.test/")
+    check sent.len in 8_000 .. 8_190 - "Cookie: ".len
+    check sent.endsWith("; small=1")                # a small one still fits
+
+  test "one response may set, replace and delete the same cookie":
+    let jar = newCookieJar()
+    storeCookies(jar, parseUrl("http://x.test/"),
+                 setCookies(@["a=1", "b=1", "a=2", "c=1", "c=; Max-Age=0", "d=1; Max-Age=0", "d=2"]))
+    check jar.replayed("http://x.test/") == "b=1; a=2; d=2"
+
+  test "storing is about linear in the number of cookies":
+    var lines: seq[string]
+    for i in 0 ..< 10_000: lines.add "c" & $i & "="
+    let resp = setCookies(lines)
+    let jar = newCookieJar()
+    let start = getMonoTime()
+    for _ in 0 ..< 2: storeCookies(jar, parseUrl("http://x.test/"), resp)
+    # The scan of the jar for every cookie takes a minute for this many.
+    check (getMonoTime() - start).inSeconds < 10
+    check jar.len == 180
+
+  test "so it is over http, with many stored Secure cookies of the same names":
+    let jar = newCookieJar()
+    let labels = (deep & "x.test").split('.')
+    let dir = "n=; Path=/" & 'p'.repeat(40)
+    for d in 0 .. 16:
+      var lines: seq[string]
+      for k in 0 ..< 176:
+        lines.add dir & toHex(d * 176 + k, 4) & "; Secure; Domain=" & labels[d .. ^1].join(".")
+      storeCookies(jar, parseUrl("https://" & deep & "x.test/"), setCookies(lines))
+    check jar.len == 17 * 176
+    var lines: seq[string]
+    for i in 0 ..< 10_000: lines.add dir & "z" & toHex(i, 4)      # none of them is guarded
+    let resp = setCookies(lines)
+    let start = getMonoTime()
+    storeCookies(jar, parseUrl("http://" & deep & "x.test/"), resp)
+    # About 0.1 s in a debug build; a comparison of each with each took 7 s.
+    check (getMonoTime() - start).inMilliseconds < 1500
+    check jar.len == 17 * 176 + 4          # the domain already had 176 of its 180
+
 suite "cookie jar inspection (#374)":
   test "len and items should reflect every stored cookie":
     let jar = newCookieJar()
     storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("a=1; Max-Age=3600"))
-    storeCookies(jar, parseUrl("http://x.test/"),
+    storeCookies(jar, parseUrl("https://x.test/"),
                  setCookieResp("b=2; Domain=x.test; Path=/foo; Secure"))
     let n = len(jar)
     check n == 2

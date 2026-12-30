@@ -13,10 +13,23 @@
 ##   /cut      the end of the connection, over TLS without a close_notify
 ##   /first    nothing, but only the first request of a connection is answered: later ones
 ##             get the end of the connection
+##   /drop     the same, over TLS without a close_notify
+##   /interim  nothing, but the second request of a connection gets a 103 and its end
+##   /head     the same, with the first bytes of a status line instead
+##   /body     the same, with half of an answer
+##   /stall    nothing, but the second request of a connection gets no answer
+##   /garbage  nothing, but the second request of a connection gets a head that is no HTTP
+##   /refuse   a 413 in two pieces, and what still comes counts as `refusedBytes`
 ##   /half     the end of the connection, in the middle of the answer
+##   /endless  is a body without a length and without an end
+##   /reset    is a body without a length, cut by a reset
+##   /close    is the same body, ended as it should be
+##   /reset-early, /end-early  the same two while the request body, which nobody reads, is
+##             still on its way. The second is reset as well, but after its end
+##   /huge     nothing, but the answer has a Content-Length of 1 TB and no body
 ##   /ticket   over TLS a new session ticket, 50 ms later
 ##
-## A HEAD is answered with the head and, wrongly and 50 ms later, the body.
+## A body whose request has an `Expect` is not read, and a HEAD is answered with the head and, wrongly and 50 ms later, the body.
 import std/[atomics, nativesockets, net, os, strutils]
 import ./support_port
 when defined(ssl):
@@ -24,18 +37,26 @@ when defined(ssl):
   proc SSL_new_session_ticket(ssl: SslPtr): cint
     {.cdecl, dynlib: DLLSSLName, importc.}         # OpenSSL 3.0
   proc SSL_do_handshake(ssl: SslPtr): cint {.cdecl, dynlib: DLLSSLName, importc.}
-when defined(posix): from std/posix import signal, SIGPIPE, SIG_IGN
-else: from std/winlean import accept
+when defined(posix):
+  from std/posix import signal, SIGPIPE, SIG_IGN, SOL_SOCKET, SO_LINGER, setsockopt, SockLen,
+    shutdown, SHUT_WR
+else:
+  from std/winlean import accept, shutdown, SOL_SOCKET, setsockopt, SockLen
+  const SO_LINGER = 0x80.cint
 
 type
   Conn = tuple[fd: SocketHandle, tls: bool, number: int]
   Listener = tuple[fd: SocketHandle, tls, proxy: bool]
 
 var
+  live*: Atomic[int]               ## connections to the origin that are still open
+  requests*: Atomic[int]           ## requests read so far
+  refusedBytes*: Atomic[int]       ## of a body that the server had refused
   answering*: Atomic[int]          ## answers whose "what follows" is not all sent yet
   proxied*: Atomic[int]            ## connections through the proxy that are still open
   proxyIdle*: Atomic[int]          ## looks in a row at which the proxy had nothing to do
   inAnswer {.threadvar.}: bool
+  resets {.threadvar.}: bool
 
 proc answers(on: bool) =
   if on != inAnswer: discard answering.fetchAdd(if on: 1 else: -1)
@@ -43,6 +64,11 @@ proc answers(on: bool) =
 
 proc response(body: string): string =
   "HTTP/1.1 200 OK\r\ncontent-length: " & $body.len & "\r\n\r\n" & body
+
+proc reset(fd: SocketHandle) =
+  var now = when defined(windows): [1.cushort, 0.cushort] else: [1.cint, 0.cint]
+  doAssert setsockopt(fd, SOL_SOCKET, SO_LINGER, addr now, sizeof(now).SockLen) == 0
+  fd.close()
 
 proc serve(c: Socket, arg: Conn) =
   # `{}`: with the default SafeDisconn, a send to a client that left is tried forever.
@@ -55,15 +81,60 @@ proc serve(c: Socket, arg: Conn) =
       if b.len == 0: return
       head.add b
     let path = head.split(' ')[1]
-    if "content-length: " in head.toLowerAscii:    # one digit is all the tests send
+    discard requests.fetchAdd(1)
+    if path in ["/reset-early", "/end-early"]:
+      c.send("HTTP/1.1 200 OK\r\n\r\nsome", {})
+      if path == "/end-early":
+        discard shutdown(arg.fd, (when defined(windows): 1 else: SHUT_WR))
+      sleep(100)
+      resets = true
+      return
+    let expects = "expect: " in head.toLowerAscii
+    if path == "/refuse":
+      # Early and in two pieces; then what the client sends although it is refused.
+      c.send("HTTP/1.1 413 Content Too Large\r\ncontent-length: 2\r\n", {})
+      sleep(100)
+      c.send("\r\nno", {})
+      while (let more = c.recv(1); more.len > 0): discard refusedBytes.fetchAdd(1)
+      return
+    if not expects and "content-length: " in head.toLowerAscii:    # one digit is all the tests send
       discard c.recv(parseInt($head.toLowerAscii.split("content-length: ")[1][0]))
     answers true
     let answer = response($arg.number & " " & path)
     inc served
-    if path == "/half": c.send(answer[0 .. ^2], {})
-    if path == "/half" or (path == "/first" and served > 1):
+    if path == "/huge":
+      c.send("HTTP/1.1 200 OK\r\ncontent-length: 1000000000000\r\n\r\n", {})
+      discard c.recv(1)            # until the client has left
+      return
+    if path in ["/reset", "/close"]:
+      c.send("HTTP/1.1 200 OK\r\n\r\nsome", {})
+      if path == "/reset":
+        sleep(50)                  # some systems drop what has not been read yet
+        resets = true
+      else:
+        when defined(ssl):
+          if arg.tls: discard SSL_shutdown(c.sslHandle)
+      return
+    if path == "/endless":
+      c.send("HTTP/1.1 200 OK\r\n\r\n", {})
+      while true: c.send('x'.repeat(16_000), {})
+    if served > 1 and path == "/garbage":
+      c.send("HTTP/1.1 200 OK\r\nno colon\r\n\r\n", {})
+      discard c.recv(1)
+      return
+    if served > 1 and path == "/stall":
+      discard c.recv(1)            # until the client has left
+      return
+    if served > 1 or path == "/half":
+      case path
+      of "/interim": c.send("HTTP/1.1 103 Early Hints\r\n\r\n", {})
+      of "/head": c.send(answer[0 .. 9], {})
+      of "/half", "/body": c.send(answer[0 .. ^2], {})
+      else: discard
+    if path == "/half" or
+       (served > 1 and path in ["/first", "/drop", "/interim", "/head", "/body"]):
       when defined(ssl):
-        if arg.tls: discard SSL_shutdown(c.sslHandle)
+        if arg.tls and path != "/drop": discard SSL_shutdown(c.sslHandle)
       return
     if head.startsWith("HEAD"):
       let stop = answer.find("\r\n\r\n") + 4
@@ -91,6 +162,7 @@ proc serve(c: Socket, arg: Conn) =
 
 proc connection(arg: Conn) {.thread.} =
   {.cast(gcsafe).}:
+    discard live.fetchAdd(1)
     let c = newSocket(arg.fd, buffered = false)
     try:
       when defined(ssl):
@@ -102,8 +174,10 @@ proc connection(arg: Conn) {.thread.} =
           ctx.wrapConnectedSocket(c, handshakeAsServer)
       serve(c, arg)
     except CatchableError: discard
-    arg.fd.hangUp()              # not `c.close`, which would say goodbye on /cut
+    if resets: arg.fd.reset()
+    else: arg.fd.hangUp()        # not `c.close`, which would say goodbye on /cut
     answers false
+    discard live.fetchAdd(-1)
 
 when defined(ssl):
   proc wrapServer(fd: SocketHandle): Socket =

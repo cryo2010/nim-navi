@@ -20,7 +20,7 @@ proc serveOnce(client: Navi, pc: var PooledConn[Conn], req: Request, sink: BodyS
   let gated = userSink != nil and gate != nil
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
-  let up = newUpload(req, coalesce = true)
+  let up = newUpload(req, cancel = req.abort, coalesce = true)
   var keep = false
   if pc.h2 != nil or pc.transport.protocol == "h2":
     if pc.h2 == nil:
@@ -42,7 +42,7 @@ proc serveOnce(client: Navi, pc: var PooledConn[Conn], req: Request, sink: BodyS
       result = h1GatedFinish(d, parser, userSink, gate, keep, decompress, cap)
     else:
       h1DrainBody(d, parser, sink, keep, decompress, cap)
-      result = parser.toResponse()
+      result = parser.takeResponse()
     keep = d.finish() and d.sent and keep
   if not (keep and pushIdle(client.pool, key, pc)):
     pc.transport.close()
@@ -59,10 +59,7 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
   let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
   let key = connKey(rq.url, proxy)
 
-  var (found, pc) = popIdle(client.pool, key)
-  for dead in reapExpired(client.pool):   # popIdle only sets aside what is too old or
-    try: dead.transport.close()           # no longer quiet; closing is up to us (#313)
-    except CatchableError: discard
+  var (found, pc) = client.takeIdle(key)
   if found:
     # navi's live-config contract: `client.config.timeouts.*` are read per request,
     # so a connection taken from the idle pool must adopt the CURRENT read timeout
@@ -84,7 +81,7 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
       # a key, or a post-response truncation, is not replayed. A non-replayable streamed
       # body (`bodyStream`) is never retried (its producer cannot rewind).
       if not (isReplayable(req) and replayableAfterError(req, e)): raise
-      rq.deadlineMs = deadline.freshConnMs(e)
+      rq.deadlineMs = deadline.nextHopMs
 
   var npc = PooledConn[Conn](transport:
     connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls, proxy, alpn,

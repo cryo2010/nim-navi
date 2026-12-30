@@ -43,6 +43,20 @@ proc client(total = 0): Future[Navi] {.async.} =
   return api
 
 proc main() {.async.} =
+  block:                                   # a verify callback with a bug (#506)
+    let api = await client()
+    api.config.tls.verifyCallback = proc(leafDer: string): bool =
+      let at = leafDer.len + 1
+      leafDer[at] == 'x'
+    var why: seq[string]
+    for request in @[api.get(origin & "/"), api.get(origin & "/")]:
+      doAssert await settled(request, 3000), "the h3 connect goes on, or is repeated"
+      try: why.add (await request).httpVersion
+      except CatchableError as e: why.add e.msg
+    for got in why: doAssert "the verify callback failed: index" in got, $why
+    await api.close()
+  echo "a verify callback with a bug failed the requests that shared the h3 connect"
+
   for viaToken in [false, true]:
     let api = await client(if viaToken: 0 else: 600)
     doAssert (await api.get(origin & "/")).httpVersion == "HTTP/3"

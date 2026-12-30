@@ -58,6 +58,16 @@ const
   gzipZeros = parseHexStr("1f8b0800000000000213edc101010000008090feafee080a000000000000000000000000" &
     "000000000000000000000000000000000000000000000000000000000000000000000000" &
     "0000000000000000000000000000006aeb8e97d700000100")
+  brZeros = parseHexStr("9bffff3ff82700e2b14020f7fe07")      # 4 MiB of them
+
+proc creditOwed(mux: H2Mux, st: H2Stream): int =
+  ## Body bytes consumed by the caller which the server has yet to hear of.
+  privateAccess(H2Mux)
+  privateAccess(H2Stream)
+  privateAccess(typeof(mux.h2[]))
+  privateAccess(typeof(mux.h2.streams[0][]))
+  mux.h2.streams[st.id].recvPending
+
 const
   evOne = "data: one\nid: 1\n\n"
   evTwo = "data: two\nid: 2\n\n"
@@ -83,6 +93,127 @@ suite "http/2 per-stream size cap (" & h2BackendName & ", #466)":
     check got == @[evOne, evTwo]              # 36 bytes through a connection capped at 5
     check outcome.startsWith("ResponseTooLargeError")
     joinThread(th)
+
+  test "the window of a stream should open only once its body is decoded (#553)":
+    var th: Thread[CapPeerArg]
+    var port = 0
+    startCapPeer(th, port, CapPeerArg(script: "q", quietMs: 20_000, encoding: "br",
+                                events: @[brZeros, ""]))
+    proc run() {.async.} =
+      let mux = await connectCapMux(port, decompress = true)
+      let st = await mux.sendAndReadHeaders(reqHeaders("/"), "", cap = 0)
+      var got = 0
+      while got < 4 shl 20:
+        {.cast(gcsafe), cast(raises: [CatchableError]).}:
+          check mux.creditOwed(st) == 0          # some of it is in the decoder yet
+        got += (await mux.readChunk(st)).len
+      {.cast(gcsafe), cast(raises: [CatchableError]).}:
+        check mux.creditOwed(st) == brZeros.len
+      await mux.close()
+    waitFor run()
+    joinThread(th)
+
+  test "whatever is decoded or dropped should open the windows again (#553)":
+    # Input that yields nothing: behind the end of a `br` stream, and the first byte of a
+    # raw deflate body, which waits for the second.
+    for (coding, pieces) in {"br": @[brZeros, "junk", "more", "junk"],
+                             "deflate": @["\x4b", "\x04\x00", "x", "y"]}:
+      var sent = 0
+      for p in pieces: sent += p.len
+      var th: Thread[CapPeerArg]
+      var port = 0
+      startCapPeer(th, port, CapPeerArg(script: "ooo", quietMs: 30, encoding: coding,
+                                  events: pieces))
+      proc run() {.async.} =
+        privateAccess(H2Mux)
+        let mux = await connectCapMux(port, decompress = true)
+        privateAccess(typeof(mux.h2[]))
+        var streams: seq[H2Stream]
+        for _ in 1 .. 3:
+          streams.add await mux.sendAndReadHeaders(reqHeaders("/"), "", cap = 0)
+        proc pull(st: H2Stream) {.async.} =
+          try:
+            while (await mux.readChunk(st)).len > 0: discard
+          except CatchableError: discard         # the mux closes below
+        let pulling = [pull(streams[0]), pull(streams[1])]
+        for _ in 1 .. 500:
+          # The last piece has arrived before the reader has decoded it.
+          {.cast(gcsafe), cast(raises: [CatchableError]).}:
+            if mux.h2.connRecvPending == 3 * sent and
+               mux.creditOwed(streams[0]) == sent: break
+          await napMs(10)
+        mux.dropStream(streams[1])
+        {.cast(gcsafe), cast(raises: [CatchableError]).}:
+          check mux.h2.connRecvPending == 3 * sent     # read or not
+          check mux.creditOwed(streams[0]) == sent
+          check mux.creditOwed(streams[2]) == 0
+        await mux.close()
+        for p in pulling: await p
+      waitFor run()
+      joinThread(th)
+
+  test "both windows should be whole again, however the streams end (#553)":
+    # Random cuts, and streams that are read, left alone, dropped or over their cap.
+    const
+      streamsPerRun = 24
+      sent = brZeros & "what is behind the end of the body"
+    for seed in 1 .. 4:
+      checkpoint "seed " & $seed
+      var rng = initRand(seed)
+      var pieces: seq[string]
+      var at = 0
+      while at < sent.len:
+        let n = rng.rand(1 .. min(9, sent.len - at))
+        pieces.add sent.substr(at, at + n - 1)
+        at += n
+      var th: Thread[CapPeerArg]
+      var port = 0
+      startCapPeer(th, port, CapPeerArg(script: repeat('o', streamsPerRun), quietMs: 2,
+                                  encoding: "br", events: pieces))
+      proc run(seed, port: int) {.async.} =
+        privateAccess(H2Mux)
+        privateAccess(H2Stream)
+        var rng = initRand(seed)
+        let mux = await connectCapMux(port, decompress = true)
+        privateAccess(typeof(mux.h2[]))
+        privateAccess(typeof(mux.h2.streams[0][]))
+        let connWhole = mux.h2.connRecvWindow
+        var reads: seq[Future[void]]
+        var readers: seq[H2Stream]
+        proc pull(st: H2Stream, most: int) {.async.} =
+          ## Read `most` pieces, then drop the stream.
+          try:
+            for _ in 1 .. most:
+              if (await mux.readChunk(st)).len == 0: break
+          except CatchableError: discard         # over its cap, or the mux closes below
+          if not st.over: mux.dropStream(st)
+        for _ in 1 .. streamsPerRun:
+          let way = rng.rand(3)
+          let st = await mux.sendAndReadHeaders(reqHeaders("/"), "",
+                                                cap = if way == 0: 1000 else: 0)
+          case way
+          of 0, 1: reads.add pull(st, rng.rand(1 .. 5))
+          of 2: discard                          # nobody ever reads it
+          else:
+            readers.add st
+            reads.add pull(st, high(int))
+          await napMs(rng.rand(3))
+        var patience = 500
+        for st in readers:
+          while mux.creditOwed(st) != sent.len and patience > 0:
+            dec patience
+            await napMs(10)
+        {.cast(gcsafe), cast(raises: [CatchableError]).}:
+          check mux.h2.connRecvPending > 0
+          check mux.h2.connRecvWindow + mux.h2.connRecvPending == connWhole
+          for st in readers:
+            let s = mux.h2.streams[st.id]
+            check s.recvPending == sent.len
+            check s.recvWindow + s.recvPending == mux.h2.streamWindow
+        await mux.close()
+        for r in reads: await r
+      waitFor run(seed, port)
+      joinThread(th)
 
   test "a request's cap holds on a connection opened without one":
     # The mirror: the connection's default cap is 0 (what an `sse()` stream's view

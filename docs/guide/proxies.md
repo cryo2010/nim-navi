@@ -4,7 +4,7 @@ description: "HTTP, HTTPS and SOCKS5 proxies, proxy credentials and NO_PROXY."
 
 # Proxies
 
-Set `config.proxy` before you create the client:
+Set `config.proxy`:
 
 ```nim
 var config = initNaviConfig()
@@ -21,6 +21,10 @@ If you do not, navi uses the `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` environ
 | `socks5://`, `socks5h://`, `socks://` | 1080 | A SOCKS5 tunnel for every target. The proxy resolves the name. |
 
 An unknown scheme or a URL without a host raises a `ValueError` in `newNavi`.
+
+You can also change `api.config.proxy` later. The next request then uses the new proxy, on a connection of its own, or
+raises the `ValueError` if the URL is invalid. navi reads the environment variables when you create the client and
+again when `proxy` changes.
 
 ::: info
 Proxies work on the three native clients. `navi/js` refuses `config.proxy`, because `fetch` cannot be told which proxy

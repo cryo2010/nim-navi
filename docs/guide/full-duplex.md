@@ -54,8 +54,8 @@ it is. If the server answers before that, the redirect is followed and its targe
 
 ## Stopping
 
-`close`, a [`CancelToken`](/guide/cancellation) and `timeouts.total` stop the upload as well as the download,
-whether or not you are reading at that moment.
+`close`, a [`CancelToken`](/guide/cancellation), `timeouts.total` and `timeouts.attempt` stop the upload as well as
+the download, whether or not you are reading at that moment.
 
 On chronos the producer's pending chunk is cancelled. asyncdispatch cannot cancel, so there it is dropped when
 it arrives.

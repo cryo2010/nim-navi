@@ -42,4 +42,10 @@ doAssert ms < 1500,
   "Happy Eyeballs should beat a sequential connect (blackhole budget 2000ms), got " &
   $ms & "ms"
 
+let unreachable = getEnv("NAVI_HE_UNREACHABLE")
+if unreachable.len > 0:
+  let ms = timeConnect(@[unreachable, "127.0.0.1"], 2000)
+  doAssert ms in 0 .. 200, "an unreachable address held up the good one: " & $ms & "ms"
+  echo "OK  passed over unreachable ", unreachable, " in ", ms, "ms"
+
 echo "== happy eyeballs passed =="

@@ -6,6 +6,7 @@ import unittest
 import std/[net, options, strutils]
 import navi
 import navi/proto/sse   # maxSseEventBytes
+import ./support_port
 
 # A one-shot loopback server that speaks a valid SSE response and then streams an
 # unbounded single event: `data:` lines with no terminating blank line, so the
@@ -19,7 +20,6 @@ import navi/proto/sse   # maxSseEventBytes
 # (their loopback buffers absorb the whole flood before the cap trips), but the
 # Windows loopback holds far less, so the reset lands mid-flood and the thread
 # never returns for joinThread. With no flags the reset raises and ends the loop.
-var portChan: Channel[int]
 
 const
   LinePayload = 64 * 1024                    # bytes of `x` per data line
@@ -27,11 +27,7 @@ const
   LineCount = maxSseEventBytes div LinePayload + 8
 
 proc runFloodSse() {.thread.} =
-  var srv = newSocket()
-  srv.setSockOpt(OptReuseAddr, true)
-  srv.bindAddr(Port(0), "127.0.0.1")
-  srv.listen()
-  portChan.send(srv.getLocalAddr()[1].int)
+  let srv = listenAnywhere()
   var client: Socket
   srv.accept(client)
   var line = ""
@@ -55,10 +51,9 @@ proc runFloodSse() {.thread.} =
 
 suite "sync SSE size cap (#292)":
   test "a feed() cap breach should close the underlying handle, not just raise":
-    portChan.open()
     var th: Thread[void]
     createThread(th, runFloodSse)
-    let port = portChan.recv()             # blocks until the worker has bound + listened
+    let port = awaitPort()
     let api = newNavi()
     let s = api.sse("http://127.0.0.1:" & $port & "/events",
                     reconnect = false, idleTimeoutMs = 10_000)
@@ -75,4 +70,3 @@ suite "sync SSE size cap (#292)":
     expect ValueError: discard s.next()    # not none, which would tell of a clean end
     s.close()                              # idempotent; unblocks a still-sending server
     joinThread(th)
-    portChan.close()

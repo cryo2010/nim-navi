@@ -21,6 +21,7 @@
 ## stays transport- and scheme-agnostic.
 
 from std/base64 import nil
+from std/strutils import endsWith
 
 const naviReadBufSize* = 65536
   ## Socket read chunk size in bytes. Draining the socket in 64 KiB reads instead of
@@ -36,6 +37,8 @@ type
   CertVerifyProc* = proc(leafDer: string): bool {.closure, gcsafe, raises: [CatchableError].}
     ## User hook run after the built-in chain + hostname checks pass, receiving the
     ## peer's leaf certificate in DER form. Return false to reject the connection.
+    ## An error in it, a `Defect` such as an index out of bounds included, rejects the
+    ## connection as well.
     ## Use it for extra checks (custom pinning, CT, name policy). To replace
     ## verification entirely, set `insecureSkipVerify = true` and do all the
     ## checking here.
@@ -159,15 +162,17 @@ type
     port*: int               ## 0 for any
 
   ResolvedProxy* = ref object
-    ## The proxy configuration resolved ONCE at client construction (see
-    ## core/proxy.nim `buildResolvedProxy`), so per-request resolution is a cheap
-    ## NO_PROXY host match rather than repeated env reads and URL parsing. Held by
-    ## `ref` so copying a config by value shares the immutable cache. `unix` (when
+    ## The proxy configuration, resolved at client construction and again when
+    ## `config.proxy` or `config.unixSocket` has changed (see core/proxy.nim), so
+    ## per-request resolution is a cheap NO_PROXY host match rather than repeated env
+    ## reads and URL parsing. `proxy` and `unixSocket` are what it was made from.
+    ## `unix` (when
     ## its kind is `pkUnix`) short-circuits everything: a Unix socket bypasses
     ## proxies. Otherwise `httpTarget`/`httpsTarget` are the pre-parsed dial
     ## targets the request scheme selects between (identical when `proxy` is set,
     ## since an explicit proxy applies to both), and `noProxy` is the prepared
     ## exclusion list.
+    proxy*, unixSocket*: string
     unix*: ProxyTarget
     httpTarget*: ProxyTarget
     httpsTarget*: ProxyTarget
@@ -187,6 +192,22 @@ proc `verify=`*(tls: var TlsConfig, v: bool) =
   ## Compatibility setter for the old `verify` field: `tls.verify = false` is
   ## the same as `tls.insecureSkipVerify = true`.
   tls.insecureSkipVerify = not v
+
+proc accepts*(verify: CertVerifyProc, leafDer: string): bool
+    {.raises: [CatchableError].} =
+  ## The verdict of the user's hook. It reads what a server sent, so a bug in it can be
+  ## the server's to trigger. A `Defect` would pass all the cleanup of a failed connect on
+  ## its way out, and be taken for nobody's failure in a connect that requests share
+  ## (#506), so it becomes a `ValueError`, like any other rejection.
+  try: verify(leafDer)
+  except Defect as e:
+    raise newException(ValueError, "navi: the verify callback failed: " & e.msg)
+
+proc tlsName*(host: string): string =
+  ## The name of `host` in TLS. A trailing dot makes a DNS name absolute and is not part
+  ## of it: SNI has none (RFC 6066 3), and neither has a name in a certificate, so with
+  ## the dot nothing would match. `Host` keeps it, as in curl and the browsers.
+  if host.endsWith('.'): host[0 .. ^2] else: host
 
 proc requireVerifiableHost*(host: string, verify: bool) =
   ## Fail closed when peer verification is on but there is no identity to check
@@ -209,7 +230,7 @@ proc requireVerifiableHost*(host: string, verify: bool) =
   ##
   ## Pure logic, deliberately placed here rather than in `openssl_ctx` so it is
   ## unit-testable without loading libssl.
-  if verify and host.len == 0:
+  if verify and host.tlsName.len == 0:
     raise newException(ValueError,
       "navi: no hostname to verify against (the URL has an empty host); " &
       "give the URL a host, or set tls.insecureSkipVerify to connect without " &

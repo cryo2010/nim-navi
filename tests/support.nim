@@ -2,6 +2,8 @@
 ## Filename has no leading 't' so `nimble test` does not treat it as a suite.
 
 import std/[net, strutils, os]
+import ./support_shared
+export support_shared
 
 when defined(windows):
   import std/nativesockets
@@ -1052,60 +1054,6 @@ proc startKeepAlive*(th: var Thread[KeepAliveCtx], port: var int, requests: int,
                  accepts: accepts))
   while not ready: sleep(1)
 
-# --- cache-aware server for the middleware tests ------------------------------
-# Serves `requests` connections (Connection: close each). Replies 200 with
-# Cache-Control (max-age or no-store) and optional ETag; when a conditional
-# request carries a matching If-None-Match it replies 304. `count` tallies
-# requests actually received, so a test can prove a cache hit skipped the network.
-
-type CacheSrv* = object
-  port*: int            ## filled in by startCache
-  portOut: ptr int
-  ready*: ptr bool
-  count*: ptr int
-  requests*, maxAge*: int
-  etag*: string
-  noStore*: bool
-
-proc serveCache(ctx: CacheSrv) {.thread.} =
-  var server = newSocket()
-  server.setSockOpt(OptReuseAddr, true)
-  server.bindAddr(Port(0), "127.0.0.1")
-  server.listen()
-  ctx.portOut[] = server.getLocalAddr()[1].int
-  ctx.ready[] = true
-  for _ in 0 ..< ctx.requests:
-    var client: Socket
-    server.accept(client)
-    var reqData = ""
-    while not reqData.endsWith("\r\n\r\n"):
-      let c = client.recv(1)
-      if c.len == 0: break
-      reqData.add c
-    inc ctx.count[]
-    if ctx.etag.len > 0 and
-       ("if-none-match: " & ctx.etag).toLowerAscii in reqData.toLowerAscii:
-      client.send("HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
-    else:
-      const body = "payload"
-      var h = "HTTP/1.1 200 OK\r\nContent-Length: " & $body.len &
-              "\r\nConnection: close\r\n"
-      if ctx.noStore: h.add "Cache-Control: no-store\r\n"
-      else: h.add "Cache-Control: max-age=" & $ctx.maxAge & "\r\n"
-      if ctx.etag.len > 0: h.add "ETag: " & ctx.etag & "\r\n"
-      client.send(h & "\r\n" & body)
-    client.close()
-  server.close()
-
-proc startCache*(th: var Thread[CacheSrv], c: var CacheSrv) =
-  ## Launch the cache server (fills `c.ready`) and block until it is listening.
-  var ready = false
-  c.ready = addr ready
-  c.portOut = addr c.port
-  createThread(th, serveCache, c)
-  while not ready: sleep(5)
-
-
 # --- keep-alive body echo (#244 packed head+body write) -----------------------
 
 type BodyEchoKaCtx* = object
@@ -1294,7 +1242,7 @@ type TrickleCtx* = object
   socks*: bool      ## drive a SOCKS5 handshake instead of an HTTP CONNECT
   reply*: string    ## the handshake reply, dribbled out one byte at a time
   gapMs*: int       ## pause between those bytes
-  seen*: ptr string ## when set, gets the CONNECT head the client sent
+  seen*: ptr SharedText ## when set, gets the CONNECT head the client sent
 
 proc trickleRecv(client: Socket, n: int): string =
   ## Exactly `n` bytes, or raise. Every wait is bounded so a client that says
@@ -1332,7 +1280,7 @@ proc serveTrickle(ctx: TrickleCtx) {.thread.} =
           if c.len == 0: break
           req.add c
           if req.len >= 4 and req[^4 .. ^1] == "\r\n\r\n": break
-        if ctx.seen != nil: ctx.seen[] = req
+        if ctx.seen != nil: ctx.seen[].add req
       # `flags = {}` (not SafeDisconn): a swallowed disconnect spins this loop on
       # Windows and `joinThread` then never returns. The client is expected to give
       # up on its own budget well before the last byte; its close fails the send and
@@ -1348,7 +1296,7 @@ proc serveTrickle(ctx: TrickleCtx) {.thread.} =
   server.close()
 
 proc startTrickleProxy*(th: var Thread[TrickleCtx], port: var int, reply: string,
-                        gapMs: int, socks = false, seen: ptr string = nil) =
+                        gapMs: int, socks = false, seen: ptr SharedText = nil) =
   ## Serve one connection on an ephemeral port (written to `port`) as a proxy whose
   ## handshake reply arrives at one byte per `gapMs` ms. `seen` receives the CONNECT
   ## head; read it after `joinThread`.

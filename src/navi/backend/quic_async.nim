@@ -16,7 +16,9 @@ from std/times import inMilliseconds
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ../core/cancel     # Request.abort
 import ../core/altsvc     # the endpoint's standing, reported by quic_common
-import ./quic, ./lifetime, ./timing
+from ../core/headers import wireCap
+import ./quic, ./lifetime, ./timing, ./resolve_async
+from ./asyncdispatch import withinMs
 export quic
 
 let invalidFd = osInvalidSocket.AsyncFD
@@ -50,6 +52,7 @@ type
     retiring: bool                    ## see `retire`
     standing: H3Standing
     endpoint*: AltSvcEndpoint         ## what the client's pool has it for
+    idleSince: MonoTime               ## since when nobody has used it (see `idleMs`)
   QuicConn = QuicConnAsync            ## the name the shared quic_common fragment uses
 
 include ./quic_end
@@ -203,17 +206,22 @@ proc abandon(a: Attempt) {.async.} =
   yield a.done
   a.qc.release()                      # it may have finished too, just later
 
-proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConfig,
-                          connectMs = 0, totalMs = 0,
-                          authority = ""): Future[QuicConnAsync] {.async.} =
-  ## `openConnAsync` to a host already resolved to the numeric addresses `ips`.
-  ## Exported for the interop tests; navi reaches it through `openConnAsync`.
-  let dial = initH3Dial(ips, connectMs, totalMs, tls)
+proc openConn(dial: H3Dial, host: string, port: int, sni: string, tls: TlsConfig,
+              authority: string): Future[QuicConnAsync] {.async.} =
+  ## Race the addresses of `dial`, or those of `host` unless that is "".
   var live: seq[Attempt]
   var winner: QuicConn
   let race = Race()
   let hook = onClose(tls.contextStore, race.closer)
   try:
+    if host.len > 0:
+      requireOpen(tls.contextStore)
+      let gaveUp = newFuture[void]("navi.h3.lookUp")
+      race.changed = gaveUp           # so that closing the client ends it
+      let looking = lookUpAsync(host, gaveUp)
+      discard await looking.withinMs(dial.lookUpMs)
+      if not gaveUp.finished: gaveUp.complete()
+      dial.resolved(host, await looking)
     while winner == nil:
       let c = dial.startNext(live.len, port, sni, authority, tls)
       if c != nil:
@@ -251,9 +259,16 @@ proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConf
   asyncCheck reader(winner)
   return winner
 
+proc openConnAcrossAsync*(ips: seq[string], port: int, sni: string, tls: TlsConfig,
+                          connectMs = 0, totalMs = 0,
+                          authority = ""): Future[QuicConnAsync] =
+  ## `openConnAsync` to a host already resolved to the numeric addresses `ips`.
+  ## Exported for the interop tests; navi reaches it through `openConnAsync`.
+  openConn(initH3Dial(ips, connectMs, totalMs, tls), "", port, sni, tls, authority)
+
 proc openConnAsync*(host: string, port: int, sni: string, tls: TlsConfig,
                     connectMs = 0, totalMs = 0,
-                    authority = ""): Future[QuicConnAsync] {.async.} =
+                    authority = ""): Future[QuicConnAsync] =
   ## Open a QUIC connection, complete the handshake, bind the h3 session, and
   ## start the background reader. `tls` is navi's full TLS policy, honoured as in
   ## `h3Open` (trust store, client credential, cipher bounds, SPKI pins and verify
@@ -264,8 +279,7 @@ proc openConnAsync*(host: string, port: int, sni: string, tls: TlsConfig,
   ## failure -- `QuicTlsError`, carrying the driver's reason, when TLS refused the
   ## connection (#446) -- `ValueError` on a pin / callback rejection, and
   ## `ClientClosedError` if the client that `tls` belongs to is closed, even meanwhile.
-  return await openConnAcrossAsync(h3Addrs(host, port, tls), port,
-                                   (if sni.len > 0: sni else: host), tls,
-                                   connectMs, totalMs, authority)
+  openConn(initH3Dial(@[], connectMs, totalMs, tls), host, port,
+           (if sni.len > 0: sni else: host), tls, authority)
 
 include ./quic_common

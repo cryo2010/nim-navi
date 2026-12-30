@@ -1,8 +1,12 @@
 ## Response model and body accessors.
 
 import std/json
+when defined(js):
+  from std/strutils import startsWith
 import ./headers, ./charset
 export json
+
+const oneReadErr* = "navi: another read of this response is still under way"
 
 type
   StreamPhase* = enum
@@ -92,7 +96,7 @@ type
     ## silently downgrading. Narrow or widen `config.http` to control it.
 
 proc initResponse*(status: int; reason, httpVersion: string; headers: Headers;
-                   body: string): Response =
+                   body: sink string): Response =
   ## Build a Response with an allocated JSON cache slot. Used by the protocol
   ## layers so `data` caches instead of re-parsing.
   result = Response(status: status, reason: reason, httpVersion: httpVersion,
@@ -102,14 +106,18 @@ proc initResponse*(status: int; reason, httpVersion: string; headers: Headers;
     # `data` reparse each call instead of caching (see the nil branch there).
     new(result.dataCache)
 
+proc enforceMaxResponse*(size, limit: int) =
+  ## Raise `ResponseTooLargeError` if a body of `size` bytes exceeds `limit` (0 = off).
+  if limit > 0 and size > limit:
+    raise newException(ResponseTooLargeError,
+      "navi: response body of " & $size & " bytes exceeds " &
+      "maxResponseBytes (" & $limit & ")")
+
 proc enforceMaxResponse*(r: Response, limit: int) =
   ## Raise `ResponseTooLargeError` if a buffered body exceeds `limit` (0 = off).
-  ## The streaming path enforces the same cap incrementally as chunks are decoded
-  ## in the engine (and via the h2 receive-window RST on the async mux).
-  if limit > 0 and r.body.len > limit:
-    raise newException(ResponseTooLargeError,
-      "navi: response body of " & $r.body.len & " bytes exceeds " &
-      "maxResponseBytes (" & $limit & ")")
+  ## Every read path enforces the same cap as the bytes arrive; this is the last word on
+  ## the decoded body.
+  enforceMaxResponse(r.body.len, limit)
 
 proc ok*(r: Response): bool {.inline.} =
   ## True for 2xx status codes.
@@ -117,17 +125,29 @@ proc ok*(r: Response): bool {.inline.} =
 
 proc text*(r: Response): string =
   ## The body decoded to UTF-8 from its charset. Uses a leading BOM if present,
-  ## else the `Content-Type` charset parameter, else UTF-8; an unrecognized
-  ## charset returns the raw bytes. Unlike `body` (raw bytes) this yields correct
+  ## else the `Content-Type` charset parameter, else UTF-8. What cannot be decoded
+  ## becomes U+FFFD, so the result is valid UTF-8; only an unrecognized charset returns
+  ## the raw bytes. Unlike `body` (raw bytes) this yields correct
   ## text for non-UTF-8 responses (ISO-8859-1, Windows-1252, UTF-16).
   decodeText(r.body, r.headers.get("content-type"))
+
+when defined(js):
+  proc parseBody(body: string): JsonNode =
+    ## `std/json` leaves the work to the runtime's `JSON.parse` here, which throws an error
+    ## that is no Nim exception, and does not skip a byte order mark as the native one does.
+    const bom = "\xEF\xBB\xBF"
+    try: parseJson(if body.startsWith(bom): body[bom.len .. ^1] else: body)
+    except:  # noqa: bare - see above
+      raise newException(JsonParsingError, "navi: " & getCurrentExceptionMsg())
+else:
+  template parseBody(body: string): JsonNode = parseJson(body)
 
 proc data*(r: Response): JsonNode =
   ## The body parsed as JSON, regardless of Content-Type, parsed once and cached
   ## (so `res.data["a"]` and `res.data["b"]` reuse one parse). Raises
   ## JsonParsingError on invalid JSON.
   if r.dataCache == nil:            # response built without a cache slot
-    return parseJson(r.body)
+    return parseBody(r.body)
   if r.dataCache[] == nil:
-    r.dataCache[] = parseJson(r.body)
+    r.dataCache[] = parseBody(r.body)
   r.dataCache[]

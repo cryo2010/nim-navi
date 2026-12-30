@@ -24,6 +24,7 @@ type
     bounded: bool              ## whether `deadline` is active (totalMs configured)
     phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
                                ## spClosed (disposed without draining); see StreamPhase
+    reading: bool              ## a read is under way
     failed: ref CatchableError ## the error that ended the exchange; see `fail`
     guard: StreamGuard         ## closes/resets if the handle is dropped before
                                ## drain/close (see navi/private/streamguard)
@@ -51,8 +52,8 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
   ## http/1.1 connection (a partially-read response cannot be pooled) or resets the
   ## h2 stream (the shared connection stays up). A request body still being sent stops,
   ## and the server sees it cut short. Idempotent; a no-op once drained.
-  if sr.phase != spOpen: return
-  sr.phase = spClosed
+  if sr == nil or sr.phase != spOpen: return    # nil: by a body producer that was asked
+  sr.phase = spClosed                           # before `stream` returned
   stop(sr.up)                         # a request body still being sent stops here, and
                                       # the teardown below cuts it short on the wire
   disarm(sr.guard)                    # we do the awaitable teardown ourselves
@@ -85,33 +86,26 @@ proc bodySent*(sr: StreamResponse): bool =
 
 # The guards that dispose of a handle's transport if it is dropped without drain/close.
 # A proc for each, so that the closure captures what it is given and not the handle. The
-# work is left to the event loop (`runSoon`): the garbage collector may be what drops the
-# handle, and it cannot have a mux or a selector change under it.
+# work is left to the event loop.
 
 proc connGuard(conn: Conn, up: StreamUpload): StreamGuard =
   newStreamGuard(proc() {.gcsafe, raises: [].} =
-    runSoon(proc() {.gcsafe, raises: [].} =
-      {.cast(gcsafe).}:
-        stop(up)
-        try: conn.closeSync()
-        except Exception: discard))
+    leaveToLoop:
+      stop(up)
+      conn.closeSync())
 
 proc muxGuard(mux: H2Mux, stream: H2Stream, up: StreamUpload): StreamGuard =
   newStreamGuard(proc() {.gcsafe, raises: [].} =
-    runSoon(proc() {.gcsafe, raises: [].} =
-      {.cast(gcsafe).}:
-        stop(up)
-        try: mux.dropStream(stream)
-        except Exception: discard))
+    leaveToLoop:
+      stop(up)
+      mux.dropStream(stream))
 
 when defined(naviHttp3):
   proc quicGuard(qc: QuicConn, sid: int64, up: StreamUpload): StreamGuard =
     newStreamGuard(proc() {.gcsafe, raises: [].} =
-      runSoon(proc() {.gcsafe, raises: [].} =
-        {.cast(gcsafe).}:
-          stop(up)
-          try: qc.freeStream(sid)
-          except Exception: discard))
+      leaveToLoop:
+        stop(up)
+        qc.freeStream(sid))
 
 proc openH1(client: Navi, conn: Conn, req: Request, up: StreamUpload,
             origin: string): Future[StreamResponse] {.async.} =
@@ -145,16 +139,17 @@ proc openH2(client: Navi, mux: H2Mux, req: Request, up: StreamUpload,
     resp: toResponse(stream.respSnapshot), client: client, key: origin, up: up,
     decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
 
-proc openStreamConn(client: Navi, req: Request,
+proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
                     source: StreamSource): Future[StreamResponse] {.async.} =
   ## Send one request and read its headers, returning a handle with the body
   ## pending: multiplexed over a shared h2 connection when available/negotiable,
   ## otherwise a pooled http/1.1 connection. Mirrors `transport`, but stops at the
-  ## response headers. Does not throw on non-2xx. `applyProxy` must have run on `req`.
+  ## response headers. Does not throw on non-2xx. `applyProxy` must have run on `req`
+  ## for `proxy`.
   ##
   ## A produced body (`producer`, or a sync `bodyStream`) is sent once. A failed attempt
   ## moves on to another connection only if its producer was never asked for a chunk.
-  let origin = connKey(client.config, req.url)   # the bare origin whenever h3 is allowed
+  let origin = connKey(req.url, proxy)   # the bare origin whenever h3 is allowed
   let produced = source.producer != nil or req.bodyStream != nil or
                  source.trailersAtEnd != nil
   proc upload(needed: bool): StreamUpload =
@@ -186,10 +181,7 @@ proc openStreamConn(client: Navi, req: Request,
         let since = getMonoTime()
         try:
           let qc = await client.getH3Conn(origin, req)
-          var fwd: seq[(string, string)]
-          for k, v in req.headers:
-            let lk = k.toLowerAscii
-            if lk notin h3SkipHeaders: fwd.add((lk, v))
+          let fwd = h3HeaderList(req)
           let sid =
             if up == nil:
               qc.submitStream($req.verb, req.url.requestTarget, fwd, "")
@@ -252,8 +244,7 @@ proc openStreamConn(client: Navi, req: Request,
       try:
         return await client.openH2(mux, req, up, origin)
       except CatchableError as e:
-        if not (isReplayClassError(e) and replayable(up) and
-                replayableAfterError(req, e)): raise
+        if not (replayable(up) and replayableAfterError(req, e)): raise
         if attempted: break          # already retried once: stop coalescing, go fresh
         attempted = true             # loop once more through resolveReusableMux
 
@@ -285,7 +276,7 @@ proc openStreamConn(client: Navi, req: Request,
       if not (replayable(up) and replayableAfterError(req, e)): raise
 
   throwIfCancelled(req.abort)
-  let (conn, mux) = await client.openFreshConn(req, origin, wantH2)
+  let (conn, mux) = await client.openFreshConn(req, proxy, origin, wantH2)
   if mux != nil: return await client.openH2(mux, req, h2UploadOf(), origin)
   return await client.openH1(conn, req, upload(h1Duplex), origin)
 
@@ -304,16 +295,21 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
   ## is returned as is, like the buffered path does (#295).
   var rreq = req
   rreq.abort = abort
+  let ends = deadlineAfter(req.deadlineMs)
   var source = source
   let digestOrigin = originKey(rreq.url)   # digest creds only for this origin
+  var answered = false          # this hop's Authorization answers a digest challenge
   var hops = 0
   let limit = client.config.redirectLimit
   while true:
     throwIfCancelled(source.cancel)
+    if req.deadlineMs > 0: rreq.deadlineMs = max(1, remainingMs(ends))   # for this hop
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
+    let ownCookie = rreq.headers.contains("cookie")    # not the jar's
     applyCookies(client.jar, rreq)
-    rreq.applyProxy(resolveProxy(client.config, rreq.url))
-    let handle = await openStreamConn(client, rreq, source)
+    let proxy = resolveProxy(client.config, rreq.url)
+    rreq.applyProxy(proxy)
+    let handle = await openStreamConn(client, rreq, proxy, source)
     handle.cancel = source.cancel
     handle.resp.trailers = initHeaders()   # they may be in already; see `trailers`
     if abort.cancelled:                    # nobody is left to take the handle
@@ -330,17 +326,14 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
     # redirect target (redirectRequest strips Authorization on a cross-origin hop,
     # so without it the "no authorization header" test would pass and digest would
     # bypass that protection); mirrors the buffered path's maybeDigest.
-    if handle.status == 401 and mayResend and client.config.auth.kind == akDigest and
-       originKey(rreq.url) == digestOrigin and
-       not rreq.headers.contains("authorization"):
-      let chal = bestChallenge(handle.headers.getAll("www-authenticate"))
-      if chal.isSome:
-        let auth = digestAuthHeader(client.config.auth.user, client.config.auth.pass,
-                                    $rreq.verb, rreq.url.requestTarget, chal.get)
-        if auth.len > 0:
-          await handle.close()
-          rreq.headers["authorization"] = auth
-          continue
+    if mayResend and originKey(rreq.url) == digestOrigin:
+      let auth = digestAnswer(client.config.auth, rreq, handle.resp)
+      if auth.len > 0:
+        await handle.close()
+        rreq.headers["authorization"] = auth
+        answered = true
+        if not ownCookie: rreq.headers.del("cookie")   # the 401 may have set one
+        continue
     let location = handle.headers.get("location")
     let keepsBody = preservesBody(handle.status, rreq.verb)
     if shouldFollowRedirect(handle.status, hops, limit, location) and
@@ -349,7 +342,8 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
       if not keepsBody:
         source.producer = nil
         source.trailersAtEnd = nil
-      rreq = redirectRequest(rreq, handle.status, location)
+      rreq = redirectRequest(rreq, handle.status, location, answered)
+      answered = false
       inc hops
     else:
       return handle
@@ -364,6 +358,7 @@ proc openWithin(client: Navi, openMs: int, verb: HttpVerb, target: string,
                          trailers = trailers)
   if source.producer != nil or source.trailersAtEnd != nil:
     req.hasStreamedBody = true   # non-replayable: pulled once, cannot rewind
+  req.deadlineMs = openMs
   var source = source
   source.cancel = cancel
   let abort = newAbort(openMs, cancel)
@@ -376,7 +371,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                     asyncStream: AsyncBodyProducer = nil): Future[StreamResponse]
                     {.async.} =
   ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
-  let totalMs = client.config.totalMs
+  let totalMs = client.config.streamMs
   # The whole-exchange deadline starts before the open, so the open and the body
   # reads share ONE total budget, just as sync's Conn.deadline (set at connect)
   # persists from connect through the body.
@@ -425,7 +420,8 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   ## `trailers` are sent after the body. `trailersAtEnd` is asked for more of them once
   ## the body has ended, for a caller that does not know them earlier.
   ##
-  ## `totalMs` bounds the OPEN phase (connect + TLS + request + response headers,
+  ## `timeouts.total` or `timeouts.attempt`, whichever is smaller (a stream is one
+  ## attempt), bounds the OPEN phase (connect + TLS + request + response headers,
   ## across every redirect/digest hop) via `guard`, consistent with the buffered
   ## `request` path, and then -- matching the sync backend's absolute `Conn`
   ## deadline -- continues to bound the body reads: the same total budget is an
@@ -517,6 +513,11 @@ proc unreadable(sr: StreamResponse): ref CatchableError =
   if sr.failed != nil: sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
+proc requireOpen(sr: StreamResponse) =
+  ## Raise if `close` came while a read was waiting. The end of the connection that it
+  ## sees is then ours, and not that of the body.
+  if sr.phase != spOpen: raise sr.unreadable
+
 proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
   ## `readChunk` without the limits. At the end an h1 connection is returned to the pool
   ## (or closed), an h2 or h3 stream is dropped on the shared connection, and the guard is
@@ -535,6 +536,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
         sr.resp.trailers = initHeaders(sr.stream.trailers)
     of skH1:
       result = h1ReadChunk(sr.h1Side, sr.parser, sr.capped)
+      sr.requireOpen()
       if result.len == 0:                 # end of body: we own the teardown now
         sr.phase = spDrained
         disarm(sr.guard)
@@ -549,8 +551,16 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
         # h3 body arrives raw; apply the same streamed decode + size-cap as h1, then
         # free the stream at EOF (a reset surfaces as an error). The mux stays live.
         while true:
+          if sr.capped.pending:
+            if sr.capped.expanding:
+              await fairYield()
+              sr.requireOpen()
+            let decoded = sr.capped.step()
+            if decoded.len > 0: return decoded
+            continue
           let raw = await sr.qc.readStreamBody(sr.h3sid)
           if raw.len == 0:                # EOF
+            sr.requireOpen()
             sr.phase = spDrained
             if sr.up != nil and sr.qc.uploadSent(sr.h3sid): sr.up.sent = true
             stop(sr.up)
@@ -569,12 +579,11 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
               raise newException(IOError, truncatedBodyErr)
             sr.resp.trailers = initHeaders(trailers)
             return ""
-          let decoded = sr.capped.feed(raw,
-            if sr.capped.encodingResolved: "" else: sr.resp.headers.get("content-encoding"))
-          if decoded.len == 0: continue   # decoder buffered input; pull more
-          return decoded
+          sr.capped.feed(raw, sr.resp.headers.contentEncoding)
       else: discard
   except CatchableError as e:
+    raiseCancellation(e)
+    sr.requireOpen()       # what `close` does to a read is not an error of the exchange
     await sr.fail(e)
     raiseUpload(sr.up, e)
 
@@ -586,6 +595,9 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
   ## only ever the real end of the body: a read after an error raises that error again. A
   ## handle that the caller has closed gives "".
   ##
+  ## One read at a time: a second one while the first is pending raises `IOError`, and
+  ## changes nothing for the first.
+  ##
   ## Each read is bounded by what remains of the stream's total deadline (set from
   ## `totalMs` at open), so a wedged peer trips TimeoutError rather than hanging the
   ## body forever -- matching the sync backend, whose `Conn` deadline persists from
@@ -593,6 +605,9 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
   if sr.phase != spOpen:
     if sr.failed != nil: raise sr.failed.again
     return ""
+  if sr.reading: raise newException(IOError, oneReadErr)
+  sr.reading = true
+  defer: sr.reading = false
   try:
     let budget = if sr.bounded: sr.remainingMs() else: 0
     if sr.bounded and budget <= 0 or sr.cancel.cancelled:
@@ -611,6 +626,9 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## stream just finishes on the shared connection. Consumes the handle: call once.
   ## On error the connection is closed/reset and the error re-raised. Prefer `each`.
   if sr.phase != spOpen: raise sr.unreadable
+  if sr.reading: raise newException(IOError, oneReadErr)
+  sr.reading = true                 # the wait for the sink included: a read then would
+  defer: sr.reading = false         # take what is next from it
   # Bound the whole body drain by what remains of the total deadline (sync parity):
   # guard the draining future by the remaining budget, and by the stream's token.
   let budget = if sr.bounded: max(sr.remainingMs(), 1) else: 0    # 0 is no limit

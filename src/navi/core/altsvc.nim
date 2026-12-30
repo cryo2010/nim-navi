@@ -55,12 +55,12 @@ proc parseAuthority(auth: string): AltSvcEndpoint =
     result.host = s[1 ..< close]
     let rest = s[close + 1 .. ^1]
     if rest.startsWith(':'):
-      result.port = try: parseInt(rest[1 .. ^1]) except ValueError: 0
+      result.port = parsePort(rest[1 .. ^1])
   else:
     let colon = s.rfind(':')
     if colon < 0: return
     result.host = s[0 ..< colon]
-    result.port = try: parseInt(s[colon + 1 .. ^1]) except ValueError: 0
+    result.port = parsePort(s[colon + 1 .. ^1])
 
 proc parseAltSvc*(value: string): AltSvc =
   ## Parse one Alt-Svc header value (RFC 7838). Recognizes the first `h3=`
@@ -251,11 +251,3 @@ proc h3Advertised*(c: AltSvcCache, scheme, host: string, port: int): Option[AltS
 proc clear*(c: AltSvcCache) =
   ## Drop all cached advertisements (e.g. on client close).
   if c != nil: c.entries.clear()
-
-const h3SkipHeaders* = ["host", "connection", "keep-alive", "proxy-connection",
-                        "proxy-authorization", "transfer-encoding", "upgrade", "content-length"]
-  ## Request fields that must not cross to HTTP/3: pseudo-header sources and
-  ## connection-specific fields (RFC 9114). accept-encoding IS forwarded, so the
-  ## response is compressed on the wire; the policy layer's decodeBody decompresses
-  ## it (keyed on the content-encoding header the h3 response carries), exactly as
-  ## for h1/h2.

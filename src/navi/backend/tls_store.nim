@@ -11,6 +11,8 @@
 import ./api, ./lifetime
 when defined(ssl):
   import ./openssl_ctx
+when defined(naviHttp3):
+  import ./quic
 
 proc newTlsStore*(cfg: TlsConfig): RootRef =
   ## The per-client TLS session cache, or nil when resumption is off or on a
@@ -27,15 +29,19 @@ proc closeTlsStore*(store: RootRef) =
   else:
     discard store
 
-proc prebuildTlsContexts*(cfg: TlsConfig) =
+proc prebuildTlsContexts*(cfg: TlsConfig) {.raises: [CatchableError].} =
   ## Build every shared TLS context this config can need, instead of leaving them
   ## to the first connect of each ALPN shape. Only `clearTlsSecrets` calls it: the
   ## credential has to be installed in every context before it can be wiped out of
   ## the config (issue #438). A no-op without a context store, and on a
-  ## non-`-d:ssl` build.
+  ## non-`-d:ssl` build. (The procs of std/net are declared to raise any `Exception`,
+  ## which nobody could call from a chronos `{.async.}` proc.)
   when defined(ssl):
     if cfg.contextStore.isClosed: return     # nothing will connect any more
-    prebuildContexts(cfg.contextStore, cfg)
+    try: prebuildContexts(cfg.contextStore, cfg)
+    except CatchableError as e: raise e
+    except Exception as e:
+      raise newException(IOError, "navi: TLS context setup failed: " & e.msg)
   else:
     discard cfg
 
@@ -55,6 +61,14 @@ proc closeTlsCtxStore*(store: RootRef) =
     if not store.isNil: close(cast[TlsContextStore](store))
   else:
     closeLifetime(store)
+
+proc releaseTls*(sessions, contexts: RootRef) =
+  ## Free all the TLS state of a client, once its connections are closed or left to end:
+  ## each has its own hold on its context. Idempotent.
+  closeTlsStore(sessions)
+  closeTlsCtxStore(contexts)
+  # The h3 driver caches its own SSL_CTX per policy (#454).
+  when defined(naviHttp3): h3ReleaseTlsContexts(contexts)
 
 when defined(ssl):
   proc resumeSlot*(cfg: TlsConfig, origin: string): SessionSlot =
