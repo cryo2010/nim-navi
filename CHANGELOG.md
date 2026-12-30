@@ -107,6 +107,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
+  came together with a response, or a part of one, was forgotten, and the next read or
+  request waited for good if there was no timeout. The server may have executed that
+  request. Every later use now raises the error, or goes out on a new connection. On all
+  three native clients this includes a server that closes a stream HTTP/3 cannot do without
+  (#548).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one

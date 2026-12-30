@@ -312,7 +312,11 @@ struct H3Conn {
   std::unordered_map<int64_t, Stream> streams;   // by id; see Stream for how long
   std::size_t held = 0;     // memory that is kept for released streams only
   std::uint64_t opened = 0;   // when the last stream was opened on it, 0 = none was
-  bool failed = false;      // send_step failed: see there
+  // The first error on the connection (`fail`). It is of no use after that, though ngtcp2
+  // does not say so: it would go on waiting for a peer that has been told nothing.
+  bool failed = false;
+  int fail_code = 0;
+  char fail_msg[kErrMax] = "";
   bool writing = false;     // in send_step, where a body producer may call back into navi
   bool reset_waiting = false;   // a reset has not been written yet
   bool paused = false;          // some stream is
@@ -509,6 +513,19 @@ int on_decrypt(std::uint8_t *dest, const ngtcp2_crypto_aead *aead,
   return rv;
 }
 
+// Hand nghttp3 what came on a stream: how much of it counts as taken in, <0 = error.
+// nghttp3 overlooks the end of a unidirectional stream that comes with the stream's type,
+// and the end of the control stream or a QPACK stream is an error (RFC 9114 6.2.1).
+nghttp3_ssize feed_h3(H3Conn *c, std::int64_t stream_id, const std::uint8_t *data,
+                      std::size_t datalen, bool fin) {
+  const bool apart = fin && datalen > 0 && !ngtcp2_is_bidi_stream(stream_id);
+  const nghttp3_ssize n =
+    nghttp3_conn_read_stream(c->h3, stream_id, data, datalen, fin && !apart);
+  if (n < 0 || !apart) return n;
+  const nghttp3_ssize rv = nghttp3_conn_read_stream(c->h3, stream_id, nullptr, 0, 1);
+  return rv < 0 ? rv : n;
+}
+
 int on_recv_stream_data(ngtcp2_conn *conn, std::uint32_t flags,
                         std::int64_t stream_id, std::uint64_t, const std::uint8_t *data,
                         std::size_t datalen, void *ud, void *) {
@@ -533,7 +550,7 @@ int on_recv_stream_data(ngtcp2_conn *conn, std::uint32_t flags,
     return 0;   // the flow-control offsets are extended when it is replayed
   }
   if (auto it = c->streams.find(stream_id); it != c->streams.end()) ++it->second.moved;
-  nghttp3_ssize n = nghttp3_conn_read_stream(c->h3, stream_id, data, datalen, fin);
+  nghttp3_ssize n = feed_h3(c, stream_id, data, datalen, fin != 0);
   if (n < 0) {
     // Recorded here, where the reason exists: all ngtcp2 passes back out is
     // NGTCP2_ERR_CALLBACK_FAILURE, and navi_h3_recv now keeps whatever this callback
@@ -734,7 +751,7 @@ int on_recv_data(nghttp3_conn *, std::int64_t stream_id, const std::uint8_t *dat
   } catch (...) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
   }
-  // nghttp3_conn_read_stream's return (extended in on_recv_stream_data) does NOT
+  // feed_h3's return (extended in on_recv_stream_data) does NOT
   // count the DATA payload delivered here. Credit the CONNECTION window now (so other
   // streams on the shared connection are never starved), but DEFER the per-stream
   // credit until navi_h3_read_body drains the bytes to the app. That deferral is the
@@ -1091,6 +1108,20 @@ int verify_alert(long verify_result) noexcept {
   }
 }
 
+// The connection is over, because of the error that has just been recorded. Kept, as the
+// caller may first look at what arrived ahead of it, and not learn of it until the next
+// call: every one that moves the connection then fails with the same reason.
+int fail(H3Conn *c) noexcept {
+  if (!c->failed) {
+    c->failed = true;
+    c->fail_code = g_err_code;
+    std::memcpy(c->fail_msg, g_err_msg, sizeof c->fail_msg);
+  } else {
+    set_error(c->fail_code, "%s", c->fail_msg);
+  }
+  return -1;
+}
+
 // Fill buf with the next datagram to send: its length, 0 = nothing, <0 = error.
 ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
   // What a producer calls in turn must not come back in here: nghttp3 and ngtcp2 are in the
@@ -1098,7 +1129,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
   if (c->writing) return 0;
   // Once this has failed, ngtcp2 may still have a packet in the making, in the `buf` of
   // that call. Another call would go on writing there.
-  if (c->failed) return -1;
+  if (c->failed) return fail(c);
   struct Writing {
     H3Conn *c;
     explicit Writing(H3Conn *conn) : c(conn) { c->writing = true; }
@@ -1116,8 +1147,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
       if (sveccnt < 0) {
         set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 writev_stream: %s",
                   nghttp3_strerror(static_cast<int>(sveccnt)));
-        c->failed = true;
-        return -1;
+        return fail(c);
       }
       flush_aborts(c);   // a producer has just raised: its reset goes out right here
     }
@@ -1167,8 +1197,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
     if (wrote < 0) {
       set_error(NAVI_H3_ERR_NETWORK, "ngtcp2 writev_stream: %s",
                 ngtcp2_strerror(static_cast<int>(wrote)));
-      c->failed = true;
-      return -1;
+      return fail(c);
     }
     if (ndatalen > 0)
       nghttp3_conn_add_write_offset(c->h3, stream_id, static_cast<std::size_t>(ndatalen));
@@ -1743,6 +1772,7 @@ ngtcp2_ssize navi_h3_send(H3Conn *c, std::uint8_t *buf, std::size_t buflen) {
 // instead of treating a normal server shutdown as an abnormal transport failure.
 int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
   clear_error();   // see navi_h3_new: never report a stale reason as this one
+  if (c->failed) return fail(c);
   ngtcp2_pkt_info pi{};
   g_authentic = false;
   int rv = ngtcp2_conn_read_pkt(c->conn, &c->path, &pi, pkt, len, now_ns());
@@ -1768,7 +1798,7 @@ int navi_h3_recv(H3Conn *c, const std::uint8_t *pkt, std::size_t len) {
   if (rv == NGTCP2_ERR_CRYPTO)
     if (const int alert = ngtcp2_conn_get_tls_alert(c->conn); alert != 0)
       c->close_tls_alert = alert;
-  return -1;
+  return fail(c);
 }
 
 // 1 once the peer has gracefully closed the connection (see navi_h3_recv).
@@ -1809,6 +1839,7 @@ std::uint64_t navi_h3_timeout_ms(H3Conn *c) {
 }
 
 int navi_h3_handle_timeout(H3Conn *c) {
+  if (c->failed) return fail(c);
   if (c->paused) {
     c->paused = false;
     for (auto &[sid, s] : c->streams)
@@ -1822,7 +1853,7 @@ int navi_h3_handle_timeout(H3Conn *c) {
       set_error(NAVI_H3_ERR_NETWORK, "timed out");
     else
       set_error(NAVI_H3_ERR_NETWORK, "ngtcp2 handle_expiry: %s", ngtcp2_strerror(rv));
-    return -1;
+    return fail(c);
   }
   return 0;
 }
@@ -1870,6 +1901,7 @@ int navi_h3_max_datagrams(void) { return kMaxDatagrams; }
 int navi_h3_service(H3Conn *c) {
   clear_error();   // see navi_h3_new
   if (c->writing) return 0;   // (see send_step)
+  if (c->failed) return fail(c);
   std::array<std::uint8_t, 1500> buf{};
   // As many as there are, not just one: a streamed upload otherwise advances one
   // MAX_STREAM_DATA per cycle and crawls. What is left makes the next wait a short one.
@@ -2062,9 +2094,8 @@ int navi_h3_bind(H3Conn *c) {
   // PendingStreamData), in arrival order, and only now extend the flow-control
   // offsets for it.
   for (const auto &p : c->prebind) {
-    nghttp3_ssize n = nghttp3_conn_read_stream(
-      c->h3, p.id, reinterpret_cast<const std::uint8_t *>(p.data.data()),
-      p.data.size(), p.fin ? 1 : 0);
+    nghttp3_ssize n = feed_h3(
+      c, p.id, reinterpret_cast<const std::uint8_t *>(p.data.data()), p.data.size(), p.fin);
     if (n < 0) {
       set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 read_stream while binding: %s",
                 nghttp3_strerror(static_cast<int>(n)));

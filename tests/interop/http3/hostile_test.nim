@@ -532,6 +532,31 @@ proc testLargeAnswer() =
   now api.close()
   echo "a large response arrived"
 
+proc testLateError() =
+  ## An error that comes together with something the caller waits for ends whatever comes
+  ## next on the connection, at once, although there is no time limit.
+  let api = client()
+  for path in ["/short", "/fatal/body"]:
+    var got, why = ""
+    let ms = timed:
+      try:
+        let s = now api.stream.get(origin & path)
+        doAssert s.status == 200
+        while true:
+          let part = now s.readChunk()
+          if part.len == 0: break
+          got.add part
+      except QuicSubmittedError as e: why = e.msg
+    doAssert why.len > 0 and ms < 1000, path & ": \"" & got & "\", \"" & why & "\" in " & $ms
+    when isSync: doAssert "nghttp3 read_stream" in why, why
+  for _ in 1 .. 3:
+    let r = now api.post(origin & "/fatal/answer", body = "b")
+    doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
+  doAssert seen("open /fatal/answer") == 3
+  api.served("/ok")
+  now api.close()
+  echo "an error was not lost behind the data it came with"
+
 let all = commandLineParams()
 template run(name: untyped) =
   if all == ["--list"]: echo astToStr(name)
@@ -555,3 +580,4 @@ run testFatFields
 run testCappedDrip
 run testCapChanges
 run testRefusedBody
+run testLateError

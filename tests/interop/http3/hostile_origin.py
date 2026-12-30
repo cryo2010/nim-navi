@@ -12,6 +12,9 @@ not, and logs what it gets.
     /hints/<n>    <n> interim responses of 4 KB each, then the answer
     /fat/<where>  a section of 200 KB as the "head", an "interim" response, or the "tail"
     /fields/<n>   answers with <n> header fields that count 1037 bytes each, and "ok"
+    /short        promises 10 bytes, and 50 ms later sends 5 and the end of the stream
+    /fatal/<kind> does something a client must close the connection for, in the datagram
+                  that also has the "answer", or the headers and a part of the "body"
 
 The log has `open <path>` for each request, then `complete <path> <bytes>` or
 `reset <path>`, and `foreign <path>` if a request body has a byte in it that is no "b".
@@ -156,6 +159,15 @@ class Origin(QuicConnectionProtocol):
             self.raw(sid, 0x1, fields(200, [(b"x-%03d" % i, b"f" * 1000)
                                             for i in range(int(arg))]))
             self.raw(sid, 0x0, b"ok", True)
+        elif what == "short":
+            self.h3.send_headers(sid, [(b":status", b"200"), (b"content-length", b"10")])
+            self.transmit()
+            after(0.05, self.raw, sid, 0x0, b"short", True)
+        elif what == "fatal":
+            self._quic.send_stream_data(self.h3._local_encoder_stream_id, b"", True)
+            self._quic.send_stream_data(sid, encode_frame(0x1, fields(200, [])) +
+                                        encode_frame(0x0, b"ok"), arg == "answer")
+            self.transmit()
         elif what == "give":
             self.h3.send_headers(sid, [(b":status", b"200")])
             self.h3.send_data(sid, b"x" * int(arg), end_stream=True)
