@@ -22,6 +22,7 @@ proc wasRead(qc: QuicConn, sid: int64) =
   ## `sid` is read or abandoned. The last one on a dead connection frees the driver, and
   ## the last one on a connection that is being retired ends it.
   qc.unread.excl sid
+  if qc.unread.len == 0: qc.idleSince = getMonoTime()
   qc.limits.del sid
   if qc.alive and navi_h3_reset_waiting(qc.c) != 0:   # the server is to know at once
     {.cast(gcsafe).}:

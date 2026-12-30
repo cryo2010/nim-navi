@@ -35,7 +35,7 @@ when defined(naviHttp3):
     conn: QuicConn
     lastUse: float          ## epochTime() when its last request finished
 
-  const h3MaxIdleSec = 20.0
+  const h3MaxIdleMs = 20_000
     ## Reuse a pooled h3 connection only if it went idle less than this long ago.
     ## The sync backend runs no background pump, so an idle connection sends no
     ## keep-alive PINGs and the peer silently reclaims it once its idle timer fires
@@ -334,11 +334,13 @@ when defined(naviHttp3):
   proc liveH3Conn(client: Navi, origin: string): QuicConn =
     ## The pooled connection for `origin` when it is free and still usable, else nil
     ## (having closed and dropped an unusable one). "Usable" is `alive` -- the handle is open
-    ## and the peer has not closed it or sent a GOAWAY -- plus recently used: see `h3MaxIdleSec` for why
+    ## and the peer has not closed it or sent a GOAWAY -- plus recently used: see `h3MaxIdleMs` for why
     ## a long-idle connection is retired rather than probed.
     client.h3conns[].withValue(origin, e):
       if e.conn.busy: return nil     # by a request whose body producer asks for this one
-      if e.conn.alive and epochTime() - e.lastUse < h3MaxIdleSec:
+      let limit = idleTimeoutMs(client.config)
+      let maxIdleMs = if limit > 0: min(limit, h3MaxIdleMs) else: h3MaxIdleMs
+      if e.conn.alive and (epochTime() - e.lastUse) * 1000 < maxIdleMs.float:
         return e.conn
       let dead = e.conn
       client.h3conns.del(origin)

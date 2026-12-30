@@ -58,6 +58,7 @@ type
     heardAt: MonoTime                 ## when the last datagram came
     silent: bool                      ## not even an acknowledgement came in time
     retiring: bool                    ## see `retire`
+    idleSince: MonoTime               ## when the last stream ended (see `idleMs`)
   QuicConn = QuicConnChronos          ## the name the shared quic_common fragment uses
 
 include ./quic_end
@@ -269,6 +270,7 @@ proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsCo
       if c != nil:
         let qc = QuicConnChronos(waiters: initTable[int64, Future[void]](),
                                  recvReady: initTable[int64, Future[void]](),
+                                 idleSince: getMonoTime(),
                                  readerDone: newFuture[void]("navi.h3.readerDone"))
         let done = qc.handshake(dial, c, sni, tls)
         live.add Attempt(qc: qc, done: done)

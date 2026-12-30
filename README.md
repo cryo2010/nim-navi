@@ -294,7 +294,7 @@ let api = newNavi(config)
 | `h2StreamWindow` | `int` | `0` | HTTP/2 receive window per stream in bytes; `0` = default (8 MiB). See [HTTP/2 windows](#http2-windows). |
 | `headers` | `Headers` | empty | Headers sent on every request. |
 | `http` | `set[HttpVersion]` | `{H1, H2}`, or `{H1, H2, H3}` in a `-d:naviHttp3` build | HTTP versions to negotiate. A `-d:naviHttp3` build negotiates h3 by default, so a default client auto-upgrades to HTTP/3 once an origin advertises `Alt-Svc: h3`; set `http` without `H3` (e.g. `{H1, H2}`) to opt that client out. Without the build flag `H3` is unavailable. |
-| `idleConnTimeout` | `int` | `0` | Evict and close an idle pooled connection after this many ms; `0` = no timeout. |
+| `idleConnTimeout` | `int` | `0` | Close an idle connection after this many ms (sync: with the next request); `0` = no timeout. |
 | `maxIdleConns` | `int` | `0` | Global cap on idle pooled connections; `0` = unlimited. |
 | `maxIdleConnsPerHost` | `int` | `0` | Idle pooled connections kept per origin; `0` = default (8). |
 | `maxRedirects` | `int` | `20` | Redirects to follow; `0` disables. |
@@ -849,7 +849,7 @@ An idle HTTP/1.1 connection has to be quiet: navi looks at it when the response 
 
 On an idle HTTP/2 or HTTP/3 connection the server may send frames at any time. The async clients read them as they come. The sync client takes them in before it uses the connection again, without waiting: it answers pings and SETTINGS, and closes the connection if the server closed it or sent a GOAWAY.
 
-Pool sizing is configurable: `maxIdleConnsPerHost` caps idle connections per origin (default 8), `maxIdleConns` caps them globally, and `idleConnTimeout` evicts and closes a connection that has sat idle too long (never handing out a stale one). All default to no limit beyond the per-host cap.
+Pool sizing is configurable: `maxIdleConnsPerHost` caps idle connections per origin (default 8), `maxIdleConns` caps them globally, and `idleConnTimeout` closes a connection that has sat idle too long. The async clients do that by themselves, for shared HTTP/2 and HTTP/3 connections too. The sync client has nothing that runs between requests: it never uses such a connection again, but closes it only when the next request is made or the client is closed. All default to no limit beyond the per-host cap.
 
 ```nim
 config.maxIdleConnsPerHost = 4

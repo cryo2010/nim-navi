@@ -123,8 +123,9 @@ type
                                     ## Bypasses proxies; POSIX + native backends only.
     maxIdleConns*: int              ## global cap on idle pooled connections; 0 = unlimited
     maxIdleConnsPerHost*: int       ## idle pooled connections per origin; 0 = default (8)
-    idleConnTimeout*: int           ## ms an idle pooled connection may live before it is
-                                    ## evicted and closed; 0 (default) = no timeout
+    idleConnTimeout*: int           ## ms an idle connection may live before it is
+                                    ## closed (sync: with the next request);
+                                    ## 0 (default) = no timeout
     h2StreamWindow*: int            ## HTTP/2 receive window per stream in bytes: how much
                                     ## of a response a server may send ahead of what the
                                     ## caller has read, and so what a response that is not

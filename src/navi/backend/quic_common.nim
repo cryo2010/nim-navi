@@ -55,6 +55,10 @@ proc settled*(qc: QuicConn): Future[void] {.async.} =
     dec qc.sendKey
     await qc.waitProgress(sendKeys + qc.sendKey)
 
+proc idleMs*(qc: QuicConn): int =
+  ## For how long nobody has waited for anything on the connection; 0 if somebody does.
+  if qc.unread.len == 0: int((getMonoTime() - qc.idleSince).inMilliseconds) else: 0
+
 proc retire*(qc: QuicConn, store: RootRef): Future[void] {.async.} =
   ## Let the requests on a connection that gets no new ones finish, then close it, or
   ## close it with the client that `store` belongs to. Ends when it is closed.

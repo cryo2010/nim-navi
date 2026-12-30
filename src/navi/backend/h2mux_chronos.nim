@@ -2,7 +2,8 @@
 ## `h2mux_common.nim` include; only what the async runtimes do not have in common is
 ## written per backend. See `h2mux_common.nim` for the design.
 
-import std/[deques, sequtils, tables]
+import std/[deques, monotimes, sequtils, tables]
+from std/times import inMilliseconds
 import pkg/chronos
 import ../proto/h2/conn
 import ./fairness                # sliceRestart after a real park (#462)

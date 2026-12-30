@@ -23,6 +23,7 @@ proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   let ok = head([(":status", "200"), ("content-length", "4")])
   case path
   of "/ok": ok & body("fine")
+  of "/open": ok & encodeData(sid, "fi", endStream = false)    # and no more
   of "/data-first": body("early")
   of "/data-1xx": head([(":status", "103")]) & encodeData(sid, "early", endStream = false) & ok & body("fine")
   of "/two-lengths": head([(":status", "200"), ("content-length", "4"), ("content-length", "5")]) & body("fine")

@@ -114,6 +114,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   with the client, one from `extend` or in a reference cycle included. A stream or
   WebSocket that is still in use carries on. What is left for `close()`: the connections
   of an async client that is dropped in a thread whose event loop never runs again (#589).
+- **asyncdispatch, chronos: `idleConnTimeout` closes connections on time.** They were closed
+  when the next request came, so a client that went quiet kept its sockets, and the
+  server's, for good. It now also holds for the shared h2 and h3 connections, which it did
+  not cover at all. The sync client still closes them with the next request, and no longer
+  reuses an h3 connection beyond the limit either (#590).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one

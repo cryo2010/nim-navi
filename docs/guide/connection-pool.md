@@ -20,6 +20,10 @@ config.idleConnTimeout = 90_000   # close a connection after 90 s idle; 0 means 
 let api = newNavi(config)
 ```
 
+The async clients close an idle connection as soon as its time is up, shared HTTP/2 and HTTP/3 connections included. The
+sync client has nothing that runs between requests: it never uses such a connection again, but closes it only when the
+next request is made or the client is closed.
+
 The pool gets its sizes when the client is created, so changing them on a live client has no effect.
 
 ## Closing a client

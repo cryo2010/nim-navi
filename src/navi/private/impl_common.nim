@@ -462,13 +462,70 @@ when defined(naviHttp3):
   proc h3ConnCount*(client: Navi): int = client.h3conns.len
     ## Live multiplexed HTTP/3 connections; for tests/introspection.
 
+proc trackOrphan(orphans: OrphanCloses, fut: Future[void]) =
+  ## Retain a detached teardown future (an orphan mux/h3-conn close) so `close()`
+  ## can await it, instead of firing it fully-and-forget. The request path still
+  ## does not block on it -- it just stays reachable. We prune already-finished
+  ## entries opportunistically so a long-lived client under heavy eviction churn
+  ## does not accumulate the seq unboundedly between closes.
+  var live: seq[Future[void]]
+  for f in orphans[]:
+    if not f.finished: live.add f
+  live.add fut
+  orphans[] = live
+
+proc trackOrphan(client: Navi, fut: Future[void]) = client.orphanCloses.trackOrphan(fut)
+
+proc closeQuietly(conn: Conn) {.async.} =
+  try: await close(conn)
+  except CatchableError: discard
+
+proc reapIdle(client: Navi) =
+  ## Have the connections closed that stay idle for `idleConnTimeout`. To be called for
+  ## each one that is added; the task ends when there are none left. It holds the
+  ## connections and not the client, which can be dropped meanwhile.
+  let pool = client.pool
+  if pool.idleTimeoutMs <= 0 or pool.reaping: return
+  pool.reaping = true
+  let (conns, orphans) = (client.conns, client.orphanCloses)
+  when defined(naviHttp3):
+    let (h3conns, contexts) = (client.h3conns, client.config.tls.contextStore)
+  proc reap() {.async.} =
+    try:
+      while true:
+        for dead in pool.reapExpired(): orphans.trackOrphan(closeQuietly(dead.transport))
+        var next = pool.nextExpiry
+        template isDue(idleMs: int): bool =
+          let left = pool.idleTimeoutMs - idleMs
+          if left > 0 and (next < 0 or left < next): next = left
+          left <= 0
+        for i in countdown(conns[].high, 0):
+          let mux = conns[][i]
+          if mux.closed: conns[].del(i)
+          elif isDue(mux.idleMs): mux.retire()
+        when defined(naviHttp3):
+          var due: seq[string]
+          for origin, qc in h3conns:
+            if qc.alive and isDue(qc.idleMs): due.add origin
+          for origin in due:
+            orphans.trackOrphan(retireQuietly(h3conns[origin], contexts))
+            h3conns.del(origin)
+        if next < 0: break
+        # In slices: the timer outlives a client that is dropped or closed, and on
+        # asyncdispatch it keeps a `poll` loop from running out of work.
+        await sleepAsync(msOf(clamp(next, 1, naviTimerSliceMs)))
+    except CatchableError: discard
+    pool.reaping = false
+  spawnTask reap()
+
 proc poolIdle(client: Navi, key: string, conn: Conn, keep: bool): bool =
   ## Hand `conn` to the pool after a clean exchange. If this returns false (the exchange
   ## does not leave it reusable, or the pool is full) the caller has to close it. Every
   ## put goes through here. `keep` is about the exchange alone: whoever gave the request up
   ## at its last moment may have shut the connection down under it, which the pool's own
   ## check (`quiet`) sees.
-  keep and pushIdle(client.pool, key, PooledConn[Conn](transport: conn))
+  result = keep and pushIdle(client.pool, key, PooledConn[Conn](transport: conn))
+  if result: client.reapIdle()
 
 include navi/private/impl_upload
 
@@ -599,22 +656,6 @@ proc closeOrphanMux(mux: H2Mux) {.async.} =
   try: await mux.close()
   except CatchableError: discard
 
-proc trackOrphan(client: Navi, fut: Future[void]) =
-  ## Retain a detached teardown future (an orphan mux/h3-conn close) so `close()`
-  ## can await it, instead of firing it fully-and-forget. The request path still
-  ## does not block on it -- it just stays reachable. We prune already-finished
-  ## entries opportunistically so a long-lived client under heavy eviction churn
-  ## does not accumulate the seq unboundedly between closes.
-  var live: seq[Future[void]]
-  for f in client.orphanCloses[]:
-    if not f.finished: live.add f
-  live.add fut
-  client.orphanCloses[] = live
-
-proc closeQuietly(conn: Conn) {.async.} =
-  try: await close(conn)
-  except CatchableError: discard
-
 proc closeEvicted(client: Navi) =
   ## Close the connections that `popIdle` passed over, and any others that are too old
   ## (#313), off the request path: the one it returned is checked and should be used at
@@ -644,6 +685,7 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
                                client.config.h2StreamWindow,
                                client.config.h2ConnWindow)
       client.conns[].add mux
+      client.reapIdle()
       # Installing into `muxes` must not silently orphan a DIFFERENT live mux: its
       # reader + keepalive would run until `close`. Others may
       # still have streams on it (a request that the peer refused twice comes here while
@@ -903,6 +945,7 @@ when defined(naviHttp3):
         if prior != nil and prior != qc:
           client.trackOrphan(closeOrphanQuic(prior))
         client.h3conns[origin] = qc
+        client.reapIdle()
         client.pendingH3.del(origin)
         pending.complete(qc)
         return qc

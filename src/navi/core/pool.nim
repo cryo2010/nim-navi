@@ -9,8 +9,9 @@
 ##   * `maxIdlePerHost` -- idle connections kept per origin (default 8).
 ##   * `maxIdle`        -- idle connections kept across all origins.
 ##   * `idleTimeoutMs`  -- how long an idle connection may be pooled before it is
-##     evicted. Eviction is lazy: `popIdle` skips expired entries and `reapExpired`
-##     hands them back so the backend (which owns closing) can close them.
+##     evicted. The pool has no timer: `popIdle` skips expired entries, and `reapExpired`
+##     hands them back so the backend (which owns closing) can close them. `nextExpiry`
+##     says when there will be one.
 ##
 ## A connection must also be quiet: open, with nothing waiting to be read. Bytes that
 ## arrive while no request is out are not an answer to the next one, though it would take
@@ -31,7 +32,8 @@ type
     expired: seq[C]              ## entries evicted by popIdle, awaiting close
     maxIdlePerHost: int
     maxIdle: int                 ## global idle cap; 0 = unlimited
-    idleTimeoutMs: int           ## max idle lifetime; 0 = no timeout
+    idleTimeoutMs*: int          ## max idle lifetime; 0 = no timeout
+    reaping*: bool               ## the backend has a task that calls `reapExpired`
     closed: bool                 ## drained for good: takes nothing back
     quiet: QuietTest[C]          ## nil = every connection passes
 
@@ -99,6 +101,16 @@ proc reapExpired*[C](pool: Pool[C]): seq[C] =
           inc i
   result = move(pool.expired)
   pool.expired = @[]
+
+proc nextExpiry*[C](pool: Pool[C]): int =
+  ## Milliseconds until the next idle connection has expired, or -1 if none will.
+  result = -1
+  if pool.idleTimeoutMs <= 0: return
+  let now = getMonoTime()
+  for conns in pool.idle.values:
+    if conns.len > 0:                  # the oldest is the first
+      let left = max(0, pool.idleTimeoutMs - int((now - conns[0].since).inMilliseconds))
+      if result < 0 or left < result: result = left
 
 iterator drain*[C](pool: Pool[C]): C =
   ## Yield every idle connection and empty the pool, for client shutdown. The

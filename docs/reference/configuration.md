@@ -79,7 +79,7 @@ In milliseconds; `0` disables one. See [Timeouts](/guide/timeouts).
 | `unixSocket` | `string` | `""` | [Socket path](/guide/unix-sockets) to dial instead of TCP. |
 | `maxIdleConnsPerHost` | `int` | `0` | Idle [pooled connections](/guide/connection-pool) per origin. `0` means 8. |
 | `maxIdleConns` | `int` | `0` | Idle pooled connections overall. `0` is unlimited. |
-| `idleConnTimeout` | `int` | `0` | Close a pooled connection after this many ms idle. `0` means never. |
+| `idleConnTimeout` | `int` | `0` | Close a connection after this many ms idle (sync: with the next request). `0` means never. |
 | `h2StreamWindow` | `int` | `0` | HTTP/2 [receive window](/guide/connection-pool#http-2-windows) per stream, in bytes. `0` means 8 MiB. |
 | `h2ConnWindow` | `int` | `0` | HTTP/2 receive window per connection, in bytes. `0` means 1 GiB. |
 

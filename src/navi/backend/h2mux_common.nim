@@ -119,6 +119,7 @@ type
     sawFrameSinceTick: bool     ## the reader saw an inbound frame since the last
                                 ## keepalive tick (any frame proves liveness)
     pingOutstanding: bool       ## a keepalive PING is awaiting any inbound frame
+    idleSince: MonoTime         ## when the last stream ended (see `idleMs`)
     drainSpent: int             ## body bytes `readChunk` has handed out (across every
                                 ## stream on this mux) since a body puller last parked
                                 ## or yielded; see the turn budget above (#461)
@@ -226,6 +227,7 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
                 (it.goal == wholeRequest and st.allFramed and not mux.writeFailed)
     if not stays: finish(it.done, false)
     stays
+  if mux.activeStreams == 0: mux.idleSince = getMonoTime()
   mux.hangUpIfIdle()
 
 # --- the pump -----------------------------------------------------------
@@ -578,7 +580,7 @@ proc newH2Mux*(transport: be.Conn, maxBody = 0, decompress = false,
   ## start the background reader. For the windows see `initH2Conn`.
   let mux = H2Mux(transport: transport, alive: true,
                   h2: initH2Conn(maxBody, streamWindow, connWindow),
-                  decompress: decompress, cap: maxBody,
+                  decompress: decompress, cap: maxBody, idleSince: getMonoTime(),
                   readerDone: newFuture[void]("h2mux.readerDone"),
                   settingsSeen: newFuture[void]("h2mux.settingsSeen"))
   try:
@@ -619,6 +621,10 @@ proc retire*(mux: H2Mux) =
   ## No new requests come here any more. Those that are under way may finish.
   mux.retired = true
   mux.hangUpIfIdle()
+
+proc idleMs*(mux: H2Mux): int =
+  ## For how long nobody has waited for anything on the connection; 0 if somebody does.
+  if mux.activeStreams == 0: int((getMonoTime() - mux.idleSince).inMilliseconds) else: 0
 
 proc takenBytes*(mux: H2Mux): int = mux.transport.takenBytes
   ## What the peer has taken of everything sent on the connection.
