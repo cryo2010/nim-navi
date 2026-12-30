@@ -175,6 +175,8 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **chronos: a timeout or cancellation is no longer lost while a connection closes.** One
   that expired as a plain http `stream()` closed the connection of a redirect hop did
   nothing: the call went on through the remaining hops, past its limit.
+- **Digest: a cookie that the challenge sets goes with the answer.** `stream()` sent the
+  cookies of the first try again, so a server that keeps its nonce in a session refused it.
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
   request whose connection broke before an answer was still sent up to three times. Now
   no error leads to another try, neither a broken connection nor an expired

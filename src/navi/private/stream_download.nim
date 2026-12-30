@@ -252,6 +252,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   while true:
     throwIfCancelled(cancel)
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
+    let ownCookie = rreq.headers.contains("cookie")    # not the jar's
     applyCookies(client.jar, rreq)
     let handle = openStream(client, rreq, trailersAtEnd, cancel, deadline, bounded)
     handle.cancel = cancel
@@ -308,6 +309,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
           handle.close()
           rreq.headers["authorization"] = auth
           rreq.digestAnswered = true
+          if not ownCookie: rreq.headers.del("cookie")   # the 401 may have set one
           continue
     let location = handle.headers.get("location")
     let keepsBody = preservesBody(handle.status, rreq.verb)

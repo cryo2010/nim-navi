@@ -2,6 +2,7 @@
 import unittest
 import std/[monotimes, times, options, strutils, atomics]
 import navi/asyncdispatch
+from navi/core/cookies import newCookieJar
 import ./support_hops
 
 const hopsBackend = "asyncdispatch"

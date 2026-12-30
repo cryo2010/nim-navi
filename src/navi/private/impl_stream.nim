@@ -306,6 +306,7 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
   while true:
     throwIfCancelled(source.cancel)
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
+    let ownCookie = rreq.headers.contains("cookie")    # not the jar's
     applyCookies(client.jar, rreq)
     rreq.applyProxy(resolveProxy(client.config, rreq.url))
     let handle = await openStreamConn(client, rreq, source)
@@ -336,6 +337,7 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
           await handle.close()
           rreq.headers["authorization"] = auth
           rreq.digestAnswered = true
+          if not ownCookie: rreq.headers.del("cookie")   # the 401 may have set one
           continue
     let location = handle.headers.get("location")
     let keepsBody = preservesBody(handle.status, rreq.verb)

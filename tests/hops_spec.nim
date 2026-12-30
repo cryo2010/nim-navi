@@ -124,12 +124,16 @@ suite "retry.noReplay (" & hopsBackend & ", #538)":
       await api.close()
 
 suite "digest auth across redirects (" & hopsBackend & ")":
-  template bothWays(api: Navi, target: string, wanted: string, requests: int) =
+  template bothWays(api: Navi, target: string, wanted: string, requests: int,
+                    hdrs = initHeaders()) =
+    discard await api.get(origin & "/old-cookie")
     hits.store(0)
-    let r = await api.get(target)
+    let r = await api.get(target, headers = hdrs)
     check r.status == 200 and r.body == wanted and hits.load == requests
+    api.jar = newCookieJar()
+    discard await api.get(origin & "/old-cookie")
     hits.store(0)
-    let s = await api.stream(GET, target)
+    let s = await api.stream(GET, target, headers = hdrs)
     var body = ""
     while true:
       let c = await s.readChunk()
@@ -151,3 +155,13 @@ suite "digest auth across redirects (" & hopsBackend & ")":
       api.config.auth = digestAuth("u", "p")
       bothWays(api, origin & "/digest-to/" & startHops().rsplit(':', 1)[1], "none", 3)
       await api.close()
+
+  test "it goes with a cookie that the challenge has set, but not instead of the caller's":
+    scenario:
+      for own in [false, true]:
+        let api = newApi()
+        api.config.auth = digestAuth("u", "p")
+        var h = initHeaders()
+        if own: h["cookie"] = "mine=1"
+        bothWays(api, origin & "/digest-cookie", (if own: "mine=1" else: "n=1"), 2, h)
+        await api.close()

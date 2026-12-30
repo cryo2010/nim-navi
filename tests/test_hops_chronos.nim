@@ -4,6 +4,7 @@ import std/[monotimes, options, strutils, atomics]
 from std/times import inMilliseconds
 import navi/chronos
 from navi/backend/chronos import gracefulShutdown
+from navi/core/cookies import newCookieJar
 import ./support_hops
 
 const hopsBackend = "chronos"
