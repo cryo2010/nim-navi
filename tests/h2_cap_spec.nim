@@ -137,7 +137,10 @@ suite "http/2 per-stream size cap (" & h2BackendName & ", #466)":
           except CatchableError: discard         # the mux closes below
         let pulling = [pull(streams[0]), pull(streams[1])]
         for _ in 1 .. 500:
-          if mux.h2.connRecvPending == 3 * sent: break
+          # The last piece has arrived before the reader has decoded it.
+          {.cast(gcsafe), cast(raises: [CatchableError]).}:
+            if mux.h2.connRecvPending == 3 * sent and
+               mux.creditOwed(streams[0]) == sent: break
           await napMs(10)
         mux.dropStream(streams[1])
         {.cast(gcsafe), cast(raises: [CatchableError]).}:
