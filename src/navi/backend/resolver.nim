@@ -4,13 +4,16 @@
 ## servers stay silent, which is up to half a minute. So it runs on threads of navi's own,
 ## and the caller waits for an answer, on the sync client with a limit, on the async ones
 ## through the event loop. A caller that has waited long enough walks away. The lookup it
-## leaves behind ends when the system says so, and serves whoever asks for the same name in
-## the meantime: a client that keeps trying a silent name has one lookup under way.
+## leaves behind ends when the system says so. Whoever asks for the same name shares a lookup
+## that has only just begun. Later they get another, as the first may wait for a datagram
+## that was lost, but a name has at most three: a client can go on trying a silent name.
 ##
 ## Without threads (`--threads:off`) a lookup blocks, as `getaddrinfo` does.
 
 import std/nativesockets
-from std/strutils import split, startsWith
+import std/monotimes
+from std/times import inMilliseconds
+from std/strutils import startsWith
 import ./happyeyeballs, ./readiness, ./timing
 import ../core/iplit
 when defined(windows):
@@ -18,7 +21,7 @@ when defined(windows):
   from std/os import osErrorMsg, osLastError, raiseOSError, OSErrorCode
 else:
   import std/posix
-  from std/os import osErrorMsg, osLastError, raiseOSError
+  from std/os import osErrorMsg, osLastError, raiseOSError, OSErrorCode
 
 type Found* = tuple
   ips: seq[string]    ## numeric, in the resolver's order (RFC 6724), but with the address
@@ -28,20 +31,29 @@ type Found* = tuple
 proc unresolved*(host, why: string): ref IOError =
   newException(IOError, "navi: could not resolve " & host & ": " & why)
 
-proc blockingLookup(host: string): Found {.raises: [].} =
+type Answer = object
+  ## What `getaddrinfo` says. Owns `first`.
+  status, sysError: cint
+  first: ptr AddrInfo
+
+proc ask(host: cstring): Answer {.raises: [].} =
+  ## Blocks. Runs on threads that end, so it must not allocate from Nim's heap: what a
+  ## thread has of that is lost with it (Nim 2.2.10).
   var hints = AddrInfo(ai_family: toInt(AF_UNSPEC), ai_socktype: toInt(SOCK_STREAM),
                        ai_protocol: toInt(IPPROTO_TCP))
-  var first: ptr AddrInfo
   # Not std's `getAddrInfo`: its error starts with whatever `errno` was left at.
-  let status = getaddrinfo(host.cstring, nil, addr hints, first)
-  if status != 0:
-    when defined(windows): result.why = osErrorMsg(OSErrorCode(status))
+  result.status = getaddrinfo(host, nil, addr hints, result.first)
+  when defined(posix):
+    if result.status == EAI_SYSTEM: result.sysError = errno
+
+proc found(answer: Answer): Found {.raises: [].} =
+  if answer.status != 0:
+    when defined(windows): result.why = osErrorMsg(OSErrorCode(answer.status))
     else:
-      result.why = if status == EAI_SYSTEM: osErrorMsg(osLastError())
-                   else: $gai_strerror(status)
+      result.why = if answer.status == EAI_SYSTEM: osErrorMsg(OSErrorCode(answer.sysError))
+                   else: $gai_strerror(answer.status)
     return
-  defer: freeaddrinfo(first)
-  var it = first
+  var it = answer.first
   while it != nil:
     # Into a buffer of our own. The overload that returns the string formats IPv4 with
     # `inet_ntoa`, whose static buffer all threads share on macOS and musl: another
@@ -55,6 +67,11 @@ proc blockingLookup(host: string): Found {.raises: [].} =
   result.ips = interleaveFamilies(result.ips)
   if result.ips.len == 0: result.why = "it has no address"
 
+proc blockingLookup(host: string): Found {.raises: [].} =
+  let answer = ask(host.cstring)
+  result = answer.found
+  if answer.first != nil: freeaddrinfo(answer.first)
+
 proc isLiteral(host: string): bool =
   var ip: IpLiteral
   not host.startsWith('[') and parseIpLiteral(host, ip)
@@ -63,8 +80,15 @@ when compileOption("threads"):
   import std/locks
   from system/ansi_c import c_malloc, c_free
 
-  const maxResolvers = 64
-    ## How many lookups can block at a time. The others wait for their turn.
+  const
+    maxWanted = 64
+      ## How many lookups can block at a time that somebody waits for. The others wait for
+      ## their turn. Those that were given up do not count: silent names would stop the rest.
+    maxResolvers = 512
+      ## How many threads there can be, with those that were given up.
+    maxIdle = 4       ## how many threads stay for the next lookup
+    maxPerName = 3    ## how many lookups of one name can be under way
+    joinMs = 1_000    ## how old a lookup may be for another caller to share it
 
   # What the threads share lives in C's heap: a caller's thread, and with it Nim's heap for
   # that thread, may be gone before the lookup is.
@@ -73,8 +97,10 @@ when compileOption("threads"):
     Lookup = object
       next: ptr Lookup
       tickets: ptr Ticket
-      running, done, failed: bool
-      host, answer: cstring     ## the answer: addresses separated by spaces, or the error
+      running, done: bool
+      since: MonoTime           ## when it was `running`
+      host: cstring
+      answer: Answer            ## once `done`
     Ticket* = object
       ## A caller that waits for a lookup.
       next: ptr Ticket
@@ -86,9 +112,14 @@ when compileOption("threads"):
     lock: Lock                  ## guards all below
     work: Cond
     lookups: ptr Lookup         ## under way or queued, the oldest first
-    queued, idle, started: int
-    resolvers: array[maxResolvers, Thread[void]]
-      ## Never joined: the process may end while the system still waits for an answer.
+    queued: int
+    wanted: int                 ## how many that run have tickets
+    started, idle: int          ## the threads, and those of them that look nothing up
+    resolvers: array[maxResolvers, Thread[int]]
+    taken: array[maxResolvers, bool]
+    ended = -1                  ## the last thread that ended, for the next one to join
+      # The others are not joined: the process may end while the system still waits for an
+      # answer.
 
   initLock(lock)
   initCond(work)
@@ -100,7 +131,7 @@ when compileOption("threads"):
 
   proc free(l: ptr Lookup) =
     c_free(l.host)
-    if l.answer != nil: c_free(l.answer)
+    if l.answer.first != nil: freeaddrinfo(l.answer.first)
     c_free(l)
 
   proc unlink[T](list: var ptr T, item: ptr T) =
@@ -108,42 +139,51 @@ when compileOption("threads"):
     while at[] != item: at = addr at[].next
     at[] = item.next
 
-  proc resolverLoop() {.thread.} =
+  proc canStart(): int =
+    ## How many of the queued lookups may start.
+    max(0, min(queued, maxWanted - wanted))
+
+  proc resolverLoop(self: int) {.thread.} =
     acquire(lock)
     while true:
-      while queued == 0:
-        inc idle
+      if canStart() == 0:
+        if idle > maxIdle: break
         wait(work, lock)
-        dec idle
+        continue
       var l = lookups
       while l.running: l = l.next
       l.running = true
+      l.since = getMonoTime()
       dec queued
+      inc wanted
+      dec idle
       release(lock)
-      var answer: cstring
-      var failed = false
-      block:
-        let found = blockingLookup($l.host)
-        failed = found.why.len > 0
-        var text = found.why
-        for i, ip in found.ips:
-          if i > 0: text.add ' '
-          text.add ip
-        answer = toC(text)
+      let answer = ask(l.host)
       acquire(lock)
+      inc idle
       l.answer = answer
-      l.failed = failed
       l.done = true
       unlink(lookups, l)        # whoever asks from now on gets a fresh answer
       if l.tickets == nil: free(l)
       else:
+        dec wanted
         var t = l.tickets
         while t != nil:
           t.wake(t.arg)
           t = t.next
+    dec idle
+    dec started
+    let before = ended
+    ended = self
+    release(lock)
+    if before >= 0:
+      joinThread(resolvers[before])
+      withLock lock: taken[before] = false
 
   proc startResolver() =
     ## Raises when the system has no thread left.
+    let slot = taken.find(false)
+    if slot < 0: return
     when defined(posix):
       # The program's signals are for its own threads.
       var all, before: Sigset
@@ -152,8 +192,20 @@ when compileOption("threads"):
       defer:
         var ignored: Sigset
         discard pthread_sigmask(SIG_SETMASK, before, ignored)
-    createThread(resolvers[started], resolverLoop)
+    createThread(resolvers[slot], resolverLoop, slot)
+    taken[slot] = true
     inc started
+    inc idle
+
+  proc startQueued() =
+    ## To be called when there is more to look up, or more that may start.
+    let n = canStart()
+    if n == 0: return
+    signal(work)
+    if n > idle:
+      try: startResolver()
+      except CatchableError:
+        if started == 0: raise          # else one of the others gets to it
 
   when defined(posix):
     proc pthread_atfork(prepare, parent, child: proc() {.noconv.}): cint
@@ -165,8 +217,11 @@ when compileOption("threads"):
       initCond(work)
       lookups = nil
       queued = 0
-      idle = 0
+      wanted = 0
       started = 0
+      idle = 0
+      reset(taken)
+      ended = -1
 
   proc startLookup*(host: string, wake: WakeProc, arg: pointer): ptr Ticket =
     ## Ask for the addresses of `host`. Once they are known, `wake(arg)` is called on
@@ -175,26 +230,33 @@ when compileOption("threads"):
     {.cast(gcsafe).}:
       acquire(lock)
       defer: release(lock)
-      var l = lookups
-      var last: ptr Lookup
-      while l != nil and l.host != host.cstring:
-        last = l
-        l = l.next
-      if l == nil:
-        if queued >= idle and started < maxResolvers:
-          when defined(posix):
-            var once {.global.}: bool
-            if not once:
-              once = true
-              discard pthread_atfork(nil, nil, forked)
-          try: startResolver()
-          except CatchableError:
-            if started == 0: raise      # else one of the others gets to it
+      var last, l: ptr Lookup           # the last in the list, and of this name
+      var same = 0
+      var at = lookups
+      while at != nil:
+        if at.host == host.cstring:
+          l = at
+          inc same
+        last = at
+        at = at.next
+      if l == nil or l.running and same < maxPerName and
+          (getMonoTime() - l.since).inMilliseconds >= joinMs:
+        when defined(posix):
+          var once {.global.}: bool
+          if not once:
+            once = true
+            discard pthread_atfork(nil, nil, forked)
         l = cast[ptr Lookup](c_malloc(csize_t(sizeof(Lookup))))
         l[] = Lookup(host: toC(host))
         if last == nil: lookups = l else: last.next = l
         inc queued
-        signal(work)
+        try: startQueued()
+        except CatchableError:
+          unlink(lookups, l)
+          dec queued
+          free(l)
+          raise
+      elif l.running and l.tickets == nil: inc wanted
       result = cast[ptr Ticket](c_malloc(csize_t(sizeof(Ticket))))
       result[] = Ticket(next: l.tickets, lookup: l, wake: wake, arg: arg)
       l.tickets = result
@@ -205,22 +267,27 @@ when compileOption("threads"):
     c_free(t)
     if l.tickets != nil: return
     if l.done: free(l)
-    elif not l.running:         # still queued, and nobody wants it any more
+    elif l.running:             # goes on, and makes room for another
+      dec wanted
+      try: startQueued()
+      except CatchableError: discard    # there is a thread: this lookup's
+    else:                       # still queued, and nobody wants it any more
       unlink(lookups, l)
       dec queued
       free(l)
 
-  proc drop*(t: ptr Ticket) =
-    ## Stop waiting.
+  proc drop*(t: ptr Ticket): bool {.discardable.} =
+    ## Stop waiting. False if there was an answer already, and so `wake` was called.
     {.cast(gcsafe).}:
-      withLock lock: leave(t)
+      withLock lock:
+        result = not t.lookup.done
+        leave(t)
 
   proc takeFound*(t: ptr Ticket): Found =
     ## The answer, to be called once `wake` was.
     {.cast(gcsafe).}:
       withLock lock:
-        let answer = $t.lookup.answer
-        if t.lookup.failed: result.why = answer else: result.ips = answer.split(' ')
+        result = t.lookup.answer.found
         leave(t)
 
   proc boundedLookup(host: string, ms: int): Found =

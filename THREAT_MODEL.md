@@ -244,6 +244,11 @@ indefinitely, or spin.
   taking what is sent), and the whole request. These are
   **opt-in**; `total` is enforced on all four backends, `connect`/`read` on the
   native ones.
+- **Silent name servers.** `getaddrinfo` cannot be interrupted, so it runs on threads that a
+  request can walk away from (`src/navi/backend/resolver.nim`). Lookups that were given up do
+  not count against the 64 that may run at a time, but there are at most 512 threads per
+  process, and three lookups per name. Whoever makes navi look up 512 silent names within
+  half a minute can still hold up other lookups. With `--threads:off` each one blocks.
 - **HTTP/2 flow control and push.** navi advertises a bounded flow-control window
   and keeps server push disabled (`src/navi/proto/h2/conn.nim`), so a server
   cannot push unsolicited responses at the client.
@@ -251,7 +256,7 @@ indefinitely, or spin.
 **Verified by:** `test_h2_hpack.nim` (decoded-list bomb), `test_h2_conn.nim` (DoS
 limits, flow control, padding), `test_entries.nim` and `test_stream_decompress.nim`
 (`maxResponseBytes`), `tests/interop/http3/hostile_test.nim` (HTTP/3), `test_ws.nim` (frame/message caps, reserved opcode, oversized
-length), `retry.nim` coverage in `test_async.nim`.
+length), `dns_spec.nim` (silent name servers), `retry.nim` coverage in `test_async.nim`.
 
 ### Elevation of Privilege
 

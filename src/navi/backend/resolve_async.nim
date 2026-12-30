@@ -40,8 +40,10 @@ proc lookUpAsync*(host: string, gaveUp: Future[void]): Future[Found] =
     if gaveUp != nil:
       gaveUp.addCallback(proc() {.gcsafe.} =
         if answered.finished: return
-        drop(ticket)
+        let unanswered = drop(ticket)
         var none: Found             # Nim 2.2.10 writes to a constant that is a `sink`
         none.why = "the connect was given up"
         answered.complete(none)
-        trigger(arrived))
+        # Once only: std posts a packet for each time, all with the same memory, which it
+        # frees with the first.
+        if unanswered: trigger(arrived))

@@ -24,6 +24,16 @@ proc bounded(connect = 0, total = 0, proxy = ""): Navi =
   cfg.proxy = proxy
   newNavi(cfg)
 
+privateAccess(Lookup)
+
+proc age() =
+  ## Make the lookups under way old enough that nobody shares them any more.
+  withLock lock:
+    var l = lookups
+    while l != nil:
+      l.since = l.since - initDuration(milliseconds = joinMs)
+      l = l.next
+
 suite "a name server that does not answer, " & backendName:
   test "a lookup should end with the caller's time, and serve the next caller":
     answerDns(0)
@@ -32,7 +42,7 @@ suite "a name server that does not answer, " & backendName:
     check "timed out" in api.whyNot("http://silent-1.test/")
     let fds = openFds()
     for _ in 1 .. 10: check "timed out" in api.whyNot("http://silent-1.test/")
-    check asked() == before + 1
+    check asked() in before + 1 .. before + maxPerName      # one, on a machine that is quick
     check openFds() <= fds
     let peer = startHeads(answer(200, body = "hello"))
     api.config.timeouts.connect = 5_000
@@ -41,6 +51,19 @@ suite "a name server that does not answer, " & backendName:
     check r.text == "hello"
     discard peer.finish()
     sync api.close()
+
+  test "a datagram that was lost should not fail the next tries as well":
+    answerDns(0)
+    let peer = startHeads(answer(200, body = "hello"))
+    let api = bounded(connect = 100)
+    let url = "http://lost.test:" & $peer.port & "/"
+    check "timed out" in api.whyNot(url)
+    age()
+    api.config.timeouts.connect = 5_000
+    check (sync api.get(url)).text == "hello"
+    discard peer.finish()
+    sync api.close()
+    answerDns(1)
 
   test "the total timeout and a proxy's name should be covered":
     answerDns(0)
@@ -53,13 +76,14 @@ suite "a name server that does not answer, " & backendName:
     sync api.close()
     answerDns(1)
 
-  test "more silent names than threads should not lose anybody":
+  test "many silent names should not hold up the others, or lose anybody":
     answerDns(0)
     let api = bounded(connect = 1)
     for i in 1 .. 100: check "timed out" in api.whyNot("http://silent-n" & $i & ".test/")
+    api.config.timeouts.connect = 5_000
+    check "could not resolve" in api.whyNot("http://missing.test/")
     answerDns(1)
     let peer = startHeads(answer(200, body = "hello"))
-    api.config.timeouts.connect = 5_000
     check (sync api.get("http://silent-n100.test:" & $peer.port & "/")).text == "hello"
     discard peer.finish()
     sync api.close()
@@ -91,6 +115,79 @@ suite "a name server that does not answer, " & backendName:
 
 when backendName == "sync":
   suite "the threads that look names up":
+    proc ignore(arg: pointer) {.nimcall, gcsafe, raises: [].} = discard
+    proc ask(name: string): ptr Ticket = startLookup(name, ignore, nil)
+    proc settled(cond: proc(): bool): bool =
+      ## Whether `cond` holds, and still does a little later.
+      for _ in 1 .. 2000:
+        if cond():
+          discard poll(nil, 0, 30)
+          return cond()
+        discard poll(nil, 0, 5)
+    proc threads(): int = withLock lock: result = started
+
+    test "a silent name should have three lookups at most":
+      answerDns(0)
+      let before = asked()
+      var tickets: seq[ptr Ticket]
+      for i in 1 .. 6:
+        tickets.add ask("silent-again.test")
+        check settled(proc(): bool = asked() == before + min(i, maxPerName))
+        age()
+      for t in tickets: drop(t)
+      answerDns(1)
+
+    test "64 lookups should run at a time, not counting those that were given up":
+      answerDns(0)
+      let before = asked()
+      var tickets: seq[ptr Ticket]
+      for i in 1 .. maxWanted + 10: tickets.add ask("silent-w" & $i & ".test")
+      check settled(proc(): bool = asked() == before + maxWanted)
+      for i in 0 .. 5: drop(tickets[i])           # each makes room for one
+      check settled(proc(): bool = asked() == before + maxWanted + 6)
+      # Wanted again, so it counts again.
+      let again = ask("silent-w1.test")
+      drop(tickets[6])
+      check settled(proc(): bool = asked() == before + maxWanted + 6)
+      drop(again)
+      check settled(proc(): bool = asked() == before + maxWanted + 7)
+      for t in tickets[7 .. ^1]: drop(t)
+      answerDns(1)
+      check settled(proc(): bool = threads() <= maxIdle and lookups == nil)
+      check wanted == 0 and queued == 0
+
+    test "there should be 512 threads at most, and few once they are idle":
+      answerDns(0)
+      let before = asked()
+      var last: ptr Ticket
+      for i in 1 .. maxResolvers + 50:
+        if last != nil: drop(last)
+        last = ask("silent-t" & $i & ".test")
+        for _ in 1 .. (if i <= maxResolvers - 5: 2000 else: 1):
+          if asked() == before + i: break
+          discard poll(nil, 0, 1)
+      check asked() >= before + maxResolvers - 5
+      check threads() <= maxResolvers
+      check asked() <= before + maxResolvers
+      answerDns(1)
+      check settled(proc(): bool = threads() <= maxIdle and lookups == nil)
+
+    when defined(linux) and not defined(useMalloc):
+      test "a thread that ends should leave nothing of Nim's heap behind":
+        proc rssKiB(): int =
+          for line in lines("/proc/self/status"):
+            if line.startsWith("VmRSS:"): return parseInt(line.splitWhitespace[1])
+        proc bursts(n: int) =
+          for _ in 1 .. n:
+            var tickets: seq[ptr Ticket]
+            for i in 1 .. 40: tickets.add ask("silent-h" & $i & ".test")
+            while lookups != nil: discard poll(nil, 0, 1)
+            for t in tickets: discard takeFound(t)
+        bursts(20)
+        let before = rssKiB()
+        bursts(100)                              # it was 500 KiB for each
+        check rssKiB() - before < 16 * 1024
+
     test "a forked child should have its own":
       # The parent's do not exist there, however many it counts.
       check lookUp("localhost", 5_000).ips.len > 0

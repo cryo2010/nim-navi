@@ -18,8 +18,9 @@
 
 # glibc keeps a parsed /etc/resolv.conf, which its threads share. At exit Valgrind has
 # glibc free its own reference, while the lookup threads of resolver.nim, parked by then,
-# still hold theirs. It is one block after 1 lookup on 1 thread and after 320 on 64. The
-# threads are not joined at exit instead: one may be stuck in `getaddrinfo` for half a
+# still hold theirs. It is one block after 1 lookup on 1 thread and after 320 on 64, and a
+# thread that ends frees its own. At most four are parked when nothing is looked up. They
+# are not joined at exit instead: one may be stuck in `getaddrinfo` for half a
 # minute. Anything else that is lost on those threads still fails the run.
 {
   glibc-resolv-conf-of-parked-lookup-threads

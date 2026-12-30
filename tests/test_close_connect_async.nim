@@ -1,10 +1,10 @@
 ## Closing a client during a connect, on asyncdispatch; see close_connect_spec.nim.
 import unittest
-import std/[options, os, strutils]
+import std/[asyncdispatch, options, os, strutils]
 from std/nativesockets import Domain
 import navi/asyncdispatch
 import navi/backend/asyncdispatch as be
-import navi/backend/[openssl_ctx, resolver, tls_store]
+import navi/backend/[openssl_ctx, resolve_async, resolver, tls_store]
 import navi/core/cancel
 import navi/core/response as naviresp
 import ./support_tls, ./support_gate
@@ -40,3 +40,19 @@ suite "a connect that is given up, asyncdispatch":
     pause(100)
     for fd in open: closeSocket(fd)
     peer.stop()
+
+  test "a lookup that is answered in the same turn should not be reported twice":
+    # A second packet for the event had the memory of the first, which was freed.
+    for _ in 1 .. 20:
+      let gaveUp = newFuture[void]("test.gaveUp")
+      let first = newAsyncEvent()              # what the loop hears of first
+      addEvent(first, proc(_: AsyncFD): bool =
+        {.cast(gcsafe).}: gaveUp.complete()
+        callSoon(proc() {.gcsafe.} = first.close())
+        true)
+      first.trigger()
+      os.sleep(20)
+      let looking = lookUpAsync("localhost", gaveUp)
+      os.sleep(50)
+      check within(looking, promptMs)
+      pause(20)

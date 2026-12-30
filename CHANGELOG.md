@@ -128,8 +128,8 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A name server that does not answer no longer holds up a client.** The lookup of a host
   name blocked for up to half a minute whatever the timeouts, and on asyncdispatch and
   chronos nothing else in the event loop ran meanwhile. Names are now looked up on threads,
-  for HTTP/3 and proxies too, and `timeouts`, a cancel token and `close` end the wait. With
-  `--threads:off` a lookup still blocks (#510).
+  for HTTP/3 and proxies too, and `timeouts`, a cancel token and `close` end the wait. The
+  README has the limits on their number. With `--threads:off` a lookup still blocks (#510).
 - **A name that cannot be resolved raises `IOError` with the resolver's reason** on all
   native clients. The message used to start with an unrelated system error, such as
   "Operation now in progress".

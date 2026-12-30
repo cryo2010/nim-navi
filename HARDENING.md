@@ -331,7 +331,7 @@ not leak on a followed redirect.
 ### Timeouts
 
 ```nim
-config.timeouts.connect = 5_000    # TCP connect + TLS handshake
+config.timeouts.connect = 5_000    # name lookup + TCP connect + TLS handshake
 config.timeouts.read    = 15_000   # per-read idle (a stalled chunk)
 config.timeouts.total   = 60_000   # whole request, incl. retries/redirects
 ```
@@ -341,6 +341,13 @@ is enforced on all four backends; `connect`/`read` on the native ones. A request
 times out or is cancelled closes its connection (or resets its h2 stream) and sends
 nothing more, but a server may act on what it had received by then: retry a `POST` only
 if it is safe to repeat.
+
+A name lookup that is given up cannot be stopped, only left to end by itself, on a thread
+of its own. Per process, at most 64 lookups that somebody waits for run at a time, a name
+has at most three, and there are at most 512 threads. An application that takes host names
+from untrusted input should limit how many it tries: 512 names whose servers stay silent
+hold up every later lookup until the system gives up on the first of them, which takes up
+to half a minute. The threads end once they are idle, all but four.
 
 ### Retries
 

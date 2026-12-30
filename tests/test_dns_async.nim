@@ -1,9 +1,11 @@
 ## Silent name servers on asyncdispatch; see dns_spec.nim.
 import unittest
 when defined(posix) and compileOption("threads"):
-  import std/[posix, strutils]
+  import std/[importutils, locks, monotimes, posix, strutils]
+  from std/times import initDuration
   import navi/asyncdispatch
   import ./support_heads
+  import navi/backend/resolver {.all.}
 
   const backendName = "asyncdispatch"
   template sync(x: untyped): untyped = waitFor x
