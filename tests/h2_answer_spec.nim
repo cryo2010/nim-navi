@@ -2,6 +2,7 @@
 ## client. Instantiated by test_h2_answer.nim, test_h2_answer_async.nim and
 ## test_h2_answer_chronos.nim, which import their client and define `answerBackend` and the
 ## shim `scenario`.
+from std/os import nil
 let answers = startAnswers()
 
 proc newApi(): Navi =
@@ -99,6 +100,30 @@ suite "h2 answers (" & answerBackend & ")":
         while (let c = await other.readChunk(); c.len > 0): rest.add c
         check rest == "fine"
         await api.close()
+
+    test "a timeout that says nothing about the connection should leave it in use (#528)":
+      proc slow(): string =
+        os.sleep(300)
+        ""
+      for why in ["total", "a producer", "another hop"]:
+        checkpoint why
+        scenario:
+          connections.store(0)
+          let api = newApi()
+          api.config.retry.limit = 0
+          check api.outcome("/ok", false) == "200 fine"
+          if why == "total": api.config.timeouts.total = 200
+          else: api.config.timeouts.attempt = 200
+          expect TimeoutError:
+            case why
+            of "total": discard await api.get(answers & "/stuck")
+            of "a producer": discard await api.post(answers & "/ok", body = BodyProducer(slow))
+            else: discard await api.get(answers & "/away")
+          api.config.timeouts.total = 10_000
+          api.config.timeouts.attempt = 0
+          check api.outcome("/ok", false) == "200 fine"
+          check connections.load == 1
+          await api.close()
 
     test "a connection that the server retires should not be written to any more":
       # Nim keeps the memory of an error that is raised in an async proc: up to 2 KB for

@@ -2,6 +2,7 @@
 ## origin in support_idle.nim.
 import unittest
 import navi/asyncdispatch
+from navi/backend/asyncdispatch as be import nil
 import ./support_idle
 
 const badBackend = "asyncdispatch"

@@ -2,6 +2,7 @@
 ## support_idle.nim.
 import unittest
 import navi
+from navi/backend/sync as be import nil
 import ./support_idle
 
 const badBackend = "sync"

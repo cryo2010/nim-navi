@@ -19,6 +19,7 @@
 ##   /body     the same, with half of an answer
 ##   /stall    nothing, but the second request of a connection gets no answer
 ##   /garbage  nothing, but the second request of a connection gets a head that is no HTTP
+##   /refuse   a 413 in two pieces, and what still comes counts as `refusedBytes`
 ##   /half     the end of the connection, in the middle of the answer
 ##   /endless  is a body without a length and without an end
 ##   /reset    is a body without a length, cut by a reset
@@ -28,7 +29,7 @@
 ##   /huge     nothing, but the answer has a Content-Length of 1 TB and no body
 ##   /ticket   over TLS a new session ticket, 50 ms later
 ##
-## A HEAD is answered with the head and, wrongly and 50 ms later, the body.
+## A body whose request has an `Expect` is not read, and a HEAD is answered with the head and, wrongly and 50 ms later, the body.
 import std/[atomics, nativesockets, net, os, strutils]
 import ./support_port
 when defined(ssl):
@@ -49,6 +50,7 @@ type
 
 var
   requests*: Atomic[int]           ## requests read so far
+  refusedBytes*: Atomic[int]       ## of a body that the server had refused
   answering*: Atomic[int]          ## answers whose "what follows" is not all sent yet
   proxied*: Atomic[int]            ## connections through the proxy that are still open
   proxyIdle*: Atomic[int]          ## looks in a row at which the proxy had nothing to do
@@ -86,7 +88,15 @@ proc serve(c: Socket, arg: Conn) =
       sleep(100)
       resets = true
       return
-    if "content-length: " in head.toLowerAscii:    # one digit is all the tests send
+    let expects = "expect: " in head.toLowerAscii
+    if path == "/refuse":
+      # Early and in two pieces; then what the client sends although it is refused.
+      c.send("HTTP/1.1 413 Content Too Large\r\ncontent-length: 2\r\n", {})
+      sleep(100)
+      c.send("\r\nno", {})
+      while (let more = c.recv(1); more.len > 0): discard refusedBytes.fetchAdd(1)
+      return
+    if not expects and "content-length: " in head.toLowerAscii:    # one digit is all the tests send
       discard c.recv(parseInt($head.toLowerAscii.split("content-length: ")[1][0]))
     answers true
     let answer = response($arg.number & " " & path)

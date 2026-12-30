@@ -6,6 +6,10 @@ from std/nativesockets import SocketHandle, accept, osInvalidSocket
 import navi/proto/h2/[frame, hpack]
 
 var requests*, connections*: Atomic[int]   ## what arrived since they were last reset
+let silent = newSocket()                   ## it listens, but says nothing
+silent.bindAddr(Port(0), "127.0.0.1")
+silent.listen()
+let away = "https://127.0.0.1:" & $silent.getLocalAddr()[1].int & "/"
 
 proc pickAlpn(ssl: SslPtr; output: ptr cstring; outlen: cstring; input: cstring;
               inlen: cuint; arg: pointer): cint {.cdecl.} =
@@ -46,6 +50,7 @@ proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   # The response is complete, whatever becomes of the connection.
   of "/then-error": ok & body("fine") & encodeWindowUpdate(0, 0)
   of "/then-goaway": ok & body("fine") & encodeGoAway(0, errProtocolError)
+  of "/away": head([(":status", "302"), ("location", away)], last = true)
   of "/last": encodePing("12345678") & ok & body("fine") & encodeGoAway(sid, errNoError)
   of "/late-headers": ok & body("fine") & head([("x-late", "1")], last = true)
   else: ""

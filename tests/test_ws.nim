@@ -251,9 +251,9 @@ suite "Extended CONNECT handshake fields (RFC 8441 / 9220)":
     let f = wsExtraFields(initHeaders({
       "Host": "evil.test", "Connection": "Upgrade", "Upgrade": "websocket",
       "Keep-Alive": "timeout=5", "Proxy-Connection": "keep-alive",
-      "Transfer-Encoding": "chunked"}))
+      "Transfer-Encoding": "chunked", "Content-Length": "5"}))
     for (k, _) in f:
-      check k notin ["host", "connection", "upgrade", "keep-alive",
+      check k notin ["content-length", "host", "connection", "upgrade", "keep-alive",
                      "proxy-connection", "transfer-encoding"]
 
   test "wsExtraFields should drop a stray key, accept and http2-settings (#289)":

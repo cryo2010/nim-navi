@@ -2,6 +2,7 @@
 ## in support_idle.nim.
 import unittest
 import navi/chronos
+from navi/backend/chronos as be import nil
 import ./support_idle
 
 const badBackend = "chronos"

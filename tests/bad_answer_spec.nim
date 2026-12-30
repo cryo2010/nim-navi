@@ -2,6 +2,8 @@
 ## imports its client and defines `badBackend` and `scenario` (see test_bad_answer.nim),
 ## then `include`s this. Not named `t*`, so the runner does not compile it alone.
 import std/[atomics, strutils]
+from std/os import nil
+import navi/backend/api
 
 proc badAnswerSpec(name, base: string) =
   proc newApi(retries = 0): Navi =
@@ -79,6 +81,48 @@ proc badAnswerSpec(name, base: string) =
         check (await api.get("/garbage")).status == 200
         expect ValueError: discard await api.post("/garbage", body = "x")
         await api.close()
+
+    test "a final answer to an Expect that comes in two reads should keep the body back":
+      scenario:
+        let api = newApi()
+        api.config.expectContinueMs = 5000
+        api.config.throwHttpErrors = false
+        refusedBytes.store(0)
+        let r = await api.post("/refuse", body = "abc")
+        check (r.status, r.body) == (413, "no")
+        await api.close()
+        check refusedBytes.load == 0
+
+    when badBackend == "sync":
+      test "parallel() should not ask again for what is over maxResponseBytes (#516)":
+        let api = newApi(retries = 2)
+        api.config.maxResponseBytes = 100_000
+        let before = requests.load
+        expect ResponseTooLargeError: discard api.parallel(["/huge"])
+        check requests.load == before + 1
+        api.close()
+
+    test "a bounded read should see a reset like any other (#522)":
+      scenario:
+        let url = parseUrl(base)
+        for path in ["/close", "/reset"]:
+          var cfg: TlsConfig
+          cfg.insecureSkipVerify = true
+          let conn = await be.connect("127.0.0.1", url.port, url.isTls, cfg, ProxyTarget())
+          await be.sendAll(conn, "GET " & path & " HTTP/1.1\r\n\r\n")
+          var got = ""
+          while true:
+            when badBackend == "sync":
+              let (blocked, data) = be.tryRecv(conn)
+              if blocked: (os.sleep(5); continue)
+            else:
+              let (late, data) = await be.recvWithin(conn, 5000)
+              check not late
+            if data.len == 0: break
+            got.add data
+          check got.endsWith("some")
+          check be.closedCleanly(conn) == (path == "/close")
+          await be.close(conn)
 
     test "a request that timed out on a pooled connection should not be sent again (#561)":
       for streamed in [false, true]:
