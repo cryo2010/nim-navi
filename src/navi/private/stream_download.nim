@@ -123,8 +123,8 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
       if ep.isSome:
         try:
-          # RFC 7838 2.4: stop dialling an alternative that will not connect (#432);
-          # the mark-broken/mark-working pair is shared with the other h3 openers (#453).
+          # RFC 7838 2.4: stop dialling an alternative that will not connect (#432).
+          # Shared with the other h3 openers (#453).
           let conn = client.altSvc.openH3Tracked(rq.url.host, rq.url.port,
             h3Open(ep.get.host, ep.get.port, sni = rq.url.host,
                    tls = client.config.tls,
@@ -143,16 +143,19 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
             if up == nil: conn.submitStream($rq.verb, rq.url.requestTarget, fwd)
             else: conn.submitUpload($rq.verb, rq.url.requestTarget, fwd)
           if sid < 0:
+            conn.report(client.altSvc, rq.url.host, rq.url.port, failed = true)
             conn.close()
             raise newException(QuicError, "navi HTTP/3: the server allows no stream")
           try:
             let turn = conn.h3Turn(sid, up, cancel, deadline, bounded)
             let (status, hdrs) = conn.awaitHeaders(sid, turn)
+            client.reportH3(conn, rq.url)
             return StreamResponse(kind: skH3, qc: conn, h3sid: sid, turn: turn, up: up,
               resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
               client: client, key: key, decompress: decompress, cap: cap,
               capped: initCappedDecoder(decompress, cap))
-          except CatchableError:
+          except CatchableError as e:
+            client.reportH3(conn, rq.url, e)
             conn.freeStream(sid); conn.close(); raise
         except QuicError, UnprocessedError:
           let e = getCurrentException()
@@ -257,12 +260,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
     when defined(naviHttp3):
       # Learn h3 from a streamed response too, so a later stream (or SSE stream, which
       # shares this cache) can be opened on h3 straight away.
-      if client.altSvc != nil:
-        let alt = handle.resp.headers.get("alt-svc")
-        if alt.len > 0:
-          # Gated on `rreq.url.isTls` inside `recordFrom`: an Alt-Svc header from a
-          # cleartext stream must not name the https origin's h3 endpoint (#434).
-          client.altSvc.recordFrom(rreq.url, alt)
+      client.recordAltSvc(rreq, handle.resp)
     # Arm the leak-guard: if the handle is dropped without drain/close, close its
     # connection. Captures only the connection essentials (not `handle`, which cycles).
     case handle.kind

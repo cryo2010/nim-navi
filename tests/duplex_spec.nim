@@ -795,14 +795,23 @@ proc duplexSpec(leg: Leg) =
       test "exchanges that end badly leave no descriptor behind":
         scenario:
           let api = newApi(leg)
+          template answered() =
+            ## An h3 endpoint is left alone after two lost connections without an answer.
+            block:
+              let sr = await api.stream(POST, "/echo/" & fresh(), body = "x")
+              check sr.httpVersion == leg.version
+              discard readAll(sr)
           template round() =
+            answered()
             discard failureOf:
               let sr = await api.stream(GET, "/drop/" & fresh())
               discard readAll(sr)              # (h3 may be retried over TCP)
+            answered()
             discard failureOf:
               discard await api.stream(POST, "/drop/" & fresh(), body = chunks(3))
             block:
               let sr = await api.stream(POST, "/early/" & fresh(), body = chunks(50, await nap(1)))
+              check sr.httpVersion == leg.version
               discard readAll(sr)
             block:
               let sr = await api.stream(POST, "/echo/" & fresh(), body = chunks(50, await nap(1)))

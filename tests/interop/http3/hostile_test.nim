@@ -217,7 +217,8 @@ proc testProducerFails() =
   ## The end of a body whose producer gives up is a reset, and the caller hears why at
   ## once, though the server says nothing.
   let api = client()
-  api.served("/ok")
+  for url in [origin, twoWay]:    # an endpoint that has answered is not blamed for `fLate`
+    doAssert (now api.get(url & "/ok")).httpVersion == "HTTP/3"
   let connections = seen("joined")
   for how in Failing:
     let (opened, resets) = (logged("open /never"), seen("reset /never"))
@@ -251,7 +252,7 @@ proc testProducerFails() =
   api.config.timeouts.total = 0
   let r = now api.get(twoWay & "/ok")
   doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
-  when not isSync: doAssert seen("joined") == connections + 1, "the connection was lost"
+  when not isSync: doAssert seen("joined") == connections, "the connection was lost"
   now api.close()
   echo "a producer that failed ended its request"
 
@@ -389,8 +390,10 @@ proc testRefusedBody() =
 
 proc testUnwilling() =
   ## A server that sends a GOAWAY after every handshake costs one connection for all who
-  ## wait for it, not one for each. The connection is closed once nobody can use it.
+  ## wait for it, not one for each. The connection is closed once nobody can use it, and
+  ## the endpoint left alone for a while.
   let api = client(via = unwilling)
+  privateAccess(typeof(api[]))
   proc overTcp(): string =
     let r = now api.post(twoWay & "/x", body = "b")
     r.httpVersion & " " & r.body
@@ -404,9 +407,14 @@ proc testUnwilling() =
       doAssert (r.httpVersion, r.body) == ("HTTP/1.1", "tcp")
     doAssert seen("joined") <= 2, $seen("joined") & " connections"
   for _ in 1 .. 3:
-    let left = seen("left")
+    let joined = seen("joined")
     doAssert overTcp() == "HTTP/1.1 tcp"        # finds that the last one is of no use
-    doAssert waitUntil(seen("left") > left), "a useless connection stays"
+    doAssert waitUntil(seen("left") == joined), "a useless connection stays"
+    doAssert seen("joined") == joined, "asked again"
+    for offer in ["clear", "h3=\":" & $unwilling & "\""]:
+      api.altSvc.record("https", "localhost", port + 1, offer)
+    doAssert overTcp() == "HTTP/1.1 tcp"
+    doAssert waitUntil(seen("joined") > joined)
   now api.close()
   doAssert waitUntil(seen("left") == seen("joined"))
   echo "an unwilling server was left alone"
@@ -420,7 +428,8 @@ proc testUsedUp() =
     api.served("/ok")
     when not isSync: doAssert seen("joined") == connection
     api.config.timeouts.total = 100
-    for _ in 1 .. 4:
+    # (A timeout costs the sync client the connection, and a second one the endpoint.)
+    for _ in 1 .. (if isSync: 1 else: 4):
       var why = ""
       try: discard now api.get(origin & "/never")
       except naviresp.TimeoutError: why = "timeout"
@@ -573,6 +582,78 @@ proc testIdle() =
   now api.close()
   echo "a connection that was idle for too long was not used"
 
+proc testUnanswered() =
+  ## An endpoint that has yet to answer anything is left alone after a failure, one that
+  ## has answered before after two. An answer makes up for all of them.
+  proc version(api: Navi, streamed = false, path = "/ok"): string =
+    try:
+      if streamed:
+        let s = now api.stream.get(twoWay & path)
+        result = s.httpVersion
+        now s.close()
+      else: result = (now api.request(POST, twoWay & path, body = "b")).httpVersion
+    except naviresp.TimeoutError: result = "timeout"
+    except QuicSubmittedError: result = "lost"
+  for limit in ["read", "attempt", "total"]:
+    for streamed in [false, true]:
+      if streamed and limit == "attempt": continue   # (which is not for a stream())
+      let api = client(via = mute)
+      case limit
+      of "read": api.config.timeouts.read = 300
+      of "attempt": api.config.timeouts.attempt = 300
+      else: api.config.timeouts.total = 300
+      let what = limit & " streamed=" & $streamed
+      doAssert api.version(streamed) == "timeout", what
+      api.config.timeouts = default(typeof(api.config.timeouts))
+      doAssert api.version(streamed) == "HTTP/1.1", what
+      now api.close()
+  block:
+    let api = client()
+    doAssert api.version(path = "/die") == "lost"
+    doAssert api.version() == "HTTP/1.1"
+    now api.close()
+  block:
+    let api = client()
+    for _ in 1 .. 2:
+      doAssert api.version() == "HTTP/3"
+      doAssert api.version(path = "/die") == "lost"       # it has answered on that one
+      doAssert api.version(path = "/die") == "lost"
+    doAssert api.version() == "HTTP/3"
+    for _ in 1 .. 3: doAssert api.version(path = "/die") == "lost"
+    doAssert api.version() == "HTTP/1.1"
+    now api.close()
+  when not isSync:
+    # What the caller gives up says nothing, and what fails together is one failure.
+    let api = client()
+    let token = newCancelToken()
+    let request = api.request(POST, twoWay & "/never", body = "b", cancel = token)
+    pause(200)
+    token.cancel()
+    doAssert request.failure of RequestCancelledError
+    doAssert api.version() == "HTTP/3"
+    now api.close()
+  echo "an endpoint that did not answer was left alone"
+
+proc testProducerNotBlamed() =
+  ## The endpoint is not at fault if the body was, but still is for what comes later.
+  for streamed in [false, true]:
+    let api = client()
+    for _ in 1 .. 2:
+      var why = ""
+      try:
+        if streamed: discard now api.stream(POST, twoWay & "/never", body = failing(fQuic))
+        else: discard now api.post(twoWay & "/never", body = failing(fQuic))
+      except CatchableError as e: why = e.msg
+      doAssert why.startsWith("the producer broke"), why
+    api.config.timeouts.read = 300
+    var why = ""
+    try: discard now api.get(twoWay & "/never")
+    except naviresp.TimeoutError: why = "timeout"       # so it was over h3
+    doAssert why == "timeout"
+    doAssert (now api.get(twoWay & "/ok")).httpVersion == "HTTP/1.1"
+    now api.close()
+  echo "an endpoint was not blamed for a body"
+
 proc ws(api: Navi, path: string): auto =
   now api.websocket("wss" & origin[5 .. ^1] & path)
 
@@ -658,6 +739,8 @@ run testCapChanges
 run testRefusedBody
 run testLateError
 run testIdle
+run testUnanswered
+run testProducerNotBlamed
 run testSilentWebSocket
 run testBrokenWebSocket
 run testManyWebSockets

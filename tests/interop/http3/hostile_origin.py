@@ -15,6 +15,7 @@ not, and logs what it gets.
     /short        promises 10 bytes, and 50 ms later sends 5 and the end of the stream
     /fatal/<kind> does something a client must close the connection for, in the datagram
                   that also has the "answer", or the headers and a part of the "body"
+    /die          closes the connection instead of answering
 
 A WebSocket (Extended CONNECT) is never answered on /never. On /broken it is accepted, and
 the same datagram has a message and a frame that a client must close the connection for. On
@@ -187,6 +188,8 @@ class Origin(QuicConnectionProtocol):
             self._quic.send_stream_data(sid, encode_frame(0x1, fields(200, [])) +
                                         encode_frame(0x0, b"ok"), arg == "answer")
             self.transmit()
+        elif what == "die":
+            self.close(0x100)
         elif what == "give":
             self.h3.send_headers(sid, [(b":status", b"200")])
             self.h3.send_data(sid, b"x" * int(arg), end_stream=True)

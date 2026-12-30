@@ -61,7 +61,7 @@ HTTP/3 needs a [`-d:naviHttp3` build](/guide/installation#http-3). It is then on
 `Alt-Svc: h3`.
 
 - If QUIC does not get through, navi falls back to HTTP/2 or HTTP/1.1, and leaves HTTP/3 alone for that origin for a
-  while.
+  while. It does the same if the server takes the connection but does not answer.
 - All [TLS settings](/guide/tls) apply to HTTP/3 too: trust store, client certificate, pins, verify callback and
   ciphers.
 - HTTP/3 is not used with a [proxy](/guide/proxies), a [Unix socket](/guide/unix-sockets), or a `tls.maxVersion` below

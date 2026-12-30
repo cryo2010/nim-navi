@@ -15,6 +15,7 @@ import std/[asyncdispatch, monotimes, nativesockets, os, sets, strutils, tables]
 from std/times import inMilliseconds
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ../core/cancel     # Request.abort
+import ../core/altsvc     # the endpoint's standing, reported by quic_common
 import ./quic, ./lifetime, ./timing
 export quic
 
@@ -53,6 +54,7 @@ type
     heardAt: MonoTime                 ## when the last datagram came
     silent: bool                      ## not even an acknowledgement came in time
     retiring: bool                    ## see `retire`
+    standing: H3Standing
   QuicConn = QuicConnAsync            ## the name the shared quic_common fragment uses
 
 include ./quic_end

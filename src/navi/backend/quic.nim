@@ -98,6 +98,12 @@ type
     headers*: seq[(string, string)]   ## response fields (lowercased names)
     trailers*: seq[(string, string)]  ## trailing fields after the body (RFC 9114 4.1)
 
+  H3Standing* = object
+    ## What a connection has shown of its endpoint, for the backoff in core/altsvc.
+    answered*: bool        ## it has answered a request, as last seen
+    judged: bool           ## its failure to has been counted
+    excused: bool          ## the request that fails now does because of its own body producer
+
   QuicConn* = ref object
     ## A persistent QUIC/h3 connection to one origin. Open it once and issue
     ## multiple `get` requests, then `close`. One request in flight at a time
@@ -108,6 +114,7 @@ type
     readMs: int            ## streaming reads: see `limitReads`
     bounded: bool
     deadline: MonoTime
+    standing: H3Standing
 
 proc ngtcp2_version(least: cint): ptr Ngtcp2Info
   {.importc, cdecl, header: "ngtcp2/ngtcp2.h".}
@@ -183,11 +190,12 @@ proc h3PullThunk*(env: pointer, outPtr: ptr cstring): int {.cdecl.} =
   outPtr[] = cast[cstring](addr pe.current[0])
   pe.current.len
 
-proc raiseFailure*(pe: H3PullEnv) =
+proc raiseFailure*(pe: H3PullEnv, standing: var H3Standing) =
   ## Raise what ended the request body, if anything did. If that came from another h3
   ## request it must not pass for a failure of this one, which could then be sent again:
   ## the producer cannot be asked a second time.
   if pe == nil or pe.failure == nil: return
+  standing.excused = true               # the endpoint had no part in it
   if pe.failure of QuicError or pe.failure of UnprocessedError:
     raise newException(QuicSubmittedError, pe.failure.msg, pe.failure)
   raise pe.failure
@@ -206,6 +214,8 @@ proc navi_h3_draining*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_accepts*(c: pointer): cint {.importc, cdecl.}
   ## 0 once the peer has closed the connection, sent a GOAWAY or must have dropped it
   ## because it was idle for too long
+proc navi_h3_answered(c: pointer): cint {.importc, cdecl.}
+  ## 1 once the peer has begun to answer a request
 proc navi_h3_reset_waiting*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_writing*(c: pointer): cint {.importc, cdecl.}
 proc navi_h3_max_datagrams*(): cint {.importc, cdecl.}
@@ -693,6 +703,35 @@ proc alive*(c: QuicConn): bool =
   c.handle != nil and navi_h3_accepts(c.handle) != 0 and navi_h3_service(c.handle) == 0 and
     navi_h3_accepts(c.handle) != 0 and navi_h3_flush(c.handle) == 0
 
+# A handshake does not show that an endpoint works: there may be nothing behind it, or a
+# path that drops larger packets. So the callers report how each request went.
+
+proc look*(s: var H3Standing, handle: pointer) =
+  ## To be called before `handle` is closed, too.
+  if handle != nil and navi_h3_answered(handle) != 0: s.answered = true
+
+proc report*(s: var H3Standing, handle: pointer, cache: AltSvcCache, host: string,
+             port: int, failed: bool) =
+  ## A request to the origin `host` and `port` was answered, or `failed` because of the
+  ## endpoint. All that fail with one connection count once.
+  s.look(handle)
+  if not failed: cache.markWorking("https", host, port)
+  elif not (s.answered or s.judged):
+    s.judged = true
+    cache.markUnanswered("https", host, port)
+
+proc report*(c: QuicConn, cache: AltSvcCache, host: string, port: int, failed: bool) =
+  c.standing.report(c.handle, cache, host, port, failed)
+
+proc excuse*(c: QuicConn) = c.standing.excused = true
+
+proc pardon*(s: var H3Standing): bool =
+  ## Whether the request that has just failed is excused. That is good for one.
+  result = s.excused
+  s.excused = false
+
+proc pardon*(c: QuicConn): bool = c.standing.pardon()
+
 type H3Leftover* = object
   ## Frees the driver of a dead connection whose last reader was dropped, not finished.
   c*: pointer
@@ -758,6 +797,7 @@ proc close*(c: QuicConn) =
   ## request if one is under way. Idempotent.
   if c.busy: c.closing = true
   elif c.handle != nil:
+    c.standing.look(c.handle)
     navi_h3_close(c.handle)
     c.handle = nil
 
@@ -848,6 +888,7 @@ proc request*(c: QuicConn, verb: string, path = "/",
   var broken = false
   defer:
     if broken:
+      c.standing.look(c.handle)
       navi_h3_close(c.handle)
       c.handle = nil
   while navi_h3_stream_done(c.handle, sid) == 0:   # drive until this stream completes
@@ -880,7 +921,7 @@ proc request*(c: QuicConn, verb: string, path = "/",
   if navi_h3_stream_reset(c.handle, sid) != 0:
     if pe != nil and pe.failure != nil:
       c.freeStream(sid)
-      pe.raiseFailure()
+      pe.raiseFailure(c.standing)
     let rejected = navi_h3_stream_rejected(c.handle, sid) != 0
     c.freeStream(sid)
     if rejected: raise rejectedError()

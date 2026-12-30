@@ -184,6 +184,7 @@ proc openStreamConn(client: Navi, req: Request,
       let ep = client.altSvc.h3Endpoint("https", req.url.host, req.url.port)
       if ep.isSome:
         let up = upload(produced or req.body.len > 0 or req.trailers.len > 0)
+        let since = getMonoTime()
         try:
           let qc = await client.getH3Conn(origin, ep.get, req)
           var fwd: seq[(string, string)]
@@ -201,6 +202,7 @@ proc openStreamConn(client: Navi, req: Request,
             if up != nil: up.launch(h3Upload(qc, sid, up))
             try:
               let (status, hdrs) = await qc.awaitHeaders(sid)
+              client.reportH3(qc, req, since)
               return StreamResponse(kind: skH3, qc: qc, h3sid: sid,
                 guard: quicGuard(qc, sid, up),
                 resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
@@ -210,9 +212,13 @@ proc openStreamConn(client: Navi, req: Request,
                 capped: initCappedDecoder(client.config.wantsDecompress,
                                           client.config.maxResponseBytes))
             except CatchableError as e:            # header wait failed or was cancelled
+              if up == nil or up.failure == nil: client.reportH3(qc, req, since, e)
               stop(up)                             # (e.g. timeout): free the submitted
               qc.freeStream(sid)                   # stream so it isn't left on the wire
               raiseUpload(up, e)
+          else:
+            client.reportH3(qc, req, since,
+              newException(QuicError, "navi HTTP/3: the server allows no stream"))
         except CatchableError as e:
           if not (e of QuicError or e of UnprocessedError): raise
           throwIfCancelled(req.abort)

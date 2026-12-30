@@ -345,6 +345,19 @@ when defined(naviHttp3):
       except CatchableError: discard
     nil
 
+  proc recordAltSvc(client: Navi, req: Request, resp: Response) =
+    ## Learn from `resp`, over whichever version it came, where the origin offers h3, or
+    ## that it does no more. `recordFrom` ignores what did not come over TLS (#434); the
+    ## cache is keyed on the https origin either way.
+    let alt = resp.headers.get("alt-svc")
+    if alt.len > 0: client.altSvc.recordFrom(req.url, alt)
+
+  proc reportH3(client: Navi, conn: QuicConn, url: Url, e: ref CatchableError = nil) =
+    ## Tell the Alt-Svc cache how a request on `conn` went.
+    if e != nil and conn.pardon: return
+    if e == nil or e of QuicError or e of UnprocessedError or e of response.TimeoutError:
+      conn.report(client.altSvc, url.host, url.port, failed = e != nil)
+
   proc h3Transport(client: Navi, req: Request, ep: AltSvcEndpoint): Response =
     ## Send `req` (any verb with a buffered body) over HTTP/3 to a discovered
     ## endpoint and build a navi Response, so the caller's policy layer (cookies,
@@ -386,8 +399,8 @@ when defined(naviHttp3):
         reused = false
         # RFC 7838 2.4: an alternative that fails to connect is marked broken, so
         # the next request goes straight to TCP instead of paying the same stalled
-        # QUIC handshake again until the advertisement's `ma` expires (#432). The
-        # mark-broken/mark-working pair is shared with the other h3 openers (#453).
+        # QUIC handshake again until the advertisement's `ma` expires (#432). Shared
+        # with the other h3 openers (#453).
         conn = client.altSvc.openH3Tracked(req.url.host, req.url.port,
           h3Open(ep.host, ep.port, sni = req.url.host,
                  tls = client.config.tls,
@@ -407,6 +420,7 @@ when defined(naviHttp3):
           if e.conn == conn: e.lastUse = epochTime()
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
         result.trailers = initHeaders(r.trailers)
+        client.reportH3(conn, req.url)
         return
       except QuicError, UnprocessedError:
         let e = getCurrentException()
@@ -417,17 +431,19 @@ when defined(naviHttp3):
         # the request may be re-sent -- otherwise this pool would turn a recoverable
         # stale-connection race into a hard failure (the same discipline the h1/h2
         # pool applies to a stale keep-alive socket).
+        client.reportH3(conn, req.url, (ref CatchableError)(e))
         client.evictH3(origin, conn)
         if reused and not retried and
            mayFallBackFromH3(req, e of QuicSubmittedError, e of UnprocessedError):
           retried = true
           continue
         raise
-      except CatchableError:
+      except CatchableError as e:
         # TimeoutError / ResponseTooLargeError / a body-length mismatch: the stream is
         # gone but the peer may still be transmitting on it, so the connection is not
         # safe to reuse either. No retry -- these are the caller's own limits, not a
         # transport race.
+        client.reportH3(conn, req.url, e)
         client.evictH3(origin, conn)
         raise
 
@@ -460,7 +476,9 @@ proc transport(client: Navi, req: Request, sink: BodySink,
       if ep.isSome:
         let budgetMs = totalMsFor(client.config, req)
         let deadline = deadlineAfter(budgetMs)
-        try: return h3Transport(client, req, ep.get)
+        try:
+          result = h3Transport(client, req, ep.get)
+          return
         except QuicError, UnprocessedError:
           let e = getCurrentException()
           # Same fall-back discipline as the h1/h2 fall-through (#378): a bare
@@ -480,12 +498,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
       rq.deadlineMs = fallbackMs
       poolTransport(client, rq, sink, userSink, gate)
     else: poolTransport(client, req, sink, userSink, gate)
-  when defined(naviHttp3):
-    let alt = result.headers.get("alt-svc")
-    if alt.len > 0:
-      # `recordFrom` drops the advertisement unless this response came over TLS
-      # (#434); the cache is keyed on the https origin either way.
-      client.altSvc.recordFrom(req.url, alt)
+  when defined(naviHttp3): client.recordAltSvc(req, result)
 
 proc runCore(client: Navi, req0: Request, cancel: CancelToken,
              userSink: BodySink = nil, gate: SinkGate = nil): Response =

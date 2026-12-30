@@ -803,6 +803,12 @@ when defined(naviHttp3):
     try: await qc.closeConn()
     except CatchableError: discard
 
+  proc retireH3(client: Navi, origin: string, qc: QuicConn) =
+    ## Start no more requests on `qc`; those under way may finish.
+    if qc.alive and client.h3conns.getOrDefault(origin, nil) == qc:
+      client.h3conns.del(origin)
+      client.trackOrphan(qc.retire(client.config.tls.contextStore))
+
   proc getH3Conn(client: Navi, origin: string, ep: AltSvcEndpoint,
                  req: Request): Future[QuicConn] {.async.} =
     ## Reuse the origin's live h3 connection, or open one and cache it. Concurrent
@@ -821,9 +827,7 @@ when defined(naviHttp3):
           await pooled.settled
           if pooled.usable: return pooled
           continue
-        if pooled.alive:          # no more requests on it; those under way may finish
-          client.h3conns.del(origin)
-          client.trackOrphan(pooled.retire(client.config.tls.contextStore))
+        client.retireH3(origin, pooled)
       if client.pendingH3.hasKey(origin):
         let shared = client.pendingH3[origin]
         await sharedWait(shared, req.abort)
@@ -838,8 +842,7 @@ when defined(naviHttp3):
       try:
         # RFC 7838 2.4: an alternative that fails to connect is marked broken for a
         # backoff window, so the next request goes straight to TCP instead of stalling
-        # on the same dead QUIC path again (#432). The mark-broken/mark-working pair
-        # is shared with the sync openers (#453).
+        # on the same dead QUIC path again (#432). Shared with the sync openers (#453).
         let qc = client.altSvc.openH3Tracked(req.url.host, req.url.port,
           await openQuicConn(ep.host, ep.port, req.url.host, client.config.tls,
                              h3ConnectMs(client.config.connectMs,
@@ -873,6 +876,26 @@ when defined(naviHttp3):
           pending.fail(e)
         raise
 
+  proc reportH3(client: Navi, qc: QuicConn, req: Request, since: MonoTime,
+                e: ref CatchableError = nil) =
+    ## Tell the Alt-Svc cache how a request on `qc` went, which began at `since`. One that
+    ## was cancelled counts as timed out if it had run for half its limit: here that is
+    ## all there is to see of an expired `timeouts.attempt` or `total`. (The handshake,
+    ## which has a limit of its own, gets no more than the other half: `h3ConnectMs`.)
+    if e != nil and qc.pardon: return
+    var failed = e of QuicError or e of UnprocessedError or e of response.TimeoutError
+    var cancelled = e != nil and req.abort.cancelled or e of RequestCancelledError
+    when declared(CancelledError): cancelled = cancelled or e of CancelledError
+    if cancelled:
+      let (attempt, total) = (client.config.attemptMs, client.config.totalMs)
+      let limit = if attempt > 0 and total > 0: min(attempt, total) else: max(attempt, total)
+      failed = limit > 0 and (getMonoTime() - since).inMilliseconds >= limit div 2
+    if failed or e == nil:
+      qc.report(client.altSvc, req.url.host, req.url.port, failed)
+    if failed and not (qc.answered and qc.usable):
+      # The next request may well leave h3 alone, and so not find that it is of no use.
+      client.retireH3(originKey(req.url), qc)
+
   proc h3Transport(client: Navi, req: Request,
                         ep: AltSvcEndpoint): Future[Response] {.async.} =
     ## Send `req` (any verb with a buffered body) over a shared HTTP/3 connection
@@ -888,6 +911,7 @@ when defined(naviHttp3):
       if not isForbiddenTrailer(lk):     # the shared h1/h2/h3 trailer filter (#296)
         fwdTrl.add((lk, v))
     let origin = originKey(req.url)
+    let since = getMonoTime()
     let qc = await client.getH3Conn(origin, ep, req)
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
@@ -896,10 +920,13 @@ when defined(naviHttp3):
                                      uint64(max(0, client.config.maxResponseBytes)))
       result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
       result.trailers = initHeaders(r.trailers)
-    except QuicError:
+      client.reportH3(qc, req, since)
+    except CatchableError as e:
+      client.reportH3(qc, req, since, e)
       # A connection that lives on stays for the others: its server reset this one stream,
       # or takes no more streams for now. A dead one has already cleaned up after itself.
-      if not qc.alive and client.h3conns.getOrDefault(origin, nil) == qc:
+      if e of QuicError and not qc.alive and
+         client.h3conns.getOrDefault(origin, nil) == qc:
         client.h3conns.del(origin)
       raise
 

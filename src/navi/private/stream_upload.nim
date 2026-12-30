@@ -274,7 +274,10 @@ when defined(naviHttp3):
       if up == nil or up.ended or up.stopped: return
       let queued = qc.uploadPending(sid)
       if queued < 0 or queued >= h3UploadWindow: return
-      let chunk = up.nextChunk()
+      let chunk = try: up.nextChunk()
+                  except CatchableError:
+                    qc.excuse()
+                    raise
       if chunk.len > 0: qc.uploadSend(sid, chunk)
       else:
         # (If the producer has run past the deadline, `pump` raises before this goes out.)

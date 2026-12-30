@@ -6,6 +6,7 @@ proc wake(qc: QuicConn)
 
 proc freeDriver(qc: QuicConn) =
   let c = qc.c
+  qc.standing.look(c)
   qc.c = nil
   qc.leftover.c = nil
   if c != nil: navi_h3_close(c)

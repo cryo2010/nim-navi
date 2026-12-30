@@ -16,7 +16,7 @@ const maxCachedAge = 315_360_000
   ## arithmetic, which is a Defect.
 
 const
-  brokenBackoffSecs* = 60      ## First backoff after an h3 endpoint fails to connect.
+  brokenBackoffSecs* = 60      ## First backoff after an h3 endpoint fails.
   brokenBackoffMaxSecs* = 960  ## Ceiling for the doubling (16 minutes).
 
 type
@@ -37,7 +37,8 @@ type
     endpoint: AltSvcEndpoint
     expires: MonoTime
     brokenUntil: MonoTime  ## while in the future, the endpoint is suppressed
-    failures: int          ## consecutive connect failures, for the doubling backoff
+    failures: int          ## consecutive failures, for the doubling backoff
+    works: bool            ## it has answered since it last failed to
 
   AltSvcCache* = ref object
     ## Per-client origin -> h3-endpoint cache, keyed by `scheme://host:port`.
@@ -120,7 +121,8 @@ proc record*(c: AltSvcCache, scheme, host: string, port: int, header: string) =
     endpoint: ep,
     expires: getMonoTime() + initDuration(seconds = min(a.maxAge, maxCachedAge)),
     brokenUntil: (if same: prior.brokenUntil else: default(MonoTime)),
-    failures: (if same: prior.failures else: 0))
+    failures: (if same: prior.failures else: 0),
+    works: same and prior.works)
 
 proc recordFrom*(c: AltSvcCache, url: Url, header: string) =
   ## Record one response's `Alt-Svc` header against the origin it came from. This
@@ -147,11 +149,11 @@ proc recordFrom*(c: AltSvcCache, url: Url, header: string) =
 
 proc markBroken*(c: AltSvcCache, scheme, host: string, port: int) =
   ## Note the origin's h3 alternative as broken (RFC 7838 2.4): the QUIC handshake
-  ## failed before anything was submitted, so `h3Endpoint` suppresses it for a
-  ## backoff window and requests go straight to h2/h1. The window doubles from
-  ## `brokenBackoffSecs` with each consecutive failure, up to `brokenBackoffMaxSecs`,
-  ## so a permanently UDP-blocked network stops paying a handshake per request. A
-  ## no-op when the origin has no cached advertisement.
+  ## failed before anything was submitted (or see `markUnanswered`), so `h3Endpoint`
+  ## suppresses it for a backoff window and requests go straight to h2/h1. The window
+  ## doubles from `brokenBackoffSecs` with each consecutive failure, up to
+  ## `brokenBackoffMaxSecs`, so a permanently UDP-blocked network stops paying a
+  ## handshake per request. A no-op when the origin has no cached advertisement.
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
@@ -160,14 +162,27 @@ proc markBroken*(c: AltSvcCache, scheme, host: string, port: int) =
     e.brokenUntil = getMonoTime() + initDuration(seconds = secs)
 
 proc markWorking*(c: AltSvcCache, scheme, host: string, port: int) =
-  ## Clear an origin's h3 backoff after a successful QUIC connection, so a network
-  ## that recovers is used again immediately instead of serving out the window.
+  ## The origin's h3 alternative has answered a request. That clears the backoff, so an
+  ## alternative that recovers is used again immediately instead of serving out the
+  ## window. A QUIC handshake alone does not: it proves nothing about what is behind it.
   if c == nil: return
   let key = originKey(scheme, host, port)
   c.entries.withValue(key, e):
+    e.works = true
     if e.failures > 0:
       e.failures = 0
       e.brokenUntil = default(MonoTime)
+
+proc markUnanswered*(c: AltSvcCache, scheme, host: string, port: int) =
+  ## A connection to the origin's h3 alternative was made, but ended, or let a request
+  ## run into a timeout, before it had answered anything. That is as good as no
+  ## connection, except once for an alternative that has answered before: any connection
+  ## can be lost.
+  if c == nil: return
+  let key = originKey(scheme, host, port)
+  c.entries.withValue(key, e):
+    if e.works: e.works = false
+    else: c.markBroken(scheme, host, port)
 
 proc h3ConnectMs*(connectMs, budgetMs: int): int =
   ## The bound on the QUIC handshake with an alternative, for a request that has
@@ -187,8 +202,8 @@ template openH3Tracked*(cache: AltSvcCache, host: string, port: int,
   ## bookkeeping in one place: an error out of the open that is the alternative's
   ## fault (`isH3EndpointFailure`: a `QuicError`, or a refused SPKI pin or verify
   ## callback, which is a `ValueError`) marks the alternative broken and is re-raised
-  ## unchanged, while a successful open clears any active backoff. The next request
-  ## then goes straight to TCP instead of paying the same QUIC handshake again. That
+  ## unchanged. The next request then goes straight to TCP instead of paying the same QUIC
+  ## handshake again. What becomes of the connection is for `H3Standing` to report. That
   ## does not forgive a refused pin: the caller got the error, whether it may fall back
   ## is decided elsewhere, and the TCP connection checks the pins itself.
   ##
@@ -208,14 +223,12 @@ template openH3Tracked*(cache: AltSvcCache, host: string, port: int,
   block:
     let trackedHost = host
     let trackedPort = port
-    let trackedConn = try:
-        openExpr
-      except CatchableError as e:
-        if isH3EndpointFailure(e):
-          cache.markBroken("https", trackedHost, trackedPort)
-        raise
-    cache.markWorking("https", trackedHost, trackedPort)
-    trackedConn
+    try:
+      openExpr
+    except CatchableError as e:
+      if isH3EndpointFailure(e):
+        cache.markBroken("https", trackedHost, trackedPort)
+      raise
 
 proc h3Endpoint*(c: AltSvcCache, scheme, host: string, port: int): Option[AltSvcEndpoint] =
   ## The cached, unexpired h3 endpoint for an origin, or `none`. Expired entries

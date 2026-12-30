@@ -357,6 +357,7 @@ proc testReadTimeout() =
   let connections = seen("joined")
   let gone = seen("gone /silent")
   template mustTimeOut(what: string, body: untyped) =
+    api.served("/0/ok")          # an endpoint that never does is left alone
     var failed = ""
     let ms = timed:
       try: body
@@ -448,13 +449,19 @@ proc testNotProcessed() =
   for path in ["/0/reject", "/0/drop"]:
     let sent = seen("tcp POST " & path)
     let api = client()
+    template answered() =
+      ## A refused request shows that the endpoint works, but /drop ends the connection.
+      if path == "/0/drop": doAssert (now api.get(twoWay & "/0/ok")).httpVersion == "HTTP/3"
+    answered()
     let r = now api.post(twoWay & path, body = "x")
     doAssert (r.httpVersion, r.body) == ("HTTP/1.1", "tcp"), r.httpVersion
+    answered()
     let s = now api.stream(POST, twoWay & path, body = "x")
     doAssert (s.httpVersion, now s.readChunk()) == ("HTTP/1.1", "tcp"), s.httpVersion
     now s.close()
     doAssert seen("tcp POST " & path) == sent + 2
     template mustRaise(what: string, body: untyped) =
+      answered()
       var why = "it succeeded"
       try: body
       except UnprocessedError: why = ""

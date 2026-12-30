@@ -48,6 +48,16 @@ proc usable*(qc: QuicConn): bool =
   ## GOAWAY, and it is not `silent`.
   qc.alive and not qc.silent and navi_h3_accepts(qc.c) != 0
 
+proc report*(qc: QuicConn, cache: AltSvcCache, host: string, port: int, failed: bool) =
+  qc.standing.report(qc.c, cache, host, port, failed)
+
+proc pardon*(qc: QuicConn): bool = qc.standing.pardon()
+
+proc answered*(qc: QuicConn): bool =
+  ## Whether the server has begun to answer a request on it.
+  qc.standing.look(qc.c)
+  qc.standing.answered
+
 proc settled*(qc: QuicConn): Future[void] {.async.} =
   ## Wait until no body producer of this connection runs. One that starts a request in turn
   ## would open its stream in the middle of a packet, which ngtcp2 forbids.
@@ -157,7 +167,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
 
   if qc.c == nil:                          # `closeConn` came between
     raise qc.lost(QuicSubmittedError, "navi HTTP/3 connection closed")
-  pe.raiseFailure()
+  pe.raiseFailure(qc.standing)
   if navi_h3_stream_done(qc.c, sid) == 0: qc.checkExpired(sid)
   if navi_h3_stream_rejected(qc.c, sid) != 0: raise rejectedError()
   if navi_h3_stream_reset(qc.c, sid) != 0:

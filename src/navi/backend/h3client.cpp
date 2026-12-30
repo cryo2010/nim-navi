@@ -294,6 +294,7 @@ struct H3Conn {
   bool draining = false;    // peer closed the connection gracefully (CONNECTION_CLOSE /
                             // draining): a clean end, not a transport error
   bool goaway = false;      // the peer sent a GOAWAY: no new request may start on it
+  bool answered = false;    // a response has begun, be it an interim one, or was refused
   int close_tls_alert = -1; // TLS alert to report in the CONNECTION_CLOSE written at
                             // teardown, as crypto_error(alert) instead of NO_ERROR:
                             // set when navi itself fails the connection over TLS
@@ -634,6 +635,8 @@ int on_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
   if (it == c->streams.end()) return 0;
   if (c->h3 && nghttp3_conn_shutdown_stream_read(c->h3, stream_id) != 0)
     return NGTCP2_ERR_CALLBACK_FAILURE;
+  // (Once navi has given the stream up, it may be the peer's QUIC that answers our reset.)
+  if (!it->second.released && !it->second.done) c->answered = true;
   end_stream(it->second, app_error_code);
   return 0;
 }
@@ -721,7 +724,7 @@ int on_end_headers(nghttp3_conn *, std::int64_t stream_id, int, void *cud, void 
   auto it = c->streams.find(stream_id);
   if (it == c->streams.end()) return 0;
   Stream &s = it->second;
-  s.began = true;
+  s.began = c->answered = true;
   s.fields = 0;
   if (s.status >= 200) {
     if (s.too_large != 2) s.headers_done = true;   // cut off: they are not all there
@@ -1843,6 +1846,9 @@ int navi_h3_accepts(H3Conn *c) {
   return c->draining || c->goaway || c->failed || c->held > kMaxHeld || used_up(c) ||
          idled_out(c) ? 0 : 1;
 }
+
+// 1 once the server has begun to answer a request on the connection, or refused one.
+int navi_h3_answered(H3Conn *c) { return c->answered ? 1 : 0; }
 
 // 1 if a stream was reset and navi_h3_flush has not been called since.
 int navi_h3_reset_waiting(H3Conn *c) { return c->reset_waiting ? 1 : 0; }
