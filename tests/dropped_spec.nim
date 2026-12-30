@@ -34,6 +34,23 @@ proc newApi(): Navi =
 proc held(api: Navi): Held =
   Held(contexts: api.config.tls.contextStore, sessions: api.config.tls.sessionCache)
 
+proc wipeStack(depth = 20) {.noinline.} =
+  ## Overwrite what earlier calls left below this one on the stack. The collector of refc
+  ## takes any word there that looks like a reference for one, and keeps what it points to.
+  var junk {.volatile.}: array[4096, byte]
+  for b in junk.mitems: b = 1
+  if depth > 0: wipeStack(depth - 1)
+  if junk[depth] != 1: quit "unreachable"          # (so that this is no tail call)
+
+template waitWiped(future: untyped) =
+  ## `waitFor`, with the stack wiped ahead of each turn of the event loop: further down the
+  ## frames of the loop are in the way.
+  let running = future
+  while not running.finished:
+    wipeStack()
+    poll()
+  waitFor running                                  # raises its error
+
 proc allClosed(held: seq[Held]): bool =
   when defined(ssl):
     for h in held:
@@ -45,6 +62,7 @@ template dropped(count: Atomic[int], held: seq[Held]) =
   ## garbage collector gets to it.
   var naps = 0
   while naps < 300 and ((closesConns and count.load > 0) or not held.allClosed):
+    wipeStack()
     GC_fullCollect()
     await nap(10)
     inc naps

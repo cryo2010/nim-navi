@@ -8,7 +8,7 @@ template scenario(body: untyped) =
   proc run() {.async.} =
     {.cast(gcsafe).}:                      # `check` is annotated for neither
       {.cast(raises: [CatchableError]).}: body
-  waitFor run()
+  waitWiped run()
 template step(name, body: untyped) =
   proc name() {.async.} =
     {.cast(gcsafe).}:

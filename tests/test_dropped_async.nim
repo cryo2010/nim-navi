@@ -7,7 +7,7 @@ const droppedBackend = "asyncdispatch"
 template scenario(body: untyped) =
   proc run() {.async.} =
     {.cast(gcsafe).}: body
-  waitFor run()
+  waitWiped run()
 template step(name, body: untyped) =
   proc name() {.async.} =
     {.cast(gcsafe).}: body
