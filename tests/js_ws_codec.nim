@@ -2,8 +2,8 @@
 ## checkmate's `t*.nim`, so the native unit runner skips it; CI compiles this
 ## with `nim js` and runs it under Node).
 ##
-## navi/js does not use proto/ws at runtime -- the browser or Node does the
-## handshake and framing inside its own `WebSocket` -- but the codec is portable
+## navi/js does not use the codec at runtime -- the browser or Node does the
+## handshake and framing inside its own `WebSocket` -- but it is portable
 ## Nim and js is navi's only 32-bit-`int` target, so the frame-length guards get
 ## checked here on a target where they can actually overflow. The unit suite runs
 ## on 64-bit hosts, where the #285 case cannot truncate at all.

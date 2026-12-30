@@ -74,11 +74,17 @@ proc echoRound() {.async.} =
   doAssert m2.kind == wmBinary, "expected binary"
   doAssert m2.data.len == 4, "binary length mismatch: " & $m2.data.len
 
+  var late: WsWriter
   sock.streamBinary(writer):             # (the server echoes frames, and this is one)
     await writer.write("ab")
     await writer.write("cd")
+    late = writer
   let m3 = await sock.receive()
   doAssert m3.kind == wmBinary and m3.data == "abcd", "streamed out: " & m3.data
+  var refused = false
+  try: await late.write("lost")          # the message has been sent
+  except IOError: refused = true
+  doAssert refused, "a write after the block must raise"
 
   proc leavesEarly() {.async.} =       # the message is sent all the same
     sock.stream(writer):

@@ -6,9 +6,9 @@
 ## decoder handles both directions, so the same core drives a client and (in
 ## tests) a server.
 ##
-## The module also builds under `nim js`. navi/js does not use it at runtime (the
-## browser or Node does the handshake and framing behind its own `WebSocket`, see
-## backend/jsws.nim), but the codec is portable Nim, and js is the one target
+## The module also builds under `nim js`. navi/js uses its types, close codes and checks,
+## but not the codec: the browser or Node does the handshake and framing behind its own
+## `WebSocket` (see backend/jsws.nim). The codec is portable Nim, though, and js is the target
 ## where `int` is 32 bits: `tests/js_ws_codec.nim` runs the vectors there so the
 ## 64-bit length guard is exercised on a real 32-bit `int` and not only on the
 ## 64-bit hosts the unit suite runs on.
