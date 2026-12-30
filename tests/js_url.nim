@@ -43,7 +43,9 @@ proc main() {.async.} =
 
   setPage("https://page.test/")                           # now there is a base URL
   discard await api.get("/x?q=1")
-  doAssert asked() == "/x?q=1"
+  doAssert asked() == "https://page.test/x?q=1"
+  setPage("about:blank")
+  doAssert "invalid URL" in refused(api.get("/x"))
   echo "all checks passed"
 
 proc onError(p: Future[void]) {.importjs: "#.catch(e => { console.error(e); process.exit(1) })".}

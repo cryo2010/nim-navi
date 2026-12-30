@@ -275,7 +275,7 @@ proc redirects() {.async.} =                 # #584
   doAssert first.status == 302 and first.headers.get("location") == "/echo"
   api.config.maxRedirects = 5
   doAssert (await api.get(Base & "/loop")).headers.get("location") == "/loop?6"
-  discard failure(UrlError): discard await api.get(Base & "/to?302%20https:///x")
+  discard failure(UrlError): discard await api.get(Base & "/to?302%20http://:80/x")
 
   # A browser does not let a script set a Cookie header. It keeps cookies and redirects
   # to itself, so navi leaves both to it.
@@ -285,6 +285,103 @@ proc redirects() {.async.} =                 # #584
   browser.config.maxRedirects = 0
   doAssert (await browser.get(Base & "/to?302%20/echo")).status == 200
   doAssert browser.cookies.len == 0
+
+const hostForms = {                          # Location: the host that `fetch` dials
+  "http://evil.test\\.good.test/x": "evil.test",
+  "http://evil.test\\@good.test/x": "evil.test",
+  "http:\\\\evil.test\\good.test/": "evil.test",
+  "\\\\evil.test/good.test": "evil.test",
+  "/\\evil.test/": "evil.test",
+  "/\t/evil.test/": "evil.test",
+  "///evil.test/": "evil.test",
+  "http://good.test@evil.test/": "evil.test",
+  "http://good.test:80@evil.test/": "evil.test",
+  "http://a@good.test:80\\@evil.test/": "good.test",
+  "http://a@b@good.test/": "good.test",
+  "http://evil.test#@good.test/": "evil.test",
+  "http://evil.test?@good.test/": "evil.test",
+  "http:evil.test/": "good.test",            # relative, since the scheme is the same
+  "http:/evil.test/": "good.test",
+  "https:evil.test/": "evil.test",
+  "https:/evil.test/": "evil.test",
+  "  http://evil.test/ ": "evil.test",
+  "http://go\tod.test/": "good.test",
+  "ht\ttp://good.test/": "good.test",
+  "http://GOOD.test/": "good.test",
+  "http://%67ood.test/": "good.test",
+  "http://%65vil.test%2f.good.test/": "",     # refused
+  "http://evil.test%00.good.test/": "",
+  "http://\xEF\xBD\x87ood.test/": "good.test",      # a full-width g
+  "http://good\xE3\x80\x82test/": "good.test",      # an ideographic full stop
+  "http://good.test./": "good.test.",
+  "http://good.test:80/": "good.test",
+  "http://good.test:/": "good.test",
+  "http://good.test:0080/": "good.test",
+  "http://good.test:81/": "good.test:81",
+  "http://0x7f.1/": "127.0.0.1",
+  "http://0177.0.0.1/": "127.0.0.1",
+  "http://2130706433/": "127.0.0.1",
+  "http://127.1/": "127.0.0.1",
+  "http://[0:0:0:0:0:0:0:1]/": "[::1]",
+  "http://[::ffff:127.0.0.1]/": "[::ffff:7f00:1]"}
+
+proc urlForms() {.async.} =
+  # navi has to see the host that `fetch` dials, or a server gets the cookies and the
+  # credentials of another, or sets some for it. `fetch` is a stand-in here that answers
+  # good.test/start with the redirect.
+  {.emit: """globalThis.realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const u = new URL(url);
+  if (u.href !== url || u.username) throw new Error('not as fetch would write it: ' + url);
+  asked.push({host: u.host, cookie: init.headers.get('cookie') ?? '',
+    auth: init.headers.get('authorization') ?? ''});
+  if (u.pathname === '/start')
+    return new Response(null, {status: 302, headers: {location: next, 'set-cookie': 'secret=1; Path=/'}});
+  return new Response('ok', {headers: {'set-cookie': 'planted=1; Path=/'}});
+};
+globalThis.asked = [];""".}
+  proc setNext(location: cstring) {.importjs: "(globalThis.next = #, asked.length = 0)".}
+  proc last(field: cstring): cstring {.importjs: "asked.at(-1)[#]".}
+  proc count(): int {.importjs: "asked.length@".}
+  proc latin1(s: string): cstring {.importjs: "Array.from(#, (b) => String.fromCharCode(b)).join('')".}
+  let auth = initHeaders({"authorization": "Bearer x"})
+  for (location, host) in hostForms:
+    let api = newNavi()
+    setNext(latin1(location))
+    if host == "":
+      discard failure(UrlError): discard await api.get("http://good.test/start", headers = auth)
+      doAssert count() == 1, location
+      continue
+    # Any space around a header value is gone before navi sees it.
+    discard await api.get("http://good.test/start", headers = auth)
+    doAssert count() == 2 and last("host") == cstring(host), location & " went to " & $last("host")
+    let bare = host.replace(":81", "")
+    doAssert last("cookie") == (if bare == "good.test": cstring"secret=1" else: ""), location
+    doAssert last("auth") == (if host == "good.test": cstring"Bearer x" else: ""), location
+    for c in api.cookies:
+      let owner = if c.name == "secret": "good.test" else: bare.strip(chars = {'[', ']'})
+      doAssert c.domain == owner, location & ": " & c.name & " for " & c.domain
+  # The same for the URL of the caller, of an event stream and of a WebSocket.
+  let api = newNavi()
+  setNext("/")
+  discard await api.get("http://good.test/start")
+  discard await api.get("http://evil.test\\.good.test/")
+  doAssert last("host") == "evil.test" and last("cookie") == ""
+  discard failure(IOError): discard await api.sse("http://evil.test\\.good.test/")
+  doAssert last("host") == "evil.test" and last("cookie") == "planted=1"    # its own
+  {.emit: """globalThis.RealSocket = globalThis.WebSocket;
+globalThis.WebSocket = class { constructor(url) { asked.push({host: url}); throw new Error('no'); } };""".}
+  discard failure(ValueError): discard await api.websocket("ws://u:p@evil.test\\.good.test/#x")
+  doAssert last("host") == "ws://evil.test/.good.test/", $last("host")
+  {.emit: "globalThis.fetch = realFetch; globalThis.WebSocket = RealSocket;".}
+
+  # And once with the real one: the hop goes to 127.0.0.1, not to localhost.
+  let real = newNavi()
+  discard await real.get("http://localhost:9540/to?200%20/")
+  doAssert real.cookies.len == 2
+  let echoed = (await real.get("http://localhost:9540/to?302%20http://" & Host &
+    "%5C@localhost:9540/echo")).data
+  doAssert echoed["host"].getStr == Host and "cookie" notin echoed
 
 proc digest() {.async.} =                    # #586
   let api = newNavi()
@@ -382,6 +479,7 @@ proc main() {.async.} =
   check("timeout, cancel, close", endings())
   check("event streams", eventStreams())
   check("redirects", redirects())
+  check("forms of a URL", urlForms())
   check("digest", digest())
   check("errors of the runtime", foreignErrors())
   echo "js hostile: all checks passed"
@@ -392,7 +490,8 @@ proc run() {.async.} =
     {.emit: "process.exit(1);".}, 60_000)
   check("errors awaited later", raisedLater())             # with no `try` around it
   try: await main()
-  except: echo "failed: ", getCurrentExceptionMsg()        # node shows no Nim message
+  except Defect as e: echo "failed: ", e.msg               # node shows no Nim message
+  except: echo "failed: ", getCurrentExceptionMsg()
   {.emit: "process.exit();".}                    # connections the server holds on to
 
 discard run()

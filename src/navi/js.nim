@@ -177,13 +177,15 @@ proc digestAnswer(client: Navi, req: Request, fetched: Fetched, head: Response):
   let challenge = bestChallenge(head.headers.getAll("www-authenticate"))
   if challenge.isNone: return ""
   digestAuthHeader(client.config.auth.user, client.config.auth.pass, $req.verb,
-                   req.sentTarget, challenge.get)
+                   req.url.requestTarget, challenge.get)
 
 proc exchange(client: Navi, req0: Request, scope: Scope): Future[Fetched] {.async.} =
   ## Send the request and return the response with its body unread. A digest challenge is
   ## answered here. Without a cookie store of the runtime this is also where cookies are
   ## applied and stored, and redirects followed.
   var req = req0
+  req.url = runtimeUrl(req.url)
+  let origin = originKey(req.url)
   var hops = 0
   var answer = ""                        # to the digest challenge of this hop
   while true:
@@ -194,7 +196,7 @@ proc exchange(client: Navi, req0: Request, scope: Scope): Future[Fetched] {.asyn
     let head = fetched.head
     if not client.jar.isNil: storeCookies(client.jar, req.url, head)
     # Only the origin that the credentials were configured for gets an answer.
-    if answer.len == 0 and originKey(req.url) == originKey(req0.url):
+    if answer.len == 0 and originKey(req.url) == origin:
       answer = client.digestAnswer(req, fetched, head)
       if answer.len > 0:
         fetched.abort()
@@ -204,7 +206,9 @@ proc exchange(client: Navi, req0: Request, scope: Scope): Future[Fetched] {.asyn
        not shouldFollowRedirect(head.status, hops, client.config.redirectLimit, location):
       return fetched
     fetched.abort()
-    req = redirectRequest(req, head.status, location)
+    let target = runtimeUrl(location, req.url)
+    req = redirectRequest(req, head.status, $target)
+    req.url = target
     answer = ""                          # it was for the target of that hop
     inc hops
 
@@ -827,8 +831,7 @@ proc websocket*(client: Navi, url: string,
   discard keepAlive
   let scope = newScope(nil, client.closing, client.config.totalMs)
   try:
-    var u = parseWsUrl(url)              # http(s) for ws(s), as the native clients dial it
-    u.raw.anchor = ""                    # not for the server; the runtime refuses it
+    let u = runtimeUrl(parseWsUrl(url))  # http(s) for ws(s), as the native clients dial it
     result = await openWebSocket("ws" & ($u)["http".len .. ^1], maxMessageBytes, scope)
   finally: scope.done()
 

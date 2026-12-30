@@ -268,6 +268,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   navi now answers the challenge, with MD5 or SHA-256, for `request`, `stream()` and `sse()`.
   `import navi/js` needs the `checksums` package for this, which nimble installs with navi
   (#586).
+- **js: cookies and credentials go by the host that the runtime dials.** navi and `fetch`
+  read some URLs differently: of `http://evil.test\.good.test/`, as in a `Location`, `fetch`
+  dials `evil.test`, but navi sent the cookies of `good.test` and stored for it what came
+  back. navi now takes every URL as the runtime reads it.
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now

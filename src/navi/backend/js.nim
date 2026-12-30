@@ -46,9 +46,11 @@ type
 # --- fetch / DOM bindings ---
 proc fetch(url: cstring, init: JsObject): Future[JsObject] {.importjs: "fetch(#, #)".}
 proc hasBaseUrl(): bool {.importjs: "(typeof location !== 'undefined')".}
-proc checkUrl(url: cstring) {.importjs: "new URL(#, globalThis.location?.href)".}
-proc wireTarget(url: cstring): cstring {.importjs:
-  "((u) => u.pathname + u.search)(new URL(#, globalThis.location?.href))".}
+proc jsUrl(url, base: cstring): cstring {.importjs: """((url, base) => {
+  const u = new URL(url, base || globalThis.location?.href);
+  u.username = u.password = u.hash = '';
+  return u.href;
+})(#, #)""".}
 proc newHeaders(): JsObject {.importjs: "new Headers()".}
 proc append(h: JsObject, name, value: cstring) {.importjs: "#.append(#, #)".}
 proc fromLatin1(s: JsObject): string {.importjs: "Array.from(#, (c) => c.charCodeAt(0))".}
@@ -102,18 +104,29 @@ proc abort(c: JsObject) {.importjs: "#.abort()".}
 proc signalOf(c: JsObject): JsObject {.importjs: "#.signal".}
 proc read(reader: JsObject): Future[JsObject] {.importjs: "#.read()".}
 
-proc fetchTarget(req: Request): cstring =
-  ## The URL for `fetch`, which would say no more of a bad one than "fetch failed". A
-  ## target without a scheme is resolved by the runtime where that has something to resolve
-  ## it against, such as a page; elsewhere it raises `UrlError`, as does every URL that the
-  ## native clients refuse.
-  req.url.requireHttp(relativeOk = hasBaseUrl())
-  result = if req.url.scheme.len == 0: cstring($req.url) else: cstring(req.url.absoluteTarget)
-  let target = result
-  refuse("invalid URL '" & $target & "'"): checkUrl(target)
+proc asRuntime(url, base: string): Url =
+  try:
+    result = parseUrl($jsUrl(cstring(url), cstring(base)))
+    result.requireHttp()
+  except UrlError as e: rethrow e
+  except:  # noqa: bare - `new URL` throws a TypeError
+    fail(UrlError, "navi: invalid URL '" & url & "': " & getCurrentExceptionMsg())
 
-proc sentTarget*(req: Request): string = $wireTarget(req.fetchTarget)
-  ## The request target as `fetch` sends it, which escapes more than navi does.
+proc runtimeUrl*(url: Url): Url =
+  ## `url` as the runtime reads it, without userinfo and fragment. `fetch` parses by the
+  ## WHATWG rules, which differ from those of `std/uri`: of `http://evil.test\.good.test/`
+  ## they take the host `evil.test`, and they undo escapes, tabs and other ways to write a
+  ## host. What navi decides by the origin, first of all which cookies and credentials to
+  ## send, has to be decided on this one, and it is the one to give to `fetch`.
+  ##
+  ## A target without a scheme is resolved by the runtime where that has something to
+  ## resolve it against, such as a page; elsewhere it raises `UrlError`, as does every URL
+  ## that the native clients refuse.
+  url.requireHttp(relativeOk = hasBaseUrl())
+  asRuntime(if url.scheme.len == 0: $url else: url.absoluteTarget, "")
+
+proc runtimeUrl*(location: string, base: Url): Url = asRuntime(location, base.absoluteTarget)
+  ## The target of a redirect from `base`, which is a `runtimeUrl` itself.
 
 proc buildInit(req: Request, signal: JsObject, follow: bool): JsObject =
   result = newJsObject()
@@ -162,15 +175,14 @@ proc abort*(f: Fetched) =
   f.controller.abort()
 
 proc open*(req: Request, scope: Scope, follow: bool): Future[Fetched] {.async.} =
-  ## Send `req`; resolved with the response once its head has arrived. The runtime decodes
+  ## Send `req`, whose URL is a `runtimeUrl`; resolved with the response once its head has arrived. The runtime decodes
   ## the body, and with `follow` it follows redirects.
   scope.check()
   let controller = newAbortController()
-  let target = fetchTarget(req)
   let init = buildInit(req, signalOf(controller), follow)
   let f = Fetched(scope: scope, controller: controller)
   f.hook = scope.onEnd(proc () {.gcsafe, raises: [].} = controller.abort())
-  try: f.res = await fetch(target, init)
+  try: f.res = await fetch(cstring(req.url.absoluteTarget), init)
   except:  # noqa: bare - a fetch rejection is a native JS error (no Nim m_type)
     let e = caught("navi: fetch failed: ", sending = true)
     f.finish()

@@ -90,7 +90,7 @@ net.createServer((c) => {
       const [method, target] = line.split(' ');
       const [path, query] = target.split(/\?(.*)/s);
       hits[path] = (hits[path] ?? 0) + 1;
-      paths[path](c, {method, target, path, query: Buffer.from(decodeURIComponent(query ?? '')).toString('latin1'), headers, body});
+      (paths[path] ?? paths['/echo'])(c, {method, target, path, query: Buffer.from(decodeURIComponent(query ?? '')).toString('latin1'), headers, body});
     }
   });
 }).listen(PORT, HOST, () => console.log('ready'));
