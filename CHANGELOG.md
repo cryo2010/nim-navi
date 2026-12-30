@@ -109,6 +109,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   cookie then went to 10.0.0.1. Such a cookie is refused, unless the attribute names the
   host itself: then it is sent to that host only. navi has no public suffix list, so a
   `Domain=co.uk` is still taken (#535).
+- **A server can no longer fill the cookie jar without end.** The jar kept every cookie,
+  and storing one compared it with all the others: a server that set 4,000 per response
+  held the client up for seconds after a few requests, on the async clients the whole
+  event loop. The jar now holds 180 cookies per domain and 3,000 in total, of at most
+  4,096 bytes each (name and value). Expired ones make room first, then those that have
+  not been used for longest. A `Cookie` header carries at most 16 KB (#532).
 - **sync: nothing is written to a WebSocket's connection after `close`.** A `receive` after
   your own `close` still worked through what had arrived before, and answered a ping among
   it. The pong went to the closed descriptor, which may have been another socket of the

@@ -239,6 +239,9 @@ indefinitely, or spin.
   frames) is bounded by the **opt-in** `websocket(..., maxMessageBytes)`; past it navi
   closes with 1009 and raises `WsMessageTooLarge`, so a peer cannot grow one message
   without bound.
+- **Cookie flood.** The jar holds at most 180 cookies per domain and 3000 in total, of
+  4096 bytes each, storing them takes linear time, and a `Cookie` field carries at most
+  16 KB (`src/navi/core/cookies.nim`).
 - **`Retry-After` tarpit.** A `Retry-After` value is honored but clamped to
   `retry.maxDelay` (10 s default), so a server cannot park the client for hours
   (`src/navi/core/retry.nim`).
@@ -254,7 +257,8 @@ indefinitely, or spin.
 **Verified by:** `test_h2_hpack.nim` (decoded-list bomb), `test_h2_conn.nim` (DoS
 limits, flow control, padding), `test_entries.nim` and `test_stream_decompress.nim`
 (`maxResponseBytes`), `tests/interop/http3/hostile_test.nim` (HTTP/3), `test_ws.nim` (frame/message caps, reserved opcode, oversized
-length), `retry.nim` coverage in `test_async.nim`.
+length), `test_cookies.nim` (limits of the jar), `test_httpdate.nim` (mutated headers),
+`retry.nim` coverage in `test_async.nim`.
 
 ### Elevation of Privilege
 

@@ -9,7 +9,7 @@
 ## per-client -- persistence across process restarts is a separate feature,
 ## intentionally not implemented here.
 
-import std/[strutils, sequtils, algorithm, times, options]
+import std/[strutils, sequtils, algorithm, tables, times, options]
 import ./headers, ./url, ./request, ./response, ./httpdate
 
 type
@@ -18,14 +18,20 @@ type
     secure: bool
     hostOnly: bool           ## no Domain attribute: match the exact host only
     expires: Option[Time]    ## absolute expiry; none means a session cookie
+    lastUse: int64           ## `CookieJar.uses` when it was last stored or sent
   SetCookieVerdict = enum
     ## What to do with a parsed Set-Cookie. `scStore` replaces/adds the cookie;
     ## `scDelete` evicts a matching stored cookie (Max-Age<=0 / past Expires);
     ## `scReject` leaves the store untouched (RFC 6265 5.3: a Domain the request
     ## host is not within, or a `__Host-`/`__Secure-` prefix violation).
     scStore, scDelete, scReject
+  CookieKey = tuple[name, domain, path: string]
+    ## What makes two cookies the same one (RFC 6265 5.3.11).
   CookieJar* = ref object
+    ## Holds at most `maxCookies`, and `maxCookiesPerDomain` for each domain. Beyond
+    ## that the expired ones go first, then the least recently used.
     cookies: seq[Cookie]
+    uses: int64              ## counts the requests and responses the jar took part in
 
   StoredCookie* = object
     ## A read-only snapshot of one stored cookie, for inspection/debugging (see
@@ -35,6 +41,18 @@ type
     secure*: bool
     hostOnly*: bool          ## no Domain attribute: matches the exact host only
     expires*: Option[Time]   ## absolute expiry; `none` means a session cookie
+
+const
+  # The server picks how many cookies it sets and how large they are, so each number
+  # needs a bound (#532). RFC 6265 6.1 asks for at least 50 per domain, 3000 in total and
+  # 4096 bytes each; busy sites need more than 50, so that one is Chromium's.
+  maxCookies = 3000
+  maxCookiesPerDomain = 180
+  maxCookieBytes = 4096        ## name and value; a larger cookie is not stored
+  maxCookiePathBytes = 1024    ## RFC 6265bis 5.6: a longer attribute is ignored
+  maxCookieHeaderBytes = 16 * 1024
+    ## The `Cookie` field of one request. Servers take 8 to 16 KB of headers and answer
+    ## more with an error, which would lock the client out until the cookies expire.
 
 proc newCookieJar*(): CookieJar = CookieJar()
 
@@ -158,7 +176,8 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
             return (c, scReject)
           c.domain = d
           c.hostOnly = alone
-      of "path": (if val.startsWith("/"): c.path = val)
+      of "path":
+        if val.startsWith("/") and val.len <= maxCookiePathBytes: c.path = val
       of "secure": c.secure = true
       of "max-age":
         let seconds = parseMaxAge(val)
@@ -178,6 +197,8 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
   # A prefix violation is a rejection (ignore entirely), which takes precedence
   # over a delete: such a Set-Cookie must never touch the store.
   if not prefixAllows(c, secureContext): verdict = scReject
+  if c.name.len + c.value.len > maxCookieBytes or c.path.len > maxCookiePathBytes:
+    verdict = scReject
   (c, verdict)
 
 proc live(c: Cookie, now: Time): bool =
@@ -187,38 +208,93 @@ proc matchesHost(c: Cookie, host: string): bool =
   if c.hostOnly: host.toLowerAscii == c.domain
   else: domainMatches(host, c.domain)
 
+func key(c: Cookie): CookieKey = (c.name, c.domain, c.path)
+
+proc evict(jar: CookieJar) =
+  ## Bring the jar back within its limits.
+  if jar.cookies.len <= maxCookiesPerDomain: return
+  var count: Table[string, int]
+  var largest = 0
+  proc recount() =
+    count.clear()
+    largest = 0
+    for c in jar.cookies:
+      let n = count.getOrDefault(c.domain) + 1
+      count[c.domain] = n
+      largest = max(largest, n)
+  proc isOver(): bool = jar.cookies.len > maxCookies or largest > maxCookiesPerDomain
+  recount()
+  if not isOver(): return
+  let now = getTime()
+  jar.cookies.keepItIf(it.live(now))
+  recount()
+  if not isOver(): return
+  # Least recently used first; the sort is stable, so the older one of two goes first.
+  var order = toSeq(0 .. jar.cookies.high)
+  order.sort(proc (a, b: int): int = cmp(jar.cookies[a].lastUse, jar.cookies[b].lastUse))
+  var gone = newSeq[bool](jar.cookies.len)
+  var left = jar.cookies.len
+  for i in order:
+    let domain = jar.cookies[i].domain
+    if count[domain] > maxCookiesPerDomain:
+      gone[i] = true
+      dec count[domain]
+      dec left
+  for i in order:
+    if left <= maxCookies: break
+    if not gone[i]:
+      gone[i] = true
+      dec left
+  var at = 0
+  jar.cookies.keepItIf((inc at; not gone[at - 1]))
+
 proc storeCookies*(jar: CookieJar, url: Url, resp: Response) =
-  ## Keep the cookies `resp` sets. A nil jar keeps none.
+  ## Keep the cookies `resp` sets. A nil jar keeps none. The work is linear in the number
+  ## of cookies: one pass over the response, then one over the jar.
   if jar == nil: return
+  var arrived: seq[(Cookie, SetCookieVerdict)]
+  var latest: Table[CookieKey, int]      # the last one of the response counts
   for (name, value) in resp.headers.pairs:
     if cmpIgnoreCase(name, "set-cookie") != 0: continue
     let (c, verdict) = parseSetCookie(value, url.host, url.path, url.isTls)
     if c.name.len == 0: continue   # a nameless cookie is ignored
     if verdict == scReject: continue   # RFC 6265 5.3: ignore, leave the store as is
-    # Evict any matching stored cookie for both the store (replace) and delete
-    # (expired) cases; a rejection above never reaches here.
-    jar.cookies.keepItIf(not (it.name == c.name and it.domain == c.domain and
-                              it.path == c.path))
-    if verdict == scStore:
+    latest[c.key] = arrived.len
+    arrived.add (c, verdict)
+  if arrived.len == 0: return
+  # Evict any matching stored cookie for both the store (replace) and delete
+  # (expired) cases; a rejection above never reaches here.
+  jar.cookies.keepItIf(it.key notin latest)
+  inc jar.uses
+  for i, (c, verdict) in arrived:
+    if verdict == scStore and latest[c.key] == i:
       jar.cookies.add c
+      jar.cookies[^1].lastUse = jar.uses
+  jar.evict()
 
 proc applyCookies*(jar: CookieJar, req: var Request) =
   ## Add the cookies stored for `req`. A nil jar has none.
   if jar == nil or req.headers.contains("cookie"): return # caller set cookies explicitly
   let now = getTime()
   jar.cookies.keepItIf(it.live(now))   # drop cookies whose expiry has passed
-  var matched: seq[Cookie]
-  for c in jar.cookies:
+  var matched: seq[int]
+  for i, c in jar.cookies:
     if c.matchesHost(req.url.host) and
        pathMatches(req.url.path, c.path) and
        (not c.secure or req.url.isTls):
-      matched.add c
+      matched.add i
+  if matched.len == 0: return
   # RFC 6265 5.4: longer paths (more specific) first; equal paths keep their
   # existing (creation) order. Nim's sort is stable, so the seq order already in
   # place is the creation-time tie-break the RFC calls for.
-  matched.sort(proc (a, b: Cookie): int = cmp(b.path.len, a.path.len))
-  var pairs: seq[string]
-  for c in matched:
-    pairs.add(c.name & "=" & c.value)
-  if pairs.len > 0:
-    req.headers.add("cookie", pairs.join("; "))
+  matched.sort(proc (a, b: int): int = cmp(jar.cookies[b].path.len, jar.cookies[a].path.len))
+  inc jar.uses
+  var field = ""
+  for i in matched:
+    let c = jar.cookies[i]
+    let sep = if field.len > 0: "; " else: ""
+    # One that does not fit is left out; a shorter one after it may still go.
+    if field.len + sep.len + c.name.len + 1 + c.value.len > maxCookieHeaderBytes: continue
+    field.add sep & c.name & "=" & c.value
+    jar.cookies[i].lastUse = jar.uses
+  req.headers.add("cookie", field)

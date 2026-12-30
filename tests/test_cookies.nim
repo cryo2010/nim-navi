@@ -1,6 +1,6 @@
 ## Cookie jar expiry unit tests (Max-Age and Expires).
 import unittest
-import std/[options, strutils]
+import std/[options, strutils, os, monotimes, times]
 import navi/core/[headers, url, request, response, cookies]
 import navi   # the sync entry, for the client-level `cookies` accessor
 import ./support
@@ -222,6 +222,97 @@ proc snapshot(jar: CookieJar): seq[StoredCookie] =
   # Explicit-call helpers keep the jar-level API off the `check`-macro's UFCS path
   # (its expression capture resolves `jar.len` as a field, not the proc).
   for c in items(jar): result.add c
+
+proc setCookies(lines: seq[string]): Response =
+  var h = initHeaders()
+  for line in lines: h.add("set-cookie", line)
+  initResponse(200, "OK", "HTTP/1.1", h, "")
+
+suite "cookie jar limits (#532)":
+  test "a domain holds 180 cookies, and the least recently used go first":
+    let jar = newCookieJar()
+    let x = parseUrl("http://x.test/")
+    var lines = @["old=1; Path=/unused", "used=1; Path=/used"]
+    for i in 0 ..< 178: lines.add "c" & $i & "=" & $i
+    storeCookies(jar, x, setCookies(lines))
+    check jar.len == 180
+    check jar.replayed("http://x.test/used").startsWith("used=1; ")
+    storeCookies(jar, x, setCookies(@["new=1"]))
+    check jar.len == 180
+    check jar.replayed("http://x.test/unused").startsWith("c0=0; ")    # `old` is gone
+    check jar.replayed("http://x.test/used").startsWith("used=1; ")
+
+  test "an expired cookie makes room before a live one has to go":
+    let jar = newCookieJar()
+    let x = parseUrl("http://x.test/")
+    var lines = @["first=1"]
+    for i in 0 ..< 178: lines.add "c" & $i & "=" & $i
+    lines.add "short=1; Max-Age=1"
+    storeCookies(jar, x, setCookies(lines))
+    sleep(1100)
+    storeCookies(jar, x, setCookies(@["new=1"]))
+    check jar.len == 180
+    check jar.replayed("http://x.test/").startsWith("first=1; ")
+
+  test "one domain's cookies do not push out another's":
+    let jar = newCookieJar()
+    storeCookies(jar, parseUrl("http://y.test/"), setCookies(@["y=1"]))
+    var lines: seq[string]
+    for i in 0 ..< 1000: lines.add "c" & $i & "=" & $i
+    storeCookies(jar, parseUrl("http://x.test/"), setCookies(lines))
+    check jar.len == 181
+    check jar.replayed("http://y.test/") == "y=1"
+    check jar.replayed("http://x.test/").startsWith("c820=820; ")      # the last 180
+
+  test "the whole jar holds 3000":
+    let jar = newCookieJar()
+    var lines: seq[string]
+    for i in 0 ..< 180: lines.add "c" & $i & "=" & $i
+    for h in 0 ..< 20:
+      storeCookies(jar, parseUrl("http://h" & $h & ".test/"), setCookies(lines))
+    check jar.len == 3000
+    check jar.replayed("http://h0.test/") == ""
+    check jar.replayed("http://h19.test/").startsWith("c0=0; ")
+
+  test "a cookie over 4096 bytes is not stored and leaves the old one alone":
+    let jar = newCookieJar()
+    let x = parseUrl("http://x.test/")
+    storeCookies(jar, x, setCookies(@["a=1", "b=" & 'v'.repeat(4095)]))
+    check jar.len == 2
+    storeCookies(jar, x, setCookies(@["a=" & 'v'.repeat(4096)]))
+    check jar.len == 2
+    check jar.replayed("http://x.test/").startsWith("a=1; b=v")
+
+  test "a Path attribute over 1024 bytes is ignored":
+    let jar = stored("a=1; Path=/" & 'p'.repeat(1024), "http://x.test/")
+    check jar.replayed("http://x.test/") == "a=1"
+
+  test "the Cookie field stays within 16 KB":
+    let jar = newCookieJar()
+    var lines: seq[string]
+    for i in 0 ..< 10: lines.add "c" & $i & "=" & 'v'.repeat(4000)
+    lines.add "small=1"
+    storeCookies(jar, parseUrl("http://x.test/"), setCookies(lines))
+    let sent = jar.replayed("http://x.test/")
+    check sent.len in 16_000 .. 16_384
+    check sent.endsWith("; small=1")                # a small one still fits
+
+  test "one response may set, replace and delete the same cookie":
+    let jar = newCookieJar()
+    storeCookies(jar, parseUrl("http://x.test/"),
+                 setCookies(@["a=1", "b=1", "a=2", "c=1", "c=; Max-Age=0", "d=1; Max-Age=0", "d=2"]))
+    check jar.replayed("http://x.test/") == "b=1; a=2; d=2"
+
+  test "storing is about linear in the number of cookies":
+    var lines: seq[string]
+    for i in 0 ..< 10_000: lines.add "c" & $i & "="
+    let resp = setCookies(lines)
+    let jar = newCookieJar()
+    let start = getMonoTime()
+    for _ in 0 ..< 2: storeCookies(jar, parseUrl("http://x.test/"), resp)
+    # The scan of the jar for every cookie takes a minute for this many.
+    check (getMonoTime() - start).inSeconds < 10
+    check jar.len == 180
 
 suite "cookie jar inspection (#374)":
   test "len and items should reflect every stored cookie":
