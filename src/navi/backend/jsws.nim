@@ -42,21 +42,26 @@ type
 # --- native WebSocket bindings ---
 proc jsNewSocket(url: cstring): JsObject {.importjs: """((url) => {
   const native = WebSocket.prototype instanceof EventTarget;    // no `ws` or the like
-  const dispatcher = () => globalThis[Symbol.for('undici.globalDispatcher.2')] ??
-    globalThis[Symbol.for('undici.globalDispatcher.1')];
-  if (!native || !globalThis.process?.versions?.undici || !dispatcher()?.dispatch)
-    return new WebSocket(url);
+  const undici = parseInt(globalThis.process?.versions?.undici);
+  const real = globalThis[Symbol.for('undici.globalDispatcher.' + (undici < 8 ? 1 : 2))];
+  if (!native || !undici || !real?.dispatch) return new WebSocket(url);
   const field = 'sec-websocket-protocol';
-  return new WebSocket(url, {headers: {[field]: 'none'}, dispatcher: {
-    dispatch: (options, handler) => {
-      const {[field]: _, ...headers} = options.headers;
-      return dispatcher().dispatch({...options, headers}, handler);
-    }}});
+  const dispatch = (options, handler) => {
+    const {[field]: _, ...headers} = options.headers;
+    return real.dispatch({...options, headers}, handler);
+  };
+  return new WebSocket(url, {headers: {[field]: crypto.randomUUID()}, dispatcher:
+    new Proxy(real, {get: (_, key) => key === 'dispatch' ? dispatch : real[key]})});
 })(#)""".}
   ## Node's WebSocket (undici) looks a subprotocol that the server has selected up among
   ## those that were offered, and if none were, it throws where nothing can catch it: the
-  ## server ends the program (#617). So it is told of an offer, which is taken out again
-  ## before the request is sent, and the opening fails as it does in a browser.
+  ## server ends the program (#617). So it is told of an offer, one that no server can
+  ## guess, which is taken out again before the request is sent, and the opening fails as it
+  ## does in a browser.
+  ##
+  ## Everything else is the dispatcher that Node would have used: that of its own undici,
+  ## since a program can have loaded another version as well, whose handlers differ. Node 26
+  ## also reads from it how large a message may get.
 proc jsSetBinary(s: JsObject) {.importjs: "#.binaryType = 'arraybuffer'".}
 proc jsAddOpen(s: JsObject, cb: proc()) {.importjs: "#.addEventListener('open', #)".}
 proc jsAddError(s: JsObject, cb: proc()) {.importjs: "#.addEventListener('error', #)".}

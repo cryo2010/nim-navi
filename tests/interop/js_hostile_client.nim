@@ -80,10 +80,28 @@ proc byteExact() {.async.} =                 # #579
   doAssert "UTF-8" in why, why
   await ws.send("\xFF", binary = true)
   # Node would throw for this one where nothing can catch it (#617).
-  discard failure(IOError): discard await api.websocket("ws://" & Host & "/ws-protocol?x")
+  for selected in ["x", "none"]:
+    discard failure(IOError):
+      discard await api.websocket("ws://" & Host & "/ws-protocol?" & selected)
+  # What navi does for that leaves alone the dispatcher that Node would use, with its limits,
+  # and does not take that of another undici which the program has loaded.
+  {.emit: """globalThis.RealWebSocket = WebSocket;
+globalThis.WebSocket = class extends WebSocket {
+  constructor(url, init) { super(url, init); globalThis.given = init.dispatcher; }
+};
+globalThis.major = parseInt(process.versions.undici) < 8 ? 1 : 2;
+globalThis.ofNode = globalThis[Symbol.for('undici.globalDispatcher.' + major)];
+ofNode.webSocketLimit = 'kept';
+globalThis.other = Symbol.for('undici.globalDispatcher.' + (3 - major));
+globalThis.before = globalThis[other];
+globalThis[other] = {dispatch: () => { throw new Error('of another undici'); }};""".}
   let offer = await api.websocket("ws://" & Host & "/ws-offer")
   doAssert (await offer.receive()).data == "nothing"
   await offer.close()
+  proc limit(): cstring {.importjs: "given.webSocketLimit@".}
+  doAssert limit() == "kept"
+  {.emit: """globalThis.WebSocket = RealWebSocket; delete ofNode.webSocketLimit;
+globalThis[other] = before;""".}
   await ws.send("\xEF\xBB\xBFok")
   await ws.close()
 

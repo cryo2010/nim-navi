@@ -28,8 +28,8 @@ const paths = {
       `sec-websocket-accept: ${accept}\r\n${fields}\r\n`);
     c.write(Buffer.concat([Buffer.from([0x81, r.query.length]), Buffer.from(r.query, 'latin1')]));
   },
-  // A subprotocol that nobody offered. And one that tells what was offered.
-  '/ws-protocol': (c, r) => paths['/ws'](c, r, 'sec-websocket-protocol: surprise\r\n'),
+  // ?SUBPROTOCOL that nobody offered. And one that tells what was offered.
+  '/ws-protocol': (c, r) => paths['/ws'](c, r, `sec-websocket-protocol: ${r.query}\r\n`),
   '/ws-offer': (c, r) => paths['/ws'](c, {...r, query: r.headers['sec-websocket-protocol'] ?? 'nothing'}),
   '/status': (c, r) => c.write(answer(r.query)),
   '/bytes': (c, r) => c.write(answer(200, {'x-latin': 'caf\xe9 \xff', 'set-cookie': 'a=\xe9'},
