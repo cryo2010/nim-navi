@@ -53,16 +53,21 @@ proc noteSent(sr: StreamResponse) =
   elif sr.kind == skH3:
     when defined(naviHttp3): sr.sentAll = sr.qc.uploadSent(sr.h3sid)
 
+proc endExchange(sr: StreamResponse) =
+  ## Close the connection, and let go of the closures that made the request body.
+  closeNow(sr.guard)
+  if sr.up != nil: sr.up.release()
+
 proc close*(sr: StreamResponse) =
   ## Dispose a streaming handle whose body will not be fully drained: closes the
   ## underlying connection (a partially-read response cannot be safely pooled).
   ## A request body not fully sent is cut short, which the server sees. Idempotent, and
   ## a no-op once the body has been drained.
-  if sr.phase != spOpen: return
-  sr.noteSent()
+  if sr == nil or sr.phase != spOpen: return    # nil: by a body producer that was asked
+  sr.noteSent()                                 # before `stream` returned
   sr.phase = spClosed
   if sr.reading: sr.up.stopped = true    # by the body producer, under a read: that one
-  else: closeNow(sr.guard)               # still needs the connection, and closes it
+  else: sr.endExchange()                 # still needs the connection, and closes it
 
 proc status*(sr: StreamResponse): int = sr.resp.status
   ## The response status code, available before the body is drained.
@@ -359,7 +364,7 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
-  if sr != nil and sr.failed != nil: sr.failed.again
+  if sr.failed != nil: sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
 proc fail(sr: StreamResponse, e: ref CatchableError) =
@@ -369,7 +374,7 @@ proc fail(sr: StreamResponse, e: ref CatchableError) =
     sr.noteSent()
     sr.phase = spDrained
   if sr.phase != spClosed: sr.failed = e
-  closeNow(sr.guard)
+  sr.endExchange()
 
 proc readChunk*(sr: StreamResponse): string =
   ## Pull the next decoded body chunk, or "" once the body is fully read. At end the
@@ -381,8 +386,7 @@ proc readChunk*(sr: StreamResponse): string =
   ## An error ends the exchange and closes the connection: a cap breach, a reset, a
   ## timeout, a cancellation. So "" is only ever the real end of the body: a read after an
   ## error raises that error again. A handle that the caller has closed gives "".
-  if sr == nil or sr.phase != spOpen:
-    if sr == nil: raise sr.unreadable
+  if sr.phase != spOpen:
     if sr.failed != nil: raise sr.failed.again
     return ""
   if sr.reading: raise newException(IOError, oneReadErr)
@@ -460,7 +464,7 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
   ## `readChunk` owns the per-transport decode, size-cap, EOF teardown (pool-return
   ## or close), and error handling for h1/h2/h3 alike, so drain is one loop over it
   ## for every transport (as the h3 arm always was) rather than a per-protocol ladder.
-  if sr == nil or sr.phase != spOpen: raise sr.unreadable
+  if sr.phase != spOpen: raise sr.unreadable
   GC_ref(sr)                       # as in `readChunk`, for the sink too
   defer: GC_unref(sr)
   while true:

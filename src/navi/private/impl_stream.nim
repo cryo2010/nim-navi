@@ -52,8 +52,8 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
   ## http/1.1 connection (a partially-read response cannot be pooled) or resets the
   ## h2 stream (the shared connection stays up). A request body still being sent stops,
   ## and the server sees it cut short. Idempotent; a no-op once drained.
-  if sr.phase != spOpen: return
-  sr.phase = spClosed
+  if sr == nil or sr.phase != spOpen: return    # nil: by a body producer that was asked
+  sr.phase = spClosed                           # before `stream` returned
   stop(sr.up)                         # a request body still being sent stops here, and
                                       # the teardown below cuts it short on the wire
   disarm(sr.guard)                    # we do the awaitable teardown ourselves
@@ -524,8 +524,6 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
   ## disarmed. It stays armed across the incremental reads, so a handle dropped before
   ## that is still cleaned up by it.
   if sr.phase != spOpen: raise sr.unreadable
-  sr.reading = true
-  defer: sr.reading = false
   try:
     case sr.kind
     of skH2:
@@ -538,8 +536,8 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
         sr.resp.trailers = initHeaders(sr.stream.trailers)
     of skH1:
       result = h1ReadChunk(sr.h1Side, sr.parser, sr.capped)
+      sr.requireOpen()
       if result.len == 0:                 # end of body: we own the teardown now
-        sr.requireOpen()
         sr.phase = spDrained
         disarm(sr.guard)
         let whole = await sr.settle()
@@ -554,7 +552,9 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
         # free the stream at EOF (a reset surfaces as an error). The mux stays live.
         while true:
           if sr.capped.pending:
-            if sr.capped.expanding: await fairYield()
+            if sr.capped.expanding:
+              await fairYield()
+              sr.requireOpen()
             let decoded = sr.capped.step()
             if decoded.len > 0: return decoded
             continue
@@ -582,6 +582,8 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
           sr.capped.feed(raw, sr.resp.headers.contentEncoding)
       else: discard
   except CatchableError as e:
+    raiseCancellation(e)
+    sr.requireOpen()       # what `close` does to a read is not an error of the exchange
     await sr.fail(e)
     raiseUpload(sr.up, e)
 
@@ -604,6 +606,8 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
     if sr.failed != nil: raise sr.failed.again
     return ""
   if sr.reading: raise newException(IOError, oneReadErr)
+  sr.reading = true
+  defer: sr.reading = false
   try:
     let budget = if sr.bounded: sr.remainingMs() else: 0
     if sr.bounded and budget <= 0 or sr.cancel.cancelled:
@@ -623,6 +627,8 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## On error the connection is closed/reset and the error re-raised. Prefer `each`.
   if sr.phase != spOpen: raise sr.unreadable
   if sr.reading: raise newException(IOError, oneReadErr)
+  sr.reading = true                 # the wait for the sink included: a read then would
+  defer: sr.reading = false         # take what is next from it
   # Bound the whole body drain by what remains of the total deadline (sync parity):
   # guard the draining future by the remaining budget, and by the stream's token.
   let budget = if sr.bounded: max(sr.remainingMs(), 1) else: 0    # 0 is no limit

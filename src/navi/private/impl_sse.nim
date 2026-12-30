@@ -20,7 +20,7 @@ type
     body: string
     params: seq[(string, string)]
     cancel: CancelToken
-    stop: CancelToken     ## tripped by `close`, for a `next` that waits to reconnect
+    stop: CancelToken     ## tripped by whatever ends the stream, for a reconnect
     reconnect: bool
     baseRetryMs: int
     retryMs: int
@@ -185,8 +185,9 @@ proc close*(s: SseStream): Future[void] {.async.} =
   if s.closed: return
   s.closed = true
   s.stop.cancel()
-  let handle = move s.handle       # not to be found by a `next` while it closes
-  if handle != nil: await handle.close()
+  if s.handle != nil:
+    await s.handle.close()
+    s.handle = nil
 
 proc httpVersion*(s: SseStream): string =
   ## HTTP version of the current underlying connection, or "" between reconnects.
@@ -249,7 +250,6 @@ proc awaitRead(s: SseStream, readFut: Future[string]): Future[bool] {.async.} =
   ## read parks constantly -- that was one live idleTimeoutMs-long (default 45 s) timer
   ## per read: a sliding window of them that no collection can reclaim, since they are
   ## reachable from the dispatcher.
-  let handle = s.handle            # the one it reads; there may be another before long
   while true:
     let idleMs = int(s.silence div 1_000_000)
     if idleMs >= s.idleTimeoutMs: break           # a whole window without a byte
@@ -269,7 +269,7 @@ proc awaitRead(s: SseStream, readFut: Future[string]): Future[bool] {.async.} =
   for _ in 1 .. 3:
     if readFut.finished: return true
     await sleepAsync(msOf(1))
-  if not readFut.finished and handle != nil and handle.phase == spDrained:
+  if not readFut.finished and s.handle != nil and s.handle.phase == spDrained:
     # The server has said its last word. Only the end of our side is still under way.
     await readFut.sharedWait()
   return readFut.finished
@@ -279,34 +279,31 @@ proc giveUp(s: SseStream, e: ref CatchableError) {.async.} =
   ## would tell of a stream that ended.
   s.failed = e
   s.closed = true
-  let handle = move s.handle
-  if handle != nil:
-    try: await handle.close()
+  if s.handle != nil:
+    try: await s.handle.close()
     except CatchableError: discard
+    s.handle = nil
 
 proc reopen(s: SseStream) {.async.} =
   ## Wait for the reconnect delay and open the next connection, or note in `s` why there
   ## will be none. Every `next` waits for the same one, and it goes on without them. What
   ## ends it early is the stream's `close`, its `cancel` token, or the client's `close`.
   let store = s.client.config.tls.contextStore
-  let abort = newCancelToken()
   let woken = newFuture[void]("navi.sse")
-  proc trip() {.gcsafe, raises: [].} = abort.cancel()
-  let wake = armCancelHook(abort, woken)
+  proc trip() {.gcsafe, raises: [].} = s.stop.cancel()
+  let wake = armCancelHook(s.stop, woken)
   let byCaller = s.cancel.armHook(trip)
-  let byClose = s.stop.armHook(trip)
   let byClient = onClose(store, trip)
   try:
     let delay = max(1, sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
     if not store.isClosed and not await settlesWithin(woken, delay):
-      await s.openConn(abort)
+      await s.openConn(s.stop)
   except CatchableError:
     s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
   finally:
     forget(store, byClient)
-    s.stop.disarmHook(byClose)
     s.cancel.disarmHook(byCaller)
-    abort.disarmHook(wake)
+    s.stop.disarmHook(wake)
     if not woken.finished: woken.complete()
   if s.handle != nil or s.closed: return
   if store.isClosed: s.closed = true           # it can never connect again
@@ -386,7 +383,6 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
     if not readFut.finished:
       if s.idleTimeoutMs > 0: inTime = await s.awaitRead(readFut)
       else: await readFut.sharedWait()
-    if s.reading != readFut: continue   # another `next` has taken it, against the rules
     if not inTime:
       # Idle bound elapsed with the read still parked. Dispose the handle so its h2
       # stream is RST and its concurrency slot freed -- abandoning it with just
@@ -405,6 +401,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       try: discard await readFut
       except CatchableError: discard
       continue
+    if s.reading != readFut: continue   # another `next` has taken it, against the rules
     s.reading = nil                     # (from here on without a wait, up to the parser)
     var chunk = ""
     var failure: ref CatchableError

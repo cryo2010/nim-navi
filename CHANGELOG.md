@@ -143,8 +143,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   that goes on without decoding to anything raises a `ValueError` after 16 MiB (#564).
 - **A `204` in answer to a reconnect ends an `sse()` stream**, as the standard has it:
   `next()` returns `none` instead of asking again and again (#564).
-- **A second `readChunk()` while one is pending raises an `IOError`.** On HTTP/2 it took the
-  place of the first, which then never returned (#564).
+- **A second `readChunk()` while one is pending, or while a `drain()` runs, raises an
+  `IOError`.** On HTTP/2 it took the place of the first, which then never returned (#564).
 - **`close()` on an async `sse()` stream, its `cancel` token and `client.close()` end a
   pending `next()` at once.** One that waited to reconnect came back only when the delay was
   over, which the server chooses, up to `maxRetryMs` (#557).
@@ -157,7 +157,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   depended on the negotiated protocol (#562).
 - **Sync: a `stream()` handle may be closed or dropped by its own body producer, `trailersAtEnd`
   or sink.** The producer runs inside `readChunk`, which then went on with a connection that
-  was gone and crashed over HTTP/2. After a close that read returns `""` (#559).
+  was gone and crashed over HTTP/2. After a close that read returns `""`. A handle that has
+  ended lets go of the producer and all that it refers to. `close()` of a handle that is
+  still `nil`, as in a producer that is asked before `stream()` has returned, does nothing
+  (#559).
 - **asyncdispatch: closing a connection under a read that waits for its turn no longer takes
   the bytes of another connection.** The read went on with the number of the closed socket,
   which the next connection of the process may have by then. That one lost the data and timed

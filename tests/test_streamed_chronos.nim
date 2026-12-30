@@ -1,6 +1,6 @@
 ## Streamed responses on the chronos client: streamed_spec.nim.
 import unittest
-import std/[atomics, options]
+import std/[importutils, options, os, strutils]
 import navi/chronos
 import ./support_streamed
 
@@ -18,5 +18,9 @@ proc sinkOf(f: proc(data: string): bool): auto =
   proc(data: string): Future[bool] {.async.} =
     {.cast(gcsafe).}:
       {.cast(raises: [CatchableError]).}: return f(data)
+proc producerOf(f: proc(): string): auto =
+  proc(): Future[string] {.async.} =
+    {.cast(gcsafe).}:
+      {.cast(raises: [CatchableError]).}: return f()
 
 include ./streamed_spec

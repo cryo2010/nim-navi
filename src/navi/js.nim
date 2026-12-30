@@ -412,8 +412,8 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
   ## Dispose a streaming handle whose body will not be drained: aborts the fetch
   ## body stream so the runtime frees the connection. Idempotent; a no-op once the
   ## body has been drained. Async for parity with the native backends' `close`.
-  if sr.phase != spOpen: return
-  sr.phase = spClosed
+  if sr == nil or sr.phase != spOpen: return    # nil: by a body producer that was asked
+  sr.phase = spClosed                           # before `stream` returned
   sr.cancel.disarmHook(sr.hook)
   abortBody(sr.controller)
 

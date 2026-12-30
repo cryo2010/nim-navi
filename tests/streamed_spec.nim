@@ -1,30 +1,54 @@
 ## Shared spec: what `stream()`, sinks and `sse()` make of a response, on every native
-## client over h1 and h2. Instantiated by test_streamed.nim, test_streamed_async.nim and
+## client over h1 and h2, or over the h3 origin that NAVI_STREAMED_H3 names
+## (tests/interop/http3/run.sh). Instantiated by test_streamed.nim, test_streamed_async.nim and
 ## test_streamed_chronos.nim, which import their client and define `streamedBackend` and
-## the shims `scenario` and `sinkOf`.
-let origins = startStreamed()
+## the shims `scenario`, `sinkOf` and `producerOf`.
+when defined(naviHttp3):
+  import navi/core/altsvc
 
-proc newApi(cap = 0): Navi =
+let h3Origin = getEnv("NAVI_STREAMED_H3")
+let origins = if h3Origin.len > 0: @[h3Origin] else: @(startStreamed())
+
+proc newApi(cap = 0, total = 20_000): Navi =
   var cfg = initNaviConfig()
   cfg.tls.insecureSkipVerify = true
-  cfg.timeouts.total = 20_000
+  cfg.timeouts.total = total
   cfg.maxResponseBytes = cap
-  newNavi(cfg)
+  result = newNavi(cfg)
+  when defined(naviHttp3):
+    if h3Origin.len > 0:              # (nothing listens on the TCP port)
+      let port = h3Origin.split(':')[^1]
+      privateAccess(typeof(result[]))
+      result.altSvc.record("https", "127.0.0.1", parseInt(port),
+                           "h3=\":" & port & "\"; ma=600")
+
+template ask(origin, path: string): string =
+  ## Control of the origin, on a connection of its own.
+  block:
+    let api = newApi()
+    let res = await api.get(origin & path)
+    await api.close()
+    res.body
 
 type How = enum buffered, streamed, sunk
 
-template outcome(api: Navi, url: string, how: How): string =
-  ## Status and body, or the name of the error.
+const shownBytes = 100            ## of a body: there is one of 1 GiB
+let shortMs = if h3Origin.len > 0: 300 else: 50   ## (the sync client dials h3 anew)
+
+template outcome(api: Navi, url: string, how: How, pieceMs = 0): string =
+  ## Status and the start of the body, or the name of the error. To consume a piece of it
+  ## takes `pieceMs`.
   block:
     var got = ""
     try:
       case how
       of buffered:
         let res = await api.get(url)
-        got = $res.status & " " & res.body
+        got = $res.status & " " & res.body.substr(0, shownBytes)
       of sunk:
         let res = await api.get(url, sink = sinkOf(proc(data: string): bool =
-          got.add data
+          if got.len < shownBytes: got.add data
+          os.sleep(pieceMs)
           true))
         got = $res.status & " " & got
       of streamed:
@@ -34,7 +58,8 @@ template outcome(api: Navi, url: string, how: How): string =
           while true:
             let piece = await sr.readChunk()
             if piece.len == 0: break
-            got.add piece
+            if got.len < shownBytes: got.add piece
+            os.sleep(pieceMs)
         finally: await sr.close()
     except CatchableError as e: got = $e.name
     got
@@ -67,6 +92,52 @@ suite "streamed responses (" & streamedBackend & ")":
         check largest <= 64 * 1024
         await api.close()
 
+  test "timeouts.total should end a body that goes on expanding (#553)":
+    scenario:
+      for origin in origins:
+        for how in How:
+          checkpoint origin & " " & $how
+          let api = newApi()
+          check api.outcome(origin & "/", buffered) == "200 ok"     # it is connected
+          api.config.timeouts.total = shortMs
+          api.config.timeouts.connect = shortMs * 5 div 6     # not half, for h3
+          check api.outcome(origin & "/huge", how, pieceMs = 1) == "TimeoutError"
+          await api.close()
+        when streamedBackend == "sync":
+          if h3Origin.len == 0:                   # a batch does without h3
+            let api = newApi(total = shortMs)
+            expect TimeoutError: discard api.parallel([origin & "/huge"])
+            api.close()
+
+  test "a cancel token should end a body that goes on expanding (#553)":
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        let api = newApi()
+        let token = newCancelToken()
+        var calls = 0
+        let sink = sinkOf(proc(data: string): bool =
+          inc calls
+          token.cancel()
+          true)
+        var got = "a response"
+        try: discard await api.get(origin & "/huge", sink = sink, cancel = token)
+        except CatchableError as e: got = $e.name
+        check got == "RequestCancelledError"
+        check calls < 10_000               # of 16384. An async client may finish its turn
+        when streamedBackend != "sync":
+          let unlimited = newApi(total = 0)
+          let late = newCancelToken()
+          let pending = unlimited.get(origin & "/huge", cancel = late)
+          await sleepAsync(ms(100))
+          late.cancel()
+          got = "a response"
+          try: discard await pending
+          except CatchableError as e: got = $e.name
+          check got == "RequestCancelledError"
+          await unlimited.close()
+        await api.close()
+
   test "every coding of a list should be undone, as for a buffered response (#554)":
     scenario:
       for origin in origins:
@@ -92,11 +163,28 @@ suite "streamed responses (" & streamedBackend & ")":
               check api.outcome(origin & path, how) == want
               await api.close()
 
+  test "a body producer may close a handle that it does not have yet (#559)":
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        let api = newApi()
+        var sr: StreamResponse
+        var early = false
+        sr = await api.stream(POST, origin & "/slow", body = producerOf(proc(): string =
+          early = sr == nil
+          when streamedBackend == "sync": sr.close()
+          else: discard sr.close()
+          ""))
+        check sr.status == 200
+        check early
+        await sr.close()
+        await api.close()
+
   when streamedBackend == "sync":        # its producers run inside of `readChunk`
     test "a handle that its own body producer closes or drops should not crash (#559)":
       for origin in origins:
         for (way, want) in {"close": "one", "close, late trailers": "one",
-                            "drop": "onetwo, IOError", "client.close": "onetwo",
+                            "drop": "onetwo", "client.close": "onetwo",
                             "read": "onetwo"}:
           checkpoint origin & " " & way
           let api = newApi()
@@ -113,8 +201,10 @@ suite "streamed responses (" & streamedBackend & ")":
             of "read":
               expect IOError: discard sr.readChunk()
             else: sr.close()
+            discard ask(origin, "/go")
           let producer: BodyProducer = proc(): string =
             {.cast(gcsafe), cast(raises: [CatchableError]).}:
+              if got.len == 0: sleep(1)      # or it fills the window before the answer
               if way != "close, late trailers": act()
               elif got.len > 0: late = 4
               result = if late == 4 and way == "close, late trailers": "" else: "x"
@@ -122,7 +212,7 @@ suite "streamed responses (" & streamedBackend & ")":
             {.cast(raises: [CatchableError]).}: act()
           sr = api.stream(POST, origin & "/slow", body = producer, trailersAtEnd = trailers)
           try:
-            while true:
+            while sr != nil:
               let piece = sr.readChunk()
               if piece.len == 0: break
               got.add piece
@@ -133,7 +223,103 @@ suite "streamed responses (" & streamedBackend & ")":
             check api.outcome(origin & "/", buffered) == "200 ok"
           api.close()
 
+    test "an ended exchange should let go of its body producer (#559)":
+      type Probe = object
+        alive: ptr bool
+      proc `=destroy`(p: Probe) =
+        if p.alive != nil: p.alive[] = false
+      for origin in origins:
+        for way in ["close", "by the producer", "cancel"]:
+          checkpoint origin & " " & way
+          let api = newApi()
+          let token = newCancelToken()
+          var alive = true
+          var got = 0
+          proc open(): StreamResponse =
+            let probe = (ref Probe)(alive: addr alive)
+            var sr: StreamResponse
+            let producer: BodyProducer = proc(): string =
+              {.cast(gcsafe), cast(raises: [CatchableError]).}:
+                doAssert probe.alive[]
+                if got == 0: sleep(1)
+                elif way == "by the producer": sr.close()
+              "x"
+            sr = api.stream(POST, origin & "/slow", body = producer, cancel = token)
+            sr
+          let sr = open()
+          got += sr.readChunk().len
+          case way
+          of "close": sr.close()
+          of "cancel":
+            token.cancel()
+            expect RequestCancelledError: discard sr.readChunk()
+          else: check sr.readChunk() == ""
+          check not alive
+          api.close()
+
+    test "drain should go on without the reference of the caller (#559)":
+      for origin in origins:
+        checkpoint origin
+        let api = newApi()
+        var sr = api.stream(GET, origin & "/slow")
+        var got = ""
+        sr.drain(proc(data: string) =
+          {.cast(gcsafe), cast(raises: [CatchableError]).}:
+            got.add data
+            if got == "one":
+              sr = nil
+              discard ask(origin, "/go"))
+        check got == "onetwo"
+        api.close()
+
   when streamedBackend != "sync":
+    test "others should get a turn while a body is decoded (#553)":
+      scenario:
+        for origin in origins:
+          checkpoint origin
+          let api = newApi()
+          var turns = 0
+          var over = false
+          proc ticker() {.async.} =
+            while not over:
+              await sleepAsync(ms(1))
+              inc turns
+          let ticking = ticker()
+          let sr = await api.stream(GET, origin & "/huge")
+          discard await sr.readChunk()
+          turns = 0
+          while turns == 0 and (await sr.readChunk()).len > 0: discard
+          check turns > 0
+          await sr.close()
+          var first = true
+          let sink = sinkOf(proc(data: string): bool =
+            if first: turns = 0
+            first = false
+            turns == 0)
+          discard await api.get(origin & "/huge", sink = sink)
+          check turns > 0
+          over = true
+          await ticking
+          await api.close()
+
+    test "a handle that is closed between two steps of decoding (#558)":
+      scenario:
+        for origin in origins:
+          checkpoint origin
+          let api = newApi()
+          let sr = await api.stream(GET, origin & "/huge")
+          discard await sr.readChunk()
+          var pending = sr.readChunk()
+          while pending.finished:               # until it gives others a turn
+            if (await pending).len == 0: break
+            pending = sr.readChunk()
+          await sr.close()
+          var got = "a piece"
+          try: discard await pending
+          except CatchableError as e: got = $e.name
+          check got == "IOError"
+          await api.close()
+
     test "a second readChunk while one is pending should raise, not take its place (#564)":
       scenario:
         for origin in origins:
@@ -143,21 +329,47 @@ suite "streamed responses (" & streamedBackend & ")":
           check (await sr.readChunk()) == "one"
           let pending = sr.readChunk()
           expect IOError: discard await sr.readChunk()
+          discard ask(origin, "/go")
           check (await pending) == "two"
           check (await sr.readChunk()) == ""
+          await api.close()
+
+    test "a readChunk while the sink of a drain is at work should raise (#564)":
+      scenario:
+        for origin in origins:
+          checkpoint origin
+          let api = newApi()
+          let sr = await api.stream(GET, origin & "/slow")
+          var got = ""
+          let atWork = newFuture[void]("the sink")
+          let pouring = sr.drain(proc(data: string): Future[void] {.async.} =
+            {.cast(gcsafe).}: got.add data
+            await atWork)
+          while got.len == 0: await sleepAsync(ms(1))
+          discard ask(origin, "/go")
+          expect IOError: discard await sr.readChunk()
+          atWork.complete()
+          await pouring
+          check got == "onetwo"
           await api.close()
 
     test "what ends an event stream should wake a next that waits to reconnect (#557)":
       scenario:
         for origin in origins:
-          for way in ["close", "cancel", "client.close"]:
-            checkpoint origin & " " & way
+          for (way, path) in {"close": "/events", "cancel": "/events",
+                              "client.close": "/events", "close": "/events-silent",
+                              "cancel": "/events-silent", "client.close": "/events-silent"}:
+            checkpoint origin & path & " " & way
             let api = newApi()
             let token = newCancelToken()
-            let s = await api.sse(origin & "/events", retryMs = 20_000, cancel = token)
+            discard ask(origin, "/reset")
+            let s = await api.sse(origin & path, cancel = token, minRetryMs = 1,
+                                  retryMs = (if path == "/events": 20_000 else: 1))
             check (await s.next()).isSome
             let pending = s.next()
-            await sleepAsync(ms(50))
+            if path == "/events": await sleepAsync(ms(50))
+            else:                                   # until the origin has the request
+              while ask(origin, "/count") != "2": await sleepAsync(ms(1))
             check not pending.finished
             case way
             of "close": await s.close()
@@ -245,14 +457,31 @@ suite "streamed responses (" & streamedBackend & ")":
     scenario:
       for origin in origins:
         checkpoint origin
-        hits.store(0)
+        discard ask(origin, "/reset")
         let api = newApi()
         let s = await api.sse(origin & "/events-once", retryMs = 1, minRetryMs = 1)
         let ev = await s.next()
         check ev.isSome and ev.get.data == "last"
         check (await s.next()).isNone
         check (await s.next()).isNone
-        check hits.load == 2
+        check ask(origin, "/count") == "2"
+        await s.close()
+        await api.close()
+
+  test "each should evaluate its stream once (#564)":
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        discard ask(origin, "/reset")
+        let api = newApi()
+        let s = await api.sse(origin & "/events-once", retryMs = 1, minRetryMs = 1)
+        var evaluated = 0
+        var got = ""
+        (inc evaluated; s).each(ev):
+          got.add ev.data
+          if got.len > 8: break
+        check got == "last"
+        check evaluated == 1
         await s.close()
         await api.close()
 

@@ -179,6 +179,27 @@ NAVI_DUPLEX_H3=https://127.0.0.1:4435 /tmp/last_words_sync gone   # (stops the o
 kill "$DUPLEX_PID" 2>/dev/null || true
 trap - EXIT
 
+# What navi makes of a response body (codings, limits, closed handles, event streams): the
+# unit suite's streamed spec, against an aioquic origin that answers the same paths.
+python3 "$DIR/streamed_server.py" "$WORK/cert.pem" "$WORK/key.pem" 4439 \
+  >/tmp/streamed.log 2>&1 &
+STREAMED_PID=$!
+trap 'kill "$STREAMED_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 100); do
+  if grep -q listening /tmp/streamed.log; then break; fi
+  sleep 0.1
+done
+if ! grep -q listening /tmp/streamed.log; then
+  echo "the streamed h3 origin failed to start"; cat /tmp/streamed.log; exit 1
+fi
+for client in test_streamed test_streamed_async test_streamed_chronos; do
+  echo ">>> building and running the h3 streamed-response test ($client)"
+  nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:"/tmp/$client" "$ROOT/tests/$client.nim"
+  NAVI_STREAMED_H3=https://127.0.0.1:4439 "/tmp/$client"
+done
+kill "$STREAMED_PID" 2>/dev/null || true
+trap - EXIT
+
 echo ">>> building and running the SSE-over-h3 test (#466, sync client)"
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/sse_test "$DIR/sse_test.nim"
 /tmp/sse_test
