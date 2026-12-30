@@ -676,7 +676,7 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
 - On `navi/js` only **total** and **attempt** apply (via `AbortSignal.timeout` — `fetch` hides the connect/read phases).
 
-All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
+All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. After an **attempt** timeout, new requests, the retry included, no longer use that HTTP/2 or HTTP/3 connection, since its server may be stuck; what others have under way on it can finish. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
 
 ### Query parameters
 

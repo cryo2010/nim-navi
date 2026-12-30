@@ -171,8 +171,9 @@ proc attemptBudgetMs*(d: RetryDeadline): int =
   if not d.active: 0 else: d.remainingMs
 
 proc freshConnMs*(d: RetryDeadline): int =
-  ## The budget for replaying on a fresh connection what just failed on a pooled one: the rest of the attempt's own, not a second one. 0 when unbounded.
-  ## Raises a timeout when nothing is left.
+  ## The budget for replaying on a fresh connection what just failed on a pooled one:
+  ## the rest of the attempt's own, not a second one. 0 when unbounded. Raises a
+  ## timeout when nothing is left.
   if not d.active: return 0
   result = d.remainingMs
   if result <= 0: raise newException(TimeoutError, "navi: request timed out")

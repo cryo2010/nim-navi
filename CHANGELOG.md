@@ -569,6 +569,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **Content where a response can have none is ignored over HTTP/2.** What a server sent after a
   HEAD, a 204 or a 304 was in `body` and went to the `sink`. (Over HTTP/3 it was an error
   before, and still is.) (#529).
+- **asyncdispatch, chronos: after a `timeouts.attempt` the retry gets another HTTP/2 or HTTP/3
+  connection.** A server that still answered PINGs but no requests got every retry, and all
+  later requests to its origin. They share one new connection now, as the documentation said,
+  and what is under way on the old one can finish (#528).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

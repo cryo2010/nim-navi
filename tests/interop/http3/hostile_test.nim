@@ -402,6 +402,23 @@ proc testBegun() =
   now api.close()
   echo "a response that had begun was not asked for twice"
 
+proc testStuck() =
+  ## A server that acknowledges everything but answers nothing: an attempt that times out
+  ## takes no later request with it.
+  let api = client()
+  api.served("/ok")
+  let before = logged("joined")
+  api.config.timeouts.attempt = 500
+  var error = ""
+  try: discard now api.get(origin & "/refuse")
+  except CatchableError as e: error = $e.name
+  doAssert error == "TimeoutError", error
+  api.config.timeouts.attempt = 0
+  api.served("/ok")
+  doAssert logged("joined") == before + 1
+  now api.close()
+  echo "an attempt that timed out left the connection to nobody else"
+
 proc testNoContent() =
   ## Content where a response can have none. nghttp3 fails the connection for it, so the
   ## caller gets an error, never the content, and the next request a new connection.
@@ -582,6 +599,7 @@ run testProducerFails
 run testLargeAnswer
 run testFlood
 run testBegun
+run testStuck
 run testNoContent
 run testUnwilling
 run testUsedUp

@@ -37,6 +37,10 @@ proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   of "/204": head([(":status", "204")]) & body("junk")
   of "/304": head([(":status", "304"), ("content-length", "9")]) & body("junk")
   of "/204-on": head([(":status", "204")]) & encodeData(sid, "junk", endStream = false)
+  # No answer, but only on the first connection.
+  of "/stuck": (if connections.load == 1: "" else: ok & body("fine"))
+  # The rest of it comes when the client gives another stream up.
+  of "/begun": ok & encodeData(sid, "fi", endStream = false)
   # Here it is so.
   of "/refused-once": (if requests.load == 1: refusal else: ok & body("fine"))
   # The response is complete, whatever becomes of the connection.
@@ -61,6 +65,7 @@ proc serve(fd: SocketHandle) {.thread.} =
       var frames: FrameDecoder
       var preface = connectionPreface.len
       var path = ""
+      var begun = 0'u32
       while true:
         let data = c.recv(16384)
         if data.len == 0: break
@@ -74,8 +79,12 @@ proc serve(fd: SocketHandle) {.thread.} =
           elif f.typ == uint8(ftHeaders):
             for (k, v) in dec.decode(f.payload):
               if k == ":path": path = v
+          if f.typ == uint8(ftRstStream) and begun != 0:
+            c.send(encodeData(begun, "ne", endStream = true), {})
+            begun = 0
           if f.typ in {uint8(ftHeaders), uint8(ftData)} and (f.flags and flagEndStream) != 0:
             requests.atomicInc
+            if path == "/begun": begun = f.streamId
             c.send(answer(path, f.streamId, enc), {})
     except CatchableError: discard
     try: c.close()

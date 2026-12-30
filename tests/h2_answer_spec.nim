@@ -83,6 +83,23 @@ suite "h2 answers (" & answerBackend & ")":
         check requests.load == 2
         await api.close()
 
+  when answerBackend != "sync":           # which has one request on a connection
+    test "after timeouts.attempt all share one new connection, the others finish (#528)":
+      scenario:
+        connections.store(0)
+        let api = newApi()
+        check api.outcome("/ok", false) == "200 fine"
+        let other = await api.stream(GET, answers & "/begun")
+        api.config.timeouts.attempt = 400
+        var asked: seq[Future[Response]]
+        for _ in 1 .. 3: asked.add api.get(answers & "/stuck")
+        for r in asked: check (await r).body == "fine"
+        check connections.load == 2
+        var rest = ""
+        while (let c = await other.readChunk(); c.len > 0): rest.add c
+        check rest == "fine"
+        await api.close()
+
   test "a complete response is returned, whatever comes after it in the same read":
     scenario:
       for path in ["/then-error", "/then-goaway", "/late-headers"]:

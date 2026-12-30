@@ -427,6 +427,9 @@ proc poolIdle(client: Navi, key: string, conn: Conn, keep: bool): bool =
 
 include navi/private/impl_upload
 
+proc setOnExpiry(req: Request, hook: CancelHook) =
+  if req.onExpiry != nil: req.onExpiry[] = hook
+
 proc muxRequest(client: Navi, mux: H2Mux, req: Request,
                 sink: BodySink,
                 asyncStream: AsyncBodyProducer = nil,
@@ -447,6 +450,8 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   # shared between the client and anything that `extend`s nothing of it, and the cap
   # is live configuration the caller may change between requests (#466), so the mux
   # applies it per stream.
+  req.setOnExpiry(proc() {.gcsafe, raises: [].} =
+    {.cast(raises: []).}: mux.retire())
   if userSink.isNil or gate.isNil:
     # The buffered request path: `sink` is always nil here (stream() drains via the
     # handle's own h2OpenDuplex, not muxRequest), so this buffers into r.body.
@@ -885,6 +890,11 @@ when defined(naviHttp3):
         fwdTrl.add((lk, v))
     let origin = originKey(req.url)
     let qc = await client.getH3Conn(origin, ep, req)
+    req.setOnExpiry(proc() {.gcsafe, raises: [].} =
+      {.cast(raises: []).}:
+        if client.h3conns.getOrDefault(origin, nil) == qc:
+          client.h3conns.del(origin)
+          client.trackOrphan(qc.retire(client.config.tls.contextStore)))
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
                                      req.bodyStream, fwdTrl, req.abort,
@@ -911,6 +921,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   ## stream the FINAL response body to the caller's gated sink; the h3 leg stays
   ## buffered (the performRequest fallback delivers its final body).
   var rq = req
+  rq.setOnExpiry(nil)              # not that of an earlier hop
   var producer = asyncStream
   when defined(naviHttp3):
     if client.config.wantsH3 and rq.url.isTls and client.config.tls.h3TlsUsable and
@@ -984,6 +995,9 @@ proc within(producer: AsyncBodyProducer, g: GiveUp): AsyncBodyProducer =
 proc trip(t: CancelToken) = t.cancel()
   ## For `guardedAttempt`, where `cancel` is the name of a parameter.
 
+proc isAttemptCap(client: Navi, ms: int): bool = ms == client.config.attemptMs
+  ## Likewise: whether `ms` is `timeouts.attempt`, and not what is left of the total.
+
 template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
                          asyncStream, userSink, gate: typed) =
   ## Run one attempt of the retry loop, bounded by the per-attempt budget (issue
@@ -1003,13 +1017,23 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
     var tryReq = startReq
     tryReq.abort = ending
     tryReq.bodyStream = tryReq.bodyStream.within(givenUp)
+    # A shared connection on which an attempt got nowhere gets no new requests: its server
+    # may answer PINGs but nothing else, and every retry would end the same way (#528).
+    # Those that are under way may finish, and all that come now share one new connection.
+    # Not when only `timeouts.total` ran out, which may be short on purpose, nor when a
+    # producer may have been what took the time.
+    if client.isAttemptCap(attemptMs) and isReplayable(startReq): new(tryReq.onExpiry)
     let source = asyncStream.within(givenUp)
     if gate != nil: gate.abort = ending
     proc attemptOnce(): Future[Response] {.async.} =
       var r: Response
       followRedirects(client, tryReq, r, source, userSink, gate)
       return r
-    try: resp = await guard(attemptMs, attemptOnce(), cancel, ending)
+    try:
+      resp = await guard(attemptMs, attemptOnce(), cancel, ending)
+    except TimeoutError:
+      if tryReq.onExpiry != nil and tryReq.onExpiry[] != nil: tryReq.onExpiry[]()
+      raise
     finally: startReq.abort.disarmHook(link)
     if gate != nil: gate.abort = startReq.abort    # not after a failure: see `wrapSink`
   else:

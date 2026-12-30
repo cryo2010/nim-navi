@@ -203,6 +203,9 @@ type
                                 ## stream) registers a hook here that takes it down, and
                                 ## no new step may begin. On the request because every
                                 ## step has that at hand; set by the engine.
+    onExpiry*: ref CancelHook   ## asyncdispatch and chronos only, nil elsewhere: what to
+                                ## do if this attempt times out. Set by the step that
+                                ## puts it on a shared connection.
 
 proc carriesBody*(req: Request): bool =
   ## Whether this request will put content on the wire: a buffered body, a sync
