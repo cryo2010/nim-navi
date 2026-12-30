@@ -81,6 +81,41 @@ suite "cache core (RFC 9111 subset)":
     check served.body == "stored"
     check s.lookup(req(GET, "http://x/g")).kind == fFresh   # renewed
 
+suite "cache core (bounds, #545)":
+  let keep = {"cache-control": "max-age=60"}
+
+  test "the least recently used entry goes first":
+    let s = newCacheStore(maxEntries = 3)
+    for p in ["a", "b", "c"]: s.storeResponse(req(GET, "http://x/" & p), resp(200, keep, p))
+    check s.lookup(req(GET, "http://x/a")).kind == fFresh
+    s.storeResponse(req(GET, "http://x/d"), resp(200, keep, "d"))
+    check s.len == 3
+    for (p, kind) in {"a": fFresh, "b": fMiss, "c": fFresh, "d": fFresh}:
+      check s.lookup(req(GET, "http://x/" & p)).kind == kind
+
+  test "bytes are bounded, headers and keys included":
+    let s = newCacheStore(maxBytes = 100_000)
+    for i in 0 ..< 1000:
+      let big = repeat('x', i mod 7 * 1000)
+      case i mod 3
+      of 0: s.storeResponse(req(GET, "http://x/" & $i), resp(200, keep, big))
+      of 1: s.storeResponse(req(GET, "http://x/" & $i & big), resp(200, keep, ""))
+      else: s.storeResponse(req(GET, "http://x/" & $i),
+                            resp(200, {"cache-control": "max-age=60", "x": big}, ""))
+      check s.bytes <= 100_000
+    check s.bytes > 80_000
+
+  test "an entry over a quarter of the store is not stored":
+    let s = newCacheStore(maxBytes = 100_000)
+    s.storeResponse(req(GET, "http://x/small"), resp(200, keep, "s"))
+    s.storeResponse(req(GET, "http://x/big"), resp(200, keep, repeat('x', 25_000)))
+    check s.lookup(req(GET, "http://x/big")).kind == fMiss
+    check s.lookup(req(GET, "http://x/small")).kind == fFresh
+
+  test "the limits must be positive":
+    expect ValueError: discard newCacheStore(maxBytes = 0)
+    expect ValueError: discard newCacheStore(maxEntries = 0)
+
 suite "rate-limit core (token bucket)":
   test "asking without getting a token costs nothing (#547)":
     let b = newTokenBucket(perSec = 1, burst = 1)

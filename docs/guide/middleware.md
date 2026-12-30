@@ -64,6 +64,13 @@ api.config.middleware = @[
 | `concurrencyLimit(maxInFlight)` | Caps the requests in flight. For the native async clients: it does nothing on the sync client, and `navi/js` does not have it. |
 | `bearer(token)`, `basic(user, pass)` | Set the `Authorization` header. |
 
+The cache is limited to 64 MiB and 10,000 responses, and drops the least recently used ones. A response over
+a quarter of the size is not stored. Set other limits on the store:
+
+```nim
+mw.cache(newCacheStore(maxBytes = 16 * 1024 * 1024, maxEntries = 1000))
+```
+
 ::: tip Order matters
 The first step is the outermost. With `cache` before `rateLimit`, a cache hit never reaches the limiter and
 does not count against the budget.

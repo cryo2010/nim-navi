@@ -236,6 +236,9 @@ indefinitely, or spin.
   frames) is bounded by the **opt-in** `websocket(..., maxMessageBytes)`; past it navi
   closes with 1009 and raises `WsMessageTooLarge`, so a peer cannot grow one message
   without bound.
+- **Cached responses.** The store of `mw.cache` is bounded in bytes and entries (64 MiB and
+  10,000 by default) whatever `max-age` says, and evicts the least recently used
+  (`src/navi/private/mw/httpcache.nim`).
 - **`Retry-After` tarpit.** A `Retry-After` value is honored but clamped to
   `retry.maxDelay` (10 s default), so a server cannot park the client for hours
   (`src/navi/core/retry.nim`).

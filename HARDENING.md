@@ -317,6 +317,19 @@ consequences worth knowing when you set a cap:
   `ResponseTooLargeError`. So an SSE stream reads unbounded over a connection your
   capped requests share, and your own `stream()` on it still stops at your cap.
 
+### Response cache (`mw.cache`)
+
+```nim
+import navi/mw
+config.middleware = @[mw.cache(newCacheStore(maxBytes = 16 * 1024 * 1024,
+                                             maxEntries = 1000))]
+```
+
+Defaults: 64 MiB and 10,000 responses for each store. The server decides what is stored and
+for how long, so the limits, not `max-age`, bound the memory. Bodies, headers, keys and an
+estimate of the overhead count; the least recently used responses are dropped first, and one
+over a quarter of `maxBytes` is not stored.
+
 ### Redirects
 
 ```nim

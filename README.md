@@ -824,7 +824,9 @@ api.config.middleware = @[
   in-memory store, revalidates stale ones with `If-None-Match`/`If-Modified-Since`
   (refreshing on `304`), and stores cacheable responses. Honors `Cache-Control`
   (`max-age`, `no-store`, `no-cache`, `private`), `Expires`, and `Vary`. Pass a
-  shared `store` to reuse a cache across clients.
+  shared `store` to reuse a cache across clients. `newCacheStore(maxBytes = 64 MiB,
+  maxEntries = 10_000)` sets its limits: beyond them the least recently used responses are
+  dropped, and one over a quarter of `maxBytes` is not stored.
 - **`rateLimit(perSec, burst = 0)`** — token bucket; over budget, a request waits
   its turn (async: awaits, in order of arrival; sync: blocks). The wait counts against
   `timeouts.total`, and a request that gives up while it waits uses up nothing of the

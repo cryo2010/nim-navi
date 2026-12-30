@@ -9,12 +9,15 @@
 ## the named request headers (a `Vary: *` response is never stored). Not a shared
 ## proxy cache: `s-maxage` and request-directive nuances beyond `no-store` are out
 ## of scope.
+##
+## The server picks what is stored and for how long, so the store is bounded in bytes and
+## entries, and drops what was not used for the longest time.
 
 import std/[times, tables, strutils]
 import ../../core/[request, response, headers, url]
 
 type
-  CacheEntry = object
+  CacheEntry = ref object
     status: int
     reason, httpVersion: string
     headers: Headers
@@ -27,10 +30,25 @@ type
     vary: seq[string]       ## request header names this entry varies on
     varyKey: string         ## the values of those headers at store time
 
+  Link = object
+    ## The neighbours in a ring of slots.
+    prev, next: int
+
+  Slot = object
+    key: string
+    entry: CacheEntry
+    size: int
+    recent: Link            ## ring of all entries by last use, from slot 0
+
   CacheStore* = ref object
-    ## Per-client cache, captured by the `cache()` middleware factory. In-memory;
-    ## not persisted. Keyed by "VERB url"; a stored entry remembers its `Vary`.
-    entries: Table[string, CacheEntry]
+    ## In-memory response cache, captured by the `cache()` middleware factory. Bounded by
+    ## `maxBytes` and `maxEntries`; the least recently used entry goes first.
+    maxBytes, maxEntries: int
+    bytes: int
+    slots: seq[Slot]        ## 0 is no entry but the start of the `recent` ring: next is
+                            ## the newest, prev the oldest
+    free: seq[int]          ## slots not in use
+    index: Table[string, int]       ## key -> slot
 
   Freshness* = enum fMiss, fFresh, fStale
   Lookup* = object
@@ -40,9 +58,66 @@ type
       entry: CacheEntry
     of fMiss: discard
 
-proc newCacheStore*(): CacheStore = CacheStore(entries: initTable[string, CacheEntry]())
+proc newCacheStore*(maxBytes = 64 * 1024 * 1024, maxEntries = 10_000): CacheStore =
+  ## A store for `cache()` that keeps at most `maxBytes` (bodies, headers, keys and an
+  ## estimate of the overhead) in at most `maxEntries` responses, and drops the least
+  ## recently used ones beyond that. A response over a quarter of `maxBytes` is not
+  ## stored. Both limits must be positive.
+  if maxBytes <= 0 or maxEntries <= 0:
+    raise newException(ValueError,
+      "navi: newCacheStore needs a positive maxBytes and maxEntries")
+  CacheStore(maxBytes: maxBytes, maxEntries: maxEntries, slots: newSeq[Slot](1))
 
-const cacheableStatuses = [200, 203, 204, 300, 301, 308, 404, 410]
+const
+  cacheableStatuses = [200, 203, 204, 300, 301, 308, 404, 410]
+  slotOverhead = 512        ## estimate: the slot, the entry and the tables
+  fieldOverhead = 64        ## estimate: per header field
+
+# --- the store ----------------------------------------------------------------
+
+proc unlink(s: CacheStore, i: int) =
+  let (before, after) = (s.slots[i].recent.prev, s.slots[i].recent.next)
+  s.slots[before].recent.next = after
+  s.slots[after].recent.prev = before
+
+proc linkNewest(s: CacheStore, i: int) =
+  let after = s.slots[0].recent.next
+  s.slots[i].recent = Link(prev: 0, next: after)
+  s.slots[0].recent.next = i
+  s.slots[after].recent.prev = i
+
+proc touch(s: CacheStore, i: int) =
+  s.unlink(i)
+  s.linkNewest(i)
+
+proc remove(s: CacheStore, i: int) =
+  s.unlink(i)
+  s.index.del s.slots[i].key
+  s.bytes -= s.slots[i].size
+  s.slots[i] = Slot()
+  s.free.add i
+
+proc insert(s: CacheStore, key: string, e: CacheEntry) =
+  ## `key` must not be in the store.
+  var size = slotOverhead + 2 * key.len + e.body.len + e.varyKey.len +
+             e.reason.len + e.httpVersion.len + e.etag.len + e.lastModified.len
+  for (name, value) in e.headers.pairs: size += fieldOverhead + name.len + value.len
+  for name in e.vary: size += fieldOverhead + name.len
+  if size > s.maxBytes div 4: return
+  while s.index.len >= s.maxEntries or s.bytes > s.maxBytes - size:
+    s.remove(s.slots[0].recent.prev)
+  let i = if s.free.len > 0: s.free.pop()
+          else: (s.slots.setLen(s.slots.len + 1); s.slots.high)
+  s.slots[i] = Slot(key: key, entry: e, size: size)
+  s.bytes += size
+  s.index[key] = i
+  s.linkNewest(i)
+
+proc len*(s: CacheStore): int = s.index.len
+  ## The number of stored responses.
+
+proc bytes*(s: CacheStore): int = s.bytes
+  ## What the store counts against `maxBytes`.
 
 # --- Cache-Control / header parsing ------------------------------------------
 
@@ -127,9 +202,11 @@ proc lookup*(store: CacheStore, req: Request, now = getTime()): Lookup =
   ## entry with a validator can be revalidated (see `revalidationHeaders`).
   if not isCacheableRequest(req): return Lookup(kind: fMiss)
   let key = primaryKey(req)
-  if not store.entries.hasKey(key): return Lookup(kind: fMiss)
-  let e = store.entries[key]
+  let i = store.index.getOrDefault(key)
+  if i == 0: return Lookup(kind: fMiss)
+  let e = store.slots[i].entry
   if varyKeyFor(req, e.vary) != e.varyKey: return Lookup(kind: fMiss)
+  store.touch(i)
   if not e.noCache and currentAge(e, now) < e.lifetime:
     Lookup(kind: fFresh, entry: e)
   elif e.etag.len > 0 or e.lastModified.len > 0:
@@ -150,6 +227,10 @@ proc revalidationHeaders*(lk: Lookup): seq[(string, string)] =
   if lk.entry.lastModified.len > 0:
     result.add ("if-modified-since", lk.entry.lastModified)
 
+proc drop*(store: CacheStore, key: string) =
+  let i = store.index.getOrDefault(key)
+  if i != 0: store.remove(i)
+
 proc storeResponse*(store: CacheStore, req: Request, resp: Response,
                     now = getTime()) =
   ## Store `resp` for `req` if it is cacheable; otherwise evict any stale entry
@@ -159,14 +240,15 @@ proc storeResponse*(store: CacheStore, req: Request, resp: Response,
   let names = varyNames(resp)
   if resp.status notin cacheableStatuses or cc.noStore or cc.private or
      "*" in names or not isCacheableRequest(req):
-    store.entries.del(key)
+    store.drop(key)
     return
-  store.entries[key] = CacheEntry(
+  store.drop(key)
+  store.insert(key, CacheEntry(
     status: resp.status, reason: resp.reason, httpVersion: resp.httpVersion,
     headers: resp.headers, body: resp.body, storedAt: now,
     lifetime: freshnessLifetime(resp, cc), noCache: cc.noCache,
     etag: resp.headers.get("etag"), lastModified: resp.headers.get("last-modified"),
-    vary: names, varyKey: varyKeyFor(req, names))
+    vary: names, varyKey: varyKeyFor(req, names)))
 
 proc refreshOn304*(store: CacheStore, req: Request, resp304: Response,
                    now = getTime()): Response =
@@ -174,9 +256,10 @@ proc refreshOn304*(store: CacheStore, req: Request, resp304: Response,
   ## the 304's headers and return the stored response to serve. Falls back to the
   ## 304 itself if the entry vanished (should not happen in normal flow).
   let key = primaryKey(req)
-  if not store.entries.hasKey(key):
-    return resp304
-  var e = store.entries[key]
+  let i = store.index.getOrDefault(key)
+  if i == 0: return resp304
+  var e = CacheEntry()
+  e[] = store.slots[i].entry[]
   let cc = parseCacheControl(resp304.headers)
   e.storedAt = now
   e.lifetime = freshnessLifetime(resp304, cc)
@@ -184,5 +267,6 @@ proc refreshOn304*(store: CacheStore, req: Request, resp304: Response,
   # A 304 may carry updated headers (e.g. a new ETag / Cache-Control); apply them.
   e.headers = merge(e.headers, resp304.headers)
   if resp304.headers.contains("etag"): e.etag = resp304.headers.get("etag")
-  store.entries[key] = e
+  store.drop(key)
+  store.insert(key, e)
   initResponse(e.status, e.reason, e.httpVersion, e.headers, e.body)

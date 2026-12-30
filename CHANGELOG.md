@@ -105,6 +105,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - `HTTP_PROXY` is ignored in a CGI process, where a remote client can set it with a
   `Proxy:` header ("httpoxy"); the lowercase `http_proxy` still works, except on
   Windows, where the two are one variable (#483).
+- **`mw.cache` has a memory limit.** It kept every response for good. `newCacheStore` now
+  takes `maxBytes` (64 MiB) and `maxEntries` (10,000), drops the least recently used
+  responses beyond that, and does not store one over a quarter of `maxBytes` (#545).
 
 ### Fixed
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
