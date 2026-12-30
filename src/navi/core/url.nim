@@ -21,6 +21,32 @@ proc portOf(s: string): int =
   result = parseInt(s)
   if result notin 1 .. 65535: badPort(s)
 
+proc isIpv6(s: string): bool =
+  ## Whether `s` is an IPv6 address, with or without a zone (`fe80::1%en0`). Not std/net's
+  ## parser, which navi/js cannot use.
+  let zone = s.find('%')
+  let address = if zone < 0: s else: s[0 ..< zone]
+  if zone >= 0 and (zone == s.high or
+      not s[zone + 1 .. ^1].allCharsInSet(Letters + Digits + {'.', '_', '~', '-', '%'})):
+    return false
+  let halves = address.split("::")
+  if halves.len > 2: return false
+  var groups = 0
+  for h, half in halves:
+    if half.len == 0 and halves.len == 2: continue
+    let parts = half.split(':')
+    for i, part in parts:
+      if '.' in part and h == halves.high and i == parts.high:      # `::ffff:1.2.3.4`
+        let v4 = part.split('.')
+        if v4.len != 4: return false
+        for n in v4:
+          if n.len notin 1 .. 3 or not n.allCharsInSet(Digits) or parseInt(n) > 255:
+            return false
+        groups += 2
+      elif part.len in 1 .. 4 and part.allCharsInSet(HexDigits): inc groups
+      else: return false
+  if halves.len == 2: groups <= 7 else: groups == 8
+
 proc parseChecked(s: string): Uri =
   ## `parseUri`, which never fails: it strings the pieces of `h:73:00` together to the port
   ## 7300, and drops brackets wherever they are. What it would read into a malformed
@@ -37,9 +63,12 @@ proc parseChecked(s: string): Uri =
   var colon = if v6: hostPort.find("]:") else: hostPort.find(':')
   if v6 and colon >= 0: inc colon
   let host = if colon < 0: hostPort else: hostPort[0 ..< colon]
-  let bare = if v6 and host.endsWith("]"): host[1 .. ^2] else: host
-  if bare.contains({'[', ']'}):
+  if (if v6: not (host.endsWith("]") and isIpv6(host[1 .. ^2]))
+      else: host.contains({'[', ']'})):
     raise newException(UrlError, "navi: malformed URL host '" & hostPort & "'")
+  if authority[0 ..< authority.len - hostPort.len].contains({'[', ']'}):
+    raise newException(UrlError, "navi: '[' or ']' in the user name or password of the " &
+      "URL for " & hostPort.escape & "; write %5B or %5D")
   if colon >= 0 and colon < hostPort.high: discard portOf(hostPort[colon + 1 .. ^1])
 
 proc parseUrl*(s: string): Url =
@@ -83,15 +112,17 @@ proc port*(u: Url): int =
   if u.raw.port.len > 0: return portOf(u.raw.port)
   if u.isTls: 443 else: 80
 
-const notInHost = {'\0' .. ' ', '\x7F', '"', '%', '<', '>', '@', '\\', '^', '`', '{', '|', '}'}
-  ## Neither RFC 3986 nor a browser has these in a host, except for `%` ahead of an IPv6
-  ## zone. Other programs read such a URL differently: `evil.test\.good.test` is one host
+const notInHost = {'\0' .. ' ', '\x7F', '"', '#', '%', '/', ':', '<', '>', '?', '@', '[', '\\',
+                   ']', '^', '`', '{', '|', '}'}
+  ## Neither RFC 3986 nor a browser has these in a host, except in an IPv6 address. Some can
+  ## only come from a middleware that sets the host. Other programs read such a URL differently: `evil.test\.good.test` is one host
   ## here, to which cookies of good.test would go, but `evil.test` to a browser and to some
   ## proxies. Bytes over 0x7F pass, and the resolver gets a UTF-8 name as it is.
 
 proc requireHost(u: Url) =
-  let bad = if ':' in u.host: notInHost - {'%'} else: notInHost
-  if u.host.contains(bad):
+  let h = u.host
+  let bare = if h.len > 2 and h[0] == '[' and h[^1] == ']': h[1 .. ^2] else: h
+  if h.contains(notInHost) and not bare.isIpv6:
     raise newException(UrlError, "navi: invalid character in URL host " & u.host.escape)
   # `http://evil.test\@good.test/`: `fetch` would go to evil.test.
   if '\\' in u.raw.username or '\\' in u.raw.password:

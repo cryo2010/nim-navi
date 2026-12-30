@@ -23,9 +23,19 @@ suite "a URL's host and port":
     check parseUrl("https://[::1]:/x").port == 443
 
   test "brackets should only be accepted around an address":
-    for host in ["[::1", "::1]", "[::1]x", "[::1]]", "h[::1]", "[[::1]]", "a]b[c", "::1"]:
+    for host in ["[::1", "::1]", "[::1]x", "[::1]]", "h[::1]", "[[::1]]", "a]b[c", "::1",
+                 "[good.test]", "[127.0.0.1]", "[evil.com:80]", "[]", "[::1%]", "[::1%a/b]", "[1::2::3]",
+                 "[1:2:3:4:5:6:7]", "[1:2:3:4:5:6:7:8:9]", "[1:2:3:4:5:6:7::8]", "[12345::]",
+                 "[::g]", "[:1::2]", "[1:]", "[::1.2.3]", "[::1.2.3.256]", "[1.2.3.4::]",
+                 "u[x@h.test", "u:p]@h.test", "[::1]@h.test"]:
       checkpoint host
-      expect ValueError: discard parseUrl("http://" & host & "/")
+      expect UrlError: discard parseUrl("http://" & host & "/")
+    for host in ["::", "::1", "1::", "1:2:3:4:5:6:7:8", "1:2:3::5:6:7:8", "2001:DB8::a", "::ffff:1.2.3.4",
+                 "1:2:3:4:5:6:1.2.3.4", "fe80::1%en0", "fe80::1%25en0"]:
+      checkpoint host
+      let u = parseUrl("http://[" & host & "]:81/")
+      u.requireHttp()
+      check u.authority == "[" & host & "]:81"
 
 suite "the schemes navi speaks":
   proc refused(url: string, relativeOk = false): bool =
@@ -98,3 +108,15 @@ suite "the form in which a URL is sent":
     for host in ["caf\xc3\xa9.test", "a_b.test", "[fe80::1%en0]", "u:p%40x@h.test", "u:p@x@h.test"]:
       checkpoint host
       parseUrl("http://" & host & "/").requireHttp()
+
+  test "a host that a middleware has set should be one as well":
+    for host in ["evil.test/.api.test", "evil.test?.api.test", "evil.test#.api.test", "evil.test:80",
+                 "[good.test]", "a]b", "[::1", "::1]:80"]:
+      checkpoint host
+      var u = parseUrl("http://api.test/x")
+      u.raw.hostname = host
+      expect UrlError: validateRequest(Request(url: u))
+    for host in ["::1", "[::1]", "fe80::1%en0", "b.test"]:
+      var u = parseUrl("http://api.test/x")
+      u.raw.hostname = host
+      validateRequest(Request(url: u))
