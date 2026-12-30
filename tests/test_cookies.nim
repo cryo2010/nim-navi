@@ -50,6 +50,28 @@ suite "cookie expiry":
       setCookieResp("a=1; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Max-Age=3600"))
     check jar.replayed("http://x.test/") == "a=1"
 
+  test "every common form of a past date deletes the cookie (#536)":
+    for attr in ["Expires=Thu, 01-Jan-70 00:00:01 GMT", "Expires=Thu, 1 Jan 1970 00:00:00 GMT",
+                 "Expires=Thu, 01 Jan 1970 00:00:00 UTC", "Expires=Thu, 01 Jan 1970 00:00:00 +0000",
+                 "Expires=Thu, 01 Jan 1970 00:00:00", "Expires=01 Jan 1970 00:00:00 GMT",
+                 "expires = thu, 01 jan 1970 00:00:00 gmt", "Expires=Thu Jan  1 00:00:00 1970",
+                 "Expires=Thursday, 01-Jan-70 00:00:00 GMT", "Expires=1970 1 January 0:0:0",
+                 "Max-Age=-1", "Max-Age = 0", "Max-Age=-99999999999999999999999999"]:
+      checkpoint attr
+      let jar = newCookieJar()
+      storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("sid=1; Path=/"))
+      storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("sid=gone; Path=/; " & attr))
+      check jar.len == 0
+
+  test "an unusable Expires or Max-Age is ignored (#536)":
+    for attr in ["Expires=0", "Expires=never", "Expires=", "Max-Age=", "Max-Age=-",
+                 "Max-Age=+0", "Max-Age=0x0", "Max-Age=1.5"]:
+      checkpoint attr
+      let jar = newCookieJar()
+      storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("sid=1; " & attr))
+      check jar.len == 1
+      for c in jar.items: check c.expires.isNone
+
   test "a session cookie should be replayed when it has no expiry":
     let jar = newCookieJar()
     storeCookies(jar, parseUrl("http://x.test/"), setCookieResp("a=1"))

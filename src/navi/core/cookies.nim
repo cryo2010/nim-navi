@@ -70,6 +70,18 @@ const maxCookieAge = 315_360_000
   ## Ten years. The server picks `Max-Age`, and one near `high(int)` would overflow the
   ## clock arithmetic, which is a Defect.
 
+proc parseMaxAge(s: string): Option[int] =
+  ## RFC 6265 5.2.2: digits, or a minus sign and digits. The length does not matter, so
+  ## that a far too small number still deletes the cookie; anything below 1 is 0.
+  let digits = if s.startsWith("-"): s[1 .. ^1] else: s
+  if digits.len == 0 or not digits.allCharsInSet(Digits): return
+  if digits.len < s.len: return some(0)
+  var age = 0
+  for d in digits:
+    if age > maxCookieAge div 10: return some(maxCookieAge)
+    age = age * 10 + ord(d) - ord('0')
+  some(min(age, maxCookieAge))
+
 proc domainMatches(host, domain: string): bool =
   ## RFC 6265 5.1.3: host equals domain, or is a subdomain of it.
   let h = host.toLowerAscii
@@ -113,10 +125,11 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
   var i = 0
   for part in line.split(';'):
     let p = part.strip
-    let (key, val, _) = splitParam(p)
+    let (rawKey, rawVal, _) = splitParam(p)
+    let (key, val) = (rawKey.strip, rawVal.strip)
     if i == 0:
-      c.name = key.strip
-      c.value = val.strip
+      c.name = key
+      c.value = val
     else:
       case key.toLowerAscii
       of "domain":
@@ -131,8 +144,8 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
       of "path": (if val.startsWith("/"): c.path = val)
       of "secure": c.secure = true
       of "max-age":
-        try: maxAge = some(parseInt(val.strip))
-        except ValueError: discard
+        let seconds = parseMaxAge(val)
+        if seconds.isSome: maxAge = seconds
       of "expires": expiresAt = parseHttpDate(val)
       else: discard
     inc i
@@ -141,7 +154,7 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
   var verdict = scStore
   if maxAge.isSome:
     if maxAge.get <= 0: verdict = scDelete
-    else: c.expires = some(now + initDuration(seconds = min(maxAge.get, maxCookieAge)))
+    else: c.expires = some(now + initDuration(seconds = maxAge.get))
   elif expiresAt.isSome:
     if expiresAt.get <= now: verdict = scDelete
     else: c.expires = expiresAt
