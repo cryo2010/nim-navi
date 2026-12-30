@@ -46,6 +46,7 @@ proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   # The response is complete, whatever becomes of the connection.
   of "/then-error": ok & body("fine") & encodeWindowUpdate(0, 0)
   of "/then-goaway": ok & body("fine") & encodeGoAway(0, errProtocolError)
+  of "/last": encodePing("12345678") & ok & body("fine") & encodeGoAway(sid, errNoError)
   of "/late-headers": ok & body("fine") & head([("x-late", "1")], last = true)
   else: ""
 

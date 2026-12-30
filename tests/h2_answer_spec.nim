@@ -100,6 +100,19 @@ suite "h2 answers (" & answerBackend & ")":
         check rest == "fine"
         await api.close()
 
+    test "a connection that the server retires should not be written to any more":
+      # Nim keeps the memory of an error that is raised in an async proc: up to 2 KB for
+      # each such connection.
+      var raised {.threadvar.}: int
+      scenario:
+        let api = newApi()
+        raised = 0
+        globalRaiseHook = proc(e: ref Exception): bool = (inc raised; true)
+        for _ in 1 .. 20: check api.outcome("/last", false) == "200 fine"
+        globalRaiseHook = nil
+        check raised < 10
+        await api.close()
+
   test "a complete response is returned, whatever comes after it in the same read":
     scenario:
       for path in ["/then-error", "/then-goaway", "/late-headers"]:

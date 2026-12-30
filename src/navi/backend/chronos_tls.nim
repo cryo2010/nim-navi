@@ -362,6 +362,9 @@ when defined(ssl):
       if n <= 0: return false
       discard bioWrite(t.rbio, cast[cstring](addr t.inBuf[0]), n.cint)
 
+  proc isOpen*(t: ChronosTls): bool =
+    not t.sslp.isNil and not t.transport.isNil and not t.transport.closed
+
   proc close*(t: ChronosTls) {.async.} =
     ## Close the transport, then free the SSL (which frees its BIOs). Idempotent.
     ## Order matters: closing the transport first lets a background reader parked
@@ -383,8 +386,9 @@ when defined(ssl):
       if not t.hop.isNil: discard SSL_shutdown(t.hop)   # the proxy gets one as well
       # Nothing can follow a write that is still queued, and `shutdownWait` with one
       # trips an assertion in chronos on kqueue, which reports the end of the write
-      # side to the reader as well.
-      if t.waits.queued == 0:
+      # side to the reader as well. A transport that is closed already, which is how the
+      # h2 mux wakes its reader, would only raise.
+      if t.isOpen and t.waits.queued == 0:
         try:
           discard await noCancel withTimeout(t.flushOut(), closeNotifyMs.milliseconds)
         except CatchableError: discard
@@ -396,7 +400,7 @@ when defined(ssl):
     # here would either be swallowed (hiding the cancel) or re-raised before the SSL
     # is freed (leaking it and its BIOs). Shielding the awaits instead means the
     # teardown always finishes and no cancellation is lost.
-    if not t.transport.isNil and t.waits.queued == 0:
+    if t.isOpen and t.waits.queued == 0:
       try:
         discard await noCancel withTimeout(t.transport.shutdownWait(),
                                            1000.milliseconds)
@@ -425,9 +429,6 @@ when defined(ssl):
 
   proc peerBusy*(t: ChronosTls, last: var int): bool =
     busyPeer(last, t.waits, SocketHandle(t.transport.fd), t.waits.queued > 0)
-
-  proc isOpen*(t: ChronosTls): bool =
-    not t.sslp.isNil and not t.transport.isNil and not t.transport.closed
 
   proc shutdownTransport*(t: ChronosTls) =
     ## Initiate transport close without awaiting, to unblock a reader parked on a

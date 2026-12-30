@@ -573,6 +573,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   connection.** A server that still answered PINGs but no requests got every retry, and all
   later requests to its origin. They share one new connection now, as the documentation said,
   and what is under way on the old one can finish (#528).
+- **asyncdispatch, chronos: an HTTP/2 connection that its server retires leaves no memory
+  behind.** navi still wrote to it after hanging up, and Nim keeps the error of each such write,
+  some 100 bytes, or 2 KB with stack traces.
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as
