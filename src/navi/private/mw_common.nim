@@ -1,25 +1,22 @@
 # Shared middleware factories, `include`d by private/mw_sync (the sync client) and
 # private/mw_async (the asyncdispatch / chronos / js async trio). Each includer
-# defines three seam templates before the include, so cache / rateLimit / bearer /
-# basic can be written once here regardless of backend:
+# defines two seam templates before the include, so cache / bearer / basic can be written
+# once here regardless of backend:
 #
 #   mkMw(ctx, body)   assign `body` to `result` as a NaviMiddleware proc literal
 #                     (sync: a plain `proc(ctx)`; async: a `proc(ctx) {.async.}`)
 #   chainNext(ctx)    invoke the next middleware (sync: `ctx.next()`; async:
 #                     `await ctx.next()`)
-#   paceSleep(ms)     pause `ms` milliseconds (sync: a blocking `os.sleep`; async:
-#                     the backend's `await sleep`)
 #
-# The includers keep only what genuinely differs between backends: the
-# `concurrencyLimit` factory (a no-op on the serial sync client, a Future-parked
-# FIFO on the native async backends, absent on js) and the extra imports each seam
-# needs (`std/os` for the sync sleep, `std/deques` for the async waiter queue).
+# The includers keep what genuinely differs between backends: how `rateLimit` waits, and
+# `concurrencyLimit` (a no-op on the serial sync client, a FIFO queue on the native async
+# backends, absent on js).
 #
 # Not a standalone module -- do not `nim check` this file directly; it is compiled
 # as part of navi/mw.nim and each navi/<backend>/mw.nim.
 
 import std/base64
-import navi/private/mw/[httpcache, ratelimit]
+import navi/private/mw/httpcache
 export httpcache.CacheStore, httpcache.newCacheStore
 
 proc cache*(store = newCacheStore()): NaviMiddleware =
@@ -48,17 +45,6 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
     of fMiss:
       chainNext(ctx)
       store.storeResponse(ctx.req, ctx.res)
-
-proc rateLimit*(perSec: float, burst = 0): NaviMiddleware =
-  ## Token-bucket throttle: at most `perSec` requests/second sustained, up to
-  ## `burst` at once (default ceil(perSec)). Over budget, the request waits its
-  ## turn via `paceSleep` -- a blocking sleep on the serial sync client, an async
-  ## sleep on the async backends.
-  let bucket = newTokenBucket(perSec, burst)
-  mkMw(ctx):
-    let delayMs = bucket.take()
-    if delayMs > 0: paceSleep(delayMs)
-    chainNext(ctx)
 
 proc bearer*(token: string): NaviMiddleware =
   ## Set `Authorization: Bearer <token>` on every request.

@@ -438,6 +438,10 @@ task jsCookieJar, "navi/js opt-in cookie jar runtime test (Node)":
   # Verifies the opt-in jar replays cookies across requests on Node/undici.
   exec "bash tests/interop/js_cookiejar.sh"
 
+task jsMw, "navi/js included middleware runtime test (Node)":
+  # mw.cache and mw.rateLimit on js, against a server that numbers its answers.
+  exec "bash tests/interop/js_mw.sh"
+
 task jsSink, "navi/js response-sink runtime test (Node)":
   # Verifies the gated response sink on js: chunked delivery, bool-stop truncation,
   # the void form, the delivery rule, and throw-on-non-2xx never calling the sink.

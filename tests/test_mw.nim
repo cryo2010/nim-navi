@@ -1,13 +1,13 @@
 ## Batteries middleware: cache + rate-limit cores (unit) and the cache middleware
 ## end to end on the sync client, plus sync factory instantiation.
 
-import unittest
-import std/os
+import std/[unittest, strutils, times, monotimes]
 import navi
 import navi/mw                                   # sync factories: cache/rateLimit/...
 import navi/core/[request, response, headers, url]
 import navi/private/mw/[httpcache, ratelimit]    # the pure cores, for unit tests
 import ./support                                 # CacheSrv / startCache
+import ./support_script
 
 proc req(verb: HttpVerb, url: string, hdrs: openArray[(string, string)] = []): Request =
   Request(verb: verb, url: parseUrl(url), headers: initHeaders(hdrs))
@@ -82,6 +82,14 @@ suite "cache core (RFC 9111 subset)":
     check s.lookup(req(GET, "http://x/g")).kind == fFresh   # renewed
 
 suite "rate-limit core (token bucket)":
+  test "asking without getting a token costs nothing (#547)":
+    let b = newTokenBucket(perSec = 1, burst = 1)
+    let now = epochTime()
+    check b.take(now = now) == 0
+    for _ in 0 ..< 10: check b.take(now = now) == 1000
+    check b.take(now = now - 3600) == 1000        # nor does a clock that is set back
+    check b.take(now = now - 3599) == 0
+
   test "burst tokens go through immediately, then requests are paced":
     let b = newTokenBucket(perSec = 100, burst = 2)
     check b.take() == 0            # burst 1
@@ -139,10 +147,33 @@ suite "cache middleware (sync, end to end)":
     joinThread(th)
     check count == 2
 
-suite "sync factory instantiation":
-  test "every sync factory builds a NaviMiddleware":
-    var cfg = initNaviConfig()
-    cfg.middleware = @[
-      cache(), rateLimit(10), concurrencyLimit(4),
-      bearer("t"), basic("u", "p")]
-    check cfg.middleware.len == 5
+const mwBackendName = "sync"
+template waitFor(x: untyped): untyped = x
+
+include ./mw_batteries_spec
+
+suite "rateLimit (sync)":
+  test "the wait counts against timeouts.total (#547)":
+    let origin = NaviMiddleware(proc(ctx: NaviContext) =
+      ctx.res = initResponse(200, "OK", "HTTP/1.1", initHeaders(), "ok"))
+    let api = withMw(rateLimit(perSec = 0.05, burst = 1), origin)
+    api.config.timeouts.total = 200
+    check api.get("http://mw.test/").status == 200
+    let start = getMonoTime()
+    for _ in 0 ..< 3:
+      expect TimeoutError: discard api.get("http://mw.test/")
+    check (getMonoTime() - start).inMilliseconds < 5000        # and not 20 s each
+
+  test "what is left of timeouts.total bounds the request itself (#547)":
+    var left = 0
+    let api = withMw(
+      NaviMiddleware(proc(ctx: NaviContext) =
+        try: ctx.next()
+        finally: left = ctx.req.deadlineMs),
+      rateLimit(perSec = 20, burst = 1))
+    api.config.timeouts.total = 5000
+    let s = startScript(answer(200), answer(200))
+    discard api.get(s.url)
+    discard api.get(s.url)
+    check left in 1 .. 4990
+    discard s.stop()

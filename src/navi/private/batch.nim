@@ -199,7 +199,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   if client.config.middleware.len > 0:
     for i, target in targets:
       let ctx = NaviContext(req: buildRequest(client.config, GET, target),
-                        clientv: client)
+                        clientv: client, exchange: newExchange(nil))
       try:
         ctx.next()
         result[i] = ctx.res

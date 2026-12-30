@@ -60,7 +60,7 @@ api.config.middleware = @[
 | Step | What it does |
 | --- | --- |
 | `cache(store = newCacheStore())` | Serves fresh GET and HEAD responses from memory and revalidates stale ones with `If-None-Match` or `If-Modified-Since`. Honors `Cache-Control`, `Expires` and `Vary`. Pass one `store` to several clients to share it. |
-| `rateLimit(perSec, burst = 0)` | A token bucket. Over budget, a request waits its turn. `burst` defaults to `perSec`, rounded up. |
+| `rateLimit(perSec, burst = 0)` | A token bucket. Over budget, a request waits its turn, and gives up without using any of the budget when `timeouts.total` is spent. `burst` defaults to `perSec`, rounded up. |
 | `concurrencyLimit(maxInFlight)` | Caps the requests in flight. For the native async clients: it does nothing on the sync client, and `navi/js` does not have it. |
 | `bearer(token)`, `basic(user, pass)` | Set the `Authorization` header. |
 

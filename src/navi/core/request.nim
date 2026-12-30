@@ -5,7 +5,8 @@
 
 import std/[options, json, jsonutils, base64, tables, strutils]
 from std/uri import encodeQuery
-import ./headers, ./url, ./response, ./multipart, ./version, ./cancel
+import ./headers, ./url, ./response, ./multipart, ./version, ./cancel,
+       ./exchange
 import ../backend/api
 from ../backend/timing import maxBudgetMs
 export options, multipart
@@ -203,6 +204,8 @@ type
                                 ## stream) registers a hook here that takes it down, and
                                 ## no new step may begin. On the request because every
                                 ## step has that at hand; set by the engine.
+    exchange*: Exchange         ## what the middleware wants to know about the sending
+                                ## of this request; nil without middleware. Set by `next`.
 
 proc carriesBody*(req: Request): bool =
   ## Whether this request will put content on the wire: a buffered body, a sync

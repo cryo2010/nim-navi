@@ -580,7 +580,8 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     # every attempt. On the async backends `totalMsFor` (via `deadlineMs`) is ignored
     # at connect and `backoffWithinDeadline` only trims a sleep the guard would preempt
     # anyway, so behavior there is unchanged.
-    var deadline = initRetryDeadline(client.config.totalMs)
+    # `deadlineMs` is set already if middleware spent part of the time (sync only).
+    var deadline = initRetryDeadline(totalMsFor(client.config, req))
     # A streamed request body (`bodyStream`) can't be rewound once its producer has
     # advanced, so replaying it would send a truncated body. Such a request is never
     # retried -- not even a provably-unprocessed one, since the producer may already

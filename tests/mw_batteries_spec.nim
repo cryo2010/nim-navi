@@ -1,28 +1,31 @@
-## Shared spec for the batteries middleware, written once and instantiated on each
-## async backend: test_mw_async.nim and test_mw_chronos.nim each import their
-## backend + mw module, define `mwBackendName`, then `include` this.
-## A test added here therefore runs under BOTH backends -- in particular chronos's
-## gcsafe / strict-raises checks -- instead of silently covering only one (which is
-## the whole reason the second file exists). Not named `t*`/`test_*`, so the runner
+## Shared spec for the batteries middleware, written once and instantiated on each native
+## backend: test_mw.nim, test_mw_async.nim and test_mw_chronos.nim each import their
+## backend + mw module, define `mwBackendName`, then `include` this (the sync one with a
+## `waitFor` that does nothing).
+## A test added here therefore runs under ALL of them -- in particular chronos's
+## gcsafe / strict-raises checks. Not named `t*`/`test_*`, so the runner
 ## does not try to compile it standalone.
+
+const fresh60 = ("Cache-Control", "max-age=60")
+
+proc withMw(mws: varargs[NaviMiddleware]): Navi =
+  var cfg = initNaviConfig()
+  cfg.middleware = @mws
+  cfg.throwHttpErrors = false
+  newNavi(cfg)
+
+proc body(api: Navi, url: string, fields: openArray[(string, string)] = []): string =
+  (waitFor api.get(url, headers = initHeaders(fields))).body
 
 suite "cache middleware (" & mwBackendName & ", end to end)":
   test "a fresh response is served from cache without a second request":
-    var count = 0
-    var c = CacheSrv(count: addr count, requests: 1, maxAge: 300)
-    var th: Thread[CacheSrv]
-    startCache(th, c)
-    var cfg = initNaviConfig()
-    cfg.middleware = @[cache()]
-    let api = newNavi(cfg)
-    let url = "http://127.0.0.1:" & $c.port & "/x"
-    check (waitFor api.get(url)).body == "payload"
-    check (waitFor api.get(url)).body == "payload"   # cache hit; no 2nd connection
-    joinThread(th)
-    check count == 1
+    let s = startScript(answer(200, [fresh60], "payload"))
+    let api = withMw(cache())
+    check api.body(s.url) == "payload"
+    check api.body(s.url) == "payload"
+    check s.stop().len == 1
 
-suite mwBackendName & " factory instantiation":
-  test "every async factory builds a NaviMiddleware":
+  test "every factory builds a NaviMiddleware":
     var cfg = initNaviConfig()
     cfg.middleware = @[
       cache(), rateLimit(10), concurrencyLimit(4),

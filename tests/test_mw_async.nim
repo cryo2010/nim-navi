@@ -3,11 +3,14 @@
 ## and runs on this backend). The spec body is shared with test_mw_chronos.nim via
 ## mw_batteries_spec.nim, so a test added there runs under both backends.
 
-import unittest
+import std/[unittest, strutils]
+from std/sequtils import nil
 import navi/asyncdispatch
 import navi/asyncdispatch/mw
-import ./support                     # CacheSrv / startCache
+import ./support_script
+from navi/core/response as navi_errors import nil
 
 const mwBackendName = "asyncdispatch"
 
 include ./mw_batteries_spec
+include ./mw_queue_spec

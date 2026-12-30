@@ -32,7 +32,7 @@ import navi/core/public
 import navi/core/cancel          # armHook, disarmHook
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/retry
-import navi/core/sinkgate
+import navi/core/[sinkgate, exchange]
 import navi/backend/js
 import navi/backend/jsws
 
@@ -56,6 +56,7 @@ type
     idx: int                 ## index of the next middleware to run
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call)
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
+    exchange*: Exchange      ## internal: for navi's own middleware
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.closure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -175,7 +176,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
       # owns the cross-retry timing); use the smaller of the two. A fetch abort is
       # caught below and retried under the normal policy, matching the native
       # backends' retryable per-attempt timeout.
-      let fetchMs = effectiveAttemptMs(client.config.totalMs, client.config.attemptMs)
+      let fetchMs = effectiveAttemptMs(totalMsFor(client.config, req), client.config.attemptMs)
       resp = await fetchExchange(req, nil, fetchMs, cancel,
                                  client.config.maxResponseBytes, userSink, gate)
     except CatchableError as e:
@@ -241,6 +242,9 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
+    ctx.req.exchange = ctx.exchange
+    # `timeouts.total` counts from the start of the call, the middleware included.
+    ctx.req.deadlineMs = ctx.exchange.remainingMs(ctx.clientv.config.totalMs)
     ctx.res = await runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate)
   else:
     let m = mws[ctx.idx]
@@ -318,7 +322,8 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
   if client.config.middleware.len == 0:
     return await runCore(client, req, cancel, userSink, gate)
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
-                        userSink: userSink, gate: gate)
+                        userSink: userSink, gate: gate,
+                        exchange: newExchange(cancel))
   return await runChain(ctx)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

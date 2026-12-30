@@ -71,6 +71,7 @@ nimble httpbin            # full httpbin breadth, 4 clients (needs Docker + open
 nimble chronosCafile      # chronos custom-CA verify (needs openssl + chronos)
 nimble wsjs               # navi/js WebSocket under Node
 nimble jsCookieJar        # navi/js cookie jar under Node
+nimble jsMw               # navi/js included middleware (cache, rateLimit) under Node
 nimble jsWsCodec          # proto/ws frame codec under Node (32-bit `int` target)
 nimble jsSseRetry         # navi/js SSE reconnect delay floor + backoff under Node
 nimble jsEnd              # navi/js errors at the end of a stream under Node
@@ -296,6 +297,7 @@ way its consumers will build it. These jobs are compile-only unless noted.
 | `tests/js_ws_codec.nim` | **yes** (`compile navi/js`) | The sans-io WebSocket codec compiles under `nim js` and its RFC 6455 vectors pass under Node. navi/js does not use `proto/ws` at runtime, but js is navi's only 32-bit-`int` target, so this is where the 64-bit frame-length guards (#285) meet an `int` that can actually truncate |
 | `tests/interop/js_end.sh` | **yes** (`compile navi/js`) | navi/js: after an error every read of a streamed body or an event stream raises it again, and a cancel token ends both |
 | `tests/interop/js_cookiejar.sh` | **yes** (`compile navi/js`) | navi/js opt-in cookie jar replays a cookie across requests under Node (undici has no cookie store), and the default does not |
+| `tests/interop/js_mw.sh` | **yes** (`compile navi/js`) | navi/js `mw.cache` keeps credentials, cookies and redirects apart and `mw.rateLimit` takes nothing from requests that gave up, under Node |
 | `tests/packaging/installed_build.sh` | **yes** (`packaging`; its `--h3` leg as a step of `HTTP/3 interop`) | A consumer built against the **installed** package rather than `--path:src`. Installs the working tree into a throwaway nimble dir, asserts every non-.nim build input under `srcDir` arrived (what a `{.compile.}` pragma or a `staticRead`/`slurp` names in any of the spellings Nim accepts, including the `("x.cpp", "-flags")` tuple, the `{.compile("x.c").}` call form, the paren-less `staticRead "x"` and any of them wrapped across lines; what those C/C++ sources `#include` transitively; and every file with a build-input extension), then compiles and runs a hello world on `navi`, `navi/asyncdispatch` and `navi/chronos` against that install, asserting from the compiler's own module list that it read the install and never the checkout. The `--h3` leg repeats it with `-d:naviHttp3`, which is the step that hands the installed `h3client.cpp` to the C++ compiler, so it runs in the h3 toolchain image. This is the only check that can see an `installExt` gap: #465 shipped `h3client.cpp` without `h3client.h` and every other job stayed green |
 
 ---

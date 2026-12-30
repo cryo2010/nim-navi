@@ -826,7 +826,9 @@ api.config.middleware = @[
   (`max-age`, `no-store`, `no-cache`, `private`), `Expires`, and `Vary`. Pass a
   shared `store` to reuse a cache across clients.
 - **`rateLimit(perSec, burst = 0)`** — token bucket; over budget, a request waits
-  its turn (async: awaits; sync: blocks). `burst` defaults to `ceil(perSec)`.
+  its turn (async: awaits, in order of arrival; sync: blocks). The wait counts against
+  `timeouts.total`, and a request that gives up while it waits uses up nothing of the
+  budget. `burst` defaults to `ceil(perSec)`.
 - **`concurrencyLimit(maxInFlight)`** — caps concurrent in-flight requests (native
   async clients; a no-op on the serial sync client, and omitted on `navi/js`
   where the runtime manages fetch concurrency).

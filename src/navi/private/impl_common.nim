@@ -35,6 +35,7 @@ type
     abort: CancelToken       ## `Request.abort`, kept here because `req` is the
                              ## middleware's to replace
     givenUp: GiveUp          ## when the request counts as given up
+    exchange*: Exchange      ## internal: for navi's own middleware
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.naviMwClosure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -1044,6 +1045,7 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
   throwIfCancelled(ctx.abort)
   if ctx.idx >= mws.len:
     ctx.req.abort = ctx.abort
+    ctx.req.exchange = ctx.exchange
     ctx.res = await doRequest(ctx.clientv, ctx.req, ctx.givenUp, ctx.asyncStream,
                               ctx.userSink, ctx.gate)
   else:
@@ -1120,7 +1122,8 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                        doRequest(client, req, givenUp, asyncStream, userSink, gate),
                        cancel, abort)
   let ctx = NaviContext(req: req, clientv: client, asyncStream: asyncStream,
-                        userSink: userSink, gate: gate, abort: abort, givenUp: givenUp)
+                        userSink: userSink, gate: gate, abort: abort, givenUp: givenUp,
+                        exchange: newExchange(abort))
   return await guard(client.config.totalMs, runChain(ctx), cancel, abort)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
