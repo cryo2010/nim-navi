@@ -92,6 +92,47 @@ suite "streamed responses (" & streamedBackend & ")":
               check api.outcome(origin & path, how) == want
               await api.close()
 
+  when streamedBackend == "sync":        # its producers run inside of `readChunk`
+    test "a handle that its own body producer closes or drops should not crash (#559)":
+      for origin in origins:
+        for (way, want) in {"close": "one", "close, late trailers": "one",
+                            "drop": "onetwo, IOError", "client.close": "onetwo",
+                            "read": "onetwo"}:
+          checkpoint origin & " " & way
+          let api = newApi()
+          var sr: StreamResponse
+          var late = 0
+          var got = ""
+          proc act() =
+            if sr == nil or got.len == 0: return
+            inc late
+            if late != 5: return
+            case way
+            of "drop": sr = nil
+            of "client.close": api.close()
+            of "read":
+              expect IOError: discard sr.readChunk()
+            else: sr.close()
+          let producer: BodyProducer = proc(): string =
+            {.cast(gcsafe), cast(raises: [CatchableError]).}:
+              if way != "close, late trailers": act()
+              elif got.len > 0: late = 4
+              result = if late == 4 and way == "close, late trailers": "" else: "x"
+          let trailers: TrailerProducer = proc(): Headers =
+            {.cast(raises: [CatchableError]).}: act()
+          sr = api.stream(POST, origin & "/slow", body = producer, trailersAtEnd = trailers)
+          try:
+            while true:
+              let piece = sr.readChunk()
+              if piece.len == 0: break
+              got.add piece
+          except CatchableError as e: got.add ", " & $e.name
+          check got == want
+          if sr != nil: sr.close()
+          if way != "client.close":
+            check api.outcome(origin & "/", buffered) == "200 ok"
+          api.close()
+
   when streamedBackend != "sync":
     test "a second readChunk while one is pending should raise, not take its place (#564)":
       scenario:

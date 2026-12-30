@@ -295,8 +295,9 @@ template each*(s: SseStream; ev, body: untyped): untyped =
   ## the stream() `each`, this is a real loop, so break/continue/return work:
   ##   let s = api.sse(url)
   ##   s.each(ev): echo ev.event, ": ", ev.data
+  let stream = s                    # not evaluated anew for each event
   while true:
-    let evOpt = s.next()
+    let evOpt = stream.next()
     if evOpt.isNone: break
     let ev = evOpt.get
     body

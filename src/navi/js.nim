@@ -746,8 +746,9 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
 template each*(s: SseStream; ev, body: untyped): untyped =
   ## Consume events until the stream ends, binding `ev` to each `SseEvent`. A real
   ## loop (over the awaited `next`), so break/continue/return work.
+  let stream = s                    # not evaluated anew for each event
   while true:
-    let evOpt = await s.next()
+    let evOpt = await stream.next()
     if evOpt.isNone: break
     let ev = evOpt.get
     body

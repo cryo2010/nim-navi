@@ -153,6 +153,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **An exception of your own from an async body producer or `trailersAtEnd` arrives as it is
   over HTTP/1.1.** It came out as an `IOError` there, so whether `except MyError` caught it
   depended on the negotiated protocol (#562).
+- **Sync: a `stream()` handle may be closed or dropped by its own body producer, `trailersAtEnd`
+  or sink.** The producer runs inside `readChunk`, which then went on with a connection that
+  was gone and crashed over HTTP/2. After a close that read returns `""` (#559).
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends

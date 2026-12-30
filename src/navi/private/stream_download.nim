@@ -61,7 +61,8 @@ proc close*(sr: StreamResponse) =
   if sr.phase != spOpen: return
   sr.noteSent()
   sr.phase = spClosed
-  closeNow(sr.guard)
+  if sr.reading: sr.up.stopped = true    # by the body producer, under a read: that one
+  else: closeNow(sr.guard)               # still needs the connection, and closes it
 
 proc status*(sr: StreamResponse): int = sr.resp.status
   ## The response status code, available before the body is drained.
@@ -358,7 +359,7 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
-  if sr.failed != nil: sr.failed.again
+  if sr != nil and sr.failed != nil: sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
 proc fail(sr: StreamResponse, e: ref CatchableError) =
@@ -380,12 +381,16 @@ proc readChunk*(sr: StreamResponse): string =
   ## An error ends the exchange and closes the connection: a cap breach, a reset, a
   ## timeout, a cancellation. So "" is only ever the real end of the body: a read after an
   ## error raises that error again. A handle that the caller has closed gives "".
-  if sr.phase != spOpen:
+  if sr == nil or sr.phase != spOpen:
+    if sr == nil: raise sr.unreadable
     if sr.failed != nil: raise sr.failed.again
     return ""
   if sr.reading: raise newException(IOError, oneReadErr)
   sr.reading = true
-  defer: sr.reading = false
+  GC_ref(sr)             # the body producer may drop the last reference of the caller
+  defer:
+    sr.reading = false
+    GC_unref(sr)
   try:
     throwIfCancelled(sr.cancel)
     case sr.kind
@@ -444,6 +449,7 @@ proc readChunk*(sr: StreamResponse): string =
       else: discard
   except CatchableError as e:
     sr.fail(e)
+    if sr.phase == spClosed: return ""         # by the body producer
     raise
 
 proc drain*(sr: StreamResponse, sink: BodySink) =
@@ -455,7 +461,9 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
   ## `readChunk` owns the per-transport decode, size-cap, EOF teardown (pool-return
   ## or close), and error handling for h1/h2/h3 alike, so drain is one loop over it
   ## for every transport (as the h3 arm always was) rather than a per-protocol ladder.
-  if sr.phase != spOpen: raise sr.unreadable
+  if sr == nil or sr.phase != spOpen: raise sr.unreadable
+  GC_ref(sr)                       # as in `readChunk`, for the sink too
+  defer: GC_unref(sr)
   while true:
     let c = sr.readChunk()
     if c.len == 0:

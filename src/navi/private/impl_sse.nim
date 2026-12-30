@@ -436,8 +436,9 @@ template each*(s: SseStream; ev, body: untyped): untyped =
   ## loop (over the awaited `next`), so break/continue/return work:
   ##   let s = await api.sse(url)
   ##   s.each(ev): await handle(ev)
+  let stream = s                    # not evaluated anew for each event
   while true:
-    let evOpt = await s.next()
+    let evOpt = await stream.next()
     if evOpt.isNone: break
     let ev = evOpt.get
     body
