@@ -71,6 +71,11 @@ proc main() {.async.} =
     check("noReplay " & $noReplay, (if noReplay: n == 1 else: n > 1), $n & " requests")
 
   block:
+    let r = await newApi(limit = 3).get(Base & "/token")
+    check("a retry sends the cookies of the answer before it", r.body == "t=2",
+          $r.status & " " & r.body)
+
+  block:
     let api = newApi()
     let r = await api.get(Base & "/bad-date")
     var names = ""

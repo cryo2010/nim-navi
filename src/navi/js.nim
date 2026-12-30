@@ -154,7 +154,6 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   ## are the runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
   ## the caller's gated sink. `deadline` is that of the whole call, whichever `next`
   ## this is.
-  var req = req0
   proc raiseTimeout() =
     raise newException(TimeoutError,
       "navi: request timed out after " & $client.config.totalMs & " ms")
@@ -175,6 +174,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
     if gate != nil: gate.attempt = attempt
     if deadline.isSpent: raiseTimeout()
     var failed = false
+    var req = req0            # a new one each time, for the cookies the jar has by now
     if not client.jar.isNil: applyCookies(client.jar, req)
     try:
       # `fetch` can only bound a whole try, via `AbortSignal.timeout`: by what is left of
