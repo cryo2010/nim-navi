@@ -113,7 +113,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   clients also left their idle connections open, http/1.1, h2 and h3. All of it now goes
   with the client, one from `extend` or in a reference cycle included. A stream or
   WebSocket that is still in use carries on. What is left for `close()`: the connections
-  of an async client that is dropped in a thread whose event loop never runs again (#589).
+  of an async client that is dropped in a thread whose event loop never runs again, or
+  with `--mm:refc` (#589).
+- **`--mm:refc`: a dropped client, stream or WebSocket no longer corrupts the heap.** The
+  destructor allocated memory while the collector was freeing a reference cycle. On sync
+  the connections are still closed. On asyncdispatch and chronos only `close` does that
+  now with `--mm:refc`.
 - **asyncdispatch, chronos: `idleConnTimeout` closes connections on time.** They were closed
   when the next request came, so a client that went quiet kept its sockets, and the
   server's, for good. It now also holds for the shared h2 and h3 connections, which it did

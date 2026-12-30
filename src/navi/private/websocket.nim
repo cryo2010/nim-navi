@@ -255,7 +255,10 @@ proc transportGuard(tr: WsTransport): StreamGuard =
   ## (a raw pointer the GC will not reclaim).
   newStreamGuard(proc() {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
-      try: closeTransport(tr)
+      try:
+        # (No h2 half-close: with `--mm:refc` a destructor must not allocate.)
+        if tr.kind == wkH2: tr.h2c.sock.close()
+        else: closeTransport(tr)
       except Exception: discard)
 
 proc websocketH1(client: Navi, u: Url, headers: Headers,

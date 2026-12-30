@@ -857,7 +857,7 @@ config.maxIdleConns = 100
 config.idleConnTimeout = 90_000   # ms
 ```
 
-Call `close()` when you are done with a client. One that is dropped without it gives back its connections and TLS state too, but only when the garbage collector gets to it. An async client leaves the connections to its event loop, so they stay open if that never runs again, as in a thread that ends: `close()` the client there.
+Call `close()` when you are done with a client. One that is dropped without it gives back its connections and TLS state too, but only when the garbage collector gets to it. An async client leaves the connections to its event loop, so they stay open if that never runs again, as in a thread that ends: `close()` the client there. With `--mm:refc` an async client that is dropped gives back only its TLS state, and a dropped stream or WebSocket of one nothing: `close()` them all.
 
 #### HTTP/2 windows
 

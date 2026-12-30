@@ -116,3 +116,13 @@ iterator drain*[C](pool: Pool[C]): C =
     for e in entries: conns.add e.conn
   pool.idle.clear()
   for c in conns: yield c
+
+iterator drainInPlace*[C](pool: Pool[C]): var C =
+  ## `drain` for a caller that does not wait in between. It allocates nothing, so that a
+  ## destructor can use it with `--mm:refc`.
+  pool.closed = true
+  for c in pool.expired.mitems: yield c
+  pool.expired.setLen(0)
+  for entries in pool.idle.mvalues:
+    for e in entries.mitems: yield e.conn
+  pool.idle.clear()

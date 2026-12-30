@@ -316,18 +316,12 @@ proc closeRaw(ws: WebSocket): Future[void] {.async.} =
 proc orphanGuard(client: Navi, mux: H2Mux): StreamGuard =
   ## The guard for the dedicated h2 connection of a WebSocket (h1: `connGuard`).
   newStreamGuard(proc() {.gcsafe, raises: [].} =
-    runSoon(proc() {.gcsafe, raises: [].} =
-      {.cast(gcsafe).}:
-        try: client.trackOrphan(closeOrphanMux(mux))
-        except Exception: discard))
+    leaveToLoop: client.trackOrphan(closeOrphanMux(mux)))
 
 when defined(naviHttp3):
   proc orphanGuard(client: Navi, qc: QuicConn): StreamGuard =
     newStreamGuard(proc() {.gcsafe, raises: [].} =
-      runSoon(proc() {.gcsafe, raises: [].} =
-        {.cast(gcsafe).}:
-          try: client.trackOrphan(closeOrphanQuic(qc))
-          except Exception: discard))
+      leaveToLoop: client.trackOrphan(closeOrphanQuic(qc)))
 
 proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
                    maxMessageBytes, keepAlive: int,

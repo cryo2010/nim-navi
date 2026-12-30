@@ -47,6 +47,9 @@ A client that is dropped without `close()` gives back its connections and TLS st
 collector gets to it. An async client leaves the connections to its event loop, so they stay open if that never runs
 again, as in a thread that ends: `close()` the client there.
 
+With `--mm:refc` a destructor cannot hand anything to the event loop. An async client that is dropped gives back only its
+TLS state there, and a dropped stream or WebSocket of one nothing, so `close()` them all.
+
 ## Stale connections
 
 A server may close an idle connection at any time. navi checks a connection before it uses it, and drops one that the

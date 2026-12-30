@@ -83,6 +83,13 @@ jobs:
       - name: Run tests
         run: checkmate --loop=3 --loop-in-process --bail --nimflags:"--mm:${{ matrix.mm }}"
 
+      # refc runs a destructor in the middle of a collection, where it must not allocate.
+      - name: Run the tests of dropped clients with --mm:refc
+        if: matrix.mm == 'orc'
+        run: |
+          checkmate --bail --nimflags:"--mm:refc" tests/test_dropped.nim \
+            tests/test_dropped_async.nim tests/test_dropped_chronos.nim
+
   # macOS on Apple Silicon: Homebrew lives under /opt/homebrew, and
   # ossl_rpath.nim has to find OpenSSL 3 there with nothing in a consumer's
   # config. The suite runs under the repo config; the packaging check is the

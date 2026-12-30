@@ -3,12 +3,18 @@
 ## the client's kind without arguments) and `nap` (see
 ## test_dropped.nim), then `include`s this. Not named `t*`, so the runner does not compile it
 ## alone.
-import std/atomics
+import std/[atomics, strutils]
+import navi/core/pool
 import ./support_idle
 when defined(ssl):
   import navi/backend/openssl_ctx
   from navi/backend/lifetime import isClosed
   import ./support_h2answer
+
+const
+  collectsCycles = defined(gcOrc) or defined(gcRefc)
+  closesConns = droppedBackend == "sync" or not defined(gcRefc)
+    ## Whether a dropped client closes its connections: see `leaveToLoop`.
 
 type
   Held = object                    ## what is looked at once the client is gone
@@ -16,6 +22,8 @@ type
   Knot = ref object                ## a client that is part of a reference cycle
     self: Knot
     api: Navi
+    stream: StreamResponse
+    ws: WebSocket
 
 proc newApi(): Navi =
   var cfg = initNaviConfig()
@@ -26,15 +34,21 @@ proc newApi(): Navi =
 proc held(api: Navi): Held =
   Held(contexts: api.config.tls.contextStore, sessions: api.config.tls.sessionCache)
 
+proc allClosed(held: seq[Held]): bool =
+  when defined(ssl):
+    for h in held:
+      if not h.contexts.isClosed: return false
+  true
+
 template dropped(count: Atomic[int], held: seq[Held]) =
   ## Checks that the connections have ended and the TLS state is freed, however soon the
   ## garbage collector gets to it.
   var naps = 0
-  while count.load > 0 and naps < 300:
+  while naps < 300 and ((closesConns and count.load > 0) or not held.allClosed):
     GC_fullCollect()
     await nap(10)
     inc naps
-  check count.load == 0
+  when closesConns: check count.load == 0
   when defined(ssl):
     for h in held:
       check h.contexts.isClosed
@@ -66,7 +80,29 @@ proc droppedSpec(name, url: string, count: ptr Atomic[int]) =
         await pair()
         dropped(count[], all)
 
-    when defined(gcOrc):
+    when droppedBackend != "sync" and closesConns:
+      test "the TLS state goes at once, the connections with the event loop":
+        # The garbage collector may have been in the middle of a change to its tables.
+        scenario:
+          var clients: seq[Navi]
+          step one:
+            let api = newApi()
+            check (await api.get(url)).status == 200
+            clients.add api
+          await one()
+          await nap(20)
+          GC_fullCollect()
+          let (state, pool) = (clients[0].held, clients[0].pool)
+          let pooled = pool.totalIdle
+          clients.setLen(0)
+          GC_fullCollect()
+          check state.contexts.isClosed
+          check pool.totalIdle == pooled
+          await nap(20)
+          check pool.totalIdle == 0
+          dropped(count[], @[state])
+
+    when collectsCycles:
       test "so does one in a reference cycle":
         scenario:
           var all: seq[Held]
@@ -105,3 +141,32 @@ droppedSpec("cleartext", startOrigin(tls = false) & "/ok", addr live)
 when defined(ssl):
   droppedSpec("TLS", startOrigin(tls = true) & "/ok", addr live)
   droppedSpec("http/2", startAnswers() & "/ok", addr support_h2answer.open)
+  when collectsCycles:
+    suite "dropped in reference cycles (" & droppedBackend & ")":
+      test "clients, streams and WebSockets":
+        # Again and again: a collector that a destructor has upset shows it later. The
+        # first kind has made no request.
+        scenario:
+          let (tls, h2) = (startOrigin(tls = true), startAnswers())
+          var all: seq[Held]
+          var kind = 0
+          step knot:
+            let k = Knot(api: newApi())
+            k.self = k
+            case kind
+            of 1: check (await k.api.get(tls & "/ok")).status == 200
+            of 2: k.stream = await k.api.stream(GET, tls & "/ok")
+            of 3: k.stream = await k.api.stream(GET, h2 & "/open")
+            of 4:
+              k.api.config.http = {H2}
+              k.ws = await k.api.websocket(h2.replace("https", "wss") & "/reset-ws")
+            else: discard
+            all.add k.api.held
+          for round in 0 ..< 10:
+            for k in 0 .. 4:
+              kind = k
+              for i in 0 ..< 3: await knot()
+            GC_fullCollect()
+            await nap(1)
+          dropped(live, all)
+          dropped(support_h2answer.open, all)

@@ -85,33 +85,26 @@ proc bodySent*(sr: StreamResponse): bool =
 
 # The guards that dispose of a handle's transport if it is dropped without drain/close.
 # A proc for each, so that the closure captures what it is given and not the handle. The
-# work is left to the event loop (`runSoon`): the garbage collector may be what drops the
-# handle, and it cannot have a mux or a selector change under it.
+# work is left to the event loop.
 
 proc connGuard(conn: Conn, up: StreamUpload): StreamGuard =
   newStreamGuard(proc() {.gcsafe, raises: [].} =
-    runSoon(proc() {.gcsafe, raises: [].} =
-      {.cast(gcsafe).}:
-        stop(up)
-        try: conn.closeSync()
-        except Exception: discard))
+    leaveToLoop:
+      stop(up)
+      conn.closeSync())
 
 proc muxGuard(mux: H2Mux, stream: H2Stream, up: StreamUpload): StreamGuard =
   newStreamGuard(proc() {.gcsafe, raises: [].} =
-    runSoon(proc() {.gcsafe, raises: [].} =
-      {.cast(gcsafe).}:
-        stop(up)
-        try: mux.dropStream(stream)
-        except Exception: discard))
+    leaveToLoop:
+      stop(up)
+      mux.dropStream(stream))
 
 when defined(naviHttp3):
   proc quicGuard(qc: QuicConn, sid: int64, up: StreamUpload): StreamGuard =
     newStreamGuard(proc() {.gcsafe, raises: [].} =
-      runSoon(proc() {.gcsafe, raises: [].} =
-        {.cast(gcsafe).}:
-          stop(up)
-          try: qc.freeStream(sid)
-          except Exception: discard))
+      leaveToLoop:
+        stop(up)
+        qc.freeStream(sid))
 
 proc openH1(client: Navi, conn: Conn, req: Request, up: StreamUpload,
             origin: string): Future[StreamResponse] {.async.} =

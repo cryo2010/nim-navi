@@ -104,8 +104,8 @@ type
 proc closeIdle(pool: Pool[PooledConn[Conn]]) =
   ## Close every idle pooled connection, freeing each one's OpenSSL context.
   ## Shared by `close` and the destructor leak-guard; safe to call twice, since
-  ## `drain` empties the pool. Guarded so it never raises out of a destructor.
-  for pc in pool.drain():
+  ## it empties the pool. Guarded so it never raises out of a destructor.
+  for pc in pool.drainInPlace():
     try: pc.transport.close()
     except CatchableError: discard
 
