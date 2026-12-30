@@ -76,6 +76,25 @@ suite "redirect method rewriting":
     check r.verb == GET
     check r.body == ""
 
+  test "303 leaves a HEAD a HEAD":
+    let r = redirectRequest(req(HEAD, "https://a.test/x"), 303, "https://a.test/y")
+    check r.verb == HEAD
+    check r.body == ""
+
+  test "the fields that describe a body go with it, the others stay":
+    const about = ["content-type", "content-length", "content-encoding", "content-language",
+                   "content-location", "transfer-encoding", "expect", "trailer"]
+    var r = req(POST, "https://a.test/x")
+    for name in about: r.headers.add(name, "x")
+    r.headers.add("accept", "x")
+    for status in [301, 302, 303]:
+      let hop = redirectRequest(r, status, "https://a.test/y")
+      for name in about: check not hop.headers.contains(name)
+      check hop.headers.contains("accept")
+    for status in [307, 308]:
+      let hop = redirectRequest(r, status, "https://a.test/y")
+      for name in about: check hop.headers.contains(name)
+
   test "302 on a POST should degrade to GET":
     let r = redirectRequest(req(POST, "https://a.test/x"), 302, "https://a.test/y")
     check r.verb == GET

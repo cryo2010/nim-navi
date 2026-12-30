@@ -251,6 +251,16 @@ proc redirects() {.async.} =                 # #584
   doAssert api.cookies.len == 2
   let kept = (await api.post(Base & "/to?307%20/echo", body = "user=me")).data
   doAssert kept["method"].getStr == "POST" and kept["body"].getStr == "user=me"
+  let json = (await api.post(Base & "/to?302%20/echo", body = %*{"a": 1})).data
+  doAssert "type" notin json
+  let before = await hits("/ok")
+  for (verb, status) in [(HEAD, 303), (HEAD, 302)]:
+    # A GET would have the body of /ok, which is counted apart from /to.
+    let res = await api.request(verb, Base & "/to?" & $status & "%20/ok?x")
+    doAssert res.status == 200 and res.body == ""
+  doAssert (await hits("/ok")) == before + 2
+  for location in ["ftp://h.test/", "file:///etc/passwd", "data:text/plain,x"]:
+    discard failure(UrlError): discard await api.get(Base & "/to?302%20" & location)
   # Credentials stay with their origin, cookies with their host.
   let auth = initHeaders({"authorization": "Bearer x"})
   let same = (await api.get(Base & "/to?302%20/echo", headers = auth)).data

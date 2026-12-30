@@ -16,11 +16,15 @@ proc shouldFollowRedirect*(status, hops, limit: int; location: string): bool =
 
 proc dropBody(r: var Request) =
   ## Clear the request body when a redirect rewrites the method to GET; the
-  ## trailers belong to the dropped body and go with it.
+  ## trailers and the header fields that describe it belong to the body and go with it.
+  ## With a `Content-Length` of the caller's the server would wait for a body.
   r.body = ""
   r.bodyStream = nil
   r.hasStreamedBody = false
   r.trailers = initHeaders()
+  for name in ["content-type", "content-length", "content-encoding", "content-language",
+               "content-location", "transfer-encoding", "expect", "trailer"]:
+    r.headers.del(name)
 
 proc preservesBody*(status: int, verb: HttpVerb): bool =
   ## Whether `redirectRequest` would carry the request body (and with it a streamed
@@ -60,8 +64,9 @@ proc redirectRequest*(req: Request, status: int, location: string): Request =
     result.headers.del("proxy-authorization")
   case status
   of 303:
-    # 303 See Other always continues with GET and no body.
-    result.verb = GET
+    # 303 See Other always continues without a body, and with GET, but for a HEAD: that
+    # asks for the head of the other resource (RFC 9110 15.4.4).
+    if req.verb != HEAD: result.verb = GET
     result.dropBody()
   of 301, 302:
     # A non-idempotent method degrades to GET (matching fetch/browsers). A method that

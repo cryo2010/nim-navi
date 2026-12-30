@@ -116,6 +116,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **A redirect that drops the request body drops its header fields as well.** A 303, or a
+  301 or 302 to a `POST`, went on as a `GET` with the `Content-Type` of the body, and with
+  the `Content-Length` if the caller had set one, so the server waited for a body.
+- **A `HEAD` that is answered by a 303 stays a `HEAD`**, instead of becoming a `GET` that
+  fetches the body.
 - **Digest: more challenges are answered.** One behind another on the same line
   (`Basic realm="x", Digest ...`), one with escaped quotes or with spaces around `=`, and
   one for a `-sess` algorithm without `qop`, for which the client nonce was never sent (#541).
@@ -261,7 +266,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   `ValueError`; it left the first one waiting for ever (#585).
 - **js: off a browser navi follows redirects itself**, as on the native clients. The
   runtime did, which lost every cookie that a redirect set, so a login failed, sent cookies
-  on to paths they are not for, and ignored `maxRedirects`. In a browser it still does (#584).
+  on to paths they are not for, and ignored `maxRedirects`. In a browser it still does. By
+  the rule of the native clients a 301 or 302 now turns every method but `GET` and `HEAD`
+  into a `GET`, where `fetch` does so for `POST` alone: `DELETE`, `PUT` and `PATCH` change
+  with it (#584).
 - **js: a web worker uses the cookie store of its browser.** navi took it for a runtime
   that has none.
 - **js: Digest authentication works.** `digestAuth` did nothing, and the 401 was returned.

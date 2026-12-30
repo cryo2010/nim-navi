@@ -53,6 +53,7 @@ const paths = {
     {location: r.query.split(' ')[1], 'set-cookie': ['session=abc; Path=/', 'own=1; Path=/to']})),
   '/loop': (c, r) => c.write(answer(302, {location: `/loop?${Number(r.query || 0) + 1}`})),
   '/echo': (c, r) => c.write(answer(200, {}, JSON.stringify({method: r.method, host: r.headers.host,
+    type: r.headers['content-type'],
     cookie: r.headers.cookie, auth: r.headers.authorization, body: r.body.toString('latin1')}))),
   '/events-echo': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
     `data: ${r.headers.cookie}\n\n`)),
