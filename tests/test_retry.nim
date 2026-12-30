@@ -69,13 +69,12 @@ suite "retry backoff (Retry-After)":
 
 suite "retry.noReplay (#538)":
   test "it rules out a retry after an error, whatever the limit and the method":
-    for anyMethod in [false, true]:
-      for verb in [GET, POST]:
-        var p = defaultRetryPolicy()
-        p.limit = 5
-        check shouldRetryAfterError(0, true, anyMethod, verb, p) == (verb == GET or anyMethod)
-        p.noReplay = true
-        check not shouldRetryAfterError(0, true, anyMethod, verb, p)
+    for verb in [GET, POST]:
+      var p = defaultRetryPolicy()
+      p.limit = 5
+      check shouldRetryAfterError(0, true, verb, p) == (verb == GET)
+      p.noReplay = true
+      check not shouldRetryAfterError(0, true, verb, p)
 
   test "a status is an answer and still retried":
     var p = defaultRetryPolicy()

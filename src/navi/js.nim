@@ -247,10 +247,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
       if gate != nil and gate.fed: rethrow e
       # The same request would be refused again, and get the same response.
       if e of ValueError or e of ResponseTooLargeError: rethrow e
-      # The policy loop, as on native: an idempotent verb via `isRetryableVerb`, any verb
-      # when `replayableAnyMethod` holds (a keyed keep-alive race).
-      if not shouldRetryAfterError(attempt, true, replayableAnyMethod(req, e),
-                                   req.verb, policy):
+      if not shouldRetryAfterError(attempt, true, req.verb, policy):
         rethrow e   # not retryable: propagate the fetch error
       failed = true
     finally:

@@ -93,18 +93,30 @@ suite "one deadline for all requests of a call (" & hopsBackend & ")":
 suite "retry.noReplay (" & hopsBackend & ", #538)":
   test "a connection that breaks before the answer is the end, whatever retry.limit is":
     scenario:
-      for (verb, key) in [(GET, ""), (PUT, ""), (POST, "k")]:
+      for verb in [GET, PUT]:
         checkpoint $verb
         for noReplay in [false, true]:
           let api = newApi(limit = 2)
           api.config.retry.maxDelay = 10
           api.config.retry.noReplay = noReplay
-          var h = initHeaders()
-          if key.len > 0: h["idempotency-key"] = key
           hits.store(0)
-          expect IOError: discard await api.request(verb, origin & "/close", headers = h)
+          expect IOError: discard await api.request(verb, origin & "/close")
           check hits.load == (if noReplay: 1 else: 3)
           await api.close()
+
+  test "retry.limit is for retry.methods only, with an Idempotency-Key too (#645)":
+    scenario:
+      for (verb, methods) in [(POST, {GET}), (PUT, {GET}), (GET, {}), (POST, {POST})]:
+        checkpoint $verb & " with " & $methods
+        let api = newApi(limit = 2)
+        api.config.retry.maxDelay = 10
+        api.config.retry.methods = methods
+        hits.store(0)
+        expect IOError:
+          discard await api.request(verb, origin & "/close",
+                                    headers = {"idempotency-key": "k"}.initHeaders)
+        check hits.load == (if verb in methods: 3 else: 1)
+        await api.close()
 
   test "so is an expired timeouts.attempt":
     scenario:

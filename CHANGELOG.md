@@ -202,6 +202,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **`retry.limit` applies to the verbs in `retry.methods` only.** A connection that closed
+  before the answer had a `POST` with an `Idempotency-Key`, or any request that the server
+  proved it had not processed, sent up to `limit` more times, even with `methods` empty. The
+  one replay at once on a broken pooled connection stays as documented. Add `POST` to
+  `methods` to have one retried (#645).
 - **HTTP/2, HTTP/3: a header value with a blank at either end no longer breaks the connection.**
   Over HTTP/1.1 the receiver ignores such a blank, as in `bearerAuth("tok ")`, or
   `bearerAuth("")` for a token that is not set. Over HTTP/2 it makes the request malformed,

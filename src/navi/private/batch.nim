@@ -264,8 +264,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
           # Policy as in `performRequest`.
           let e = raw[k].error
           if e.isFinal or
-             not shouldRetryAfterError(item.attempt, isReplayable(item.req),
-                                       replayableAnyMethod(item.req, e), item.req.verb,
+             not shouldRetryAfterError(item.attempt, isReplayable(item.req), item.req.verb,
                                        client.config.retry): raise e
           again(item)
           backoff = max(backoff, backoffMs(item.attempt, Response(), client.config.retry))

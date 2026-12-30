@@ -671,12 +671,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         # the sink), so once the sink has been fed, propagate rather than retry.
         if gate != nil and gate.fed: raise
         if e.isFinal: raise
-        # An idempotent verb retries via the policy (`isRetryableVerb`); a non-idempotent
-        # one only when `replayableAnyMethod` holds -- a proven-unprocessed error, or an
-        # Idempotency-Key-vouched keep-alive race (see retry.nim). This mirrors Go
-        # net/http's post-write policy and RFC 9110 9.2.2.
-        if not shouldRetryAfterError(attempt, bodyReplayable,
-                                     replayableAnyMethod(req, e), req.verb, policy):
+        if not shouldRetryAfterError(attempt, bodyReplayable, req.verb, policy):
           raise # not retryable: propagate the transport error
       if gotResp and
          not shouldRetryAfterResponse(attempt, resp.status, bodyReplayable,
