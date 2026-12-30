@@ -141,6 +141,16 @@ proc clearTlsSecrets*(client: Navi) =
   clearTlsSecrets(client.config.tls)
 
 # --- request core (wrapped by middleware in request/stream) ---
+proc deliverWhole(resp: Response, sink: BodySink): Future[Response] {.async.} =
+  ## `resp` after the caller's sink got its buffered body in one call. As with one that
+  ## was streamed, `body` is empty then, and `bodyTruncated` set if the sink stopped.
+  var resp = resp
+  let bytes = bytesOfBody(resp.body)   # one array copy, not a char at a time
+  resp.body = ""
+  try: await sink(bytes)
+  except SinkStopSignal: resp.bodyTruncated = true
+  return resp
+
 proc runCore(client: Navi, req0: Request, cancel: CancelToken,
              userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
   ## The innermost `next`: buffered request with the policy navi owns here (cookie
@@ -213,12 +223,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   # from `.text()`, so this shares that path's text lossiness (the streamed sink path
   # above stays binary-clean); a gate miss on js is the rare exception, not the norm.
   if not userSink.isNil and resp.body.len > 0 and not resp.bodyTruncated:
-    let bytes = bytesOfBody(resp.body)   # one array copy, not a char at a time
-    try:
-      await userSink(bytes)
-    except SinkStopSignal:
-      discard
-    resp.body = ""
+    resp = await resp.deliverWhole(userSink)
   result = resp
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
@@ -252,10 +257,7 @@ proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   # The sink gets a body that a middleware put there, `mw.cache` for one, as it would
   # one from the network (the engine's `deliverRest` on the native clients).
   if not ctx.userSink.isNil and not ctx.gate.fed and ctx.res.body.len > 0:
-    let bytes = bytesOfBody(ctx.res.body)
-    ctx.res.body = ""
-    try: await ctx.userSink(bytes)
-    except SinkStopSignal: ctx.res.bodyTruncated = true
+    ctx.res = await ctx.res.deliverWhole(ctx.userSink)
   return ctx.res
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =

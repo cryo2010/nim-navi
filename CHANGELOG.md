@@ -539,7 +539,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   an empty body, which the next request got as a good 200. It is not stored now, and a hit
   is given to the request's sink, with `res.body` empty and `bodyTruncated` set as for a
   response from the network, instead of ending up in `res.body`. So is the response of any
-  middleware that does not call `next`.
+  middleware that does not call `next`. A sink that stops on a body it gets in one call
+  now sets `bodyTruncated`, too.
 - **`mw.cache` leaves alone what it cannot answer.** A GET with a body got the answer to an
   earlier one with another body, and a request with its own condition (`If-None-Match` and
   the like) got one that ignored it. Both go to the server now.

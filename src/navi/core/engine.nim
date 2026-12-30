@@ -27,19 +27,26 @@ const uncleanEofErr* =
   "navi: TLS connection closed without close_notify; response may be truncated"
   # bodyLengthErr is defined in proto/h2/conn (shared with the h2 muxes).
 
+template deliverWhole(resp: Response, sink: untyped) =
+  ## Give the caller's sink a buffered body in one call. As with one that was streamed,
+  ## `resp.body` is empty then, and `bodyTruncated` set if the sink stopped.
+  mixin await
+  let body = move resp.body
+  try:
+    # The wrapped sink is a bare closure (portable to js), so it carries no chronos raises
+    # annotation; navi's contract is it raises at most CatchableError -- discharge
+    # chronos's strict gcsafe/raises here, as the deliverChunk path does.
+    {.cast(gcsafe).}:
+      {.cast(raises: [CatchableError]).}:
+        await sink(body)
+  except SinkStopSignal:
+    resp.bodyTruncated = true
+
 template deliverRest*(ctx: typed) =
   ## Give the caller's sink a body that the middleware chain left in `ctx.res`: one from
-  ## `mw.cache`, or from a middleware that did not call `next`. As with a body from the
-  ## network, `ctx.res.body` is empty then, and `bodyTruncated` set if the sink stopped.
-  mixin await
+  ## `mw.cache`, or from a middleware that did not call `next`.
   if not ctx.userSink.isNil and not ctx.gate.fed and ctx.res.body.len > 0:
-    let body = move ctx.res.body
-    try:
-      {.cast(gcsafe).}:
-        {.cast(raises: [CatchableError]).}:
-          await ctx.userSink(body)
-    except SinkStopSignal:
-      ctx.res.bodyTruncated = true
+    deliverWhole(ctx.res, ctx.userSink)
 
 proc noteStart(req: Request) =
   ## For the `Exchange`: an attempt begins. A later digest answer or a redirect
@@ -681,20 +688,8 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     # set, the body was not already streamed to it (bodyTruncated) and a buffered body
     # remains, deliver the whole (already decodeBody-decoded) body in ONE sink call,
     # then clear it. This is the single place the delivery rule is enforced; the
-    # streaming drain sites are just an optimization the gate may skip. A `false`
-    # returned on this single call does NOT set bodyTruncated (the body WAS fully
-    # transferred), so the wrapped sink's SinkStopSignal is caught and discarded here.
+    # streaming drain sites are just an optimization the gate may skip.
     when compiles(await userSink("")):
       if not userSink.isNil and resp.body.len > 0 and not resp.bodyTruncated:
-        try:
-          # The wrapped sink is a bare closure (portable to js), so it carries no
-          # chronos raises annotation; navi's contract is it raises at most
-          # CatchableError -- discharge chronos's strict gcsafe/raises here, as the
-          # deliverChunk path does.
-          {.cast(gcsafe).}:
-            {.cast(raises: [CatchableError]).}:
-              await userSink(resp.body)
-        except SinkStopSignal:
-          discard
-        resp.body = ""
+        deliverWhole(resp, userSink)
     resp
