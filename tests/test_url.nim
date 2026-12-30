@@ -79,6 +79,17 @@ suite "the form in which a URL is sent":
     check h2ConnectHeaderList(u, "websocket", initHeaders()).contains((":path", sent))
     check ("GET " & sent & " HTTP/1.1\r\n") in upgradeRequest(u, "key", initHeaders())
 
+  test "a joined or resolved target should be escaped once, after its dots are worked in":
+    let base = join("http://h.test/v 1?k=a b", "x y/z%20?q=c d")
+    check $base == "http://h.test/v%201/x%20y/z%20?k=a%20b&q=c%20d"
+    check join("", $base).requestTarget == base.requestTarget
+    for (location, target) in {"../a b/./c%20d": "/v%201/a%20b/c%20d", "/x/../../e f?g h": "/e%20f?g%20h",
+                               "%2e%2e/i j": "/v%201/x%20y/%2e%2e/i%20j"}:
+      let next = base.resolve(location)
+      check next.requestTarget == target
+      check next.resolve($next).requestTarget == target
+      check next.absoluteTarget == "http://h.test" & target
+
   test "everything else should be sent as given":
     let odd = "/a\"b<c>d{}|\\^`'%?q=\"<>#"          # what curl sends as well
     check parseUrl("http://h.test" & odd).requestTarget == odd[0 .. ^2]

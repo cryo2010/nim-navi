@@ -302,11 +302,13 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
   rreq.abort = abort
   var source = source
   let digestOrigin = originKey(rreq.url)   # digest creds only for this origin
+  var answered = false          # this hop's Authorization answers a digest challenge
   var hops = 0
   let limit = client.config.redirectLimit
   while true:
     throwIfCancelled(source.cancel)
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
+    let ownCookie = rreq.headers.contains("cookie")    # not the jar's
     applyCookies(client.jar, rreq)
     let proxy = resolveProxy(client.config, rreq.url)
     rreq.applyProxy(proxy)
@@ -327,17 +329,14 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
     # redirect target (redirectRequest strips Authorization on a cross-origin hop,
     # so without it the "no authorization header" test would pass and digest would
     # bypass that protection); mirrors the buffered path's maybeDigest.
-    if handle.status == 401 and mayResend and client.config.auth.kind == akDigest and
-       originKey(rreq.url) == digestOrigin and
-       not rreq.headers.contains("authorization"):
-      let chal = bestChallenge(handle.headers.getAll("www-authenticate"))
-      if chal.isSome:
-        let auth = digestAuthHeader(client.config.auth.user, client.config.auth.pass,
-                                    $rreq.verb, rreq.url.requestTarget, chal.get)
-        if auth.len > 0:
-          await handle.close()
-          rreq.headers["authorization"] = auth
-          continue
+    if mayResend and originKey(rreq.url) == digestOrigin:
+      let auth = digestAnswer(client.config.auth, rreq, handle.resp)
+      if auth.len > 0:
+        await handle.close()
+        rreq.headers["authorization"] = auth
+        answered = true
+        if not ownCookie: rreq.headers.del("cookie")   # the 401 may have set one
+        continue
     let location = handle.headers.get("location")
     let keepsBody = preservesBody(handle.status, rreq.verb)
     if shouldFollowRedirect(handle.status, hops, limit, location) and
@@ -346,7 +345,8 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
       if not keepsBody:
         source.producer = nil
         source.trailersAtEnd = nil
-      rreq = redirectRequest(rreq, handle.status, location)
+      rreq = redirectRequest(rreq, handle.status, location, answered)
+      answered = false
       inc hops
     else:
       return handle
@@ -373,7 +373,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                     asyncStream: AsyncBodyProducer = nil): Future[StreamResponse]
                     {.async.} =
   ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
-  let totalMs = client.config.totalMs
+  let totalMs = client.config.streamMs
   # The whole-exchange deadline starts before the open, so the open and the body
   # reads share ONE total budget, just as sync's Conn.deadline (set at connect)
   # persists from connect through the body.
@@ -422,7 +422,8 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   ## `trailers` are sent after the body. `trailersAtEnd` is asked for more of them once
   ## the body has ended, for a caller that does not know them earlier.
   ##
-  ## `totalMs` bounds the OPEN phase (connect + TLS + request + response headers,
+  ## `timeouts.total` or `timeouts.attempt`, whichever is smaller (a stream is one
+  ## attempt), bounds the OPEN phase (connect + TLS + request + response headers,
   ## across every redirect/digest hop) via `guard`, consistent with the buffered
   ## `request` path, and then -- matching the sync backend's absolute `Conn`
   ## deadline -- continues to bound the body reads: the same total budget is an

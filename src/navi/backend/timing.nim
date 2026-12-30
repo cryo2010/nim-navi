@@ -20,14 +20,18 @@ proc establishMs*(connectMs, fallbackMs: int, defaultMs = 0): int =
 const maxBudgetMs* = high(int32).int
   ## The longest budget worth telling apart from "no limit": about 24 days.
 
+proc budgetMs*(ms: int): int =
+  ## A configured limit as one to compute with, 0 .. `maxBudgetMs`. One near `high(int)`
+  ## or `low(int)` would otherwise overflow the clock arithmetic, which is a Defect.
+  clamp(ms, 0, maxBudgetMs)
+
 const naviTimerSliceMs* = 1000
   ## The longest timer that a bounded wait of an async client sets. Neither event loop can
   ## drop a timer before it is due, so a longer limit is waited for in slices of this.
 
 proc deadlineAfter*(ms: int): MonoTime =
-  ## The moment `ms` from now, clamped to 0 .. `maxBudgetMs`: a configured timeout near
-  ## `high(int)` would otherwise overflow the clock arithmetic, which is a Defect.
-  getMonoTime() + initDuration(milliseconds = clamp(ms, 0, maxBudgetMs))
+  ## The moment `ms` from now, clamped by `budgetMs`.
+  getMonoTime() + initDuration(milliseconds = budgetMs(ms))
 
 proc remainingMs*(deadline: MonoTime): int =
   ## Milliseconds left until `deadline` (may be <= 0 once it has lapsed).

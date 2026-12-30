@@ -750,8 +750,9 @@ proc encodeH3Fields*(fields: openArray[(string, string)]): string =
   ## Serialize name/value pairs to the "name\nvalue\n..." wire form the C driver reads
   ## (request headers and request trailers). "" when there are none. `\n` is the field
   ## delimiter, so a name/value must not contain one; the engine's `validateRequest`
-  ## (engine.nim) rejects CR/LF/NUL in every header/trailer before this runs, which is
-  ## what keeps this format unambiguous. Do not weaken that invariant (#279).
+  ## (engine.nim), and `checkHandshake` for a WebSocket, rejects CR/LF/NUL in every
+  ## header/trailer before this runs, which is what keeps this format unambiguous. Do
+  ## not weaken that invariant (#279).
   for (k, v) in fields:
     result.add k; result.add '\n'; result.add v; result.add '\n'
 

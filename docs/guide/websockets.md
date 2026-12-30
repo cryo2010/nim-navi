@@ -36,7 +36,7 @@ await ws.close()
 
 It works on all four clients and takes `ws://` and `wss://` URLs. `http` and `https` are mapped to them.
 
-- `send` sends text. Pass `binary = true` to send bytes.
+- `send` sends text, which must be UTF-8, or it raises a `ValueError`. Pass `binary = true` to send bytes.
 - `receive` always returns a whole message. navi reassembles fragments and answers pings for you.
 - [Middleware](/guide/middleware) does not apply to `websocket()`.
 
@@ -59,9 +59,10 @@ A close is reported once. A `receive` after it, or after your own `close`, raise
 waiting while you close, and messages that had arrived but not been received are dropped. Once a WebSocket has
 failed, every later `receive` raises that error again.
 
-::: details Reserved codes
-1005, 1006 and 1015 never appear on the wire (RFC 6455, 7.4.1), so `close(code)` raises a `ValueError` for them
-while a frame would still go out. After the peer has closed, passing its code back with `ws.close(msg.closeCode)`
+::: details Codes and reasons that `close` takes
+`code` can be 1000 to 1003, 1007 to 1014, or 3000 to 4999 for your own use, and `reason` is UTF-8 of up to 123 bytes.
+`close` raises a `ValueError` for anything else while a frame would still go out. 1005, 1006 and 1015 never appear on
+the wire (RFC 6455, 7.4.1). After the peer has closed, passing its code back with `ws.close(msg.closeCode)`
 is a safe no-op.
 
 On `navi/js` the runtime sends no code but 1000 and 3000 to 4999. With any other, the frame has none.
@@ -81,21 +82,22 @@ except WsHandshakeError as e:
   echo "refused with ", e.status
 ```
 
-A server that refuses the handshake raises `WsHandshakeError`, an `IOError` with its `status` and `headers`. This
+A server that refuses the handshake, or selects a subprotocol or an extension that you did not offer, raises
+`WsHandshakeError`, an `IOError` with its `status` and `headers`. This
 section applies to the native clients: on `navi/js` the runtime does the handshake and ignores custom headers.
 
 ## Limits
 
 Pass `maxMessageBytes` to bound a message. A larger one closes the connection with code 1009 and raises
-`WsMessageTooLarge`.
+`WsMessageTooLarge`, as soon as the header of a frame tells that it will not fit.
 
 ```nim
 let ws = api.websocket("wss://example.com/socket", maxMessageBytes = 8 * 1024 * 1024)
 ```
 
 ::: warning Set it for servers you do not trust
-It is `0`, unlimited, by default, and a peer can grow one message forever with continuation frames. It is the only
-size limit on a WebSocket: `maxResponseBytes` does not apply.
+It is `0` by default. That limits a single frame to 64 MiB, but a peer can grow one message forever with continuation
+frames. `maxResponseBytes` does not apply to a WebSocket.
 :::
 
 ## Detecting a dead peer
@@ -119,7 +121,7 @@ To stop waiting for a message without closing the socket, set [`timeouts.read`](
 
 ## Streaming large messages
 
-A message can be streamed frame by frame instead of being held in memory. `ws.stream()` reads the next inbound
+A message can be streamed in chunks instead of being held in memory. `ws.stream()` reads the next inbound
 message, and `ws.stream(writer)` sends one:
 
 ::: code-group
@@ -147,15 +149,22 @@ ws.stream(writer):
 :::
 
 **Reading.** `reader.kind` tells text from binary. If a close came instead of a message, it is `wmClose` and
-`reader.closeCode` has the code. `maxMessageBytes` does not apply here, so bound what you store. As with
+`reader.closeCode` has the code. You get one chunk per frame, or chunks of at most 64 KiB if the frame is larger. No size
+limit applies here, not even `maxMessageBytes`, so bound what you store. A message that a close or a lost connection
+cuts off raises `IOError`, and `reader.closeCode` tells why. As with
 [downloads](/guide/downloads#pull-with-a-handle), `break` cannot leave `each`. Raise to stop early, which closes the
 connection.
 
 **Writing.** Leaving the block sends the final frame. Use `ws.streamBinary(writer)` for a binary message. An
-exception inside the block closes the connection, since half a message cannot be completed.
+exception inside the block closes the connection, since half a message cannot be completed. While the block is open
+no other message can start: `send` and a second `stream(writer)` raise `WsBusyError`, in the block and in any other
+task. That is an `IOError` which says that the WebSocket is fine: try again after the block.
+
+`return` and `break` finish the message as well. They never raise: if the message cannot be finished, the connection is
+closed, and the next `send` or `receive` raises.
 
 On `navi/js` the runtime owns the framing: a streamed read gives you the message as one chunk, and a streamed write
-is buffered until the block ends.
+is buffered until the block ends, where `return` and `break` raise if it cannot be sent.
 
 ## Over HTTP/2 and HTTP/3
 

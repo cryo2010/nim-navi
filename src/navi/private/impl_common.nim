@@ -35,6 +35,9 @@ type
     abort: CancelToken       ## `Request.abort`, kept here because `req` is the
                              ## middleware's to replace
     givenUp: GiveUp          ## when the request counts as given up
+    exchange: Exchange       ## for navi's own middleware
+    deadline: RetryDeadline  ## `timeouts.total`, to see what still fits in: a wait, or a
+                             ## retry. The guard around the request enforces it
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.naviMwClosure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -1031,10 +1034,12 @@ template guardedAttempt*(client, startReq, resp, attemptMs, cancel,
 
 proc doRequest(client: Navi, req0: Request, givenUp: GiveUp,
                asyncStream: AsyncBodyProducer = nil,
-               userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
+               userSink: BodySink = nil, gate: SinkGate = nil,
+               callEnds = RetryDeadline()): Future[Response] {.async.} =
+  ## `callEnds` is `timeouts.total` of a call that began before this: by middleware.
   var req = req0
   req.bodyStream = req.bodyStream.within(givenUp)     # maybe a middleware's own
-  result = performRequest(client, req, nil, asyncStream, userSink, gate)
+  result = performRequest(client, req, nil, asyncStream, userSink, gate, callEnds)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -1050,24 +1055,30 @@ proc cookies*(client: Navi): seq[StoredCookie] =
 proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## Run the rest of the chain: the next middleware, or -- once they are
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
+  ## Not before the first call has ended, though: there is one `ctx` for all of them.
   let mws = ctx.clientv.config.middleware
   throwIfCancelled(ctx.abort)
   if ctx.idx >= mws.len:
     ctx.req.abort = ctx.abort
+    ctx.req.attach ctx.exchange
     ctx.res = await doRequest(ctx.clientv, ctx.req, ctx.givenUp, ctx.asyncStream,
-                              ctx.userSink, ctx.gate)
+                              ctx.userSink, ctx.gate, ctx.deadline)
   else:
-    let m = mws[ctx.idx]
+    let at = ctx.idx
     inc ctx.idx
     # The public NaviMiddleware type is a plain closure (portable to js), so it
     # carries no chronos raises annotation. Middleware raise at most CatchableError
     # (navi's error contract; CancelledError is one, so cancellation still flows),
     # which we assert here to satisfy chronos's strict effect tracking.
-    {.cast(raises: [CatchableError]).}:
-      await m(ctx)
+    try:
+      {.cast(raises: [CatchableError]).}:
+        await mws[at](ctx)
+    finally: ctx.idx = at
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()
+  deliverRest(ctx)
   return ctx.res
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
@@ -1130,7 +1141,9 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                        doRequest(client, req, givenUp, asyncStream, userSink, gate),
                        cancel, abort)
   let ctx = NaviContext(req: req, clientv: client, asyncStream: asyncStream,
-                        userSink: userSink, gate: gate, abort: abort, givenUp: givenUp)
+                        userSink: userSink, gate: gate, abort: abort, givenUp: givenUp,
+                        exchange: newExchange(abort, not userSink.isNil),
+                        deadline: initRetryDeadline(client.config.totalMs))
   return await guard(client.config.totalMs, runChain(ctx), cancel, abort)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

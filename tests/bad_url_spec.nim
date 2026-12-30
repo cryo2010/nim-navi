@@ -43,7 +43,8 @@ suite "a URL that is not http(s), " & backendName:
 
   test "what only navi itself uses should not be exported":
     check not (declared(requireHttp) or declared(parseWsUrl) or declared(accepts) or
-               declared(tlsName))
+               declared(tlsName) or declared(parsePort) or declared(parseSeconds) or
+               declared(exchangeOf) or declared(noteStart))
 
   test "a middleware's URL should be refused as well":
     let peer = startHeads(answer(200))

@@ -4,6 +4,9 @@
 
 FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e AS build
 WORKDIR /build
+# navi's Nim dependency: checksums (Digest auth).
+COPY tests/packaging/nimble_deps.sh ./
+RUN sh nimble_deps.sh checksums
 COPY src ./src
 COPY demos/hello/hello.nim ./hello.nim
 RUN nim js --path:src -d:release --hints:off -o:hello.js hello.nim

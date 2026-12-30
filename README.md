@@ -86,7 +86,7 @@ discard main()
 - **Streaming** uploads (chunked) and downloads (with backpressure)
 - **Server-Sent Events (SSE)** with transparent reconnection (WHATWG `EventSource`)
 - **Retries** with capped exponential backoff, honoring `Retry-After`
-- **Redirects** with method rewrites and cross-origin `Authorization` / `Proxy-Authorization` stripping
+- **Redirects** with method rewrites and cross-origin `Authorization` / `Proxy-Authorization` / `Host` stripping
 - **Throw-on-non-2xx** by default, opt-out available
 - **Decompression**: automatic gzip, deflate, brotli and zstd response decompression
 - **Charset decoding:** `res.text` decodes UTF-8, US-ASCII, Latin-1, Windows-1252, UTF-16 LE/BE
@@ -158,7 +158,7 @@ nimble add navi
     OpenSSL in the app and sign it with your own identity.
   - **`--app:staticlib`** has no link step, so the host application must add the
     rpath (`-Wl,-rpath,/opt/homebrew/opt/openssl@3/lib`) itself.
-- For `import navi/js`: nothing beyond Nim. Compile with `nim js` and run in a browser or on Node 18+ (which provides a global `fetch`); no `-d:ssl`, since the runtime handles TLS.
+- For `import navi/js`: nothing beyond Nim and `checksums`. Compile with `nim js` and run in a browser or on Node 18+ (which provides a global `fetch`); no `-d:ssl`, since the runtime handles TLS.
 
 ## Choosing a client
 
@@ -218,16 +218,17 @@ Two clients carry caveats:
   `-d:ssl` build (plaintext `http` does not). HTTP/3 (opt-in via `-d:naviHttp3`)
   is available here too, as on the other OpenSSL clients.
 - **`navi/js` runs on `fetch`/`WebSocket`,** so the platform owns connections,
-  cookies, redirects, decompression, and TLS; navi keeps request building,
+  decompression, and TLS; navi keeps request building,
   retries, throw-on-non-2xx, and middleware. Its WebSocket wraps the native one, so
   custom handshake headers are ignored and the runtime handles ping/pong. On a
   runtime with no cookie store (Node, Deno, Bun, Workers), navi keeps its own
-  cookie jar automatically so cookies persist across requests; in a browser the
-  store handles that. Either way it needs no configuration.
+  cookie jar and follows redirects itself, as on the native clients; in a browser
+  both are the platform's, and `maxRedirects` has no effect. Either way it needs no
+  configuration.
 
 ### The browser client (`navi/js`)
 
-`import navi/js` compiles with `nim js` and runs over the runtime's `fetch`, so the platform handles TLS, HTTP-version negotiation, redirects, cookies, and decompression. navi keeps the request building, retries, throw-on-non-2xx, and (async) middleware. It has no connection pool, streaming uploads are unavailable, and `res.httpVersion` is empty because `fetch` does not expose it. Cookies persist automatically with no configuration: in a browser the store handles them, and on a runtime without one (Node, Deno, Bun, Workers) navi keeps its own jar. Middleware is async, as on the other async clients.
+`import navi/js` compiles with `nim js` and runs over the runtime's `fetch`, so the platform handles TLS, HTTP-version negotiation, and decompression. navi keeps the request building, retries, throw-on-non-2xx, and (async) middleware. It has no connection pool, streaming uploads are unavailable, a `GET` or `HEAD` cannot have a body, and `res.httpVersion` is empty because `fetch` does not expose it. Cookies persist automatically with no configuration: in a browser the store handles them, and on a runtime without one (Node, Deno, Bun, Workers) navi keeps its own jar. The same goes for redirects: a browser follows them out of sight, whatever `maxRedirects` says, and elsewhere navi does. Middleware is async, as on the other async clients.
 
 ```nim
 import navi/js
@@ -297,15 +298,15 @@ let api = newNavi(config)
 | `idleConnTimeout` | `int` | `0` | Evict and close an idle pooled connection after this many ms; `0` = no timeout. |
 | `maxIdleConns` | `int` | `0` | Global cap on idle pooled connections; `0` = unlimited. |
 | `maxIdleConnsPerHost` | `int` | `0` | Idle pooled connections kept per origin; `0` = default (8). |
-| `maxRedirects` | `int` | `20` | Redirects to follow; `0` disables. |
+| `maxRedirects` | `int` | `20` | Redirects to follow; `0` disables. No effect in a browser, which follows them itself. |
 | `maxResponseBytes` | `int` | `0` | Max response body size in bytes; `0` is unlimited. |
 | `middleware` | `seq[NaviMiddleware]` | `@[]` | Onion-style steps wrapping each request. |
-| `prefixUrl` | `string` | `""` | Base URL that relative request targets resolve against. |
+| `prefixUrl` | `string` | `""` | Base URL that relative request targets are appended to. A query in it goes with every request. |
 | `proxy` | `string` | `""` | Proxy URL (`http://`, `https://`, or `socks5://`/`socks5h://`, with optional `user:pass@`); `""` falls back to `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`. Anything else raises `ValueError` in `newNavi`, as does any value on `navi/js`. |
 | `retry.limit` | `int` | `2` | Retry attempts; `0` disables. |
 | `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms. |
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs eligible for retry. |
-| `retry.noReplay` | `bool` | `false` | Never re-send a request whose connection broke before an answer; the error is raised instead. See [Retries](#retries). |
+| `retry.noReplay` | `bool` | `false` | Never re-send a request that failed without an answer, whatever `retry.limit` is; the error is raised instead. See [Retries](#retries). |
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Response statuses that trigger a retry. |
 | `throwHttpErrors` | `bool` | `true` | Raise `HttpError` on a non-2xx response. |
 | `unixSocket` | `string` | `""` | Dial this Unix socket path instead of TCP (POSIX; native clients); the URL host is used only for the Host header and TLS SNI. Bypasses proxies. |
@@ -610,8 +611,9 @@ does not), and a port must be a number from 1 to 65535. A host must not contain 
 control character or any of `\ % " < > @ ^ { | }` or a backtick, only an IPv6 address may
 stand in brackets, and a user name or password needs `%5B` and `%5D` for its own. The same
 goes for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is
-not followed. A target without a scheme is resolved against `prefixUrl`; without that, only a web page's
-own URL can complete it (`navi/js`).
+not followed. A target without a scheme is resolved against `prefixUrl`; without that, only
+a web page's own URL can complete it (`navi/js`). There the runtime reads the `Location` of a
+redirect, by the rules of `fetch`.
 
 A space, a control character or a non-ASCII byte in the path or the query is sent as `%XX`,
 and what is escaped already stays as it is. CR, LF and NUL raise `UrlError`. Escape what
@@ -640,22 +642,24 @@ api.config.retry.maxDelay = 30_000                # cap the wait between attempt
 
 ```nim
 let api = newNavi()
-api.config.retry.limit = 0
-api.config.retry.noReplay = true   # each request is sent at most once, or raises
+api.config.retry.noReplay = true   # a request that fails without an answer raises
+api.config.retry.limit = 0         # and no status is retried either
 ```
+
+`noReplay` rules out every re-send after an error, those of `limit` and after a `timeouts.attempt` included, since the server may have acted on the request. A status that `retry.statuses` lists is an answer, and is still retried up to `limit` times. With both settings each request is sent at most once.
 
 Redirects and digest challenges are still answered with a new request, and a request that finds no HTTP/3 connection still goes to HTTP/2 or HTTP/1.1, since nothing has been sent then.
 
 ### Timeouts
 
-Set `config.timeouts.total` to bound the whole request, including all retries and their backoff (raising `TimeoutError`). The async clients (asyncdispatch/chronos/js) enforce it with an outer guard that aborts in-flight IO; the sync client enforces it cooperatively, at each connect and read boundary.
+Set `config.timeouts.total` to bound the whole request, including all retries and their backoff, redirects, and whatever middleware adds, as one deadline (raising `TimeoutError`). For `parallel()` it bounds the whole batch. The async clients (asyncdispatch/chronos/js) enforce it with an outer guard that aborts in-flight IO; the sync client enforces it cooperatively, at each connect and read boundary.
 
 ```nim
 let api = newNavi()
 api.config.timeouts.total = 5000  # 5s; 0 (default) disables. Raises TimeoutError.
 ```
 
-`timeouts.attempt` bounds a **single attempt** instead (connect plus that try's reads and redirect hops). The effective budget for a try is `min(attempt, remaining total)`. Unlike a `total` expiry, which is terminal, an `attempt` expiry is **retryable** under the normal policy, so a slow attempt is abandoned and re-tried against a fresh connection while `total` still caps the whole request:
+`timeouts.attempt` bounds a **single attempt** instead (connect plus that try's reads, its redirect hops and the answer to a digest challenge). The effective budget for a try is `min(attempt, remaining total)`. Unlike a `total` expiry, which is terminal, an `attempt` expiry is **retryable** under the normal policy, so a slow attempt is abandoned and re-tried against a fresh connection while `total` still caps the whole request. A `stream()` is a single attempt, from the connect to the end of the body, and is not retried, so the smaller of the two bounds it:
 
 ```nim
 let api = newNavi()
@@ -676,12 +680,12 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 
 - **connect** and **read** are enforced on the native clients (sync, asyncdispatch, chronos).
 - **read** also ends a request, or a WebSocket send, whose data the peer has stopped taking. The wait for an answer starts once the peer's system has taken all of the upload, on Linux and macOS; elsewhere navi cannot see that, and it starts with the last write. What the peer's own system has taken but its application has not read yet is visible to nobody, and it announces room in steps (up to about 1 MB), so keep `read` longer than the slowest peer you accept needs to work through one step and to answer.
-- **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime. Nothing is lost by that, and the WebSocket stays open: the next `receive` goes on where this one stopped. (Over h2 the bound is the connection's, which ends.)
-- Every timeout is cut to about 24 days, so a very large number means "practically never".
+- **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime. Nothing is lost by that, and the WebSocket stays open: the next `receive` goes on where this one stopped. (Over h2 on the async clients the bound is the connection's, which ends.)
+- Every timeout is cut to about 24 days, so a very large number means "practically never"; a negative one is `0`, no limit.
 - **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by **total** or **attempt**.
 - Over HTTP/3, **connect** bounds the QUIC handshake. Without it the handshake may take half of what **attempt** and **total** leave, so that a request on a network that drops UDP can still fall back to h2/h1 in time, and 30 seconds if neither is set. **read** does not bound a handshake, on TCP or QUIC.
 - **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
-- On `navi/js` only **total** and **attempt** apply (via `AbortSignal.timeout` — `fetch` hides the connect/read phases).
+- On `navi/js` only **total** and **attempt** apply, since `fetch` hides the connect/read phases. **total** covers all of a call there too: middleware, a producer that is drained first, retries with their backoff, and the opening of a `websocket()`.
 
 All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
 
@@ -744,7 +748,11 @@ A client that acts for several users, as a proxy does, must not mix up their coo
 is sent as ever. (Native clients only.)
 
 > [!NOTE]
-> `__Host-` and `__Secure-` name-prefixed cookies are enforced per RFC 6265bis (rejected unless Secure over https, and for `__Host-` also host-only with `Path=/`).
+> `__Host-` and `__Secure-` name-prefixed cookies are enforced per RFC 6265bis (rejected unless Secure over https, and for `__Host-` also host-only with `Path=/`). Without TLS a server cannot set, replace, delete or shadow a `Secure` cookie.
+>
+> The jar holds 180 cookies per domain and 3,000 in total; when it is full, expired cookies make room first. Then the site with the most cookies gives some up: those set without TLS first, then those that have not been used for longest. A site is the last two labels of a domain; where strangers share those, as under `co.uk`, the last three decide next. A cookie of more than 4,096 bytes (name and value) is not stored, and the `Cookie` line of a request has at most 8,190 bytes, since many servers refuse a longer one.
+>
+> A `Domain` that is a top-level domain or part of an IP address is refused. There is no public suffix list, so `Domain=co.uk` from `shop.co.uk` is accepted.
 
 ### Middleware
 
@@ -793,7 +801,8 @@ proc refreshToken(ctx: NaviContext): Future[void] {.async.} =
 
 Middleware wraps the whole request including the built-in retries and redirects,
 so it runs once per call; to act on each retry, implement the retry loop in a
-middleware. It does not apply to `websocket()`.
+middleware: each `next()` runs the whole rest of the chain again. On the async clients
+wait for one `next()` before you call another, since they share the `ctx`. It does not apply to `websocket()`.
 
 Per-instance config is captured by a middleware factory (or kept on the
 `NaviContext`). Write middleware the same way on every async client
@@ -830,19 +839,33 @@ api.config.middleware = @[
 - **`cache(store = newCacheStore())`** — serves fresh GET/HEAD responses from an
   in-memory store, revalidates stale ones with `If-None-Match`/`If-Modified-Since`
   (refreshing on `304`), and stores cacheable responses. Honors `Cache-Control`
-  (`max-age`, `no-store`, `no-cache`, `private`), `Expires`, and `Vary`. Pass a
-  shared `store` to reuse a cache across clients.
+  (`max-age`, `no-store`, `no-cache`, `private`, `must-revalidate`), `Expires`, `Age` and
+  `Vary`, and `Cache-Control` on the request (`no-store`, `no-cache`, `max-age`,
+  `min-fresh`, `max-stale`, and `only-if-cached`, which gives a 504 on a miss). A
+  successful PUT, POST, PATCH or DELETE drops what is stored for its URL. Pass a
+  shared `store` to reuse a cache across clients. `newCacheStore(maxBytes = 64 MiB,
+  maxEntries = 10_000)` sets its limits: beyond them the least recently used responses are
+  dropped, and one over a quarter of `maxBytes` is not stored.
+  A response is only reused for the `Authorization` and `Host` it was fetched with, and `Vary` sees the
+  request as it is sent, jar cookies included. What else tells users apart (a client
+  certificate, or a cookie or API key header that the server does not name in `Vary`) is
+  not known to the cache: give such clients a store each. The answer to a redirected
+  request is not stored.
 - **`rateLimit(perSec, burst = 0)`** — token bucket; over budget, a request waits
-  its turn (async: awaits; sync: blocks). `burst` defaults to `ceil(perSec)`.
+  its turn (async: awaits, in order of arrival; sync: blocks). The wait counts against
+  `timeouts.total`, and a request that gives up while it waits uses up nothing of the
+  budget. One whose turn would come too late raises `TimeoutError` without waiting for it. `burst` defaults to `ceil(perSec)`.
 - **`concurrencyLimit(maxInFlight)`** — caps concurrent in-flight requests (native
   async clients; a no-op on the serial sync client, and omitted on `navi/js`
   where the runtime manages fetch concurrency).
 - **`bearer(token)`**, **`basic(user, pass)`** — set the `Authorization` header.
 
 Because middleware wraps `request()` only (not `stream()`/`sse()`), the cache
-serves and stores buffered responses; streamed responses are not cached. Order
+serves and stores buffered responses; streamed responses are not cached. A hit is given to
+the request's `sink`, if it has one, but what a sink got from the network is not stored. Order
 matters (outermost first): put `cache` before `rateLimit` so cache hits are not
-counted against the budget.
+counted against the budget, and `bearer`, `basic` or a step of your own that sets
+credentials before `cache`, which has to know them.
 
 ### Decompression
 
@@ -1009,7 +1032,8 @@ The **delivery rule** is that only the body of the response actually surfaced to
 reaches the sink. A redirect hop, a digest 401 challenge, a retryable status that is
 retried, and (with `throwHttpErrors` on) a thrown non-2xx body never do; on a thrown
 non-2xx the `HttpError.response.body` still carries the buffered body, and the sink
-is not called. `HEAD`, `204`, and `304` responses have no body, so the sink is never
+is not called. A response from middleware, such as a hit in `mw.cache`, is handed to it in
+one call. `HEAD`, `204`, and `304` responses have no body, so the sink is never
 called for them. A gzip/deflate/br/zstd body is decoded before it reaches the sink.
 
 On a `-d:naviHttp3` build the HTTP/3 leg buffers the final body internally and then
@@ -1112,7 +1136,7 @@ front. `trailersAtEnd` is called once, after the producer has reported end of bo
   tell you that the server took the whole body.
 - **An error is not an end.** Once a read has raised, every later one raises that error too;
   `""` only ever means that the body is complete (or that you closed the handle).
-- **`close`, the `CancelToken` and `timeouts.total` stop the upload** as well as the
+- **`close`, the `CancelToken`, `timeouts.total` and `timeouts.attempt` stop the upload** as well as the
   download, whether or not you are reading at that moment. On chronos the producer's pending chunk is cancelled; asyncdispatch cannot
   cancel, so there it is dropped when it arrives. Do `close` a handle you give up on: a
   producer written in the proc that holds the handle shares its environment and keeps it
@@ -1216,9 +1240,9 @@ http/1.1 connections, its shared h2 and HTTP/3 connections, its Alt-Svc cache, i
 cookie jar and its TLS session cache, and anything the stream learns (a cookie, an
 `Alt-Svc` advertisement) lands there too. So repeated `sse()` calls cost no extra
 handshake, and an origin the client already knows speaks h3 is dialled over HTTP/3
-from the stream's **first** request, with `reconnect` off as well as on. Only three
-config values are overridden, since an SSE stream is long-lived: `maxResponseBytes`
-and `timeouts.total` go to 0 on every client, and `timeouts.read` goes to 0 on the
+from the stream's **first** request, with `reconnect` off as well as on. A few
+config values do not apply, since an SSE stream is long-lived: `maxResponseBytes`,
+`timeouts.total` and `timeouts.attempt` are off on every client, and `timeouts.read` goes to 0 on the
 async clients (on the **sync** client it is instead set *from* `idleTimeoutMs`, since
 a blocking read needs a socket-level bound to come back from a wedged server).
 
@@ -1267,7 +1291,7 @@ anything of the client's;
 for any other request, and it is final: whatever still needs a new connection
 raises `ClientClosedError`, also a connect that was under way, and an event stream ends
 instead of reconnecting. On `navi/js` events go through `fetch`, so any method/headers
-work and chunks are decoded as UTF-8 text.
+work there too, and the client's `close()` ends its streams at once.
 
 ### WebSocket
 
@@ -1300,7 +1324,8 @@ await ws.close()
 `receive` returns a `WsMessage`: `kind` is `wmText`, `wmBinary`, or `wmClose`; `data`
 is the payload (or the reason on a close); `closeCode` is set on `wmClose`. navi
 answers pings automatically and reassembles fragmented messages, so `receive` always
-yields a whole message. Middleware does not apply to `websocket()`.
+yields a whole message. A relative URL is resolved against `prefixUrl`, as for a request.
+Middleware does not apply to `websocket()`.
 
 `closeCode` reports what the peer actually sent, following RFC 6455 7.1.5, and two of
 its values never appear on the wire:
@@ -1314,21 +1339,29 @@ its values never appear on the wire:
 The same codes surface on the streaming path (`WsReader.closeCode`) and on `navi/js`.
 Because 1005 and 1006 are reserved for local use they are never written into a close
 frame: navi's echo of a codeless close is itself a close frame with an empty body, and
-`close(code)` rejects 1005/1006/1015 while a frame would still go out. (On `navi/js` the
+`close(code)` raises `ValueError` for them, as for every code but 1000 to 1003, 1007 to 1014
+and 3000 to 4999, while a frame would still go out. (On `navi/js` the
 runtime sends no code but 1000 and 3000 to 4999: with any other the frame has none.) Mirroring a
 received code back on teardown (`ws.close(msg.closeCode)`) is a safe no-op: the socket
 is already closed by then, so nothing is sent.
 
+Text has to be UTF-8, and the reason of a close as well, with at most 123 bytes: `send` and
+`close` raise `ValueError` for anything else, since the peer would have to end the connection.
+Send other data with `binary = true`. Text from the peer that is not UTF-8 raises `ValueError`
+too, and closes with 1007.
+
 To negotiate a subprotocol, offer it in the `headers` argument and read the server's
 choice from `ws.protocol` ("" for none); `ws.headers` has the whole handshake response.
-A server that refuses the handshake raises `WsHandshakeError` (an `IOError`) with its
-`status` and `headers`. `ws.abort()` drops the connection without a close frame, which
+A server that refuses the handshake, or selects a subprotocol or an extension that you did
+not offer, raises `WsHandshakeError` (an `IOError`) with its `status` and `headers`. `ws.abort()` drops the connection without a close frame, which
 the server sees as 1006. (Native clients only.)
 
 Pass `maxMessageBytes` to bound a reassembled message; a peer can otherwise grow a
-single message without limit via continuation frames. When a message exceeds the cap,
-`receive` closes the connection with code 1009 (Message Too Big; `navi/js` cannot send
-one) and raises `WsMessageTooLarge`. It is `0` (unlimited) by default, so set it for untrusted servers.
+single message without limit via continuation frames. As soon as the header of a frame tells
+that a message will exceed the cap, `receive` closes the connection with code 1009 (Message
+Too Big; `navi/js` cannot send one, and gets the whole message first) and raises
+`WsMessageTooLarge`. It is `0` by default, which limits only a single frame, to 64 MiB, so set
+it for untrusted servers, or above 64 MiB for a peer that sends larger frames.
 It is the only size bound on a WebSocket: `config.maxResponseBytes` caps response
 bodies and never a WebSocket tunnel, over h1, h2 or h3 alike (the tunnel is neither
 capped nor content-decoded).
@@ -1381,13 +1414,25 @@ Nim). Over h2/h3 the handshake uses the `:protocol` pseudo-header (no
 h2/h3 selected without TLS, or against a server that does not accept Extended
 CONNECT), `websocket()` raises `ProtocolError` rather than silently downgrading.
 
-For a large message you can stream it a frame at a time instead of buffering the whole
+For a large message you can stream it in chunks instead of buffering the whole
 thing, mirroring HTTP `stream()` and a streamed request body. `ws.stream()` returns a reader for the
-next inbound message (`kind` tells you text vs binary); consume it with `each` (one
-chunk per frame). `ws.stream(writer): …` sends the next message as fragments, `write`
+next inbound message (`kind` tells you text vs binary); consume it with `each`: one
+chunk per frame, or chunks of at most 64 KiB as they arrive if the frame is larger.
+`ws.stream(writer): …` sends the next message as fragments, `write`
 each chunk, and the final frame is sent automatically on block exit (use `streamBinary`
-for a binary message). `maxMessageBytes` does not apply to the streaming read -- you
-bound your own sink.
+for a binary message). Neither `maxMessageBytes` nor the 64 MiB limit applies to the
+streaming read -- you bound your own sink.
+A message that a close or a lost connection cuts off raises `IOError` from `each` and
+`readChunk`, and `reader.closeCode` tells why.
+While a `ws.stream(writer)` block is open no other message can start: `send` and a second
+`stream(writer)` raise `WsBusyError`, in the block and in any other task. That is an
+`IOError` which says that the WebSocket is fine, so a heartbeat task can skip a beat. Pings,
+pongs and `close` pass. (`navi/js` sends the message whole when the block ends, and refuses
+nothing.)
+
+`return` and `break` leave the block and finish the message as well. They never raise: if the
+message cannot be finished, the connection is closed, the next `send` raises, and so does
+`receive`. (On `navi/js` they raise the error themselves.)
 
 ```nim
 let reader = ws.stream()               # sync; `await ws.stream()` on the async clients
@@ -1403,11 +1448,8 @@ A close can end a streamed read instead of a message: the reader's `kind` is the
 `wmClose` and `reader.closeCode` carries the reason -- the peer's code, `closeNoStatus`
 (1005) when it sent none, or `closeAbnormal` (1006) when the transport just ended with
 no close frame. The same three codes come back from `receive` as `msg.closeCode`, and
-`closeNormal`/`closeGoingAway`/`closeProtocolError`/`closeMessageTooBig`/`closeNoStatus`/
-`closeAbnormal` are exported by all four clients. 1005, 1006 and 1015 are reserved for
-local use (RFC 6455 7.4.1), so `close()` refuses to send them -- but only while a frame
-would actually go out, which makes mirroring a reported code back (`ws.close(msg.closeCode)`)
-a safe no-op after the peer has already closed.
+`closeNormal`/`closeGoingAway`/`closeProtocolError`/`closeInvalidPayload`/
+`closeMessageTooBig`/`closeNoStatus`/`closeAbnormal` are exported by all four clients.
 
 ```nim
 let reader = ws.stream()
@@ -1443,6 +1485,8 @@ let api = newNavi(config)
 
 api.config.auth = bearerAuth("token")  # or basicAuth("user", "pass"); safe any time
 ```
+
+A redirect to another origin does not get `Authorization`, whether it comes from `auth` or from a header you set. navi cannot tell which other headers are secret, so a credential in a header of its own, such as `X-Api-Key`, follows a redirect to any host, as with curl. Set `maxRedirects = 0` for a server you do not trust with that.
 
 The proxy URL scheme selects the kind:
 

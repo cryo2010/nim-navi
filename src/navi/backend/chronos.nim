@@ -646,9 +646,11 @@ proc gracefulShutdown*(transport: StreamTransport) {.async.} =
   ## bare EOF); Microsoft's own guidance is to `shutdown` first, which is what the
   ## asyncdispatch client's `shutdownConn` already does. Best effort and bounded:
   ## a peer that never drains its receive buffer must not turn `close` into a hang.
+  ## `noCancel`, as in `ChronosTls.close`: a cancellation caught here would be lost.
   if transport.isNil: return
   try:
-    discard await withTimeout(transport.shutdownWait(), shutdownGraceMs.milliseconds)
+    discard await noCancel withTimeout(transport.shutdownWait(),
+                                       shutdownGraceMs.milliseconds)
   except CatchableError: discard          # already reset / closed: nothing to flush
 
 proc close*(c: Conn): Future[void] {.async.} =

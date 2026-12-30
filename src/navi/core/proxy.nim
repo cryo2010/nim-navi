@@ -27,9 +27,8 @@ proc parsePort(source, s: string, default: int): int =
   if s.len == 0: return default
   for c in s:
     if c notin Digits: bad(source, "the proxy URL has an invalid port")
-  result = if s.len > 5: 0 else: parseInt(s)
-  if result < 1 or result > 65535:
-    bad(source, "the proxy URL has a port out of range")
+  result = parsePort(s)
+  if result == 0: bad(source, "the proxy URL has a port out of range")
 
 proc parseTarget(raw, source: string): ProxyTarget =
   ## Parse a proxy URL into a dial target. Empty `raw` -> a direct target.
@@ -106,14 +105,6 @@ proc parseTarget(raw, source: string): ProxyTarget =
   result.id = (if socks: "socks5" else: scheme) & "://" & host.toLowerAscii & ":" &
               $result.port & "#" & toHex(hash((user, pass)))
 
-proc parseNoProxyPort(s: string): int =
-  ## 1..65535, or 0 for anything else.
-  if s.len notin 1 .. 5: return 0
-  for c in s:
-    if c notin Digits: return 0
-  result = parseInt(s)
-  if result > 65535: result = 0
-
 proc parseNoProxyEntry(raw: string): NoProxyEntry =
   ## One NO_PROXY entry, in the forms curl and Go agree on: `*`; a name, which stands
   ## for its subdomains too, with or without a leading dot; an address, IPv6 with or
@@ -136,7 +127,7 @@ proc parseNoProxyEntry(raw: string): NoProxyEntry =
   let colon = s.rfind(':')
   if colon >= 0:
     host = s[0 ..< colon]
-    port = parseNoProxyPort(s[colon + 1 .. ^1])
+    port = parsePort(s[colon + 1 .. ^1])
     if port == 0: return
     if parseIpLiteral(host, ip):
       if ip.v6 and host[0] != '[': return     # `fe80::1%en0:80`, `1::2:99999`

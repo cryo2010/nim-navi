@@ -77,6 +77,20 @@ suite "a name server that does not answer, " & backendName:
     sync api.close()
     answerDns(1)
 
+  test "the lookup for a redirect should get what the first request left of the limit":
+    answerDns(0)
+    let slow = startHops() & "/slow-to-name"
+    for streamed in [false, true]:
+      let api = bounded(connect = 60_000, total = if streamed: 0 else: 2_000)
+      if streamed: api.config.timeouts.attempt = 2_000
+      let start = getMonoTime()
+      if streamed:
+        expect TimeoutError: discard sync api.stream(GET, slow)
+      else: check "timed out" in api.whyNot(slow)
+      check (getMonoTime() - start).inMilliseconds in 1_900'i64 .. 3_200'i64   # not 3500
+      sync api.close()
+    answerDns(1)
+
   test "many silent names should not hold up the others, or lose anybody":
     answerDns(0)
     let api = bounded(connect = 1)

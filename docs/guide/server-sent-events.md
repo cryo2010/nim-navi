@@ -77,8 +77,8 @@ nothing, so leave out the `await`.
 
 ## Limits and timeouts
 
-An event stream is open-ended, so three settings of the client do not apply to it: `maxResponseBytes`,
-`timeouts.total` and `timeouts.read`. `idleTimeoutMs` takes over from the last one. A single event is capped at
+An event stream is open-ended, so four settings of the client do not apply to it: `maxResponseBytes`,
+`timeouts.total`, `timeouts.attempt` and `timeouts.read`. `idleTimeoutMs` takes over from the last one. A single event is capped at
 16 MiB. To bound a whole stream, count in your loop.
 
 The rest of the client's live configuration does apply.
@@ -107,4 +107,4 @@ without a limit, while your own requests on that connection still stop at `maxRe
 A stream of the sync client shares mutable state with its client (the pool, the cookie jar, the HTTP/3
 connections), so use both from the same thread.
 
-On `navi/js` events go through `fetch`, so any method and headers work there too, and chunks are decoded as UTF-8.
+On `navi/js` events go through `fetch`, so any method and headers work there too.

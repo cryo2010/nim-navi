@@ -31,6 +31,7 @@ proc main() {.async.} =
   doAssert "unsupported URL scheme 'ftp'" in refused(api.websocket("ftp://h.test/"))
   doAssert "no host" in refused(api.get("https:///x"))
   doAssert "malformed URL host or port" in refused(api.get("http://h.test:80:80/x"))
+  doAssert "CR, LF" in refused(api.get("http://h.test/a\r\nX: 1"))
   doAssert "no scheme" in refused(api.get("/x"))          # `fetch` would dial the host "x"
 
   # `fetch` would go to evil.test, and navi send it the cookies of good.test.
@@ -48,9 +49,24 @@ proc main() {.async.} =
     let got = $asked()
     doAssert got.toLowerAscii == dialled.toLowerAscii, got
 
+  # A WebSocket's URL: joined to `prefixUrl` first, then read as the runtime reads it.
+  let prefixed = newNavi()
+  prefixed.config.prefixUrl = "https://h.test/v1?k=1"
+  for (url, dialled) in {"/chat": "wss://h.test/v1/chat?k=1", "ws://o.test/": "ws://o.test/"}:
+    discard prefixed.websocket(url)
+    let got = $asked()
+    doAssert got == dialled, got
+  var why = ""
+  try: discard await prefixed.websocket("/a\r\nX: 1")       # the runtime would drop these
+  except ValueError as e: why = e.msg
+  doAssert "CR, LF" in why and asked() == "", why
+
   setPage("https://page.test/")                           # now there is a base URL
   discard await api.get("/x?q=1")
-  doAssert asked() == "/x?q=1"
+  doAssert asked() == "https://page.test/x?q=1"
+
+  setPage("about:blank")
+  doAssert "invalid URL" in refused(api.get("/x"))
 
   # Not only at `newNavi`: ignoring one would send the request around the proxy (#587).
   for unix in [false, true]:

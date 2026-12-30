@@ -1,7 +1,7 @@
 # Hardening Guide
 
 navi is **secure by default**: certificate and hostname verification are on,
-credentials never cross an origin boundary on a redirect, cookies are re-scoped
+`Authorization` never crosses an origin boundary on a redirect, cookies are re-scoped
 per host, and a hostile server's ability to make the client allocate, wait, or
 retry is bounded. See [THREAT_MODEL.md](THREAT_MODEL.md) for what that covers.
 
@@ -303,8 +303,8 @@ consequences worth knowing when you set a cap:
   content-decoded (a `content-encoding` on the handshake's 2xx is ignored), so there
   is no decompression bomb for the cap to guard against there. Bound a WebSocket with
   `maxMessageBytes` on `websocket()` (a larger message closes with 1009 and raises
-  `WsMessageTooLarge`), and set it for untrusted servers, since it defaults to
-  unlimited.
+  `WsMessageTooLarge`), and set it for untrusted servers, since by default only a
+  single frame is limited, to 64 MiB.
 * **HTTP/3 buffered responses are capped per connection, not per request.** The h3
   driver enforces the cap while it buffers a whole response in C memory, and a shared
   h3 connection carries the cap of whichever client opened it. navi hands it the cap
@@ -317,6 +317,25 @@ consequences worth knowing when you set a cap:
   `ResponseTooLargeError`. So an SSE stream reads unbounded over a connection your
   capped requests share, and your own `stream()` on it still stops at your cap.
 
+### Response cache (`mw.cache`)
+
+```nim
+import navi/mw
+config.middleware = @[mw.cache(newCacheStore(maxBytes = 16 * 1024 * 1024,
+                                             maxEntries = 1000))]
+```
+
+Defaults: 64 MiB and 10,000 responses for each store. The server decides what is stored and
+for how long, so the limits, not `max-age`, bound the memory. Bodies, headers, keys and an
+estimate of the overhead count; the least recently used responses are dropped first, and one
+over a quarter of `maxBytes` is not stored.
+
+A store may be shared by clients with different `Authorization`: a response is only reused
+for the credentials it was fetched with, of which the store keeps a hash. Do not share one
+between users that are told apart by something else (a client certificate, or a cookie or
+API key header that the server does not name in `Vary`), and put a middleware that sets
+credentials before `mw.cache`.
+
 ### Redirects
 
 ```nim
@@ -325,8 +344,9 @@ config.maxRedirects = 0     # or a small number
 
 Default `20`. `0` returns the 3xx as-is so you can inspect `Location` before
 following (useful against SSRF). Regardless of this value, navi strips
-`Authorization` and re-scopes cookies across an origin change, so credentials do
-not leak on a followed redirect.
+`Authorization` and re-scopes cookies across an origin change, so those credentials do
+not leak on a followed redirect. A secret in a header of its own, such as `X-Api-Key`,
+does follow to the new host: use `0` if the server might send you elsewhere.
 
 ### Timeouts
 
@@ -505,6 +525,7 @@ config.auth = basicAuth("user", "pass")   # or bearerAuth("token"), etc.
 ```
 
 `Authorization` set via `config.auth` (or a header) is applied to every request
-and stripped when a redirect crosses to a different origin, so a credential is
+and stripped when a redirect crosses to a different origin, so it is
 never sent to a host that did not originally receive it. Secrets placed directly
-in a URL query string are not managed by navi.
+in a URL query string or in a custom header such as `X-Api-Key` are not managed by
+navi: the latter follows a redirect to any host.
