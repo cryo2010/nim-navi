@@ -21,7 +21,7 @@ import pkg/chronos
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ../core/cancel     # Request.abort
 from ../core/headers import wireCap
-import ./quic, ./lifetime, ./timing
+import ./quic, ./lifetime, ./timing, ./chronos_timers, ./resolve_chronos
 export quic
 
 proc sockSend(fd: cint, buf: pointer, len: csize_t, flags: cint): int
@@ -254,12 +254,21 @@ proc abandon(a: Attempt) {.async: (raises: []).} =
   await noCancel a.done.cancelAndWait()
   a.qc.release()                      # it may have finished too, just later
 
-proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsConfig,
-                            connectMs = 0, totalMs = 0,
-                            authority = ""): Future[QuicConnChronos] {.async.} =
-  ## `openConnChronos` to a host already resolved to the numeric addresses `ips`.
-  ## Exported for the interop tests; navi reaches it through `openConnChronos`.
-  let dial = initH3Dial(ips, connectMs, totalMs, tls)
+proc lookUp(dial: H3Dial, host: string, tls: TlsConfig) {.async.} =
+  requireOpen(tls.contextStore)
+  let looking = lookUpChronos(host)
+  let hook = onClose(tls.contextStore, proc() = looking.cancelSoon())
+  try: discard await looking.withinMs(dial.lookUpMs)
+  finally:
+    forget(tls.contextStore, hook)
+    await noCancel looking.cancelAndWait()
+  dial.resolved(host, if looking.completed: looking.value
+                      else: (ips: @[], why: "the connect was given up"))
+
+proc openConn(dial: H3Dial, host: string, port: int, sni: string, tls: TlsConfig,
+              authority: string): Future[QuicConnChronos] {.async.} =
+  ## Race the addresses of `dial`, or those of `host` unless that is "".
+  if host.len > 0: await dial.lookUp(host, tls)
   var live: seq[Attempt]
   var winner: QuicConn
   let race = Race()
@@ -298,6 +307,13 @@ proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsCo
   asyncSpawn reader(winner)
   return winner
 
+proc openConnAcrossChronos*(ips: seq[string], port: int, sni: string, tls: TlsConfig,
+                            connectMs = 0, totalMs = 0,
+                            authority = ""): Future[QuicConnChronos] =
+  ## `openConnChronos` to a host already resolved to the numeric addresses `ips`.
+  ## Exported for the interop tests; navi reaches it through `openConnChronos`.
+  openConn(initH3Dial(ips, connectMs, totalMs, tls), "", port, sni, tls, authority)
+
 proc openConnChronos*(host: string, port: int, sni: string, tls: TlsConfig,
                       connectMs = 0, totalMs = 0,
                       authority = ""): Future[QuicConnChronos] =
@@ -316,13 +332,7 @@ proc openConnChronos*(host: string, port: int, sni: string, tls: TlsConfig,
   ## failure is raised through (as of chronos 4.6 on Nim 2.2.10; `startNext`,
   ## `h3Refusal`). What the opener below and its callers raise still costs that much,
   ## which the Alt-Svc backoff keeps rare.
-  var ips: seq[string]
-  try: ips = h3Addrs(host, port, tls)
-  except CatchableError as e:
-    result = newFuture[QuicConnChronos]("navi.h3.open")
-    result.fail(e)
-    return
-  openConnAcrossChronos(ips, port, (if sni.len > 0: sni else: host), tls,
-                        connectMs, totalMs, authority)
+  openConn(initH3Dial(@[], connectMs, totalMs, tls), host, port,
+           (if sni.len > 0: sni else: host), tls, authority)
 
 include ./quic_common

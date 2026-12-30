@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # navi/js SSE reconnect-delay runtime test (#291): run the navi/js SSE client under
 # Node against a server that sends `retry: 0` and one that answers 200 and closes
-# with no events. Verifies the floor under the reconnect delay and the backoff on
-# repeated empty connects. Needs Node 18+ (global fetch) and a Nim toolchain.
+# with no events. Verifies the floor under the reconnect delay, the backoff on
+# repeated empty connects and the end at a 204. Needs Node 18+ (global fetch) and a
+# Nim toolchain.
 # `nim check -b:js` is not enough (a prior js bug shipped that way), so this runs
 # the compiled JS under Node.
 set -euo pipefail
@@ -17,7 +18,7 @@ trap cleanup EXIT
 
 cat > "$work/server.mjs" <<'JS'
 import http from 'node:http';
-let flapHits = 0;
+let flapHits = 0, overHits = 0;
 const head = {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache'};
 const server = http.createServer((req, res) => {
   if (req.url === '/floor') {
@@ -29,6 +30,13 @@ const server = http.createServer((req, res) => {
     flapHits++;
     res.writeHead(200, head);
     res.end(flapHits > 4 ? 'data: done\n\n' : '');
+  } else if (req.url === '/over') {
+    // One event, then: do not come back.
+    if (overHits++ > 0) { res.writeHead(204); res.end(); return; }
+    res.writeHead(200, head);
+    res.end('data: last\n\n');
+  } else if (req.url === '/hits') {
+    res.end(String(overHits));
   } else {
     res.writeHead(404); res.end('nope');
   }

@@ -80,11 +80,11 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## connection of its own (never the client's h3 table), so each `sse()` and each
   ## reconnect over h3 pays its own QUIC handshake, resumed from the shared TLS
   ## session cache. The config the stream runs with differs from the
-  ## caller's in exactly four places: `maxResponseBytes` and `timeouts.total` are off
-  ## (an SSE stream is long-lived), `timeouts.read` is set FROM `idleTimeoutMs` (not
-  ## off: a blocking read needs a socket-level bound to come back from a wedged
-  ## server), and `timeouts.connect` is clamped to `idleTimeoutMs` when it is unset or
-  ## larger. The cap being OFF reaches a pooled h2 connection the caller opened WITH a
+  ## caller's in exactly five places: `maxResponseBytes`, `timeouts.total` and
+  ## `timeouts.attempt` are off (an SSE stream is long-lived), `timeouts.read` is set
+  ## FROM `idleTimeoutMs` (not off: a blocking read needs a socket-level bound to come
+  ## back from a wedged server), and `timeouts.connect` is clamped to `idleTimeoutMs`
+  ## when it is unset or larger. The cap being OFF reaches a pooled h2 connection the caller opened WITH a
   ## cap, because the cap is applied per stream, and the caller's own requests on that
   ## connection keep theirs (#466).
   ##
@@ -128,6 +128,7 @@ proc sse*(client: Navi, target: string, verb = GET,
   if idleTimeoutMs > 0 and (cfg.timeouts.connect <= 0 or cfg.timeouts.connect > idleTimeoutMs):
     cfg.timeouts.connect = idleTimeoutMs
   cfg.timeouts.total = 0
+  cfg.timeouts.attempt = 0      # as long-lived as `total` would have it
   var h = headers
   if not h.contains("accept"): h["accept"] = "text/event-stream"
   if not h.contains("cache-control"): h["cache-control"] = "no-cache"
@@ -144,7 +145,7 @@ proc sse*(client: Navi, target: string, verb = GET,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
-    idleTimeoutMs: min(idleTimeoutMs, maxBudgetMs), parser: initSseParser(lastEventId))
+    idleTimeoutMs: budgetMs(idleTimeoutMs), parser: initSseParser(lastEventId))
   result.openConn()            # eager: validate the initial response, fail fast
   result.started = true
 

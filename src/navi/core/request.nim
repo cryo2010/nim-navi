@@ -5,9 +5,10 @@
 
 import std/[options, json, jsonutils, base64, tables, strutils]
 from std/uri import encodeQuery
-import ./headers, ./url, ./response, ./multipart, ./version, ./cancel
+import ./headers, ./url, ./response, ./multipart, ./version, ./cancel,
+       ./exchange
 import ../backend/api
-from ../backend/timing import maxBudgetMs
+from ../backend/timing import budgetMs
 export options, multipart
 
 type
@@ -59,14 +60,15 @@ type
     methods*: set[HttpVerb]         ## verbs eligible for retry (idempotent by default)
     statuses*: seq[int]             ## response statuses that trigger a retry
     maxDelay*: int                  ## upper bound on the wait between attempts, ms
-    noReplay*: bool                 ## never re-send a request because its connection
-                                    ## broke before an answer. By default an idempotent
-                                    ## or keyed request that meets a stale pooled
-                                    ## connection goes out once more on a fresh one,
-                                    ## outside `limit` and unseen by the caller. With
-                                    ## `limit = 0` and this set, a request is sent at
-                                    ## most once and the error is raised (redirects and
-                                    ## a digest challenge are still answered)
+    noReplay*: bool                 ## never re-send a request that failed without an
+                                    ## answer: the error of the first try is raised,
+                                    ## whatever `limit` is. That covers the retries
+                                    ## after an error or `timeouts.attempt`, and the one
+                                    ## re-send outside `limit` that an idempotent or
+                                    ## keyed request gets when it meets a stale pooled
+                                    ## connection. A status in `statuses` is an answer
+                                    ## and still retried up to `limit` times, and
+                                    ## redirects and a digest challenge are answered
 
   Timeouts* = object
     ## Per-phase deadlines in milliseconds; 0 (default) disables that phase's
@@ -74,7 +76,7 @@ type
     ## asyncdispatch, chronos); `total` and `attempt` on all four. On `navi/js`
     ## only `total` and `attempt` are enforceable (via `AbortSignal.timeout`), as
     ## `fetch` hides the connect/read phases.
-    connect*: int   ## TCP connect + TLS handshake (establishment)
+    connect*: int   ## name lookup + TCP connect + TLS handshake (establishment)
     read*: int      ## stall waiting for a response chunk (per-read idle), or for the
                     ## peer to take any more of what is being sent
     total*: int     ## whole request, including retries/redirects
@@ -84,7 +86,8 @@ type
                     ## total)`. Unlike a `total` expiry (terminal), an `attempt`
                     ## expiry is retryable under the normal policy, so a slow attempt
                     ## can be abandoned and re-tried against a healthier connection
-                    ## while `total` still caps the whole request. 0 disables.
+                    ## while `total` still caps the whole request. A `stream()` is
+                    ## one attempt, to the end of its body. 0 disables.
     h2KeepAlive*: int  ## HTTP/2 PING keepalive interval (ms) for a connection with
                        ## active streams: after this long idle, PING the peer; if a
                        ## second interval passes with no inbound frame at all, treat the
@@ -135,7 +138,7 @@ type
                                     ## default (1 GiB); 65535 to 2^31-1. Both windows
                                     ## apply to connections opened from then on.
     timeouts*: Timeouts             ## per-phase deadlines (connect/read/total)
-    resolvedProxy*: ResolvedProxy   ## proxy config resolved once at construction
+    resolvedProxy*: ResolvedProxy   ## see core/proxy.nim
                                     ## (env reads + URL parse + NO_PROXY split);
                                     ## nil until `newNavi`/`extend` build it. Set by
                                     ## the client, not the caller; see core/proxy.nim.
@@ -204,6 +207,50 @@ type
                                 ## stream) registers a hook here that takes it down, and
                                 ## no new step may begin. On the request because every
                                 ## step has that at hand; set by the engine.
+    exchange: Exchange          ## what the middleware wants to know about the sending of
+                                ## this request (see `exchangeOf`); set by `next`
+
+proc isSafe*(verb: HttpVerb): bool = verb in {GET, HEAD, OPTIONS}
+  ## Whether the method is safe (RFC 9110 9.2.1), i.e. asks for no change on the server.
+
+proc exchangeOf*(req: Request): Exchange = req.exchange
+  ## nil without middleware.
+
+proc attach*(req: var Request, e: Exchange) = req.exchange = e
+
+proc noteStart*(req: Request) =
+  ## For the `Exchange`: an attempt begins. A later digest answer or a redirect
+  ## changes the header, so the caller's credentials are taken here.
+  let e = req.exchangeOf
+  if e == nil: return
+  e.redirected = false
+  e.url = req.url
+  e.authorization = req.headers.getAll("authorization")
+
+proc noteRedirect*(req: Request, target: Url) =
+  ## For the `Exchange`: `req` was answered with a redirect, and `target` is next.
+  let e = req.exchangeOf
+  if e == nil: return
+  e.redirected = true
+  if not req.verb.isSafe: e.changed.add req.url
+  e.url = target
+
+proc noteAnswer*(req: var Request) =
+  ## For the `Exchange`: `req`, as it was sent, has its response. Takes the header
+  ## fields out of `req`.
+  let e = req.exchangeOf
+  if e == nil: return
+  e.answered = true
+  e.headers = move req.headers
+
+proc raiseHttpError*(req: Request, resp: Response) =
+  ## `resp` is an error that the caller gets as an exception. The `Exchange` keeps it, so
+  ## that a middleware can tell it from the error of another request.
+  let e = (ref HttpError)(
+    msg: $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason,
+    response: resp)
+  if req.exchange != nil: req.exchange.error = e
+  raise e
 
 proc carriesBody*(req: Request): bool =
   ## Whether this request will put content on the wire: a buffered body, a sync
@@ -237,7 +284,7 @@ proc idlePerHost*(opts: NaviConfigBase): int =
   if opts.maxIdleConnsPerHost > 0: opts.maxIdleConnsPerHost else: 8
 proc idleGlobal*(opts: NaviConfigBase): int = opts.maxIdleConns
   ## Global idle-connection cap; 0 = unlimited.
-proc idleTimeoutMs*(opts: NaviConfigBase): int = min(opts.idleConnTimeout, maxBudgetMs)
+proc idleTimeoutMs*(opts: NaviConfigBase): int = budgetMs(opts.idleConnTimeout)
   ## Idle-connection lifetime in ms; 0 = no timeout.
 
 proc checkH2Windows*(opts: NaviConfigBase) =
@@ -252,16 +299,17 @@ proc checkH2Windows*(opts: NaviConfigBase) =
   check(opts.h2StreamWindow, 16_384, "h2StreamWindow")
   check(opts.h2ConnWindow, 65_535, "h2ConnWindow")
 
-# The timeouts are read through these, which cut them to `maxBudgetMs` (24 days): one near
-# `high(int)` would overflow the clock arithmetic, here or in chronos, which is a Defect.
+# The timeouts are read through these, which cut them to 0 .. `maxBudgetMs` (24 days): one
+# near either end of `int` would overflow the clock arithmetic, here or in chronos, which
+# is a Defect.
 
-proc connectMs*(opts: NaviConfigBase): int = min(opts.timeouts.connect, maxBudgetMs)
-  ## Deadline for TCP connect + TLS handshake, in ms; 0 disables.
-proc readMs*(opts: NaviConfigBase): int = min(opts.timeouts.read, maxBudgetMs)
+proc connectMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.connect)
+  ## Deadline for name lookup + TCP connect + TLS handshake, in ms; 0 disables.
+proc readMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.read)
   ## Per-read stall deadline while waiting for a response chunk, in ms; 0 disables.
-proc totalMs*(opts: NaviConfigBase): int = min(opts.timeouts.total, maxBudgetMs)
+proc totalMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.total)
   ## Overall request deadline in ms, including retries/redirects; 0 disables.
-proc attemptMs*(opts: NaviConfigBase): int = min(opts.timeouts.attempt, maxBudgetMs)
+proc attemptMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.attempt)
   ## Per-attempt wall-clock deadline in ms (see `Timeouts.attempt`); 0 disables.
 proc totalMsFor*(opts: NaviConfigBase, req: Request): int =
   ## The total/connect budget to use for this attempt: the request's per-attempt
@@ -270,10 +318,10 @@ proc totalMsFor*(opts: NaviConfigBase, req: Request): int =
   ## sync backend acts on this at connect; the async backends bound the whole
   ## request with their outer `guard` instead.
   if req.deadlineMs > 0: req.deadlineMs else: opts.totalMs
-proc expectContinueMs*(opts: NaviConfigBase): int = min(opts.expectContinueMs, maxBudgetMs)
+proc expectContinueMs*(opts: NaviConfigBase): int = budgetMs(opts.expectContinueMs)
   ## How long to wait for an interim `100 Continue` before sending an HTTP/1.1
   ## request body, in ms; 0 (the default) disables the `Expect: 100-continue` gate.
-proc h2KeepAliveMs*(opts: NaviConfigBase): int = min(opts.timeouts.h2KeepAlive, maxBudgetMs)
+proc h2KeepAliveMs*(opts: NaviConfigBase): int = budgetMs(opts.timeouts.h2KeepAlive)
   ## HTTP/2 PING keepalive interval in ms for a connection with active streams; 0
   ## disables. Detects a dead/wedged connection (no PONG) so its streams fail over.
 
@@ -371,21 +419,19 @@ proc validateTrailers*(trailers: Headers) =
         "navi: invalid trailer '" & k & "' (name or value contains CR, LF, or NUL)")
 
 proc validateRequest*(req: Request) =
-  ## Reject CR, LF, or NUL in the target host or any header name/value. On
-  ## HTTP/1.1 such a character would let an attacker-influenced header value (or a
-  ## crafted redirect Location whose host carries CRLF) split the request into
-  ## extra headers or a smuggled request; on h2/h3 the field is simply invalid.
-  ## Called on every dispatch, so both the initial request and each redirect hop
-  ## are checked. The byte test itself is the shared `hasCtlChars` (headers.nim),
-  ## which the WebSocket handshake applies to its own field set.
-  if hasCtlChars(req.url.host):
-    raise newException(ValueError,
-      "navi: invalid request host (contains CR, LF, or NUL)")
-  # The path/query are written raw onto the HTTP/1.1 request line (h1.serializeHead),
-  # so a CR/LF there splits the request line and injects headers just like a header
-  # value does. std/uri passes these through verbatim, so guard them here too (#274).
+  ## Reject a URL that is not one for a request (`requireHttp`), and CR, LF, or NUL in
+  ## the target or any header name/value. On HTTP/1.1 such a character would let an
+  ## attacker-influenced header value (or a crafted redirect Location) split the request
+  ## into extra headers or a smuggled request; on h2/h3 the field is simply invalid.
+  ## Called on every dispatch, so both the initial request and each redirect hop are
+  ## checked, and so is a URL that a middleware has put in. The byte test itself is the
+  ## shared `hasCtlChars` (headers.nim), which the WebSocket handshake applies to its own
+  ## field set.
+  req.url.requireHttp()
+  # Other controls and spaces are escaped in the target, but these are more likely an
+  # injection than a name, so the caller gets to know (#274).
   if hasCtlChars(req.url.requestTarget):
-    raise newException(ValueError,
+    raise newException(UrlError,
       "navi: invalid request target (path or query contains CR, LF, or NUL)")
   for (k, v) in req.headers.pairs:
     if hasCtlChars(k) or hasCtlChars(v):
@@ -499,16 +545,13 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   result.url = join(opts.prefixUrl, target)
   if params.len > 0:
     result.url = result.url.withQuery(params)
-  # A dialable scheme with no authority (`https:///path`) is refused here, the one
-  # place every client builds a request, so it can never reach a transport that
-  # would treat the empty host as "no identity to verify" (#435).
-  result.url.requireHost()
+  result.url.requireHttp(relativeOk = true)
   result.headers = merge(opts.headers, headers)
   result.trailers = trailers
   let resolved = resolveBody(body, form)
   result.body = resolved.content
   result.bodyStream = resolved.stream
-  result.expectContinueMs = min(opts.expectContinueMs, maxBudgetMs)
+  result.expectContinueMs = budgetMs(opts.expectContinueMs)
   result.noReplay = opts.retry.noReplay
   if resolved.stream != nil:
     result.hasStreamedBody = true   # a sync producer is non-replayable (see isReplayable)

@@ -22,7 +22,8 @@ from ../core/headers import maxHeaderListBytes, wireCap
 import ../core/response   # ResponseTooLargeError, raised when a body exceeds maxResponseBytes
 import ./api              # TlsConfig: the full TLS policy the QUIC leg honours (#419)
 import ./timing           # establishMs precedence + shared timeout wording
-import ./happyeyeballs    # address resolution, attempt stagger, which failure to keep
+import ./resolver
+import ./happyeyeballs    # attempt stagger, which failure to keep
 import ./lifetime         # a closed client opens no connection
 import ./ossl_rpath       # run-time search path for this OpenSSL + the h3 stack
 export altsvc.AltSvcEndpoint
@@ -468,7 +469,7 @@ proc h3PostHandshakeVerify*(handle: pointer, host: string, cfg: TlsConfig)
     if cfg.verifyCallback != nil:
       let der = h3PeerCertDer(handle)
       if der.len == 0: h3TlsFail("server presented no certificate")
-      if not cfg.verifyCallback(der):
+      if not cfg.verifyCallback.accepts(der):
         h3TlsFail("the verify callback rejected the certificate for " & host)
   except CatchableError as e:
     navi_h3_reject_cert(handle)
@@ -513,17 +514,6 @@ proc initH3Dial*(ips: seq[string], connectMs, totalMs: int, tls: TlsConfig): H3D
   H3Dial(ips: ips[0 ..< min(ips.len, heMaxAddresses)], budgetMs: budgetMs,
          deadline: deadlineAfter(budgetMs), store: tls.contextStore)
 
-proc h3Addrs*(host: string, port: int, tls: TlsConfig): seq[string] =
-  ## The numeric addresses of `host`, address families alternating. Not looked up for a
-  ## client that is closed.
-  requireOpen(tls.contextStore)
-  try:
-    result = resolveAddrs(host, port)
-  except CatchableError as e:
-    raise newException(QuicError, "navi HTTP/3: could not resolve " & host & ": " & e.msg, e)
-  if result.len == 0:
-    raise newException(QuicError, "navi HTTP/3: could not resolve " & host)
-
 proc endsAt(d: H3Dial): MonoTime =
   ## When the attempts in flight have to give up (see `h3RejectGraceMs`).
   result = d.deadline
@@ -556,6 +546,20 @@ proc waitMs*(d: H3Dial): int =
   result = clamp(remainingMs(d.endsAt), 0, h3HandshakeDefaultMs)
   if d.canStart: result = min(result, d.staggerMs)
 
+proc lookUpMs*(d: H3Dial): int =
+  ## What the lookup may take. Rounded up, so that the dial has expired once that is over.
+  max(0, remainingMs(d.deadline)) + 1
+
+proc resolved*(d: H3Dial, host: string, found: Found) =
+  ## Record what the lookup of `host` brought, which counts against the budget. A failure
+  ## is not raised here, but by `giveUp`.
+  d.ips = found.ips
+  if found.why.len > 0:
+    d.failure =
+      if d.expired: d.timeoutError()
+      else: newException(QuicError,
+        "navi HTTP/3: could not resolve " & host & ": " & found.why)
+
 proc failed*(d: H3Dial, e: ref CatchableError) =
   ## Record that one address failed. A certificate rejection is kept over a network
   ## failure, including a timeout: silence is how a dead address looks to QUIC, so
@@ -576,8 +580,9 @@ proc h3Start(d: H3Dial, ip: string, port: int, name, authority: string,
     if authority.len > 0: authority
     elif ':' in name and not name.startsWith("["): "[" & name & "]:" & $port
     else: name & ":" & $port
+  let sni = name.tlsName
   var t = toH3Tls(tls, max(1, remainingMs(d.deadline)))
-  result = navi_h3_new(ip.cstring, ($port).cstring, name.cstring, auth.cstring, addr t)
+  result = navi_h3_new(ip.cstring, ($port).cstring, sni.cstring, auth.cstring, addr t)
   if result == nil:
     quicFail("navi HTTP/3 connect to " & name & " at " & ip & " port " & $port & " failed")
 
@@ -655,6 +660,13 @@ proc h3Connect(dial: H3Dial, port: int, name, authority: string,
   finally:
     for h in live: navi_h3_close(h)
 
+proc h3ConnectTo(host: string, dial: H3Dial, port: int, name, authority: string,
+                 tls: TlsConfig): pointer =
+  ## `h3Connect` for a `dial` without addresses yet: those of `host`.
+  requireOpen(tls.contextStore)
+  dial.resolved(host, lookUp(host, dial.lookUpMs))
+  h3Connect(dial, port, name, authority, tls)
+
 proc h3OpenAcross*(ips: seq[string], port: int, sni: string, tls = TlsConfig(),
                    connectMs = 0, totalMs = 0, authority = ""): QuicConn =
   ## `h3Open` to a host already resolved to the numeric addresses `ips`. Exported for
@@ -679,8 +691,9 @@ proc h3Open*(host: string, port: int, sni = "", tls = TlsConfig(),
   ## failure -- `QuicTlsError`, carrying the driver's reason, when TLS was what
   ## refused it (#446) -- `ValueError` on a pin / callback rejection, and
   ## `ClientClosedError` once the client that `tls` belongs to is closed.
-  h3OpenAcross(h3Addrs(host, port, tls), port, (if sni.len > 0: sni else: host), tls,
-               connectMs, totalMs, authority)
+  let h = h3ConnectTo(host, initH3Dial(@[], connectMs, totalMs, tls), port,
+                      (if sni.len > 0: sni else: host), authority, tls)
+  QuicConn(handle: h)
 
 proc alive*(c: QuicConn): bool =
   ## Whether the connection is still usable: the handle is open, and among what has
@@ -738,8 +751,9 @@ proc encodeH3Fields*(fields: openArray[(string, string)]): string =
   ## Serialize name/value pairs to the "name\nvalue\n..." wire form the C driver reads
   ## (request headers and request trailers). "" when there are none. `\n` is the field
   ## delimiter, so a name/value must not contain one; the engine's `validateRequest`
-  ## (engine.nim) rejects CR/LF/NUL in every header/trailer before this runs, which is
-  ## what keeps this format unambiguous. Do not weaken that invariant (#279).
+  ## (engine.nim), and `checkHandshake` for a WebSocket, rejects CR/LF/NUL in every
+  ## header/trailer before this runs, which is what keeps this format unambiguous. Do
+  ## not weaken that invariant (#279).
   for (k, v) in fields:
     result.add k; result.add '\n'; result.add v; result.add '\n'
 
@@ -1228,8 +1242,8 @@ when compileOption("threads"):
     ## bound `wsRecv` enforces, mirroring h1/h2 where each read is bounded by the
     ## configured readMs.
     let name = if sni.len > 0: sni else: host
-    let dial = initH3Dial(h3Addrs(host, port, tls), connectMs, totalMs, tls)
-    let h = h3Connect(dial, port, name, authority, tls)
+    let dial = initH3Dial(@[], connectMs, totalMs, tls)
+    let h = h3ConnectTo(host, dial, port, name, authority, tls)
     template failWs(msg: string) =
       # `msg` first: navi_h3_close is free to record a reason of its own.
       let e = newException(QuicError, msg)

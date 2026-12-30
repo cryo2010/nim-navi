@@ -29,11 +29,18 @@ api.config.prefixUrl = "https://api.example.com"
 discard api.get("users/42")   # https://api.example.com/users/42
 ```
 
-::: info URLs need a host
-A target that names a scheme navi dials (`http`, `https`, `ws`, `wss`) but has no host, such as
-`https:///path`, raises `ValueError`. There is no name to dial or to check a certificate against. The same
-goes for a redirect hop and for `websocket()`. A relative target is unaffected.
+::: info Which URLs are accepted
+`request`, `stream`, `sse` and `parallel` take `http` and `https`; `websocket` takes `ws` and `wss` as well.
+The URL must name a host, which `https:///path` does not, and a port must be a number from 1 to 65535.
+A host must not contain a blank, a control character or any of `\ % " < > @ ^ { | }` or a backtick.
+Only an IPv6 address may stand in brackets, and a user name or password needs `%5B` and `%5D` instead.
+Anything else raises `UrlError`, a `ValueError`, before anything is dialled, and is not retried. The same goes
+for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is not followed.
 :::
+
+A space, a control character or a non-ASCII byte in the path or the query is sent as `%XX`, and what is
+escaped already stays as it is. CR, LF and NUL raise `UrlError`. Escape what has a meaning in a URL, such as
+`?` or `&` in a name, yourself or use [`params`](#query-parameters).
 
 ## Bodies
 
@@ -123,8 +130,14 @@ Pairs keep their order and allow duplicate keys: `@{"tag": "a", "tag": "b"}` giv
 ## Redirects
 
 navi follows up to 20 redirects, rewriting the method where HTTP asks for it. When a hop leaves the
-origin, `Authorization` and `Proxy-Authorization` are dropped. Change the limit, or turn redirects off to
-handle them yourself:
+origin, `Authorization` and `Proxy-Authorization` are dropped, and a `Host` header you set stays behind when the
+host or port changes. Change the limit, or turn redirects off to handle them yourself:
+
+::: warning Other credential headers follow a redirect
+navi cannot tell which of your headers are secret. A credential in a header of its own, such as `X-Api-Key`, goes
+with a redirect to whatever host it names, as with curl. For a server you do not trust with it, set
+`maxRedirects = 0` and look at the `Location` first.
+:::
 
 ```nim
 api.config.maxRedirects = 0         # return the 3xx as it is

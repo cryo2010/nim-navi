@@ -4,5 +4,4 @@
 ## fetch runtime manages request concurrency).
 
 import navi/js
-import navi/backend/js             # sleep (not re-exported by navi/js)
 include navi/private/mw_async

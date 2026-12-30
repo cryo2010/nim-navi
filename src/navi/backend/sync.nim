@@ -8,16 +8,15 @@
 ## `await`-shaped body compiles to straight-line blocking code.
 
 import std/[os, strutils, nativesockets, monotimes, times, base64]
-import ./api, ./openssl_ctx, ./happyeyeballs, ./tls_store, ./lifetime, ./tunnel, ./timing, ./unsent,
-  ./readiness
+import ./api, ./openssl_ctx, ./happyeyeballs, ./resolver, ./tls_store, ./lifetime, ./tunnel, ./timing, ./unsent,
+  ./readiness, ./unixpath
 import ../core/response  # for navi's TimeoutError
 import ../core/socks
 when defined(ssl):
   import std/openssl
-when defined(posix):
-  from std/posix import Sockaddr_un, TSa_Family
 
-export api, tls_store
+export api except accepts, tlsName
+export tls_store
 export lifetime.closeLifetime
 
 type
@@ -288,7 +287,7 @@ when defined(ssl):
     ## An expiry of the poll itself raises the same `TimeoutError` rather than
     ## returning false: a false verdict reaches the caller as `startClientTls`'s
     ## generic `ValueError("TLS handshake timed out for ...")`, which the
-    ## `Timeouts.connect` contract ("TCP connect + TLS handshake") says must be a
+    ## `Timeouts.connect` contract ("name lookup + TCP connect + TLS handshake") says must be a
     ## TimeoutError, and which `connectAcross` would answer by dropping the address
     ## and re-racing the rest of the pool (issue #442).
     if budget.ms <= 0: return nil
@@ -298,24 +297,27 @@ when defined(ssl):
       if not result:
         raise newException(response.TimeoutError, connectTimeoutMsg(budget.ms))
 
+proc resolve(host: string, budget: EstablishBudget): seq[string] =
+  let found = lookUp(host, budget.leftMs())
+  discard budget.leftMs()           # raises if that took it all
+  if found.why.len > 0: raise unresolved(host, found.why)
+  found.ips
+
 # --- Happy Eyeballs (RFC 8305) -----------------------------------------
-# `heAttemptDelayMs`, `interleaveFamilies`, and `resolveAddrs` are shared with the
+# `heAttemptDelayMs` and `interleaveFamilies` are shared with the
 # async backends in ./happyeyeballs; `happyConnect` below is the sync racer.
+
+proc connectFailure(fd: SocketHandle): string =
+  ## Of a connect that is over: why it failed, or "".
+  let err = getSockOptInt(fd, SOL_SOCKET.int, SO_ERROR.int)
+  if err != 0: result = osErrorMsg(OSErrorCode(err))
 
 proc unixConnect(path: string, connectMs = 0): SocketHandle =
   ## Connect a blocking AF_UNIX/SOCK_STREAM socket to `path`, honoring `connectMs`
   ## (non-blocking connect + poll) exactly as `tcpConnect` does for TCP.
-  when not defined(posix):
-    raise newException(ValueError,
-      "navi: Unix domain sockets are only supported on POSIX")
+  when not defined(posix): checkUnixPath(path)      # raises
   else:
-    var sa: Sockaddr_un
-    if path.len >= sizeof(sa.sun_path):
-      raise newException(ValueError,
-        "navi: Unix socket path exceeds " & $(sizeof(sa.sun_path) - 1) &
-        " bytes: " & path)
-    sa.sun_family = TSa_Family(toInt(nativesockets.AF_UNIX))
-    for i in 0 ..< path.len: sa.sun_path[i] = path[i]
+    var sa = unixAddr(path)
     let fd = createNativeSocket(nativesockets.AF_UNIX, nativesockets.SOCK_STREAM,
                                 nativesockets.IPPROTO_IP)  # protocol 0
     if fd == osInvalidSocket:
@@ -338,11 +340,13 @@ proc unixConnect(path: string, connectMs = 0): SocketHandle =
       close(fd)
       raise newException(response.TimeoutError,
         "navi: Unix socket connect timed out after " & $connectMs & " ms")
-    elif getSockOptInt(fd, SOL_SOCKET.int, SO_ERROR.int) != 0:
+    let failure = connectFailure(fd)
+    if failure.len > 0:
       close(fd)
-      raise newException(IOError, "navi: connection refused on Unix socket " & path)
-    else:
-      fd.setBlocking(true); return fd
+      raise newException(IOError,
+        "navi: could not connect to Unix socket " & path & ": " & failure)
+    fd.setBlocking(true)
+    return fd
 
 proc happyConnect(ips: seq[string], port: int,
                   connectMs = 0): (SocketHandle, int) =
@@ -400,13 +404,14 @@ proc happyConnect(ips: seq[string], port: int,
           inc i
           continue
         let ready = inflight[i].fd
-        if getSockOptInt(ready, SOL_SOCKET.int, SO_ERROR.int) == 0:
+        let failure = connectFailure(ready)
+        if failure.len == 0:
           ready.setBlocking(true)
           let idx = inflight[i].idx
           for j, e in inflight:
             if j != i: close(e.fd)        # cancel the losing attempts
           return (ready, idx)
-        lastErr = "connection refused"
+        lastErr = failure
         close(ready)
         inflight.delete(i)
         pfds.delete(i)                    # keep the two in step
@@ -573,9 +578,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   elif proxy.isSet:
     # The same address fallback as a direct connection (`connectAcross`): race the
     # proxy's addresses, and drop one whose handshake or tunnel failed.
-    var pool = resolveAddrs(proxy.host, proxy.port)
-    if pool.len == 0:
-      raise newException(IOError, "navi: could not resolve " & proxy.host)
+    var pool = resolve(proxy.host, budget)
     var lastErr: ref CatchableError
     while true:
       if pool.len == 0: raise lastErr
@@ -607,7 +610,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # below; free `ctx` here (only if we own it) on failure, before `result` is
       # assigned (the connect-cleanup defer cannot see it yet).
       try:
-        result = connectAcross(ctx, resolveAddrs(host, port), host, port,
+        result = connectAcross(ctx, resolve(host, budget), host, port,
                                cfg.wantsVerify, slot, budget.leftMs())
       except CatchableError:
         if owned: ctx.destroyContext()
@@ -620,7 +623,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
     else:
       raise newException(ValueError, "navi: https requires compiling with -d:ssl")
   else:
-    result.fd = happyConnect(resolveAddrs(host, port), port, budget.leftMs())[0]
+    result.fd = happyConnect(resolve(host, budget), port, budget.leftMs())[0]
   when defined(ssl):
     # SPKI pinning + the user's verify callback (no-op unless configured). Runs
     # before `established`, so a rejection cleans up the fd/SSL via the defer.

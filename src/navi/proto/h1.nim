@@ -356,8 +356,7 @@ proc scanHeadEnd*(buf: string, scanned: var int): int =
   ## three bytes, the most of the four-byte terminator that a previous read can hold.
   ##
   ## Raises `HeaderTooLargeError` once an unterminated head passes `maxHeaderListBytes`.
-  ## Shared by the sync and async WebSocket handshake readers, which read the `101`
-  ## response head by hand rather than through `H1Parser` (#406).
+  ## See `finalHeadEnd`.
   let start = max(0, scanned - 3)
   result = buf.find("\r\n\r\n", start = start)
   scanned = buf.len
@@ -365,6 +364,20 @@ proc scanHeadEnd*(buf: string, scanned: var int): int =
     raise newException(HeaderTooLargeError,
       "navi: h1 head exceeds maxHeaderListBytes (" & $maxHeaderListBytes &
       " bytes) with no terminating blank line")
+
+proc finalHeadEnd*(buf: string, start, scanned: var int): int =
+  ## `scanHeadEnd` for the first head that is not an interim one (1xx, but for the 101
+  ## that a handshake asks for), which begins at `start`: seed that with 0 too. The
+  ## interim heads stay in `buf`, so all of them together are held to the limit.
+  ##
+  ## Shared by the sync and async WebSocket handshake readers, which read the `101`
+  ## response head by hand rather than through `H1Parser` (#406).
+  while true:
+    result = scanHeadEnd(buf, scanned)
+    if result < 0 or not buf.continuesWith("HTTP/1.", start) or
+       not buf.continuesWith(" 1", start + 8) or buf.continuesWith(" 101", start + 8): return
+    start = result + 4
+    scanned = start + 3                    # (where `scanHeadEnd` begins, plus three)
 
 proc parseStatusLine(p: var H1Parser, line: string) =
   # e.g. "HTTP/1.1 200 OK"

@@ -9,6 +9,12 @@ type
     idx: int          ## position in the caller's target list
     req: Request
     attempt, hops: int
+    attemptMs: int    ## what is left of `timeouts.attempt` for this attempt, all its
+                      ## hops included; 0 at the start of one. It runs only while the
+                      ## item's own group is served
+    origin: string    ## of the target, the only one to get an answer to a digest challenge
+    answered: bool    ## the Authorization header answers one
+    jarCookie: bool   ## the Cookie header is the jar's, not one of the config
     lastResp: Response  ## the most recent response; returned in place of a retry that
                         ## the total-deadline budget no longer allows (issue #359)
     unanswered: bool    ## the last attempt ended in an error, so there is no `lastResp`
@@ -188,7 +194,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
 proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   ## Fetch many URLs (GET) concurrently. Same-origin requests are multiplexed
   ## over one HTTP/2 connection when the server supports h2, otherwise run
-  ## sequentially, each through the policy layer (cookies, decompression,
+  ## sequentially, each through the policy layer (cookies, digest auth, decompression,
   ## redirects, retries). Non-2xx responses are returned (not raised) so every
   ## result is available; inspect `.ok`. A request that gets no response, once its
   ## retries are spent, raises its error, as it would by itself.
@@ -196,10 +202,15 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   ## When middleware is configured it wraps each request individually, which
   ## forgoes the shared-connection multiplexing (every request stands alone).
   result.setLen(targets.len)
+  # `config.timeouts.total` bounds the whole batch (every round, its connects, and
+  # the backoff sleeps between rounds), the same contract the single-request engine
+  # honors via `RetryDeadline` (issue #359). Armed once, before the first round.
+  let deadline = initRetryDeadline(client.config.totalMs)
   if client.config.middleware.len > 0:
     for i, target in targets:
       let ctx = NaviContext(req: buildRequest(client.config, GET, target),
-                        clientv: client)
+                        clientv: client, deadline: deadline,
+                        exchange: newExchange(nil))
       try:
         ctx.next()
         result[i] = ctx.res
@@ -209,22 +220,31 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
 
   var pending: seq[BatchItem]
   for i, target in targets:
-    pending.add BatchItem(idx: i, req: buildRequest(client.config, GET, target))
+    let req = buildRequest(client.config, GET, target)
+    pending.add BatchItem(idx: i, req: req, origin: originKey(req.url))
 
-  # `config.timeouts.total` bounds the whole batch (every round, its connects, and
-  # the backoff sleeps between rounds), the same contract the single-request engine
-  # honors via `RetryDeadline` (issue #359). Armed once, before the first round.
-  var deadline = initRetryDeadline(client.config.totalMs)
-  let limits = initGiveUp(client.config.totalMs, nil)
   while pending.len > 0:
     for pi in 0 ..< pending.len:
       validateRequest(pending[pi].req)       # CR/LF injection, also by a redirect
+      # For a retry the jar may know more by now than for the try before it.
+      if pending[pi].jarCookie: pending[pi].req.headers.del("cookie")
+      pending[pi].jarCookie = not pending[pi].req.headers.contains("cookie")
       applyCookies(client.jar, pending[pi].req)
       pending[pi].req.applyProxy(resolveProxy(client.config, pending[pi].req.url))
 
     var groups: OrderedTable[string, seq[int]]
     for pi in 0 ..< pending.len:
-      groups.mgetOrPut(originKey(pending[pi].req.url), @[]).add pi
+      # The members of a group share its connection and so its budget. Those that are in
+      # the middle of an attempt, after a redirect, go with those that have as much left.
+      groups.mgetOrPut(originKey(pending[pi].req.url) & " " & $pending[pi].attemptMs,
+                       @[]).add pi
+
+    proc again(item: var BatchItem) =
+      ## Another attempt, for which a digest answer is spent.
+      inc item.attempt
+      item.attemptMs = 0
+      if item.answered: item.req.headers.del("authorization")
+      item.answered = false
 
     var nextRound: seq[BatchItem]
     var retriers: seq[BatchItem]   # items that want another attempt after a backoff
@@ -232,13 +252,14 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
     for origin, members in groups:
       # The groups run one after the other: each gets what is left of the whole-batch
       # budget, capped by the per-attempt limit when set (issue #375).
-      if deadline.remainingMs <= 0:
-        raise newException(TimeoutError,
-          "navi: request timed out after " & $client.config.totalMs & " ms")
+      if deadline.isSpent: raiseTotalTimeout(client.config)
+      let begun = pending[members[0]].attemptMs
+      let attemptEnds = initRetryDeadline(if begun > 0: begun else: client.config.attemptMs)
       for m in members:
         pending[m].req.deadlineMs =
-          effectiveAttemptMs(deadline.attemptBudgetMs, client.config.attemptMs)
+          effectiveAttemptMs(deadline.attemptBudgetMs, attemptEnds.attemptBudgetMs)
       var raw = client.transportGroup(pending, members)
+      for m in members: pending[m].attemptMs = attemptEnds.attemptBudgetMs
       for k in 0 ..< members.len:
         var item = pending[members[k]]
         if not raw[k].arrived:
@@ -248,25 +269,34 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
              not shouldRetryAfterError(item.attempt, isReplayable(item.req),
                                        replayableAnyMethod(item.req, e), item.req.verb,
                                        client.config.retry): raise e
-          inc item.attempt
+          again(item)
           backoff = max(backoff, backoffMs(item.attempt, Response(), client.config.retry))
           item.unanswered = true
           retriers.add item
           continue
         var resp = move raw[k].resp
+        let limits = initGiveUp(deadline.attemptBudgetMs, nil)
         decodeBody(resp, client.config): limits.check()
         storeCookies(client.jar, item.req.url, resp)
+        let auth = if originKey(item.req.url) != item.origin: ""
+                   else: digestAnswer(client.config.auth, item.req, resp)
+        if auth.len > 0:               # as in `maybeDigest`, within the same attempt
+          item.req.headers["authorization"] = auth
+          item.answered = true
+          nextRound.add item
+          continue
         let location = resp.headers.get("location")
         # Same redirect gate and retry predicate the single-request engine uses
         # (followRedirects / shouldRetryAfterResponse in core), applied per batch
         # item so the shared connection can be reused for the round that follows.
         if shouldFollowRedirect(resp.status, item.hops, client.config.redirectLimit, location):
-          item.req = redirectRequest(item.req, resp.status, location)
+          item.req = redirectRequest(item.req, resp.status, location, item.answered)
+          item.answered = false
           inc item.hops
           nextRound.add item
         elif shouldRetryAfterResponse(item.attempt, resp.status, isReplayable(item.req),
                                       item.req.verb, client.config.retry):
-          inc item.attempt
+          again(item)
           backoff = max(backoff, backoffMs(item.attempt, resp, client.config.retry))
           item.lastResp = resp   # surface this if the deadline forbids the retry
           item.unanswered = false
@@ -282,9 +312,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
     let sleepMs = backoffWithinDeadline(deadline, backoff)
     if sleepMs < 0:
       for item in retriers:
-        if item.unanswered:
-          raise newException(TimeoutError,
-            "navi: request timed out after " & $client.config.totalMs & " ms")
+        if item.unanswered: raiseTotalTimeout(client.config)
         result[item.idx] = item.lastResp
     else:
       if sleepMs > 0: sleep(sleepMs)

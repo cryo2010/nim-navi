@@ -343,4 +343,7 @@ suite "sse reconnect delay policy (#291)":
     check sseBackoff(100, 100, 100, 100) == 100      # floor == ceiling: nowhere to go
 
   test "the backoff cannot overflow on an extreme ceiling":
-    check sseBackoff(int.high div 2 + 10, 0, 0, int.high) == int.high
+    # The most is what a timer can be set to (high(int32)), whatever the server or the
+    # caller asks for.
+    check sseBackoff(int.high div 2 + 10, 0, 0, int.high) == high(int32).int
+    check sseRetryDelay(int.high, 0, int.high) == high(int32).int

@@ -1,7 +1,7 @@
 ## Sans-io WebSocket core: RFC 6455 handshake + frame codec vectors.
 
 import unittest
-import std/[base64, strutils]
+import std/[base64, sequtils, strutils]
 import navi/proto/ws
 import navi/private/sha1js       # the pure-Nim SHA-1 the js target hashes accepts with
 import checksums/sha1            # ... cross-checked against the native implementation
@@ -38,9 +38,9 @@ suite "websocket handshake":
 suite "websocket handshake response validation (RFC 6455 4.1)":
   const clientKey = "dGhlIHNhbXBsZSBub25jZQ=="
 
-  proc head101(fields: string): string =
+  proc head101(fields: string, status = "HTTP/1.1 101 Switching Protocols"): WsHandshake =
     ## A 101 head whose fields are exactly `fields` (each line CRLF-terminated).
-    "HTTP/1.1 101 Switching Protocols\r\n" & fields & "\r\n"
+    parseHandshake(status & "\r\n" & fields & "\r\n")
 
   test "validate101 should accept a 101 with the accept, Upgrade and Connection fields":
     check validate101(head101(
@@ -86,10 +86,14 @@ suite "websocket handshake response validation (RFC 6455 4.1)":
       "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n" &
       "sec-websocket-accept: " & acceptFor(clientKey) & "\r\n"), clientKey)
 
-  test "validate101 should reject a non-101 status":
-    check not validate101("HTTP/1.1 200 OK\r\nUpgrade: websocket\r\n" &
-      "Connection: Upgrade\r\nSec-WebSocket-Accept: " & acceptFor(clientKey) &
-      "\r\n\r\n", clientKey)
+  test "validate101 should take a 101 of HTTP/1.1 only":
+    let fields = "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
+                 "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n"
+    for (status, ok) in [("HTTP/1.1 101", true), ("HTTP/1.1 200 OK", false),
+                         ("HTTP/1.0 101 Switching Protocols", false),
+                         ("HTTP/1.1 1011 x", false), ("HTTP/1.1", false), ("", false)]:
+      checkpoint status
+      check validate101(head101(fields, status), clientKey) == ok
 
 suite "WebSocket target URL (parseWsUrl)":
   # The openers map the ws schemes onto http/https, which is what decides TLS
@@ -398,7 +402,7 @@ suite "websocket frame codec":
     try:
       discard d.next(f)
     except ValueError as e: msg = e.msg
-    check "invalid or exceeds" in msg
+    check "length is invalid" in msg
 
   test "the frame codec should reject a 64-bit length whose high word is set (#285)":
     # 0x0000_0001_0000_0005: well under the 63-bit limit, so the high-bit guard
@@ -411,8 +415,102 @@ suite "websocket frame codec":
     var msg = ""
     try:
       discard d.next(f)
-    except ValueError as e: msg = e.msg
-    check "invalid or exceeds" in msg
+    except WsMessageTooLarge as e: msg = e.msg
+    check "4294967301 bytes exceeds" in msg
+
+  test "a frame should be refused by its header when the message gets too large (#566)":
+    for (held, max, ok) in [(0, 200, true), (0, 199, false), (50, 250, true),
+                            (50, 249, false), (300, 299, false), (0, 0, true)]:
+      checkpoint $(held, max)
+      var d: WsDecoder
+      var f: Frame
+      d.feed("\x82\x7e\x00\xc8")                 # 200 bytes, none of them there
+      if ok: check not d.next(f, max, held)
+      else:
+        expect WsMessageTooLarge: discard d.next(f, max, held)
+
+  test "maxMessageBytes should be able to raise the limit of a single frame (#575)":
+    const wire = "\x82\x7f\x00\x00\x00\x00\x04\x00\x00\x01"      # 64 MiB and a byte
+    var f: Frame
+    for max in [0, maxFramePayload, maxFramePayload + 1]:
+      var d: WsDecoder
+      d.feed(wire)
+      if max > maxFramePayload: check not d.next(f, max)
+      else:
+        expect WsMessageTooLarge: discard d.next(f, max)
+
+  test "nextPiece should cut a large frame up like a fragmented message (#575)":
+    var payload = newString(300_000)
+    for i in 0 ..< payload.len: payload[i] = char(i * 7 mod 251)
+    for (size, fin) in [(maxPieceBytes, true), (maxPieceBytes + 1, true), (300_000, false)]:
+      for step in [50_001, 200_000]:
+        checkpoint $(size, fin, step)
+        let wire = encodeFrame(opBinary, payload[0 ..< size], masked = false, fin = fin) &
+                   encodeFrame(opPing, "?", masked = false)
+        var d: WsDecoder
+        var f: Frame
+        var pieces: seq[Frame]
+        for at in countup(0, wire.high, step):
+          d.feed(wire[at ..< min(at + step, wire.len)])
+          while d.nextPiece(f): pieces.add f
+        check pieces.pop.opcode == opPing
+        check (pieces.len == 1) == (size == maxPieceBytes)       # small ones stay whole
+        var all = ""
+        for i, p in pieces:
+          check p.opcode == (if i == 0: opBinary else: opContinuation)
+          check p.fin == (fin and i == pieces.high)
+          check p.payload.len in 1 .. maxPieceBytes
+          all.add p.payload
+        check all == payload[0 ..< size]
+
+  test "nextPiece should go on with a frame that next has begun (#575)":
+    let payload = "0123456789".repeat(200_000)
+    let wire = encodeFrame(opText, payload, masked = false)
+    for (cut, more) in [(1_500_000, 0), (1_500_000, 7), (50_000, 100), (12, 0)]:
+      checkpoint $(cut, more)
+      var d: WsDecoder
+      var f: Frame
+      var pieces: seq[Frame]
+      d.feed(wire[0 ..< cut])
+      check not d.next(f)
+      d.feed(wire[cut ..< cut + more])
+      while d.nextPiece(f): pieces.add f
+      check pieces.mapIt(it.payload.len).foldl(a + b, 0) == cut + more - 10
+      d.feed(wire[cut + more .. ^1])
+      while d.nextPiece(f): pieces.add f
+      check pieces.allIt(it.payload.len in 1 .. maxPieceBytes)
+      check pieces.mapIt(it.opcode) ==
+        @[opText] & newSeqWith(pieces.high, opContinuation)
+      check pieces.mapIt(it.fin) == newSeqWith(pieces.high, false) & @[true]
+      check pieces.mapIt(it.payload).join == payload
+
+  test "memory should be taken as a payload arrives, not as its header says (#566)":
+    const header = "\x82\x7f\x00\x00\x00\x00\x03\xc0\x00\x00"       # 60 MiB
+    for streamed in [false, true]:
+      var d: WsDecoder
+      var f: Frame
+      let before = getOccupiedMem()
+      d.feed(header & "a")
+      if streamed: check d.nextPiece(f)
+      else: check not d.next(f)
+      check getOccupiedMem() - before < 1_000_000
+
+  test "a large frame should be buffered once, and not before it arrives (#566)":
+    var payload = newString(5_000_000)
+    for i in 0 ..< payload.len: payload[i] = char(i * 7 mod 251)
+    for masked in [false, true]:
+      let wire = encodeFrame(opBinary, payload, masked = masked)
+      var d: WsDecoder
+      var f: Frame
+      var at = 0
+      while not d.next(f):
+        check d.bufferLen <= 70_000
+        let n = min(70_000 - at mod 999, wire.len - at)     # not a multiple of the mask's
+        d.feed(wire[at ..< at + n])
+        at += n
+      check at == wire.len
+      check f.payload == payload
+      check f.payload.capacity <= payload.len + 16
 
 suite "websocket close":
   test "the close payload should carry the big-endian code then the reason":
@@ -446,30 +544,48 @@ suite "websocket message assembly":
     check o.message.data == "bye"
     check o.reply == wrCloseEcho
 
-  test "the assembler should reject a single frame over maxMessageBytes":
-    var a: WsAssembler
-    expect WsMessageTooLarge:
-      discard a.offer(Frame(fin: true, opcode: opText, payload: "toolong"),
-                      maxMessageBytes = 4)
+  test "a fragmented message should be bounded by maxMessageBytes as a whole":
+    for (max, ok) in [(7, true), (6, false), (0, true)]:
+      checkpoint $max
+      var d: WsDecoder
+      var f: Frame
+      var a: WsAssembler
+      d.feed(encodeFrame(opText, "x".repeat(6)))      # which must not count for the next
+      d.feed(encodeFrame(opText, "aaaa", fin = false) & encodeFrame(opContinuation, "bbb"))
+      check d.next(f, max, a.held) and a.offer(move(f)).ready
+      check d.next(f, max, a.held) and not a.offer(move(f)).ready
+      if ok:
+        check d.next(f, max, a.held)
+        check a.offer(move(f)).message.data == "aaaabbb"
+      else:
+        expect WsMessageTooLarge: discard d.next(f, max, a.held)
 
-  test "the assembler should reject a fragmented message that grows past maxMessageBytes":
-    var a: WsAssembler
-    check not a.offer(Frame(fin: false, opcode: opText, payload: "aaaa"),
-                      maxMessageBytes = 6).ready
-    expect WsMessageTooLarge:                    # 4 + 3 = 7 > 6, before buffering
-      discard a.offer(Frame(fin: true, opcode: opContinuation, payload: "bbb"),
-                      maxMessageBytes = 6)
+  test "the fragmenter should make one message of what it is given":
+    template assembled(m: WsFragmenter, parts: openArray[string]): WsMessage =
+      var d: WsDecoder
+      var a: WsAssembler
+      var f: Frame
+      for part in parts: d.feed(m.fragment(part))
+      d.feed(m.last)
+      var o: WsOutcome
+      while d.next(f):
+        check not o.ready
+        o = a.offer(move(f))
+      check o.ready
+      o.message
+    var text, empty: WsFragmenter
+    check text.assembled(["a\xe2", "", "\x82\xac"]).data == "a\u20ac"
+    check empty.assembled([""]).kind == wmText
+    var binary = WsFragmenter(binary: true)
+    check binary.assembled(["\xff"]) == WsMessage(kind: wmBinary, data: "\xff")
 
-  test "the assembler should accept a message exactly at maxMessageBytes":
-    var a: WsAssembler
-    let o = a.offer(Frame(fin: true, opcode: opText, payload: "12345"),
-                    maxMessageBytes = 5)
-    check o.ready and o.message.data == "12345"
-
-  test "maxMessageBytes of 0 should impose no limit":
-    var a: WsAssembler
-    let o = a.offer(Frame(fin: true, opcode: opText, payload: repeat("x", 100_000)))
-    check o.ready and o.message.data.len == 100_000
+  test "the fragmenter should refuse text that is not UTF-8":
+    var m: WsFragmenter
+    discard m.fragment("\xe2")
+    expect ValueError: discard m.fragment("a")       # and that has not been taken in
+    expect ValueError: discard m.last
+    discard m.fragment("\x82\xac")
+    discard m.last
 
 suite "websocket message copy path (#411)":
   # `offer` takes the frame as a `sink` and moves the payload through the
@@ -551,15 +667,11 @@ suite "websocket message copy path (#411)":
     check o.replyPayload == "ping-me"
     check not o.ready
 
-  test "maxMessageBytes and UTF-8 validation should survive the moved payload":
+  test "UTF-8 validation should survive the moved payload":
     var a: WsAssembler
-    expect WsMessageTooLarge:
-      discard a.offer(Frame(fin: true, opcode: opText, payload: "toolong"),
-                      maxMessageBytes = 4)
     expect ValueError:                       # a rejected message must not be kept
       discard a.offer(Frame(fin: true, opcode: opText, payload: "\xff\xfe"))
-    let o = a.offer(Frame(fin: true, opcode: opText, payload: "caf\xc3\xa9"),
-                    maxMessageBytes = 8)
+    let o = a.offer(Frame(fin: true, opcode: opText, payload: "caf\xc3\xa9"))
     check o.ready and o.message.data == "caf\xc3\xa9"
 
 # End-to-end: navi's sync WebSocket client against the shared in-process servers
@@ -929,9 +1041,9 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
   # body surfaced as a clean `wmClose` and was echoed back verbatim. It now runs
   # the same checks `receive` does, and a bad frame fails the connection with a
   # 1002 close of its own instead of mirroring the malformed one back (#283).
-  template badCloseAtOpen(trigger: string) =
+  template badCloseAtOpen(trigger: string, code = closeProtocolError) =
     ## Drive `stream()` straight onto the bad close `trigger` produces, and assert
-    ## the client answered 1002 and tore the transport down.
+    ## the client answered `code` and tore the transport down.
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false
@@ -944,11 +1056,11 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     expect ValueError:
       discard ws.stream()
     joinThread(th)
-    check reply == closePayload(closeProtocolError)   # 1002, not the frame echoed
+    check reply == closePayload(code)                 # not the frame echoed
     check sawEof                                      # torn down, not leaked
     ws.close()
 
-  template badCloseMidMessage(trigger: string) =
+  template badCloseMidMessage(trigger: string, code = closeProtocolError) =
     ## The same, for a bad close that interrupts a message already being streamed.
     var th: Thread[WsSrv]
     var port: int
@@ -963,9 +1075,9 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     check r.readChunk() == "aa"                # the opening fragment
     expect ValueError:
       discard r.readChunk()                    # the bad close
-    check r.closeCode == closeProtocolError    # what `receive` would report too
+    check r.closeCode == code                  # what `receive` would report too
     joinThread(th)
-    check reply == closePayload(closeProtocolError)
+    check reply == closePayload(code)
     check sawEof
     ws.close()
 
@@ -975,8 +1087,8 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
   test "stream() should answer a 1-byte close payload with 1002":
     badCloseAtOpen("closeshort")
 
-  test "stream() should answer a close with an invalid-UTF-8 reason with 1002":
-    badCloseAtOpen("closeutf8")
+  test "stream() should answer a close with an invalid-UTF-8 reason with 1007":
+    badCloseAtOpen("closeutf8", closeInvalidPayload)
 
   test "stream() should answer a masked close frame with 1002":
     badCloseAtOpen("closemasked")              # RFC 6455 5.1: never masked
@@ -984,15 +1096,15 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
   test "readChunk should answer an invalid close code mid-message with 1002":
     badCloseMidMessage("midclosebad")
 
-  test "readChunk should answer an invalid-UTF-8 close reason mid-message with 1002":
-    badCloseMidMessage("midcloseutf8")
+  test "readChunk should answer an invalid-UTF-8 close reason mid-message with 1007":
+    badCloseMidMessage("midcloseutf8", closeInvalidPayload)
 
   test "readChunk should answer a masked close mid-message with 1002":
     # Rejected a step earlier than the others (in `readDataFrame`, before the close
     # handling), so this pins that the reader still reports 1002 like the rest.
     badCloseMidMessage("midclosemasked")
 
-  test "a valid close mid-message should still end the stream with its code":
+  test "a valid close mid-message should cut the stream off with its code":
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false
@@ -1003,7 +1115,7 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     ws.send("midcloseok")
     let r = ws.stream()
     check r.readChunk() == "aa"
-    check r.readChunk() == ""                  # the close truncates the message
+    expect IOError: discard r.readChunk()      # the message is not whole
     check r.closeCode == closeGoingAway
     joinThread(th)
     ws.close()
@@ -1123,16 +1235,16 @@ suite "websocket frame validation (RFC 6455)":
     d.feed("\x09\x00")                 # PING with FIN clear
     expect ValueError: discard d.next(f)
 
-  test "the assembler should reject a masked server frame when told to":
-    var a: WsAssembler
-    expect ValueError:
-      discard a.offer(Frame(fin: true, opcode: opText, payload: "hi", masked: true),
-                      rejectMasked = true)
-
-  test "the assembler should accept a masked frame when not rejecting (server-role use)":
-    var a: WsAssembler
-    let o = a.offer(Frame(fin: true, opcode: opText, payload: "hi", masked: true))
-    check o.ready and o.message.data == "hi"
+  test "a client should refuse a masked frame by its header":
+    var f: Frame
+    for op in [opText, opClose, opPing]:
+      let wire = encodeFrame(op, "")[0 .. 1]
+      var d: WsDecoder
+      d.feed(wire)
+      expect ValueError: discard d.next(f, rejectMasked = true)
+      var streamed: WsDecoder
+      streamed.feed(wire)
+      expect ValueError: discard streamed.nextPiece(f)
 
   test "the assembler should reject a continuation with no message in progress":
     var a: WsAssembler
@@ -1170,13 +1282,6 @@ suite "websocket frame validation (RFC 6455)":
     check o.message.kind == wmClose
     check o.message.closeCode == closeNoStatus
     check o.message.closeCode != closeNormal
-
-  test "maxMessageBytes should not carry one message's size into the next":
-    var a: WsAssembler                    # regression: a.buf was not cleared between messages
-    check a.offer(Frame(fin: true, opcode: opText, payload: "aaaaaa"),
-                  maxMessageBytes = 8).ready
-    let o = a.offer(Frame(fin: true, opcode: opText, payload: "bbbbbb"), maxMessageBytes = 8)
-    check o.ready and o.message.data == "bbbbbb"
 
   test "the assembler should reject invalid UTF-8 in a text message":
     var a: WsAssembler
@@ -1240,6 +1345,39 @@ suite "websocket handshake head cap (#406)":
       msg = e.msg
     check "maxHeaderListBytes" in msg
     joinThread(th)
+
+  test "the UTF-8 check should find a bad byte at any offset":
+    # (ASCII is skipped eight bytes at a time)
+    for n in 1 .. 40:
+      check isValidUtf8("a".repeat(n))
+      for i in 0 ..< n:
+        var s = "a".repeat(n)
+        s[i] = '\xff'
+        check not isValidUtf8(s)
+        s = "a".repeat(i) & "\u20ac" & "a".repeat(n - i)
+        check isValidUtf8(s)
+        s[i + 1] = 'a'
+        check not isValidUtf8(s)
+
+  test "closeCodeFor should tell the kinds of errors apart":
+    template code(value: untyped): uint16 =
+      block:
+        var got = 0'u16
+        try: discard value
+        except CatchableError as e: got = closeCodeFor(e)
+        got
+    var a: WsAssembler
+    check code(a.offer(Frame(fin: true, opcode: opText, payload: "\xff"))) ==
+      closeInvalidPayload
+    check code(parseClose(Frame(fin: true, opcode: opClose,
+                                        payload: closePayload(1000, "\xff")))) ==
+      closeInvalidPayload
+    check code(parseClose(Frame(fin: true, opcode: opClose,
+                                        payload: closePayload(1006)))) == closeProtocolError
+    var d: WsDecoder
+    var f: Frame
+    d.feed(encodeFrame(opBinary, "abc"))
+    check code(d.next(f, maxMessageBytes = 2)) == closeMessageTooBig
 
 suite "websocket incremental UTF-8 validation, chunk splits (#414)":
   # `scanUtf8` validates each chunk in place from an offset instead of joining the

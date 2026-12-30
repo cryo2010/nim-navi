@@ -48,6 +48,16 @@ proc main() {.async.} =
   doAssert afterReset < 400, "flap: a delivered event did not reset the backoff (" &
     $afterReset & " ms)"
   echo "backoff ok (", backedOff, " ms backing off, ", afterReset, " ms after reset)"
+
+  # /over answers the reconnect with a 204, which ends the stream (#564).
+  let o = await api.sse(Base & "/over", retryMs = 20, minRetryMs = 20)
+  let last = await o.next()
+  doAssert last.isSome and last.get.data == "last", "over: no event"
+  for _ in 0 ..< 2:
+    doAssert (await o.next()).isNone, "over: did not end"
+  let hits = (await api.get(Base & "/hits")).body
+  doAssert hits == "2", "over: asked " & hits & " times"
+  echo "204 ok"
   echo "js sse retry: all checks passed"
 
 discard main()

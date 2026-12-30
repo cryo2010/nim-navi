@@ -8,9 +8,10 @@ import unittest
 import std/[monotimes, times, os]
 import navi/backend/timing
 
-suite "the establishment budget precedence (timeouts.connect > total > default)":
-  test "an explicit connect limit wins over everything else":
+suite "the establishment budget (timeouts.connect, total, default)":
+  test "the shorter of the connect limit and the total deadline should win":
     check establishMs(1500, 9000, 30000) == 1500
+    check establishMs(9000, 1500, 30000) == 1500
 
   test "a total deadline caps establishment when no connect limit is set":
     check establishMs(0, 9000, 30000) == 9000

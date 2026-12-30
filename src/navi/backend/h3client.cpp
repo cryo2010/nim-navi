@@ -2145,7 +2145,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
       return nullptr;
     }
     // Bind the identity the peer must prove before the handshake, the way the TCP
-    // backends' bindExpectedIdentity does: an IP-literal origin against the
+    // backends' nameTo does: an IP-literal origin against the
     // certificate's iPAddress SAN, every other host against its dNSName SANs (#451).
     std::string ip_host;
     const bool sni_is_ip = ip_literal(sni, ip_host);

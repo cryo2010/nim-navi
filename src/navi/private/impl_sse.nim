@@ -98,8 +98,8 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## and an origin this client already knows speaks h3 is dialled over HTTP/3 from the
   ## FIRST request, with `reconnect` off as well as on (issue #466). Only three config
   ## values are overridden, all to 0, because an SSE stream is long-lived:
-  ## `maxResponseBytes`, `timeouts.read` and `timeouts.total`. `idleTimeoutMs` below is
-  ## the stream's only read bound.
+  ## `maxResponseBytes`, `timeouts.read` and `timeouts.total`; `timeouts.attempt` is not
+  ## looked at. `idleTimeoutMs` below is the stream's only read bound.
   ##
   ## With `timeouts.read` off, the HTTP/2 PING keepalive is the only thing that can
   ## notice a peer that has gone dark on the SSE connection, so a stream ALWAYS runs
@@ -164,7 +164,7 @@ proc sse*(client: Navi, target: string, verb = GET,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
-    idleTimeoutMs: min(idleTimeoutMs, maxBudgetMs), parser: initSseParser(lastEventId))
+    idleTimeoutMs: budgetMs(idleTimeoutMs), parser: initSseParser(lastEventId))
   await s.openConn(cancel)
   s.started = true
   return s

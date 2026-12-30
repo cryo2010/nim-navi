@@ -9,11 +9,11 @@
 ##   discard main()
 ##
 ## Runs only on the JavaScript backend (`nim js`). `fetch` handles TLS, HTTP
-## version negotiation, redirects, and body decoding; navi layers on request
+## version negotiation, and body decoding; navi layers on request
 ## building, hooks, retries, and throw-on-non-2xx. There is no connection pool
 ## (the runtime owns connections). Cookies persist automatically: navi keeps a
-## jar wherever there is no browser cookie store (Node, Deno, Bun, Workers), and
-## leaves it to the browser otherwise. Nothing to configure.
+## jar, and follows redirects, wherever there is no browser cookie store (Node, Deno,
+## Bun, Workers), and leaves both to the browser otherwise. Nothing to configure.
 ##
 ## Limitations vs the native backends: `config.http` is ignored (the runtime picks
 ## the HTTP version, and may well use h2/h3), and `res.httpVersion` is always `""`
@@ -28,20 +28,24 @@ import std/[asyncjs, jsffi, options]
 from std/strutils import startsWith, toLowerAscii
 import navi/private/entryguard
 import navi/proto/sse
+from navi/proto/ws import checkHandshake
 import navi/core/public
-import navi/core/cancel          # armHook, disarmHook
+from navi/core/url import parseWsUrl
 export sse.SseEvent, sse.defaultSseMinRetryMs
-import navi/core/retry
-import navi/core/sinkgate
+import navi/core/[digest, redirect, retry]
+import navi/core/[sinkgate, exchange]
+from navi/core/request import attach, exchangeOf, noteStart, noteRedirect, noteAnswer,
+                              raiseHttpError
 import navi/backend/js
+import navi/backend/[jserrors, jsscope]
 import navi/backend/jsws
 
 claimEntry("navi/js")
 export public, asyncjs
 export jsws.WebSocket, jsws.WsMessage, jsws.WsMessageKind,
        jsws.send, jsws.receive, jsws.close, jsws.closeNormal, jsws.closeGoingAway,
-       jsws.closeProtocolError, jsws.closeMessageTooBig, jsws.closeNoStatus,
-       jsws.closeAbnormal, jsws.WsMessageTooLarge,
+       jsws.closeProtocolError, jsws.closeInvalidPayload, jsws.closeMessageTooBig,
+       jsws.closeNoStatus, jsws.closeAbnormal, jsws.WsMessageTooLarge,
        jsws.WsReader, jsws.WsWriter, jsws.stream, jsws.streamBinary, jsws.each,
        jsws.readChunk, jsws.drain, jsws.write
 
@@ -52,10 +56,11 @@ type
     req*: Request            ## the outgoing request; modify it before `next`
     res*: Response           ## the response; set by `next`, adjust it after
     clientv: Navi            ## the owning client (see `client`); a shared ref
-    cancel: CancelToken      ## caller's cancellation token, or nil
+    scope: Scope             ## the call: the total timeout, cancellation, `close`
     idx: int                 ## index of the next middleware to run
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call)
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
+    exchange: Exchange       ## for navi's own middleware
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.closure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -76,6 +81,7 @@ type
       ## connections, so `tls` and `http` are handled by `fetch`, and a `proxy` is
       ## refused by `newNavi`.)
     jar: CookieJar          ## kept off-browser; nil in a browser (its store owns cookies)
+    closing: CancelToken    ## tripped by `close`: ends what is under way
 
 proc initNaviConfig*(): NaviConfig =
   ## The only way to build a config (`NaviConfig` requires every field). Safe
@@ -91,10 +97,12 @@ proc initNaviConfig*(): NaviConfig =
     h2StreamWindow: 0, h2ConnWindow: 0,
     timeouts: Timeouts(), resolvedProxy: nil, middleware: @[])
 
-# A browser owns the cookie store (and hides Set-Cookie from fetch); Node, Deno,
-# Bun, and Workers do not, so navi keeps the jar there. `document` exists only in
-# a browser document context.
-proc inBrowser(): bool {.importjs: "(typeof document !== 'undefined')".}
+# A browser owns the cookie store. It hides Set-Cookie from fetch, and the redirects as
+# well, and does not let a script set a Cookie header. Node, Deno, Bun, and Workers have no
+# store and do none of this, so navi keeps the jar there and follows redirects itself:
+# fetch would lose the cookies that a hop sets.
+proc hasCookieStore(): bool {.importjs: """(() =>
+  !new Request('http://localhost/', {headers: {cookie: 'a=b'}}).headers.has('cookie'))(@)""".}
 
 proc checkUnsupported(cfg: NaviConfig) =
   ## The js backend uses `fetch`, which can neither dial a Unix socket path nor be
@@ -110,20 +118,21 @@ proc checkUnsupported(cfg: NaviConfig) =
 
 proc newNavi*(config = initNaviConfig()): Navi =
   checkUnsupported(config)
-  result = Navi(config: config)
-  if not inBrowser(): result.jar = newCookieJar()
+  result = Navi(config: config, closing: newCancelToken())
+  if not hasCookieStore(): result.jar = newCookieJar()
 
 proc extend*(client: Navi, config: NaviConfig): Navi =
   var merged = mergeBase(client.config, config)
   merged.middleware = client.config.middleware & config.middleware
   checkUnsupported(merged)
-  result = Navi(config: merged)
-  if not inBrowser(): result.jar = newCookieJar()
+  result = Navi(config: merged, closing: newCancelToken())
+  if not hasCookieStore(): result.jar = newCookieJar()
 
 proc close*(client: Navi) =
-  ## No-op: the browser/runtime owns connections. Present for API symmetry with
-  ## the native backends.
-  discard
+  ## Close the client for good. Whatever is under way on it ends with `ClientClosedError`,
+  ## as every later request does, and an event stream ends without reconnecting. An open
+  ## WebSocket carries on. The connections are the runtime's.
+  client.closing.cancel()
 
 proc clearTlsSecrets*(client: Navi) =
   ## Empty the TLS key material in this client's config (`tls.password`,
@@ -139,90 +148,131 @@ proc clearTlsSecrets*(client: Navi) =
   clearTlsSecrets(client.config.tls)
 
 # --- request core (wrapped by middleware in request/stream) ---
-proc maybeThrow(client: Navi, req: Request, resp: Response) =
-  if client.config.wantsThrow and not resp.ok:
-    raise (ref HttpError)(
-      msg: $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason,
-      response: resp)
+proc openReplayed(client: Navi, req: Request, scope: Scope, cap: int): Future[Fetched] {.async.} =
+  ## Send the request, a second time if the connection died before a response began.
+  var replayed = false
+  while true:
+    try: return await open(req, scope, follow = client.jar.isNil, cap)
+    except CatchableError as e:
+      # The native engine replays a request whose pooled connection died before any
+      # response began on a fresh connection, once, outside the retry budget. The
+      # runtime owns the pool here, but a socket-level `fetch` rejection is that same
+      # keep-alive race (`KeepAliveRaceError`, see `caught`) and the runtime discards the
+      # dead socket, so mirror it: one immediate replay when it is safe
+      # (`replayableAfterError`: an idempotent method or an Idempotency-Key; RFC 9110
+      # 9.2.2). js request bodies are always buffered, hence replayable.
+      if replayed or not isReplayClassError(e) or not replayableAfterError(req, e):
+        rethrow e
+      replayed = true
 
-proc runCore(client: Navi, req0: Request, cancel: CancelToken,
-             userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
-  ## The innermost `next`: buffered request with the policy navi owns here (cookie
-  ## jar, retries with backoff, size cap, throw-on-non-2xx). Redirects and decoding
-  ## are the runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
-  ## the caller's gated sink.
+proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetched]
+             {.async.} =
+  ## Send the request and return the response with its body unread. A digest challenge is
+  ## answered here. Without a cookie store of the runtime this is also where cookies are
+  ## applied and stored, and redirects followed.
   var req = req0
+  req.url = runtimeUrl(req.url)
+  let origin = originKey(req.url)
+  noteStart(req)
+  var hops = 0
+  var answer = ""                        # to the digest challenge of this hop
+  while true:
+    var sent = req
+    if not client.jar.isNil: applyCookies(client.jar, sent)      # as they are by now
+    if answer.len > 0: sent.headers["authorization"] = answer
+    let fetched = await client.openReplayed(sent, scope, cap)
+    let head = fetched.head
+    if not client.jar.isNil: storeCookies(client.jar, req.url, head)
+    noteAnswer(sent)
+    if fetched.redirected: noteRedirect(req, fetched.url)        # by the browser
+    # Only the origin that the credentials were configured for gets an answer.
+    if answer.len == 0 and originKey(req.url) == origin and not fetched.redirected:
+      answer = digestAnswer(client.config.auth, req, head)
+      if answer.len > 0:
+        fetched.abort()
+        continue
+    let location = head.headers.get("location")
+    if client.jar.isNil or
+       not shouldFollowRedirect(head.status, hops, client.config.redirectLimit, location):
+      return fetched
+    fetched.abort()
+    let target = runtimeUrl(location, req.url)
+    noteRedirect(req, target)
+    req = redirectRequest(req, head.status, $target)
+    req.url = target
+    answer = ""                          # it was for the target of that hop
+    inc hops
+
+proc deliverWhole(resp: Response, sink: BodySink): Future[Response] {.async.} =
+  ## `resp` after the caller's sink got its buffered body in one call. As with one that
+  ## was streamed, `body` is empty then, and `bodyTruncated` set if the sink stopped.
+  var resp = resp
+  let bytes = asBytes(resp.body)
+  resp.body = ""
+  try: await sink(bytes)
+  except SinkStopSignal: resp.bodyTruncated = true
+  return resp
+
+proc runCore(client: Navi, req: Request, scope: Scope,
+             userSink: BodySink, gate: SinkGate): Future[Response] {.async.} =
+  ## The innermost `next`: buffered request with the policy navi owns here (cookie
+  ## jar, redirects, retries with backoff, size cap, throw-on-non-2xx). Decoding is the
+  ## runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
+  ## the caller's gated sink.
+  checkUnsupported(client.config)      # it may have been changed since `newNavi` (#587)
   var resp: Response
   var attempt = 0
-  var replayed = false   # this attempt's one transport-level replay is spent
   let policy = client.config.retry
   if gate != nil:
     # js uploads are buffered (fetch cannot stream), so a js request body is always
-    # replayable; redirects/digest are the runtime's, so those mirrors stay inert.
+    # replayable. The mirrors of redirects and digest stay inert: `exchange`
+    # returns the last response of both.
     gate.retryReplayable = true
     gate.retryVerb = req.verb
     gate.policy = policy
     gate.wantsThrow = client.config.wantsThrow
     gate.http = client.config.http
   while true:
-    throwIfCancelled(cancel)
     if gate != nil: gate.attempt = attempt
     var failed = false
-    if not client.jar.isNil: applyCookies(client.jar, req)
+    let trying = scope.within(client.config.attemptMs)      # (#375)
     try:
-      # `fetch` can only bound a whole try via `AbortSignal.timeout`, so both
-      # `total` and the per-attempt cap (#375) apply per fetch here (the runtime
-      # owns the cross-retry timing); use the smaller of the two. A fetch abort is
-      # caught below and retried under the normal policy, matching the native
-      # backends' retryable per-attempt timeout.
-      let fetchMs = effectiveAttemptMs(client.config.totalMs, client.config.attemptMs)
-      resp = await fetchExchange(req, nil, fetchMs, cancel,
-                                 client.config.maxResponseBytes, userSink, gate)
+      resp = await trying.run(proc (): Future[Response] {.async.} =
+        let fetched = await client.exchange(req, trying, client.config.maxResponseBytes)
+        return await fetched.receive(userSink, gate))
     except CatchableError as e:
-      throwIfCancelled(cancel)   # a cancel is not a retryable failure
+      # (The end of the call is no failure to retry: it cuts the backoff short.)
       # A half-delivered gated body must never be re-issued (double-feed): once the
       # sink has been fed, propagate rather than retry.
-      if gate != nil and gate.fed: raise
-      # The native engine replays a request whose pooled connection died before any
-      # response began on a fresh connection, once, outside the retry budget. The
-      # runtime owns the pool here, but a socket-level `fetch` rejection is that same
-      # keep-alive race (`KeepAliveRaceError`, see backend/js `fetchRejected`) and the
-      # runtime discards the dead socket, so mirror it: one immediate replay when it is
-      # safe (`replayableAfterError`: an idempotent method or an Idempotency-Key; RFC
-      # 9110 9.2.2). js request bodies are always buffered, hence replayable.
-      if not replayed and isReplayClassError(e) and replayableAfterError(req, e):
-        replayed = true
-        continue
-      # Then the policy loop, as on native: an idempotent verb via `isRetryableVerb`,
-      # any verb when `replayableAnyMethod` holds (a keyed keep-alive race).
+      if gate != nil and gate.fed: rethrow e
+      # The same request would be refused again, and get the same response.
+      if e of ValueError or e of ResponseTooLargeError: rethrow e
+      # The policy loop, as on native: an idempotent verb via `isRetryableVerb`, any verb
+      # when `replayableAnyMethod` holds (a keyed keep-alive race).
       if not shouldRetryAfterError(attempt, true, replayableAnyMethod(req, e),
                                    req.verb, policy):
-        raise   # not retryable: propagate the fetch error
+        rethrow e   # not retryable: propagate the fetch error
       failed = true
-    if not failed and not client.jar.isNil:
-      storeCookies(client.jar, req.url, resp)
+    finally:
+      trying.done()
     if not failed and
-       not (attempt < policy.limit and isRetryableVerb(req.verb, policy) and
-            isRetryableStatus(resp.status, policy)):
+       not shouldRetryAfterResponse(attempt, resp.status, true, req.verb, policy):
       break
     inc attempt
-    replayed = false
-    await sleep(backoffMs(attempt, resp, policy))
-  enforceMaxResponse(resp, client.config.maxResponseBytes)
-  client.maybeThrow(req, resp)      # HttpError carries the buffered body
+    # When the budget does not reach for another try: the last response if there is one.
+    let backoff = backoffWithinDeadline(scope.deadline, backoffMs(attempt, resp, policy))
+    if backoff < 0:
+      if not failed: break
+      raiseTotalTimeout(client.config)
+    await scope.sleep(backoff)
+  if client.config.wantsThrow and not resp.ok:
+    raiseHttpError(req, resp)     # HttpError carries the buffered body
   # Delivery-rule fallback: deliver a surfaced final body that was buffered (a gate
   # miss, e.g. a retry-budget-exhausted final with throwHttpErrors off) to the sink in
-  # one call, then clear it. Mirrors the native engine fallback. The buffered body came
-  # from `.text()`, so this shares that path's text lossiness (the streamed sink path
-  # above stays binary-clean); a gate miss on js is the rare exception, not the norm.
+  # one call, then clear it. Mirrors the native engine fallback.
   if not userSink.isNil and resp.body.len > 0 and not resp.bodyTruncated:
-    let bytes = bytesOfBody(resp.body)   # one array copy, not a char at a time
-    try:
-      await userSink(bytes)
-    except SinkStopSignal:
-      discard
-    resp.body = ""
-  result = resp
+    resp = await resp.deliverWhole(userSink)
+  return resp
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -239,16 +289,25 @@ proc cookies*(client: Navi): seq[StoredCookie] =
 proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## Run the rest of the chain: the next middleware, or -- once they are
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
+  ## Not before the first call has ended, though: there is one `ctx` for all of them.
+  ctx.scope.check()            # a middleware may have taken its time
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
-    ctx.res = await runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate)
+    ctx.req.attach ctx.exchange
+    ctx.res = await runCore(ctx.clientv, ctx.req, ctx.scope, ctx.userSink, ctx.gate)
   else:
-    let m = mws[ctx.idx]
+    let at = ctx.idx
     inc ctx.idx
-    await m(ctx)
+    try: await mws[at](ctx)
+    finally: ctx.idx = at
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()
+  # The sink gets a body that a middleware put there, `mw.cache` for one, as it would
+  # one from the network (the engine's `deliverRest` on the native clients).
+  if not ctx.userSink.isNil and not ctx.gate.fed and ctx.res.body.len > 0:
+    ctx.res = await ctx.res.deliverWhole(ctx.userSink)
   return ctx.res
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
@@ -259,7 +318,7 @@ proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   result = proc(data: seq[byte]): Future[void] {.async.} =
     gate.fed = true
     if not (await s(data)):
-      raise newException(SinkStopSignal, "navi: sink requested early stop")
+      fail(SinkStopSignal, "navi: sink requested early stop")
 
 proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
   ## Adapt a caller's void js sink (always continue) into the internal `BodySink`,
@@ -269,7 +328,7 @@ proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
     gate.fed = true
     await s(data)
 
-proc bufferBody(body: ResolvedBody, asyncStream: AsyncBodyProducer):
+proc bufferBody(body: ResolvedBody, asyncStream: AsyncBodyProducer, scope: Scope):
     Future[ResolvedBody] {.async.} =
   ## `body` with a producer drained into a full string, since `fetch` cannot reliably
   ## stream an upload.
@@ -280,6 +339,7 @@ proc bufferBody(body: ResolvedBody, asyncStream: AsyncBodyProducer):
     var buffered = ""
     while true:
       let chunk = await asyncStream()
+      scope.check()
       if chunk.len == 0: break
       buffered.add chunk
     resolved = ResolvedBody(typed: true, content: buffered)
@@ -310,16 +370,21 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
   ## iterator wrapper only returns "" at the true end of body, so buffering cannot
   ## truncate it. `trailers` are rejected: `fetch` cannot send request trailers.
   if trailers.len > 0:
-    raise newException(ValueError,
+    fail(ValueError,
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
-  let resolved = await bufferBody(body, asyncStream)
-  let req = buildRequest(client.config, verb, target, headers, resolved,
-                         form, params)
-  if client.config.middleware.len == 0:
-    return await runCore(client, req, cancel, userSink, gate)
-  let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
-                        userSink: userSink, gate: gate)
-  return await runChain(ctx)
+  let scope = newScope(cancel, client.closing, client.config.totalMs)
+  try:
+    result = await scope.run(proc (): Future[Response] {.async.} =
+      let resolved = await bufferBody(body, asyncStream, scope)
+      let req = buildRequest(client.config, verb, target, headers, resolved,
+                             form, params)
+      if client.config.middleware.len == 0:
+        return await runCore(client, req, scope, userSink, gate)
+      return await runChain(NaviContext(req: req, clientv: client, scope: scope,
+                                        userSink: userSink, gate: gate,
+                                        exchange: newExchange(nil, not userSink.isNil))))
+  finally:
+    scope.done()
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
                  headers = initHeaders(), body: B = "",
@@ -390,17 +455,11 @@ type
     ## connections); `close` aborts an undrained body so the runtime frees it.
     resp: Response             ## header snapshot (status/headers; empty body)
     client: Navi
-    res: JsObject              ## the fetch Response (body still unread)
-    controller: JsObject       ## AbortController for the body stream
-    cancel: CancelToken
-    hook: int                  ## `abortBody` on `cancel`, until the body is done
-    cap: int
+    fetched: Fetched           ## the response with its body
+    scope: Scope               ## the total timeout, cancellation, the client's `close`
     phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
                                ## spClosed (aborted without draining); see StreamPhase
     failed: ref CatchableError ## the error that ended the body; see `failWith`
-    reader: JsObject           ## body ReadableStream reader (lazy, for readChunk)
-    readerReady: bool
-    seen: int
   StreamResponse* = ref StreamResponseObj
 
 # No `=destroy` on the js backend: Nim's JavaScript backend does not run Nim
@@ -414,8 +473,8 @@ proc close*(sr: StreamResponse): Future[void] {.async.} =
   ## body has been drained. Async for parity with the native backends' `close`.
   if sr == nil or sr.phase != spOpen: return    # nil: by a body producer that was asked
   sr.phase = spClosed                           # before `stream` returned
-  sr.cancel.disarmHook(sr.hook)
-  abortBody(sr.controller)
+  sr.scope.done()
+  sr.fetched.abort()
 
 proc status*(sr: StreamResponse): int = sr.resp.status
   ## The response status code, available before the body is drained.
@@ -437,20 +496,25 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                     asyncStream: AsyncBodyProducer = nil): Future[StreamResponse]
                     {.async.} =
   ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
+  checkUnsupported(client.config)
   if hasTrailers:
-    raise newException(ValueError,
+    fail(ValueError,
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
-  throwIfCancelled(cancel)
-  let resolved = await bufferBody(body, asyncStream)
-  throwIfCancelled(cancel)             # a producer may have taken its time
-  var rq = buildRequest(client.config, verb, target, headers, resolved, params = params)
-  if not client.jar.isNil: applyCookies(client.jar, rq)
-  let (res, controller) = await fetchOpen(rq, client.config.totalMs, cancel)
-  let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
-  let handle = StreamResponse(resp: headerSnapshot(res), client: client, res: res,
-    controller: controller, cancel: cancel, hook: hook, cap: client.config.maxResponseBytes)
-  if not client.jar.isNil: storeCookies(client.jar, rq.url, handle.resp)
-  return handle
+  # A stream is one attempt, to the end of its body.
+  let scope = newScope(cancel, client.closing,
+                       client.config.streamMs)
+  try:
+    let fetched = await scope.run(proc (): Future[Fetched] {.async.} =
+      let resolved = await bufferBody(body, asyncStream, scope)
+      return await client.exchange(buildRequest(client.config, verb, target, headers,
+                                                resolved, params = params), scope,
+                                   client.config.maxResponseBytes))
+    result = StreamResponse(resp: fetched.head, client: client, fetched: fetched,
+                            scope: scope)
+    scope.handOver(cancel, client.closing)
+  except CatchableError as e:
+    scope.done()
+    rethrow e
 
 proc stream*[B](client: Navi, verb: HttpVerb, target: string,
                 headers = initHeaders(), params: seq[(string, string)] = @[],
@@ -459,8 +523,8 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
                 trailersAtEnd: TrailerProducer = nil): Future[StreamResponse] =
   ## Open a streaming response: fetch and resolve status/headers, returning a
   ## handle whose body streams on demand via `each`/`drain`. Does NOT throw on a
-  ## non-2xx status (inspect `status`), and middleware is not applied. Redirects,
-  ## body decoding, and the cookie store are the runtime's here, as for `request`.
+  ## non-2xx status (inspect `status`), and middleware is not applied. Body
+  ## decoding is the runtime's here, as for `request`.
   ##
   ## The verb-named sugar `api.stream.get(target)` (and the six other verbs) forwards
   ## here; this verb-as-argument form is the full-control layer, as `request` is to
@@ -483,18 +547,16 @@ proc failWith(sr: StreamResponse, e: ref CatchableError) =
   ## incomplete, and an empty chunk would say the opposite.
   if sr.phase == spOpen:
     sr.phase = spDrained
-    sr.cancel.disarmHook(sr.hook)
-    abortBody(sr.controller)
-  var seen = e
-  if sr.cancel.cancelled and not (e of RequestCancelledError):
-    seen = newException(RequestCancelledError, "navi: request cancelled")
+    sr.scope.done()
+    sr.fetched.abort()
+  let seen = if sr.scope.why != nil: sr.scope.why else: e      # if that has ended it
   if sr.phase != spClosed: sr.failed = seen
-  raise seen
+  rethrow seen
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
   if sr.failed != nil: sr.failed
-  else: newException(IOError, "navi: stream already drained or closed")
+  else: newError(IOError, "navi: stream already drained or closed")
 
 proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
   ## Pull the next body chunk as bytes, or an empty seq once the body is fully read.
@@ -506,22 +568,13 @@ proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
   ## seq is only ever the real end of it: a read after an error raises that error again. A
   ## handle that the caller has closed gives an empty one.
   if sr.phase != spOpen:
-    if sr.failed != nil: raise sr.failed
+    if sr.failed != nil: rethrow sr.failed
     return newSeq[byte](0)
   try:
-    throwIfCancelled(sr.cancel)
-    if not sr.readerReady:
-      sr.reader = bodyReader(sr.res)
-      sr.readerReady = true
-    var bytes = await readOne(sr.reader)
+    let bytes = await sr.fetched.readOne()
     if bytes.len == 0:                      # end of body
       if sr.phase == spOpen: sr.phase = spDrained
-      sr.cancel.disarmHook(sr.hook)
-      return bytes
-    sr.seen += bytes.len
-    if sr.cap > 0 and sr.seen > sr.cap:
-      raise newException(ResponseTooLargeError,
-        "navi: response exceeded maxResponseBytes")
+      sr.scope.done()
     return bytes
   except CatchableError as e: sr.failWith(e)
 
@@ -530,14 +583,19 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## per chunk so a slow sink paces reads from the stream. Consumes the handle:
   ## call once. On error the body is aborted and the error re-raised. Prefer
   ## the `each` template for the common case.
-  if sr.phase != spOpen: raise sr.unreadable
+  if sr.phase != spOpen: rethrow sr.unreadable
   while true:
     let chunk = await sr.readChunk()
     if chunk.len == 0:
-      if sr.phase == spClosed: raise sr.unreadable      # by the sink
+      if sr.phase == spClosed: rethrow sr.unreadable      # by the sink
       break
-    try: await sink(chunk)
-    except CatchableError as e: sr.failWith(e)
+    var delivered = false
+    try:
+      await sink(chunk)
+      delivered = true
+    except: sr.failWith(caught("navi: sink failed: "))   # noqa: bare - the caller's code
+    finally:
+      if not delivered: discard sr.close()               # after a Defect
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each chunk with `chunk` bound to
@@ -556,9 +614,7 @@ type
   SseStreamObj = object
     ## A first-class SSE stream over fetch. Pulls parsed events via `next`/`each`,
     ## reconnecting transparently (Last-Event-ID + the server's retry:) unless
-    ## `reconnect` is off. Uses fetch directly (not the byte `StreamResponse`), so
-    ## chunks are decoded as UTF-8 text, and supports any verb/headers unlike the
-    ## platform EventSource.
+    ## `reconnect` is off. Supports any verb/headers unlike the platform EventSource.
     client: Navi
     req: Request
     reconnect: bool
@@ -567,57 +623,65 @@ type
     minRetryMs: int           ## floor under every delay (a retry: 0 cannot spin us)
     maxRetryMs: int
     sawEvent: bool            ## the current connection delivered at least one event
-    res: JsObject             ## current fetch Response
-    controller: JsObject      ## AbortController for the current body
-    reader: JsObject          ## its ReadableStream reader
-    decoder: JsObject         ## a streaming TextDecoder
-    haveConn: bool
+    conn: Fetched             ## the response of the current connection, or nil
+    connScope: Scope          ## its part of `scope`, which ends after `idleTimeoutMs`
     parser: SseParser
-    started: bool
     closed: bool
+    waiting: bool             ## a `next` is under way
     failed: ref CatchableError  ## what ended the stream, if it was an error
-    cancel: CancelToken
+    scope: Scope              ## the stream: cancellation, the client's `close`, its own
+    idleTimeoutMs: int        ## bound on a single read / (re)open wait; 0 = unbounded
   SseStream* = ref SseStreamObj
 
-proc openConn(s: SseStream): Future[void] {.async.} =
-  ## (Re)open the fetch stream and require a 200 text/event-stream response.
+proc release(s: SseStream) =
+  ## Let go of the current connection, if there is one.
+  if s.connScope != nil: s.connScope.done()
+  if s.conn != nil: s.conn.abort()
+  s.conn = nil
+
+proc close*(s: SseStream)
+
+proc openConn(s: SseStream, again = false): Future[void] {.async.} =
+  ## Open the fetch stream, `again` after a drop, and require a 200 text/event-stream
+  ## response. A 204 to a reconnect closes `s`.
+  checkUnsupported(s.client.config)
   s.parser.reset()
   var req = s.req
   let lid = s.parser.lastEventId()
   if lid.len > 0: req.headers["last-event-id"] = lid
-  let (res, controller) = await fetchOpen(req, 0, s.cancel)   # no total timeout: long-lived
-  let snap = headerSnapshot(res)
-  if s.started and snap.status == 204:     # how a server says not to come back
-    s.closed = true
-    return
-  if snap.status != 200:
-    abortBody(controller)
-    raise newException(IOError, "navi: SSE got status " & $snap.status &
-      " (expected 200)")
-  if not snap.headers.get("content-type").toLowerAscii.startsWith("text/event-stream"):
-    let ct = snap.headers.get("content-type")
-    abortBody(controller)
-    raise newException(IOError,
-      "navi: SSE expected Content-Type text/event-stream, got '" & ct & "'")
-  s.res = res
-  s.controller = controller
-  s.reader = bodyReader(res)
-  s.decoder = newTextDecoder()
-  s.haveConn = true
+  s.connScope = s.scope.within()     # no total timeout: long-lived
+  s.connScope.startTimer(s.idleTimeoutMs, "SSE connect")
+  try:
+    s.conn = await s.client.exchange(req, s.connScope, cap = 0)
+    s.connScope.stopTimer()
+    let head = s.conn.head
+    if again and head.status == 204:       # how a server says not to come back
+      s.close()
+      return
+    if head.status != 200:
+      fail(IOError, "navi: SSE got status " & $head.status & " (expected 200)")
+    let ct = head.headers.get("content-type")
+    if not ct.toLowerAscii.startsWith("text/event-stream"):
+      fail(IOError,
+        "navi: SSE expected Content-Type text/event-stream, got '" & ct & "'")
+  except CatchableError as e:
+    s.release()
+    if e of TimeoutError: fail(IOError, e.msg)      # as on the native clients
+    rethrow e
 
 proc sse*(client: Navi, target: string, verb = GET,
           headers = initHeaders(), body = "",
           params: seq[(string, string)] = @[],
           lastEventId = "", reconnect = true,
           retryMs = 3000, maxRetryMs = 30_000,
-          minRetryMs = defaultSseMinRetryMs,
+          minRetryMs = defaultSseMinRetryMs, idleTimeoutMs = 45_000,
           cancel: CancelToken = nil): Future[SseStream] {.async.} =
   ## Open a Server-Sent Events stream over fetch. The initial response is validated
   ## up front (a non-200 or non `text/event-stream` response raises). Consume with
   ## `next` (none at end) or `each` (a real loop, so break/return work). Reconnects
   ## transparently on a drop, resending Last-Event-ID and honoring the server's
-  ## retry: (backoff to `maxRetryMs`), unless `reconnect` is false. Redirects,
-  ## cookies, and decoding are the runtime's, as elsewhere on js.
+  ## retry: (backoff to `maxRetryMs`), unless `reconnect` is false. Decoding is
+  ## the runtime's, as elsewhere on js.
   ##
   ## The stream runs on the caller's client (it always has here, since `fetch` owns
   ## connections and the runtime pools them), so it shares the client's config and
@@ -628,6 +692,11 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## events) cannot spin the reconnect loop. It is capped by `maxRetryMs`. A connect
   ## that closes without delivering an event also doubles the delay; only a connect
   ## that delivered at least one event resets it to the base.
+  ##
+  ## `idleTimeoutMs` bounds how long a single read or (re)open may wait before the stream
+  ## reconnects, or raises with `reconnect` off. Any byte counts, a keep-alive comment
+  ## included. 0 disables it. `timeouts.total` and `timeouts.attempt` do not apply, and
+  ## closing the client ends the stream.
   var h = headers
   if not h.contains("accept"): h["accept"] = "text/event-stream"
   if not h.contains("cache-control"): h["cache-control"] = "no-cache"
@@ -638,20 +707,22 @@ proc sse*(client: Navi, target: string, verb = GET,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
-    parser: initSseParser(lastEventId), cancel: cancel)
-  throwIfCancelled(cancel)
-  await s.openConn()
-  s.started = true
+    parser: initSseParser(lastEventId), idleTimeoutMs: idleTimeoutMs,
+    scope: newScope(cancel, client.closing))
+  try: await s.openConn()
+  except CatchableError as e:
+    s.scope.done()
+    rethrow e
+  s.scope.handOver(cancel, client.closing)
   return s
 
 proc close*(s: SseStream) =
-  ## Stop consuming and abort the body so the runtime frees the connection.
-  ## Idempotent. Not awaitable (abort is synchronous).
+  ## Stop consuming and abort the body so the runtime frees the connection. A `next` that
+  ## is waiting ends with none. Idempotent. Not awaitable (abort is synchronous).
   if s.closed: return
   s.closed = true
-  if s.haveConn:
-    abortBody(s.controller)
-    s.haveConn = false
+  s.release()
+  s.scope.giveUp(newError(IOError, "navi: SSE stream closed"))
 
 proc lastEventId*(s: SseStream): string = s.parser.lastEventId()
 
@@ -671,7 +742,7 @@ proc dropConn(s: SseStream) =
   ## that delivered at least one event resets the delay to the base, one that
   ## delivered none steps it up, so a server that accepts and immediately closes
   ## backs off instead of being hammered (#291).
-  s.haveConn = false
+  s.release()
   if s.sawEvent: s.retryMs = s.baseRetryMs
   else: s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
   s.sawEvent = false
@@ -682,66 +753,74 @@ proc giveUp(s: SseStream, e: ref CatchableError) =
   s.failed = e
   s.close()
 
-proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
-  ## The next event, or none once the stream ends. Reconnects transparently on a
-  ## drop when enabled, resending Last-Event-ID.
-  ##
-  ## An error ends the stream, and every later `next` raises it again: a drop with
-  ## `reconnect` off, an event over `maxSseEventBytes`, and `RequestCancelledError` once
-  ## the stream's `cancel` token is tripped.
-  while true:
-    if s.failed != nil: raise s.failed
-    if s.closed: return none(SseEvent)
-    let ev = s.parser.next()
-    if ev.isSome:
-      if s.parser.retryMs() >= 0:
-        s.baseRetryMs = sseRetryDelay(s.parser.retryMs(), s.minRetryMs, s.maxRetryMs)
-      s.sawEvent = true                  # this connect earned a base-delay reset
-      return ev
-    if not s.haveConn:
-      if not s.reconnect: return none(SseEvent)
-      await sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
+proc over(s: SseStream): bool =
+  ## Whether the stream, or its client, has been closed.
+  s.closed or (s.scope.why != nil and s.scope.why of ClientClosedError)
+
+proc parsed(s: SseStream): Option[SseEvent] =
+  ## The next event of what has arrived.
+  result = s.parser.next()
+  if result.isSome:
+    if s.parser.retryMs() >= 0:
+      s.baseRetryMs = sseRetryDelay(s.parser.retryMs(), s.minRetryMs, s.maxRetryMs)
+    s.sawEvent = true                  # this connect earned a base-delay reset
+
+proc arrival(s: SseStream): Future[Option[SseEvent]] {.async.} =
+  ## Read until an event is complete, or the stream has ended.
+  while not s.over:
+    let ev = s.parsed()
+    if ev.isSome: return ev
+    if s.conn == nil:
+      if not s.reconnect: break
       try:
-        throwIfCancelled(s.cancel)
-        await s.openConn()
-        if s.closed: return none(SseEvent)
-      except RequestCancelledError as e:
-        s.giveUp(e)
-        raise e
-      except CatchableError:
-        if s.closed: return none(SseEvent)
+        await s.scope.sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
+        await s.openConn(again = true)
+        if s.over: break
+      except CatchableError as e:
+        if s.scope.why != nil:
+          if s.over: break
+          s.giveUp(e)
+          rethrow e
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
         continue
-    var chunk = ""
-    let controller = s.controller
-    let hook = s.cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
+    var chunk: seq[byte]
     try:
-      throwIfCancelled(s.cancel)
-      chunk = await readTextChunk(s.reader, s.decoder)
+      s.connScope.startTimer(s.idleTimeoutMs, "SSE read")
+      chunk = await s.conn.readOne()
+      s.connScope.stopTimer()
     except CatchableError as e:
-      if s.closed: continue                  # by `close`, under the read
-      var why = e
-      if s.cancel.cancelled and not (e of RequestCancelledError):
-        why = newException(RequestCancelledError, "navi: request cancelled")
-      if not s.reconnect or why of RequestCancelledError:
-        s.giveUp(why)
-        raise why
-      abortBody(s.controller)
+      if s.over: break
+      if not s.reconnect or s.scope.why != nil:
+        s.giveUp(e)
+        rethrow e
+    if chunk.len == 0:                 # the end of the body, or a drop
       s.dropConn()
-      continue
-    finally:
-      s.cancel.disarmHook(hook)
-    if chunk.len == 0:
-      s.dropConn()
-      if not s.reconnect: return none(SseEvent)
       continue
     try:
-      s.parser.feed(chunk)
+      s.parser.feed(asString(chunk))
     except CatchableError as e:
       # A maxSseEventBytes breach leaves a parse state that is of no use, so it ends the
       # stream, and with it the runtime's connection.
       s.giveUp(e)
-      raise e
+      rethrow e
+  return none(SseEvent)
+
+proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
+  ## The next event, or none once the stream ends. Reconnects transparently on a
+  ## drop when enabled, resending Last-Event-ID.
+  ##
+  ## An error ends the stream, and every later `next` raises it again: a drop or an
+  ## expired `idleTimeoutMs` with `reconnect` off, an event over `maxSseEventBytes`, and
+  ## `RequestCancelledError` once the stream's `cancel` token is tripped. Call it again only
+  ## when it has returned: a `next` while another one is waiting raises `ValueError`.
+  if s.failed != nil: rethrow s.failed
+  if s.waiting: fail(ValueError, "navi: another next() of this event stream is waiting")
+  if s.over: return none(SseEvent)
+  let ready = s.parsed()
+  if ready.isSome: return ready
+  s.waiting = true
+  try: result = await s.arrival()
+  finally: s.waiting = false
 
 template each*(s: SseStream; ev, body: untyped): untyped =
   ## Consume events until the stream ends, binding `ev` to each `SseEvent`. A real
@@ -755,26 +834,32 @@ template each*(s: SseStream; ev, body: untyped): untyped =
 
 proc websocket*(client: Navi, url: string,
                 headers = initHeaders(),
-                maxMessageBytes = 0, keepAlive = 0): Future[WebSocket] =
+                maxMessageBytes = 0, keepAlive = 0): Future[WebSocket] {.async.} =
   ## Open a WebSocket over the runtime's native `WebSocket`. Accepts `ws://` /
   ## `wss://` (or http/https, which are mapped to ws/wss). Use `send`, `receive`,
   ## and `close`. `headers` is ignored: a browser WebSocket cannot set custom
   ## handshake headers, and the runtime handles ping/pong.
   ##
-  ## `maxMessageBytes` (0 = unlimited) rejects an oversized message on delivery
-  ## (closing without a code: the runtime does not let a script send 1009), for parity with the native backends; the runtime has
-  ## already buffered it and enforces its own limit, so this is not a memory guard.
+  ## `maxMessageBytes` (0 = unlimited) rejects an oversized message on delivery, for parity
+  ## with the native backends (closing without a code: the runtime does not let a script
+  ## send 1009). The runtime has already buffered it and enforces its own limit, so this is
+  ## not a memory guard.
   ## `keepAlive` is accepted for API parity but ignored: the runtime manages its own
   ## WebSocket keepalive and does not expose ping/pong.
   ##
-  ## A URL with no host (`wss:///path`) raises `ValueError`, matching the native
-  ## clients and `buildRequest` rather than leaving the runtime to reject it (#435).
+  ## Any other scheme, or no host (`wss:///path`), raises `UrlError`, matching the native
+  ## clients rather than leaving the runtime to reject it (#435, #507).
+  ## `timeouts.total` bounds the opening.
   discard keepAlive
-  var u = url
-  if u.startsWith("http://"): u = "ws://" & u["http://".len .. ^1]
-  elif u.startsWith("https://"): u = "wss://" & u["https://".len .. ^1]
-  parseUrl(u).requireHost()
-  openWebSocket(u, maxMessageBytes)
+  checkUnsupported(client.config)
+  let scope = newScope(nil, client.closing, client.config.totalMs)
+  try:
+    # http(s) for ws(s), as the native clients dial it
+    let target = parseWsUrl($join(client.config.prefixUrl, url))
+    checkHandshake(target, headers)
+    let u = runtimeUrl(target)
+    result = await openWebSocket("ws" & ($u)["http".len .. ^1], maxMessageBytes, scope)
+  finally: scope.done()
 
 include navi/private/stream_verbs
 include navi/private/verbs
