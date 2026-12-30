@@ -225,6 +225,7 @@ proc awaitData(ws: WebSocket): Future[void] {.async.} =
   ## Wait until `takeData` has something to say, within `timeouts.read`, and ping the peer
   ## whenever nothing came for `keepAlive`. Nothing is taken here: a cancellation can
   ## arrive together with the data, and the next `receive` finds it then.
+  if ws.closed: return                       # (its descriptor may be somebody else's now)
   let readMs = case ws.tr.kind
                of wkH1: ws.tr.conn.readMs
                of wkH2: 0                          # its connection sees to that
