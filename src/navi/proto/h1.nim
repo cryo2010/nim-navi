@@ -289,12 +289,11 @@ proc limitBody*(p: var H1Parser, maxBody: int) =
   ## Raise `ResponseTooLargeError` as soon as a buffered body takes more than `maxBody`
   ## bytes (0: no limit), and now if its Content-Length says that it will. A server need
   ## not end the body, so its size cannot be left to be checked at the end. For after the
-  ## headers. The length of an encoded body says nothing about the decoded one.
-  p.maxBody = maxBody
-  let expected = if p.state == stBody and p.bodyMode == bmLength and
-                    p.contentEncoding.len == 0: p.remaining
-                 else: 0
-  enforceMaxResponse(p.body.len + expected, maxBody)
+  ## headers. The limit is for the decoded body, which is checked once there is one: an
+  ## encoded body may take a bit more (`wireCap`).
+  p.maxBody = if maxBody <= 0 or p.contentEncoding.len == 0: maxBody else: wireCap(maxBody)
+  let expected = if p.state == stBody and p.bodyMode == bmLength: p.remaining else: 0
+  enforceMaxResponse(p.body.len + expected, p.maxBody)
 
 proc headersReady*(p: H1Parser): bool {.inline.} =
   ## True once the status line and all headers are parsed (the body may still be

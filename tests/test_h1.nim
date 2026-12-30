@@ -567,8 +567,7 @@ suite "h1 parse":
     const length = "HTTP/1.1 200 OK\r\nContent-Length: "
     for (head, chunk) in {"HTTP/1.1 200 OK\r\n\r\n": "0123456789",
                           "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n":
-                            "a\r\n0123456789\r\n",
-                          length & "1000\r\nContent-Encoding: gzip\r\n\r\n": "0123456789"}:
+                            "a\r\n0123456789\r\n"}:
       checkpoint escape(head)
       var p = initH1Parser()
       p.feed(head)
@@ -581,6 +580,27 @@ suite "h1 parse":
     p = initH1Parser()                         # what came with the headers counts too
     p.feed("HTTP/1.1 200 OK\r\n\r\n" & 'x'.repeat(101))
     expect ResponseTooLargeError: p.limitBody(100)
+
+  test "limitBody should leave room for an encoded body that decodes to less (#516)":
+    const head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
+    for framing in ["Content-Length: 1023\r\n", ""]:
+      var p = initH1Parser()                   # 1000 bytes that do not compress
+      p.feed(head & framing & "\r\n")
+      p.limitBody(1000)
+      p.feed('x'.repeat(1023))
+      check p.toResponse.body.len == 1023
+      p = initH1Parser()                       # no limit stays none
+      p.feed(head & framing & "\r\n")
+      p.limitBody(0)
+    var p = initH1Parser()
+    p.feed(head & "\r\n")
+    p.limitBody(1000)
+    p.feed('x'.repeat(wireCap(1000)))
+    expect ResponseTooLargeError: p.feed("x")
+    p = initH1Parser()
+    p.feed(head & "Content-Length: " & $(wireCap(1000) + 1) & "\r\n\r\n")
+    expect ResponseTooLargeError: p.limitBody(1000)
+    check wireCap(int.high) == int.high
 
   test "limitBody should allow a body up to the limit, and any length without a body (#516)":
     for (head, isHead) in {"200 OK": true, "304 Not Modified": false, "204 No Content": false}:
