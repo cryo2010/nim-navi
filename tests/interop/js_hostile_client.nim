@@ -78,6 +78,40 @@ proc byteExact() {.async.} =                 # #579
   await ws.send("\xEF\xBB\xBFok")
   await ws.close()
 
+proc hits(what: string): Future[int] {.async.} =
+  ## What the server has counted: requests by path, or `open` bodies and bytes `sent`.
+  return parseInt((await newNavi().get(Base & "/hits?" & what)).body)
+
+proc closed(count = 0): Future[void] {.async.} =
+  ## Wait until the server sees no more than `count` endless bodies.
+  for _ in 1 .. 50:
+    if (await hits("open")) <= count: return
+    await after(20)
+  doAssert false, "the client still reads"
+
+proc bodyCap() {.async.} =                   # #582
+  let api = newNavi()
+  api.config.maxResponseBytes = 1000
+  const unannounced = "connection:%20close"
+  for head in [unannounced, "content-length:%203000000000"]:
+    discard failure(ResponseTooLargeError):
+      discard await api.get(Base & "/endless?" & head)
+    discard failure(ResponseTooLargeError):
+      discard await api.get(Base & "/endless?" & head,
+        sink = proc(c: seq[byte]): Future[void] {.async.} = discard)
+    await closed()
+  doAssert (await hits("/endless")) == 4       # none was tried again
+  doAssert (await hits("sent")) < 50_000_000
+  api.config.maxResponseBytes = 5
+  doAssert (await api.get(Base & "/ok?hello")).body == "hello"
+  doAssert (await api.request(HEAD, Base & "/nobody?200")).body == ""
+  # An error of the sink ends the body as well.
+  discard failure(KeyError):
+    discard await newNavi().get(Base & "/endless?" & unannounced,
+      sink = proc(c: seq[byte]): Future[void] {.async.} =
+        if c.len > 0: raise newException(KeyError, "mine"))
+  await closed()
+
 proc errorTypes() {.async.} =                # #583
   let api = newNavi()
   block:                                     # every read has the type, the first one and
@@ -143,6 +177,7 @@ template check(name: string, body: untyped) =
 proc main() {.async.} =
   check("error types", errorTypes())
   check("bytes", byteExact())
+  check("size cap", bodyCap())
   check("errors of the runtime", foreignErrors())
   echo "js hostile: all checks passed"
 

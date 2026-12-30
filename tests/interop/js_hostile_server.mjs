@@ -30,6 +30,17 @@ const paths = {
   '/bytes': (c, r) => c.write(answer(200, {'x-latin': 'caf\xe9 \xff', 'set-cookie': 'a=\xe9'},
     Buffer.from(r.query, 'hex').toString('latin1'))),
   '/header': (c, r) => c.write(answer(200, {}, r.headers['x-bytes'])),
+  '/endless': (c, r) => {                     // counts the bytes that were taken
+    c.write(`HTTP/1.1 200 X\r\n${r.query}\r\n\r\n`);
+    hits.open = (hits.open ?? 0) + 1;
+    c.on('close', () => { hits.open--; });
+    const more = () => {
+      while (!c.destroyed && c.write(Buffer.alloc(16384, 'a'))) hits.sent = (hits.sent ?? 0) + 16384;
+      if (!c.destroyed) c.once('drain', more);
+    };
+    more();
+  },
+  '/hits': (c, r) => c.write(answer(200, {}, String(hits[r.query] ?? 0))),
   '/ok': (c, r) => c.write(answer(200, {}, r.query)),
 };
 

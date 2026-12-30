@@ -185,7 +185,8 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
       # A half-delivered gated body must never be re-issued (double-feed): once the
       # sink has been fed, propagate rather than retry.
       if gate != nil and gate.fed: raise
-      if e of ValueError: raise    # the same request would be refused again
+      # The same request would be refused again, and get the same response.
+      if e of ValueError or e of ResponseTooLargeError: raise
       # The native engine replays a request whose pooled connection died before any
       # response began on a fresh connection, once, outside the retry budget. The
       # runtime owns the pool here, but a socket-level `fetch` rejection is that same
@@ -211,7 +212,6 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
     inc attempt
     replayed = false
     await sleep(backoffMs(attempt, resp, policy))
-  enforceMaxResponse(resp, client.config.maxResponseBytes)
   client.maybeThrow(req, resp)      # HttpError carries the buffered body
   # Delivery-rule fallback: deliver a surfaced final body that was buffered (a gate
   # miss, e.g. a retry-budget-exhausted final with throwHttpErrors off) to the sink in

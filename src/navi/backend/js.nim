@@ -153,40 +153,53 @@ proc readHeaders(res: JsObject): Headers =
   for i in 0 ..< jsLen(cookies):
     result.add("set-cookie", fromLatin1(cookies[i]))
 
-proc readBody(res: JsObject): Future[string] {.async.} =
-  ## The whole body, byte for byte: `res.text()` would decode it as UTF-8, which loses
-  ## every byte that is not.
-  let reader = bodyReader(res)
-  let chunks = jsArray()
-  while true:
-    let chunk = await readChunk(reader)
-    if chunk["done"].to(bool): break
-    chunks.push(chunk["value"])
-  return joinBytes(chunks).asString
-
 proc toResponse(res: JsObject, body: string): Response =
   initResponse(res["status"].to(int), $res["statusText"].to(cstring),
                "",                    # fetch does not expose the negotiated version
                readHeaders(res), body)
 
-proc drainToSink*(res: JsObject, sink: BodySink, cap: int) {.async.} =
-  ## Stream the response body to `sink`, copying each Uint8Array chunk to bytes
-  ## (see `joinBytes`).
-  ## `await`ing the sink paces reads from the stream (backpressure). When `cap` is
-  ## set, the cumulative bytes read are capped (the browser already decoded the
-  ## body, so this counts decoded bytes) and `ResponseTooLargeError` is raised.
+proc tooLarge() {.noreturn.} =
+  fail(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
+
+proc announcedBytes(res: JsObject): float {.importjs: """((res) =>
+  res.body && !res.headers.get('content-encoding')
+    ? Number(res.headers.get('content-length')) || 0 : 0)(#)""".}
+  ## The size of the body if its head tells: not for a compressed one, which arrives here
+  ## decoded. A `float`, since an `int` has 32 bits.
+proc cancelReader(reader: JsObject) {.importjs: "#.cancel?.().catch(() => {})".}
+
+proc eachChunk(res: JsObject, cap: int,
+               take: proc(chunk: JsObject): Future[void]): Future[void] {.async.} =
+  ## Hand the chunks of the body to `take`, awaiting it so that it paces the reads
+  ## (backpressure). More than `cap` bytes (when > 0), counted after decoding, raise
+  ## `ResponseTooLargeError`, at once if the head announces them. An error frees the
+  ## connection.
   let reader = bodyReader(res)
-  var seen = 0.0                            # (an `int` has 32 bits)
-  while true:
-    let chunk = await readChunk(reader)
-    if chunk["done"].to(bool): break
-    if jsLen(chunk["value"]) == 0: continue
-    let bytes = joinBytes(jsArray(chunk["value"]))
-    seen += bytes.len.float
-    if cap > 0 and seen > cap.float:
-      fail(ResponseTooLargeError,
-        "navi: response exceeded maxResponseBytes")
-    await sink(bytes)
+  try:
+    if cap > 0 and announcedBytes(res) > cap.float: tooLarge()
+    var seen = 0.0
+    while true:
+      let chunk = await readChunk(reader)
+      if chunk["done"].to(bool): break
+      if jsLen(chunk["value"]) == 0: continue
+      seen += jsLen(chunk["value"]).float
+      if cap > 0 and seen > cap.float: tooLarge()
+      await take(chunk["value"])
+  except:  # noqa: bare - whatever it was, `caught` returns or passes it on
+    cancelReader(reader)
+    rethrow caught("navi: sink failed: ")
+
+proc readBody(res: JsObject, cap: int): Future[string] {.async.} =
+  ## The whole body, byte for byte: `res.text()` would decode it as UTF-8, which loses
+  ## every byte that is not.
+  let chunks = jsArray()
+  await eachChunk(res, cap, proc(chunk: JsObject): Future[void] {.async.} =
+    chunks.push(chunk))
+  return joinBytes(chunks).asString
+
+proc drainToSink*(res: JsObject, sink: BodySink, cap: int): Future[void] =
+  ## Stream the response body to `sink`; see `eachChunk`.
+  eachChunk(res, cap, proc(chunk: JsObject): Future[void] = sink(joinBytes(jsArray(chunk))))
 
 proc readOne*(reader: JsObject): Future[seq[byte]] {.async.} =
   ## Read one non-empty chunk from a fetch body reader as bytes, or @[] at end of
@@ -205,7 +218,7 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
   ## One request/response through `fetch`. With a `sink`, the body streams to it
   ## and `Response.body` is left empty; otherwise the body is buffered. A nonzero
   ## `timeout` aborts the fetch after that many ms; `cancel` aborts it on demand.
-  ## `cap` (when > 0) caps the streamed body size.
+  ## `cap` (when > 0) caps the body size.
   ##
   ## `userSink`/`gate` (when set) are the buffered `request()` gated-sink path: after
   ## the headers arrive the gate decides whether this response is surfaced; if so the
@@ -257,9 +270,9 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
       return toResponse(res, "")
     # Not surfaced: buffer for the policy layer (the runCore fallback delivers a
     # surfaced final body via the same userSink).
-    result = toResponse(res, await readBody(res))
+    result = toResponse(res, await readBody(res, cap))
   elif sink.isNil:
-    result = toResponse(res, await readBody(res))
+    result = toResponse(res, await readBody(res, cap))
   else:
     await drainToSink(res, sink, cap)
     result = toResponse(res, "")

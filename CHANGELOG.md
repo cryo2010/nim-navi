@@ -228,6 +228,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   order mark was dropped. Header values were converted from and to UTF-8. All large bodies
   are read faster, those of `stream()` about eight times. `ws.send` raises a `ValueError` for
   text that is not UTF-8 instead of sending something else (#579).
+- **js: `maxResponseBytes` bounds a buffered response.** The body was read to its end first,
+  however large, until Node was out of memory. The request now ends at the cap, or at the
+  head if that announces more, and is not retried. An error raised by a response sink frees
+  the connection as well (#582).
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now
