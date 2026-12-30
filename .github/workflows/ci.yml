@@ -192,6 +192,15 @@ jobs:
             nim check --mm:${{ matrix.mm }} -d:ssl --path:src --hints:off "src/$entry.nim"
           done
 
+      # The memory manager of older programs, which types a destructor differently.
+      - name: Compile the middleware with --mm:refc
+        if: matrix.mm == 'orc'
+        run: |
+          for entry in navi/mw navi/asyncdispatch/mw navi/chronos/mw; do
+            echo "== $entry (--mm:refc) =="
+            nim check --mm:refc -d:ssl --path:src --hints:off "src/$entry.nim"
+          done
+
       # -d:naviHttp3 needs ngtcp2/nghttp3/OpenSSL 3.5 only to LINK, so `nim check`
       # covers the h3 sources here for free (the full build + live origin stay in
       # the http3 workflow). Both thread modes: Nim 2 defaults to --threads:on, so

@@ -67,7 +67,7 @@ type
     uri: string
     epoch: uint32
 
-when not defined(js):
+when defined(gcDestructors):      # refc frees one after the other, and types this differently
   proc `=destroy`(r: Recency) =
     ## Take the list apart node by node. Left to itself, each node would free the next one
     ## from within, and a store of many entries would run out of stack.
