@@ -82,15 +82,12 @@ proc joinBytes(chunks: JsObject): seq[byte] {.importjs: """((chunks) => {
   ## larger array than 1 << 25 a hash table, so that it only grows into the rest.
 proc asString*(bytes: seq[byte]): string {.importjs: "(#)".}
   ## The same array under its other type.
+proc asBytes*(s: string): seq[byte] {.importjs: "(#)".}
+  ## And back.
 proc jsArray(item: JsObject): JsObject {.importjs: "[#]".}
 proc jsArray(): JsObject {.importjs: "Array(@)".}
 proc push(arr, item: JsObject) {.importjs: "#.push(#)".}
 
-proc bytesOfBody*(s: string): seq[byte] {.importjs: "Array.prototype.slice.call(#)".}
-  ## Bulk-copy a Nim js `string` to `seq[byte]` in one call: on the js backend both
-  ## are plain JS arrays of byte values, so this is a native array copy rather than
-  ## a per-char loop. For the buffered-body fallback that hands a buffered body to
-  ## a `seq[byte]` sink.
 proc bodyReader(res: JsObject): JsObject {.importjs: """((res, done) =>
   res.body ? res.body.getReader() : {read: async () => {
     if (done) return {done};
@@ -167,6 +164,8 @@ type Fetched* = ref object
   scope: Scope                ## what it is part of; its end aborts it
   hook: int
   controller: JsObject        ## its AbortController
+  cap: int                    ## bytes the body may have after decoding; 0 = no limit
+  seen: float                 ## bytes so far; an `int` has 32 bits
   reader: JsObject            ## the reader of its body, from the first `pull` on
 
 proc finish(f: Fetched) = f.scope.forget(f.hook)
@@ -176,13 +175,14 @@ proc abort*(f: Fetched) =
   f.finish()
   f.controller.abort()
 
-proc open*(req: Request, scope: Scope, follow: bool): Future[Fetched] {.async.} =
-  ## Send `req`, whose URL is a `runtimeUrl`; resolved with the response once its head has arrived. The runtime decodes
-  ## the body, and with `follow` it follows redirects.
-  scope.check()
+proc open*(req: Request, scope: Scope, follow: bool, cap: int): Future[Fetched] {.async.} =
+  ## Send `req`, whose URL is a `runtimeUrl`; resolved with the response once its head has
+  ## arrived. The runtime decodes the body, and with `follow` it follows redirects. Reading
+  ## more than `cap` bytes of the body (0 = no limit) raises `ResponseTooLargeError`.
   let controller = newAbortController()
   let init = buildInit(req, signalOf(controller), follow)
-  let f = Fetched(scope: scope, controller: controller)
+  let f = Fetched(scope: scope, controller: controller, cap: cap)
+  # At once if the scope has ended: `fetch` then sends nothing.
   f.hook = scope.onEnd(proc () {.gcsafe, raises: [].} = controller.abort())
   try: f.res = await fetch(cstring(req.url.absoluteTarget), init)
   except:  # noqa: bare - a fetch rejection is a native JS error (no Nim m_type)
@@ -201,13 +201,24 @@ proc head*(f: Fetched): Response =
 proc redirected*(f: Fetched): bool = f.res["redirected"].to(bool)
   ## Whether `fetch` has followed a redirect to get this response.
 
+proc tooLarge() {.noreturn.} =
+  fail(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
+
+proc announcedBytes(res: JsObject): float {.importjs: """((res) =>
+  res.body && !res.headers.get('content-encoding')
+    ? Number(res.headers.get('content-length')) || 0 : 0)(#)""".}
+  ## The size of the body if its head tells: not for a compressed one, which arrives here
+  ## decoded. A `float`, since an `int` has 32 bits.
+
 proc pull(f: Fetched): Future[JsObject] {.async.} =
-  ## The next chunk of the body, a `Uint8Array` that is not empty, or nil at its end.
+  ## The next chunk of the body, a `Uint8Array` that is not empty, or nil at its end. The
+  ## cap counts after decoding, and raises before the first read if the head announces more.
   var chunk: JsObject
   while true:
     try:
-      f.scope.check()
-      if f.reader.isNil: f.reader = bodyReader(f.res)
+      if f.reader.isNil:
+        if f.cap > 0 and announcedBytes(f.res) > f.cap.float: tooLarge()
+        f.reader = bodyReader(f.res)
       chunk = await f.reader.read()
     except:  # noqa: bare - a body-read rejection is a native JS error (no Nim m_type),
              # e.g. undici's TypeError("terminated") when the connection drops
@@ -218,48 +229,34 @@ proc pull(f: Fetched): Future[JsObject] {.async.} =
     if chunk["done"].to(bool):
       f.finish()
       return default(JsObject)
+    f.seen += jsLen(chunk["value"]).float
+    if f.cap > 0 and f.seen > f.cap.float: tooLarge()
     if jsLen(chunk["value"]) > 0: return chunk["value"]
 
 proc readOne*(f: Fetched): Future[seq[byte]] {.async.} =
-  ## The next non-empty chunk of the body as bytes, or @[] at its end. The caller applies the
-  ## size cap.
+  ## The next non-empty chunk of the body as bytes, or @[] at its end.
   let chunk = await f.pull()
   if chunk.isNil: return newSeq[byte](0)
   return joinBytes(jsArray(chunk))
 
-proc tooLarge() {.noreturn.} =
-  fail(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
-
-proc announcedBytes(res: JsObject): float {.importjs: """((res) =>
-  res.body && !res.headers.get('content-encoding')
-    ? Number(res.headers.get('content-length')) || 0 : 0)(#)""".}
-  ## The size of the body if its head tells: not for a compressed one, which arrives here
-  ## decoded. A `float`, since an `int` has 32 bits.
-
-proc eachChunk(f: Fetched, cap: int,
+proc eachChunk(f: Fetched,
                take: proc (chunk: JsObject): Future[void]): Future[void] {.async.} =
   ## Hand the chunks of the body to `take`, awaiting it so that it paces the reads
-  ## (backpressure). More than `cap` bytes (when > 0), counted after decoding, raise
-  ## `ResponseTooLargeError`, at once if the head announces them. An error frees the
-  ## connection.
+  ## (backpressure). An error frees the connection.
   var whole = false
   try:
-    if cap > 0 and announcedBytes(f.res) > cap.float: tooLarge()
-    var seen = 0.0
     while true:
       let chunk = await f.pull()
       if chunk.isNil: break
-      seen += jsLen(chunk).float
-      if cap > 0 and seen > cap.float: tooLarge()
       await take(chunk)
     whole = true
   except: rethrow caught("navi: sink failed: ")   # noqa: bare - the sink is the caller's code
   finally:
     if not whole: f.abort()
 
-proc receive*(f: Fetched, cap: int, userSink: BodySink = nil,
+proc receive*(f: Fetched, userSink: BodySink = nil,
               gate: SinkGate = nil): Future[Response] {.async.} =
-  ## The whole response, its body of `cap` bytes at most. With `userSink` and `gate` the
+  ## The whole response, with its body. With `userSink` and `gate` the
   ## body streams to the sink if the gate lets this response be surfaced, and is buffered
   ## for the policy layer if not. The sink raises `SinkStopSignal` to stop early; the
   ## response is then truncated.
@@ -268,14 +265,14 @@ proc receive*(f: Fetched, cap: int, userSink: BodySink = nil,
   if not userSink.isNil and
      gate.wantsDelivery("", response.status, response.headers):
     try:
-      await f.eachChunk(cap, proc (chunk: JsObject): Future[void] =
+      await f.eachChunk(proc (chunk: JsObject): Future[void] =
         userSink(joinBytes(jsArray(chunk))))
     except SinkStopSignal: response.bodyTruncated = true
   else:
     # Byte for byte: `res.text()` would decode it as UTF-8, which loses every byte that
     # is not.
     let chunks = jsArray()
-    await f.eachChunk(cap, proc (chunk: JsObject): Future[void] {.async.} =
+    await f.eachChunk(proc (chunk: JsObject): Future[void] {.async.} =
       chunks.push(chunk))
     response.body = joinBytes(chunks).asString
   return response

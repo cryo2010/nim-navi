@@ -11,6 +11,7 @@
 
 import std/[strutils, random, times, options]
 import checksums/md5, checksums/sha2
+import ./headers, ./request, ./response, ./url
 export options
 
 # Prefer OpenSSL EVP (hardware SHA) when TLS is linked and libcrypto resolves
@@ -203,3 +204,15 @@ proc digestAuthHeader*(user, pass, httpMethod, uri: string,
     param("opaque", quoteEscape(ch.opaque), true)
   if ch.algorithm.len > 0:
     param("algorithm", ch.algorithm, false)
+
+proc digestAnswer*(auth: Auth, req: Request, resp: Response): string =
+  ## The `Authorization` that answers the digest challenge of `resp`, a response to `req`,
+  ## or "" if there is none to answer: another status or kind of credentials, an
+  ## `Authorization` of the caller's, or no challenge that navi can meet. Whether the
+  ## origin is one to answer, and whether the body can be sent again, is the caller's to
+  ## decide.
+  if resp.status != 401 or auth.kind != akDigest or req.headers.contains("authorization"):
+    return ""
+  let challenge = bestChallenge(resp.headers.getAll("www-authenticate"))
+  if challenge.isNone: return ""
+  digestAuthHeader(auth.user, auth.pass, $req.verb, req.url.requestTarget, challenge.get)

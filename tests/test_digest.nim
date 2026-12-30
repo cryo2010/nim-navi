@@ -3,7 +3,7 @@
 
 import unittest
 import std/[strutils, options]
-import navi/core/digest
+import navi/core/[digest, headers, request, response, url]
 
 suite "digest computation":
   test "the digest computation should match the worked example (RFC 2617 3.5)":
@@ -212,6 +212,23 @@ proc serveDigestMulti(portOut: ptr int) {.thread.} =
            "\r\nConnection: close\r\n\r\n" & body)
     c.close()
   server.close()
+
+suite "the answer to a response":
+  test "a challenge is answered for the target of the request, once":
+    let auth = digestAuth("user", "pass")
+    var req = Request(verb: GET, url: parseUrl("http://a.test/x?y=1"), headers: initHeaders())
+    let resp = initResponse(401, "", "", initHeaders({"www-authenticate":
+      "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-256"}), "")
+    check "uri=\"/x?y=1\"" in digestAnswer(auth, req, resp)
+    check digestAnswer(basicAuth("user", "pass"), req, resp) == ""
+    var other = resp
+    other.status = 403
+    check digestAnswer(auth, req, other) == ""
+    other = resp
+    other.headers["www-authenticate"] = "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512"
+    check digestAnswer(auth, req, other) == ""
+    req.headers["authorization"] = "Bearer x"       # the caller's, or the first answer
+    check digestAnswer(auth, req, resp) == ""
 
 suite "digest auth end to end":
   test "the client should answer a 401 Digest challenge and retry with credentials":

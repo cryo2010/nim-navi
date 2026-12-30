@@ -150,13 +150,12 @@ proc maybeThrow(client: Navi, req: Request, resp: Response) =
     e.response = resp
     rethrow e
 
-proc openReplayed(client: Navi, req: Request, scope: Scope): Future[Fetched] {.async.} =
+proc openReplayed(client: Navi, req: Request, scope: Scope, cap: int): Future[Fetched] {.async.} =
   ## Send the request, a second time if the connection died before a response began.
   var replayed = false
   while true:
-    try: return await open(req, scope, follow = client.jar.isNil)
+    try: return await open(req, scope, follow = client.jar.isNil, cap)
     except CatchableError as e:
-      scope.check()
       # The native engine replays a request whose pooled connection died before any
       # response began on a fresh connection, once, outside the retry budget. The
       # runtime owns the pool here, but a socket-level `fetch` rejection is that same
@@ -168,18 +167,8 @@ proc openReplayed(client: Navi, req: Request, scope: Scope): Future[Fetched] {.a
         rethrow e
       replayed = true
 
-proc digestAnswer(client: Navi, req: Request, fetched: Fetched, head: Response): string =
-  ## The `Authorization` that answers the digest challenge of a response to `req`, or ""
-  ## if it has none that navi can answer.
-  if head.status != 401 or client.config.auth.kind != akDigest or fetched.redirected or
-     req.headers.contains("authorization"):
-    return ""
-  let challenge = bestChallenge(head.headers.getAll("www-authenticate"))
-  if challenge.isNone: return ""
-  digestAuthHeader(client.config.auth.user, client.config.auth.pass, $req.verb,
-                   req.url.requestTarget, challenge.get)
-
-proc exchange(client: Navi, req0: Request, scope: Scope): Future[Fetched] {.async.} =
+proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetched]
+             {.async.} =
   ## Send the request and return the response with its body unread. A digest challenge is
   ## answered here. Without a cookie store of the runtime this is also where cookies are
   ## applied and stored, and redirects followed.
@@ -192,12 +181,12 @@ proc exchange(client: Navi, req0: Request, scope: Scope): Future[Fetched] {.asyn
     var sent = req
     if not client.jar.isNil: applyCookies(client.jar, sent)      # as they are by now
     if answer.len > 0: sent.headers["authorization"] = answer
-    let fetched = await client.openReplayed(sent, scope)
+    let fetched = await client.openReplayed(sent, scope, cap)
     let head = fetched.head
     if not client.jar.isNil: storeCookies(client.jar, req.url, head)
     # Only the origin that the credentials were configured for gets an answer.
-    if answer.len == 0 and originKey(req.url) == origin:
-      answer = client.digestAnswer(req, fetched, head)
+    if answer.len == 0 and originKey(req.url) == origin and not fetched.redirected:
+      answer = digestAnswer(client.config.auth, req, head)
       if answer.len > 0:
         fetched.abort()
         continue
@@ -231,16 +220,15 @@ proc runCore(client: Navi, req: Request, scope: Scope,
     gate.wantsThrow = client.config.wantsThrow
     gate.http = client.config.http
   while true:
-    scope.check()
     if gate != nil: gate.attempt = attempt
     var failed = false
     let trying = scope.within(client.config.attemptMs)      # (#375)
     try:
       resp = await trying.run(proc (): Future[Response] {.async.} =
-        let fetched = await client.exchange(req, trying)
-        return await fetched.receive(client.config.maxResponseBytes, userSink, gate))
+        let fetched = await client.exchange(req, trying, client.config.maxResponseBytes)
+        return await fetched.receive(userSink, gate))
     except CatchableError as e:
-      scope.check()              # the end of the call is not a retryable failure
+      # (The end of the call is no failure to retry: it cuts the backoff short.)
       # A half-delivered gated body must never be re-issued (double-feed): once the
       # sink has been fed, propagate rather than retry.
       if gate != nil and gate.fed: rethrow e
@@ -255,8 +243,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
     finally:
       trying.done()
     if not failed and
-       not (attempt < policy.limit and isRetryableVerb(req.verb, policy) and
-            isRetryableStatus(resp.status, policy)):
+       not shouldRetryAfterResponse(attempt, resp.status, true, req.verb, policy):
       break
     inc attempt
     await scope.sleep(backoffMs(attempt, resp, policy))
@@ -265,9 +252,8 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   # miss, e.g. a retry-budget-exhausted final with throwHttpErrors off) to the sink in
   # one call, then clear it. Mirrors the native engine fallback.
   if not userSink.isNil and resp.body.len > 0 and not resp.bodyTruncated:
-    let bytes = bytesOfBody(resp.body)   # one array copy, not a char at a time
     try:
-      await userSink(bytes)
+      await userSink(asBytes(resp.body))
     except SinkStopSignal:
       discard
     resp.body = ""
@@ -447,11 +433,9 @@ type
     client: Navi
     fetched: Fetched           ## the response with its body
     scope: Scope               ## the total timeout, cancellation, the client's `close`
-    cap: int
     phase: StreamPhase         ## spOpen -> spDrained (body fully read, or failed) or
                                ## spClosed (aborted without draining); see StreamPhase
     failed: ref CatchableError ## the error that ended the body; see `failWith`
-    seen: float                ## bytes; an `int` has 32 bits
   StreamResponse* = ref StreamResponseObj
 
 # No `=destroy` on the js backend: Nim's JavaScript backend does not run Nim
@@ -498,9 +482,10 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
     let fetched = await scope.run(proc (): Future[Fetched] {.async.} =
       let resolved = await bufferBody(body, asyncStream, scope)
       return await client.exchange(buildRequest(client.config, verb, target, headers,
-                                                resolved, params = params), scope))
+                                                resolved, params = params), scope,
+                                   client.config.maxResponseBytes))
     result = StreamResponse(resp: fetched.head, client: client, fetched: fetched,
-                            scope: scope, cap: client.config.maxResponseBytes)
+                            scope: scope)
     scope.handOver(cancel, client.closing)
   except CatchableError as e:
     scope.done()
@@ -565,10 +550,6 @@ proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
     if bytes.len == 0:                      # end of body
       if sr.phase == spOpen: sr.phase = spDrained
       sr.scope.done()
-      return bytes
-    sr.seen += bytes.len.float
-    if sr.cap > 0 and sr.seen > sr.cap.float:
-      fail(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
     return bytes
   except CatchableError as e: sr.failWith(e)
 
@@ -642,7 +623,7 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   s.connScope = s.scope.within()     # no total timeout: long-lived
   s.connScope.startTimer(s.idleTimeoutMs, "SSE connect")
   try:
-    s.conn = await s.client.exchange(req, s.connScope)
+    s.conn = await s.client.exchange(req, s.connScope, cap = 0)
     s.connScope.stopTimer()
     let head = s.conn.head
     if head.status != 200:
@@ -825,9 +806,10 @@ proc websocket*(client: Navi, url: string,
   ## and `close`. `headers` is ignored: a browser WebSocket cannot set custom
   ## handshake headers, and the runtime handles ping/pong.
   ##
-  ## `maxMessageBytes` (0 = unlimited) rejects an oversized message on delivery
-  ## (closing without a code: the runtime does not let a script send 1009), for parity with the native backends; the runtime has
-  ## already buffered it and enforces its own limit, so this is not a memory guard.
+  ## `maxMessageBytes` (0 = unlimited) rejects an oversized message on delivery, for parity
+  ## with the native backends (closing without a code: the runtime does not let a script
+  ## send 1009). The runtime has already buffered it and enforces its own limit, so this is
+  ## not a memory guard.
   ## `keepAlive` is accepted for API parity but ignored: the runtime manages its own
   ## WebSocket keepalive and does not expose ping/pong.
   ##
