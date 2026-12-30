@@ -1439,6 +1439,8 @@ let api = newNavi(config)
 api.config.auth = bearerAuth("token")  # or basicAuth("user", "pass"); safe any time
 ```
 
+A redirect to another origin does not get `Authorization`, whether it comes from `auth` or from a header you set. navi cannot tell which other headers are secret, so a credential in a header of its own, such as `X-Api-Key`, follows a redirect to any host, as with curl. Set `maxRedirects = 0` for a server you do not trust with that.
+
 The proxy URL scheme selects the kind:
 
 | Scheme | Default port | What happens |

@@ -1,7 +1,7 @@
 # Hardening Guide
 
 navi is **secure by default**: certificate and hostname verification are on,
-credentials never cross an origin boundary on a redirect, cookies are re-scoped
+`Authorization` never crosses an origin boundary on a redirect, cookies are re-scoped
 per host, and a hostile server's ability to make the client allocate, wait, or
 retry is bounded. See [THREAT_MODEL.md](THREAT_MODEL.md) for what that covers.
 
@@ -325,8 +325,9 @@ config.maxRedirects = 0     # or a small number
 
 Default `20`. `0` returns the 3xx as-is so you can inspect `Location` before
 following (useful against SSRF). Regardless of this value, navi strips
-`Authorization` and re-scopes cookies across an origin change, so credentials do
-not leak on a followed redirect.
+`Authorization` and re-scopes cookies across an origin change, so those credentials do
+not leak on a followed redirect. A secret in a header of its own, such as `X-Api-Key`,
+does follow to the new host: use `0` if the server might send you elsewhere.
 
 ### Timeouts
 
@@ -498,6 +499,7 @@ config.auth = basicAuth("user", "pass")   # or bearerAuth("token"), etc.
 ```
 
 `Authorization` set via `config.auth` (or a header) is applied to every request
-and stripped when a redirect crosses to a different origin, so a credential is
+and stripped when a redirect crosses to a different origin, so it is
 never sent to a host that did not originally receive it. Secrets placed directly
-in a URL query string are not managed by navi.
+in a URL query string or in a custom header such as `X-Api-Key` are not managed by
+navi: the latter follows a redirect to any host.

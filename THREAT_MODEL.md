@@ -179,7 +179,9 @@ should not receive it.
   and recomputes it from the jar for the new target (so cookies are re-scoped, not
   replayed verbatim), and degrades a non-idempotent method to `GET` (dropping the
   body) on 301/302/303, matching browser/fetch behavior; 307/308 preserve method
-  and body.
+  and body. A caller's `Host` is dropped when the host or port changes. **Every other
+  header follows, a custom credential such as `X-Api-Key` included**: navi cannot tell
+  which header is a secret, and curl does the same.
 - **Proxy credentials.** `Proxy-Authorization` is written only into a `CONNECT` or
   into an absolute-form request that the proxy itself reads. The route is decided
   again for each redirect and retry, and a caller-set field is dropped wherever the
@@ -206,6 +208,8 @@ routing), `tests/interop/http3/proxy_test.nim`.
 
 **Residual risk:** a secret placed directly in a URL (query string) is the
 application's to manage; navi re-scopes headers and cookies, not URL contents.
+So is one in a header of its own (`X-Api-Key`), which a cross-origin redirect carries
+to the new host: set `maxRedirects = 0` where the server is not trusted with that.
 There is no public suffix list: a server under `co.uk` can set a cookie that is sent
 to every other host under `co.uk`.
 
@@ -287,7 +291,7 @@ application, not the library:
   constrain the accepted chain.
 - **Secret handling.** `Authorization` set via `config.auth` or a header is
   stripped across origins on redirects, but secrets placed directly in a URL
-  (query string) are the application's to manage.
+  (query string) or in a custom header (`X-Api-Key`) are the application's to manage.
 
 ## Known limitations
 
