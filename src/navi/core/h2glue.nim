@@ -15,7 +15,7 @@ proc appendMappedHeaders(result: var seq[HeaderPair], headers: Headers) =
   for (name, value) in headers.pairs:
     if name.toLowerAscii == "connection":
       for tok in value.split(','):
-        let t = tok.strip.toLowerAscii
+        let t = tok.strip(chars = {' ', '\t'}).toLowerAscii
         if t.len > 0: nominated.add t
   for (name, value) in headers.pairs:
     let lower = name.toLowerAscii
@@ -25,7 +25,7 @@ proc appendMappedHeaders(result: var seq[HeaderPair], headers: Headers) =
                  "proxy-authorization", "transfer-encoding", "upgrade", "content-length"]:
       continue
     if lower in nominated: continue
-    if lower == "te" and value.strip.toLowerAscii != "trailers": continue
+    if lower == "te" and value.strip(chars = {' ', '\t'}).toLowerAscii != "trailers": continue
     result.add((lower, value))
 
 proc appendRequestFields(result: var seq[HeaderPair], req: Request) =

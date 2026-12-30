@@ -21,7 +21,7 @@ proc sendsExpectContinue*(req: Request): bool =
   var present = false
   for v in req.headers.getAll("expect"):
     present = true
-    if cmpIgnoreCase(v.strip(), "100-continue") == 0: return true
+    if cmpIgnoreCase(v.strip(chars = {' ', '\t'}), "100-continue") == 0: return true
   not present
 
 proc serializeHead*(req: Request, chunked = false, expectContinue = false,
@@ -55,7 +55,7 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false,
     let codings = req.headers.getAll("transfer-encoding").join(",").split(',')
     for i, coding in codings:
       if codings.len == 1 and coding.len == 0: break          # not set
-      if (cmpIgnoreCase(coding.strip, "chunked") == 0) != (i == codings.high):
+      if (cmpIgnoreCase(coding.strip(chars = {' ', '\t'}), "chunked") == 0) != (i == codings.high):
         raise newException(ValueError,
           "navi: a streamed body is sent chunked; the Transfer-Encoding request header '" &
           codings.join(",") & "' does not say so")
@@ -424,7 +424,7 @@ proc finishHeaders(p: var H1Parser) =
   var codings: seq[string]
   for v in p.headers.getAll("transfer-encoding"):
     for coding in v.split(','):
-      let name = coding.strip().toLowerAscii
+      let name = coding.strip(chars = {' ', '\t'}).toLowerAscii    # not VT or FF
       if name.len > 0 and name != "identity": codings.add name
   if codings.len > 0:
     # navi sends no TE, so chunked, once, is all a server may use (RFC 9112 6.1, 7.4). A
@@ -442,10 +442,10 @@ proc finishHeaders(p: var H1Parser) =
   elif hasCl:
     # RFC 9112 6.3: multiple Content-Length values must agree (a conflict is a framing
     # error / smuggling vector); collapse duplicates, reject a conflict.
-    var clVal = ""
-    for v in p.headers.getAll("content-length"):
-      if clVal.len == 0: clVal = v
-      elif v != clVal:
+    let lengths = p.headers.getAll("content-length")
+    let clVal = lengths[0]
+    for v in lengths:
+      if v != clVal:
         raise newException(ValueError, "h1: conflicting Content-Length values")
     # RFC 9112 6.3: Content-Length is 1*DIGIT. parseInt would accept a leading '+' (a
     # smuggling differential) and the old negative guard only caught '-'. Require pure

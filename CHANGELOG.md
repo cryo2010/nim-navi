@@ -113,7 +113,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   `Transfer-Encoding` lines only the first counted, and any coding but `chunked` was
   ignored: the coded bytes, or the chunk framing, came back as the body of a good response,
   and an empty first line went around the check that refuses `chunked` beside a
-  `Content-Length` (#519).
+  `Content-Length`. `chunked` named twice, on one line or two, is refused as well: such a body
+  may be chunked once or twice, and nothing tells which (#519).
 - **A folded HTTP/1.1 header line continues its field.** navi took it for a field of its own, so
   that text a server echoes in a header could set a cookie or cut the body short, or it
   dropped the line. It becomes a blank in the value now, also in trailers and in the

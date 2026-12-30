@@ -517,6 +517,13 @@ suite "h1 parse":
     let r = parseAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc")
     check r.body == "abc"
 
+  test "the h1 parser should refuse an empty Content-Length, whatever stands beside it":
+    # Another recipient may take the response for one without a length.
+    for lines in ["\r\n", "\r\nContent-Length: 5\r\n", " 5\r\nContent-Length:\r\n"]:
+      checkpoint escape(lines)
+      expect ValueError:
+        discard parseAll("HTTP/1.1 200 OK\r\nContent-Length:" & lines & "\r\nhello")
+
   test "the h1 parser should reject a signed Content-Length (#271)":
     var p = initH1Parser()
     var msg = ""
@@ -529,7 +536,8 @@ suite "h1 parse":
     # Each of these was a good 200, with the coded bytes or the chunk framing as its body.
     for te in ["not-chunked", "chunked, gzip", "gzip, chunked", "foo", "chunked, chunked",
                "chunked;q=1", "gzip\r\nTransfer-Encoding: chunked",
-               "chunked\r\nTransfer-Encoding: gzip"]:
+               "chunked\r\nTransfer-Encoding: gzip", "chunked\r\nTransfer-Encoding: chunked",
+               "\x0Bchunked", "identity, chunked\x0C"]:
       checkpoint escape(te)
       var msg = ""
       try:
