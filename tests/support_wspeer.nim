@@ -5,6 +5,7 @@ import std/[nativesockets, net, openssl, os, strutils]
 import ./[support_port, support_shared]
 import navi/proto/ws
 import navi/proto/h2/[frame, hpack]
+export encodeWindowUpdate, encodeHeaders
 
 type
   WsPeerEnd* = enum
@@ -26,6 +27,7 @@ type
     interim*: string           ## h1: sent ahead of the 101
     fields*: seq[(string, string)]   ## added to the answer to the handshake
     parts*: seq[WsPeerPart]
+    raw*: string               ## h2: frames to send behind them
     ends*: WsPeerEnd
   PeerObj = object
     plan: WsPeerPlan
@@ -121,6 +123,7 @@ proc serveH2(p: ptr PeerObj, c: Socket) =
                              endStream = p.plan.ends == peNoTunnel, endHeaders = true), {})
         for part in p.plan.parts:
           if part.say.len > 0: c.send(encodeData(sid, part.say, endStream = false), {})
+        c.send(p.plan.raw, {})
         case p.plan.ends
         of peHangUp:
           c.sayGoodbye()

@@ -310,6 +310,26 @@ suite "the wire of a WebSocket, " & backendName:
         await ws.close()
       discard peer.ended
 
+  test "what came before a mistake of the server should be received (h2)":
+    # navi resets the stream for each of these, before the program has read anything.
+    for (name, mistake) in {
+        "WINDOW_UPDATE of 0": encodeWindowUpdate(1, 0),
+        "window overflow": encodeWindowUpdate(1, high(int32).uint32),
+        "a second HEADERS that does not end the stream":
+          encodeHeaders(1, "\x88", endStream = false, endHeaders = true)}:
+      checkpoint name
+      let peer = startWsPeer(WsPeerPlan(h2: true, raw: mistake, parts: says(
+        part(opText, "one"), part(opText, "two"),
+        part(opClose, closePayload(closeNormal)))))
+      scenario:
+        let ws = await api(true).websocket(peer.url)
+        when backendName != "sync": await sleepAsync(200.ms)
+        check (await ws.receive()).data == "one"
+        check (await ws.receive()).data == "two"
+        check (await ws.receive()).closeCode == closeNormal
+        await ws.close()
+      discard peer.ended
+
   test "a send that the end of the stream cuts off should raise, and receive go on (h2)":
     let peer = startWsPeer(WsPeerPlan(h2: true, ends: peReset))
     scenario:
