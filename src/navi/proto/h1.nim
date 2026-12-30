@@ -204,6 +204,7 @@ type
     body: string
     streaming: bool         ## when set, body bytes accumulate in `pending` for
                             ## the engine to drain and hand to a sink, not `body`
+    maxBody: int            ## most bytes `body` may take, 0 for no limit: see `limitBody`
     pending: string         ## streaming body received since the last `takeBody`
     headRequest: bool       ## response is to a HEAD request -> never has a body
     sawInterim: bool        ## a 1xx interim response (100 Continue / 103 Early Hints)
@@ -248,6 +249,7 @@ proc emitBody(p: var H1Parser, first, n: int) =
   if p.streaming:
     p.pending.addRange(p.buf, first, n)
   else:
+    enforceMaxResponse(p.body.len + n, p.maxBody)
     p.body.addRange(p.buf, first, n)
 
 proc setStreaming*(p: var H1Parser, streaming: bool) =
@@ -282,6 +284,17 @@ proc untilCloseBody*(p: H1Parser): bool {.inline.} =
   ## Content-Length, no chunked framing). Such a body has no end marker of its own,
   ## so the engine has to decide whether the close that ended it was trustworthy.
   p.bodyMode == bmUntilClose
+
+proc limitBody*(p: var H1Parser, maxBody: int) =
+  ## Raise `ResponseTooLargeError` as soon as a buffered body takes more than `maxBody`
+  ## bytes (0: no limit), and now if its Content-Length says that it will. A server need
+  ## not end the body, so its size cannot be left to be checked at the end. For after the
+  ## headers. The length of an encoded body says nothing about the decoded one.
+  p.maxBody = maxBody
+  let expected = if p.state == stBody and p.bodyMode == bmLength and
+                    p.contentEncoding.len == 0: p.remaining
+                 else: 0
+  enforceMaxResponse(p.body.len + expected, maxBody)
 
 proc headersReady*(p: H1Parser): bool {.inline.} =
   ## True once the status line and all headers are parsed (the body may still be

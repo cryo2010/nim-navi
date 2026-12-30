@@ -152,12 +152,14 @@ template h1DrainBody*(transport, parser, sink, keep, decompress, cap: typed) =
   ## is drained per read, decoded (if `decompress`), size-capped at `cap` decoded
   ## bytes, and `await`ed into the sink -- so a slow sink stalls the read loop
   ## (backpressure) instead of buffering, and the parser never holds the whole body.
-  ## With a nil sink the body accumulates in the parser (buffered request). Sets
+  ## With a nil sink the body accumulates in the parser (buffered request), which holds
+  ## the undecoded bytes to `cap`. Sets
   ## `keep` to whether the connection may be reused. Body bytes buffered during the
   ## header read are delivered first.
   mixin await, recvSome, closedCleanly, BodySink
   block:
     let streaming = not sink.isNil
+    if not streaming: parser.limitBody(cap)
     var cd = initCappedDecoder(decompress, cap)   # lazy decoder + running size cap
     template deliver() =
       if streaming:
@@ -609,13 +611,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         # A half-delivered gated body must never be re-issued (it would double-feed
         # the sink), so once the sink has been fed, propagate rather than retry.
         if gate != nil and gate.fed: raise
-        # On the gated-sink path a cap breach is raised mid-drain (inside the retry
-        # loop) rather than after it as on the buffered path; retrying it is pointless
-        # (the response is deterministic) and would double-hit the sink budget, so
-        # surface it straight away. Mirrors the buffered path, where enforceMaxResponse
-        # raises after the loop and is never retried.
-        if gate != nil and (e of ResponseTooLargeError): raise
-        if e of ClientClosedError: raise      # no later attempt can connect either
+        if e.isFinal: raise
         # An idempotent verb retries via the policy (`isRetryableVerb`); a non-idempotent
         # one only when `replayableAnyMethod` holds -- a proven-unprocessed error, or an
         # Idempotency-Key-vouched keep-alive race (see retry.nim). This mirrors Go

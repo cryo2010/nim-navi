@@ -14,6 +14,8 @@
 ##   /first    nothing, but only the first request of a connection is answered: later ones
 ##             get the end of the connection
 ##   /half     the end of the connection, in the middle of the answer
+##   /endless  is a body without a length and without an end
+##   /huge     nothing, but the answer has a Content-Length of 1 TB and no body
 ##   /ticket   over TLS a new session ticket, 50 ms later
 ##
 ## A HEAD is answered with the head and, wrongly and 50 ms later, the body.
@@ -32,6 +34,7 @@ type
   Listener = tuple[fd: SocketHandle, tls, proxy: bool]
 
 var
+  requests*: Atomic[int]           ## requests read so far
   answering*: Atomic[int]          ## answers whose "what follows" is not all sent yet
   proxied*: Atomic[int]            ## connections through the proxy that are still open
   proxyIdle*: Atomic[int]          ## looks in a row at which the proxy had nothing to do
@@ -55,11 +58,18 @@ proc serve(c: Socket, arg: Conn) =
       if b.len == 0: return
       head.add b
     let path = head.split(' ')[1]
+    discard requests.fetchAdd(1)
     if "content-length: " in head.toLowerAscii:    # one digit is all the tests send
       discard c.recv(parseInt($head.toLowerAscii.split("content-length: ")[1][0]))
     answers true
     let answer = response($arg.number & " " & path)
     inc served
+    if path == "/huge":
+      c.send("HTTP/1.1 200 OK\r\ncontent-length: 1000000000000\r\n\r\n", {})
+      return                       # hangs up only once the client has left
+    if path == "/endless":
+      c.send("HTTP/1.1 200 OK\r\n\r\n", {})
+      while true: c.send('x'.repeat(16_000), {})
     if path == "/half": c.send(answer[0 .. ^2], {})
     if path == "/half" or (path == "/first" and served > 1):
       when defined(ssl):

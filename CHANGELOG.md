@@ -124,6 +124,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   ignored now, except for a 0 without a body, and a buffered body has its length over h2 and
   h3 as well. A redirect that drops the body drops the fields that describe it, and a
   WebSocket handshake sends neither `Content-Length` nor `Transfer-Encoding` (#517).
+- **`maxResponseBytes` ends a buffered HTTP/1.1 response at once.** The body was read to its
+  end first, so a server that never ended it, or sent a very large one, could take the
+  process out of memory. The request now ends as soon as the cap is passed, or at the
+  headers if the `Content-Length` says so, and is not sent again: a second answer would be
+  no smaller (#516).
 
 ### Fixed
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**

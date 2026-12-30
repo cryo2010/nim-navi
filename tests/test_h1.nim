@@ -552,6 +552,38 @@ suite "h1 parse":
     # A response without content is not framed at all.
     check parseAll("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip\r\n\r\n").status == 304
 
+  test "limitBody should end a body as soon as it is over the limit (#516)":
+    const length = "HTTP/1.1 200 OK\r\nContent-Length: "
+    for (head, chunk) in {"HTTP/1.1 200 OK\r\n\r\n": "0123456789",
+                          "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n":
+                            "a\r\n0123456789\r\n",
+                          length & "1000\r\nContent-Encoding: gzip\r\n\r\n": "0123456789"}:
+      checkpoint escape(head)
+      var p = initH1Parser()
+      p.feed(head)
+      p.limitBody(100)
+      for i in 0 ..< 10: p.feed(chunk)
+      expect ResponseTooLargeError: p.feed(chunk)
+    var p = initH1Parser()                     # no byte of it needs to arrive
+    p.feed(length & "101\r\n\r\n")
+    expect ResponseTooLargeError: p.limitBody(100)
+    p = initH1Parser()                         # what came with the headers counts too
+    p.feed("HTTP/1.1 200 OK\r\n\r\n" & 'x'.repeat(101))
+    expect ResponseTooLargeError: p.limitBody(100)
+
+  test "limitBody should allow a body up to the limit, and any length without a body (#516)":
+    for (head, isHead) in {"200 OK": true, "304 Not Modified": false, "204 No Content": false}:
+      var p = initH1Parser(headRequest = isHead)
+      p.feed("HTTP/1.1 " & head & "\r\nContent-Length: 1000\r\n\r\n")
+      p.limitBody(100)
+      check p.finished
+    for limit in [100, 0]:
+      var p = initH1Parser()
+      p.feed("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" & 'x'.repeat(50))
+      p.limitBody(limit)
+      p.feed('x'.repeat(50))
+      check p.toResponse().body.len == 100
+
   test "untilCloseBody should mark only a body delimited by the close itself (#426)":
     # The engine keys the unclean-EOF rejection off this: a body with no framing of
     # its own is complete only if the close that ended it was authenticated, while a

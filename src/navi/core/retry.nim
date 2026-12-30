@@ -88,6 +88,11 @@ proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): boo
   if not submitted: return true
   not req.noReplay and isReplayable(req) and isIdempotent(req.verb)
 
+proc isFinal*(e: ref CatchableError): bool =
+  ## Whether no later attempt can do better than the one that ended with `e`: the client
+  ## is closed, or the response is over `maxResponseBytes`, and would be again.
+  e of ClientClosedError or e of ResponseTooLargeError
+
 proc shouldRetryAfterError*(attempt: int; bodyReplayable, replayableAnyMethod: bool;
                             verb: HttpVerb; policy: RetryPolicy): bool =
   ## Whether a raised transport error should be retried by the policy loop: attempts
