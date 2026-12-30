@@ -153,6 +153,42 @@ proc sleep(ms: int): Future[void] {.importjs: "(new Promise(r => setTimeout(r, #
 proc timers(): int {.importjs:
   "(process.getActiveResourcesInfo().filter(x => x === 'Timeout').length)".}
 
+proc nextWorks() {.async.} =
+  # A second `next` runs the same middleware again.
+  var runs = 0
+  let twice: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
+    await ctx.next()
+    await ctx.next()
+  let count: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
+    inc runs
+    await ctx.next()
+  let api = withMw(twice, count, cache())
+  let one = await api.get("/twice")
+  doAssert runs == 2, "runs: " & $runs
+  doAssert (await api.get("/twice")) == one, "the second next went past the cache"
+  let start = nowMs()
+  discard await withMw(twice, rateLimit(perSec = 5, burst = 1)).get("/one")
+  doAssert nowMs() - start >= 190, "the second next went past the limit"
+  # A PUT that the caller gives up drops the entry at once, though it goes on.
+  for byToken in [true, false]:
+    let store = newCacheStore()
+    let audit: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
+      await ctx.next()
+      if ctx.req.verb == PUT: await sleep(1500)
+    let reader = withMw(cache(store))
+    let writer = withMw(cache(store), audit)
+    writer.config.timeouts.total = 500
+    let old = await reader.get("/item")
+    doAssert (await reader.get("/item")) == old
+    let token = newCancelToken()
+    let put = outcome(writer.request(PUT, base & "/item", body = "x", cancel = token))
+    if byToken:
+      await sleep(200)
+      token.cancel()
+    doAssert (await put) == (if byToken: "cancelled" else: "timeout")
+    doAssert (await reader.get("/item")) != old, "the entry outlived the PUT"
+  echo "OK: next"
+
 proc rateLimitWorks() {.async.} =
   let canned: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
     ctx.res = initResponse(200, "OK", "HTTP/1.1", initHeaders(), "ok")
@@ -196,6 +232,13 @@ proc rateLimitWorks() {.async.} =
   await sleep(50)
   quit.cancel()
   doAssert (await pending) == "cancelled" and store.len == 0
+  # A token that comes too late is not waited for.
+  let tooSlow = withMw(rateLimit(perSec = 0.1, burst = 1), canned)
+  tooSlow.config.timeouts.total = 3000
+  let begun = nowMs()
+  doAssert (await outcome(tooSlow.request(GET, base))) == "ok"
+  doAssert (await outcome(tooSlow.request(GET, base))) == "timeout"
+  doAssert nowMs() - begun < 1500, "it waited for a token that comes too late"
   # What the middleware leaves of `timeouts.total` bounds the request itself.
   let slow: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
     await sleep(700)
@@ -216,6 +259,7 @@ proc main() {.async.} =
     await cacheKnowsTheHops()
     await cacheWithDigest()
     await rateLimitWorks()
+    await nextWorks()
     echo "all checks passed"
   except CatchableError, AssertionDefect:     # node prints a Nim exception as "#<Object>"
     echo getCurrentExceptionMsg()

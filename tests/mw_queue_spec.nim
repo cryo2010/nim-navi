@@ -17,6 +17,14 @@ proc held(gate: Future[void], running, peak: ref int): NaviMiddleware =
     finally: dec running[]
     await ctx.next()
 
+proc slow(running, peak: ref int): NaviMiddleware =
+  result = proc(ctx: NaviContext): Future[void] {.async.} =
+    inc running[]
+    peak[] = max(peak[], running[])
+    await sleep(5)
+    dec running[]
+    await ctx.next()
+
 proc outcome(f: Future[Response]): Future[string] {.async.} =
   try:
     discard await f
@@ -120,6 +128,19 @@ suite "waiting middleware (" & mwBackendName & ")":
       return all
     check waitFor(run(left)) == @["cancelled", "left 1", "ok"]
     check left[] == 2
+
+  test "a second next takes a place in concurrencyLimit, too":
+    let running = new int
+    let peak = new int
+    let ran = new seq[string]
+    proc run(running, peak: ref int, ran: ref seq[string]): Future[seq[string]] {.async.} =
+      let api = withMw(twice(), concurrencyLimit(1), slow(running, peak), canned(ran))
+      var all: seq[Future[string]]
+      for i in 0 ..< 3: all.add outcome(api.get("http://mw.test/"))
+      return await settled(all)
+    check waitFor(run(running, peak, ran)) == sequtils.repeat("ok", 3)
+    check ran[].len == 6
+    check peak[] == 1
 
   test "a PUT that the caller gives up drops the entry at once (#546)":
     # The PUT succeeds, but a middleware is still at work when the caller stops waiting.

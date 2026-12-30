@@ -286,15 +286,18 @@ proc cookies*(client: Navi): seq[StoredCookie] =
 proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## Run the rest of the chain: the next middleware, or -- once they are
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
+  ## Not before the first call has ended, though: there is one `ctx` for all of them.
   ctx.scope.check()            # a middleware may have taken its time
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
     ctx.req.attach ctx.exchange
     ctx.res = await runCore(ctx.clientv, ctx.req, ctx.scope, ctx.userSink, ctx.gate)
   else:
-    let m = mws[ctx.idx]
+    let at = ctx.idx
     inc ctx.idx
-    await m(ctx)
+    try: await mws[at](ctx)
+    finally: ctx.idx = at
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()

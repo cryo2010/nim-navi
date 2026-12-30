@@ -206,6 +206,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **async: a retry is planned with what middleware left of `timeouts.total`.** Its backoff
   was measured against the whole limit, so that the call ended with a `TimeoutError`
   instead of the last response.
+- **A middleware that calls `next` again runs the whole rest of the chain again.** The second
+  call skipped every middleware after the caller: with a retry step in front of `mw.cache`
+  and `mw.rateLimit`, the second try went past both. On the async clients wait for one
+  `next` before you call another.
 - **sync: a retry in `parallel()` sends the cookies of the answer before it.** It repeated
   the `Cookie` header of the first try.
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a

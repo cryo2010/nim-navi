@@ -1045,6 +1045,8 @@ proc cookies*(client: Navi): seq[StoredCookie] =
 proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## Run the rest of the chain: the next middleware, or -- once they are
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
+  ## Not before the first call has ended, though: there is one `ctx` for all of them.
   let mws = ctx.clientv.config.middleware
   throwIfCancelled(ctx.abort)
   if ctx.idx >= mws.len:
@@ -1053,14 +1055,16 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
     ctx.res = await doRequest(ctx.clientv, ctx.req, ctx.givenUp, ctx.asyncStream,
                               ctx.userSink, ctx.gate, ctx.deadline)
   else:
-    let m = mws[ctx.idx]
+    let at = ctx.idx
     inc ctx.idx
     # The public NaviMiddleware type is a plain closure (portable to js), so it
     # carries no chronos raises annotation. Middleware raise at most CatchableError
     # (navi's error contract; CancelledError is one, so cancellation still flows),
     # which we assert here to satisfy chronos's strict effect tracking.
-    {.cast(raises: [CatchableError]).}:
-      await m(ctx)
+    try:
+      {.cast(raises: [CatchableError]).}:
+        await mws[at](ctx)
+    finally: ctx.idx = at
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()

@@ -514,15 +514,17 @@ proc cookies*(client: Navi): seq[StoredCookie] =
 proc next*(ctx: NaviContext) =
   ## Run the rest of the chain: the next middleware, or -- once they are
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
   let mws = ctx.clientv.config.middleware
   if ctx.idx >= mws.len:
     ctx.req.attach ctx.exchange
     ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate,
                       ctx.deadline)
   else:
-    let m = mws[ctx.idx]
+    let at = ctx.idx
     inc ctx.idx
-    m(ctx)
+    try: mws[at](ctx)
+    finally: ctx.idx = at
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   ## Adapt a caller's gated sink into the internal `BodySink` the engine drains into:
