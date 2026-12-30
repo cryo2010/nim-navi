@@ -111,6 +111,9 @@ type
                                                 ## tear down the owner's state) and reads its
                                                 ## owner's config where a value has to be the
                                                 ## owner's (see `sharedConnCap`).
+    idleGuard: StreamGuard                      ## releases what the client holds if it is
+                                                ## dropped; nil on a `sharedView` (see
+                                                ## `armIdleGuard`)
     when defined(naviHttp3):
       altSvc: AltSvcCache                       ## per-origin h3 discovery cache
       h3conns: TableRef[string, QuicConn]  ## live multiplexed h3 connections
@@ -129,9 +132,47 @@ proc initNaviConfig*(): NaviConfig =
     timeouts: Timeouts(h2KeepAlive: defaultH2KeepAliveMs), resolvedProxy: nil,
     middleware: @[])
 
+when defined(naviHttp3):
+  proc retireQuietly(qc: QuicConn, store: RootRef) {.async.} =
+    ## `retire` for `spawnTask`: its future never fails.
+    try: await qc.retire(store)
+    except CatchableError: discard
+
 proc newOrphanCloses(): OrphanCloses =
   ## A fresh (empty) detached-teardown list; one per real client.
   new(result)
+
+proc armIdleGuard(client: Navi) =
+  ## Leak-guard: a client dropped without `close` still gives back what it holds. All that
+  ## uses it (a request, a stream, a connect, an open WebSocket) also holds it, so by then
+  ## its connections are idle, and nobody waits for them.
+  ##
+  ## The TLS contexts and sessions are only memory and go at once. The connections are
+  ## left to the event loop (`runSoon`): the garbage collector may be what drops the
+  ## client, in the middle of just about anything, such as a change to the loop's own
+  ## tables. A client dropped in a thread whose loop never runs again therefore leaves its
+  ## connections open. No-op after `close`. Not for a `sharedView`, which owns nothing.
+  let (pool, conns) = (client.pool, client.conns)
+  let (sessions, contexts) = (client.config.tls.sessionCache, client.config.tls.contextStore)
+  when defined(naviHttp3):
+    let h3conns = client.h3conns
+  client.idleGuard = newStreamGuard(proc() {.gcsafe, raises: [].} =
+    runSoon(proc() {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        try:
+          for pc in pool.drain(): closeSync(pc.transport)
+          for mux in conns[]: mux.retire()
+          conns[].setLen(0)
+          when defined(naviHttp3):
+            for qc in h3conns.values: spawnTask retireQuietly(qc, contexts)
+            h3conns.clear()
+        except Exception: discard)
+    {.cast(gcsafe).}:
+      try:
+        closeTlsStore(sessions)
+        closeTlsCtxStore(contexts)
+        when defined(naviHttp3): h3ReleaseTlsContexts(contexts)
+      except Exception: discard)
 
 when not defined(naviHttp3):
   var h3BuildWarned {.threadvar.}: bool   # per-thread once-flag (a shared global races)
@@ -163,6 +204,7 @@ proc newNavi*(config = initNaviConfig()): Navi =
     result.altSvc = newAltSvcCache()
     result.h3conns = newTable[string, QuicConn]()
     result.pendingH3 = newTable[string, Future[QuicConn]]()
+  result.armIdleGuard()
 
 proc extend*(client: Navi, config: NaviConfig): Navi =
   var merged = mergeBase(client.config, config)
@@ -187,6 +229,7 @@ proc extend*(client: Navi, config: NaviConfig): Navi =
     result.altSvc = newAltSvcCache()
     result.h3conns = newTable[string, QuicConn]()
     result.pendingH3 = newTable[string, Future[QuicConn]]()
+  result.armIdleGuard()
 
 proc sharedView(client: Navi, config: NaviConfig): Navi =
   ## A CONFIG-CARRYING VIEW of `client`: a second `Navi` handle that overrides the
@@ -275,7 +318,9 @@ proc close*(client: Navi): Future[void] {.async.} =
   ## Close all pooled connections and shared h2 connections, freeing their TLS
   ## contexts. Any in-flight request on a shared connection fails with
   ## `ClientClosedError`, an `IOError`.
-  ## Optional but recommended when done with the client.
+  ## Optional but recommended when done with the client: one that is dropped instead gives
+  ## the same things back, but only once the garbage collector finds it, and its connections
+  ## only if the event loop of its thread runs again after that.
   ##
   ## The TLS session cache is closed for good. That is deliberate: a
   ## connection checked out rather than pooled (a live WebSocket, or an SSE stream on

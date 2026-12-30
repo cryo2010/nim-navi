@@ -39,6 +39,10 @@ await api.close()
 
 :::
 
+A client that is dropped without `close()` gives back its connections and TLS state too, but only when the garbage
+collector gets to it. An async client leaves the connections to its event loop, so they stay open if that never runs
+again, as in a thread that ends: `close()` the client there.
+
 ## Stale connections
 
 A server may close an idle connection at any time. navi checks a connection before it uses it, and drops one that the

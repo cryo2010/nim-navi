@@ -32,6 +32,7 @@ type
   Listener = tuple[fd: SocketHandle, tls, proxy: bool]
 
 var
+  live*: Atomic[int]               ## connections to the origin that are still open
   answering*: Atomic[int]          ## answers whose "what follows" is not all sent yet
   proxied*: Atomic[int]            ## connections through the proxy that are still open
   proxyIdle*: Atomic[int]          ## looks in a row at which the proxy had nothing to do
@@ -91,6 +92,7 @@ proc serve(c: Socket, arg: Conn) =
 
 proc connection(arg: Conn) {.thread.} =
   {.cast(gcsafe).}:
+    discard live.fetchAdd(1)
     let c = newSocket(arg.fd, buffered = false)
     try:
       when defined(ssl):
@@ -104,6 +106,7 @@ proc connection(arg: Conn) {.thread.} =
     except CatchableError: discard
     arg.fd.hangUp()              # not `c.close`, which would say goodbye on /cut
     answers false
+    discard live.fetchAdd(-1)
 
 when defined(ssl):
   proc wrapServer(fd: SocketHandle): Socket =

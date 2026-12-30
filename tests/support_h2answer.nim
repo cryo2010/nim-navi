@@ -6,6 +6,7 @@ from std/nativesockets import SocketHandle, accept, osInvalidSocket
 import navi/proto/h2/[frame, hpack]
 
 var requests*, connections*: Atomic[int]   ## what arrived since they were last reset
+var open*: Atomic[int]                     ## connections that have not ended
 
 proc pickAlpn(ssl: SslPtr; output: ptr cstring; outlen: cstring; input: cstring;
               inlen: cuint; arg: pointer): cint {.cdecl.} =
@@ -76,12 +77,14 @@ proc serve(fd: SocketHandle) {.thread.} =
     except CatchableError: discard
     try: c.close()
     except CatchableError: discard
+    open.atomicDec
 
 proc accepting(l: SocketHandle) {.thread.} =
   while true:
     let (fd, _) = accept(l)
     if fd == osInvalidSocket: return
     connections.atomicInc
+    open.atomicInc
     createThread(create(Thread[SocketHandle])[], serve, fd)
 
 proc startAnswers*(): string =

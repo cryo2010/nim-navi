@@ -857,6 +857,8 @@ config.maxIdleConns = 100
 config.idleConnTimeout = 90_000   # ms
 ```
 
+Call `close()` when you are done with a client. One that is dropped without it gives back its connections and TLS state too, but only when the garbage collector gets to it. An async client leaves the connections to its event loop, so they stay open if that never runs again, as in a thread that ends: `close()` the client there.
+
 #### HTTP/2 windows
 
 On HTTP/2 a server may send up to a window ahead of what has been read. `h2StreamWindow` is that amount per response, so it is also what a `stream()` whose reader has stalled can hold in memory. The default of 8 MiB suits a few fast downloads over a long distance. A proxy with hundreds of slow clients wants less: 200 stalled responses can take up some 1.6 GB with the default and 50 MB with 256 KiB. The price is speed, as one stream gets no more than a window per round trip (256 KiB at 50 ms is 5 MB/s).

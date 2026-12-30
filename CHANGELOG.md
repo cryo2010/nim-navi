@@ -107,6 +107,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **A client that is dropped without `close()` no longer leaks.** Its TLS contexts, about
+  900 KB for one that has made a request with the system's trust store, and its cached TLS
+  sessions were never freed on any native client, and the asyncdispatch and chronos
+  clients also left their idle connections open, http/1.1, h2 and h3. All of it now goes
+  with the client, one from `extend` or in a reference cycle included. A stream or
+  WebSocket that is still in use carries on. What is left for `close()`: the connections
+  of an async client that is dropped in a thread whose event loop never runs again (#589).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one

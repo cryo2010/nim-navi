@@ -88,7 +88,7 @@ type
                                ## handle borrows its connections from. A view owns
                                ## nothing, so neither `close` nor the guard below may
                                ## tear anything down through it (#466).
-    idleGuard: StreamGuard     ## closes what is pooled if the client is dropped; nil on
+    idleGuard: StreamGuard     ## releases what the client holds if it is dropped; nil on
                                ## a `sharedView` (see `armIdleGuard`)
     when defined(naviHttp3):
       altSvc: AltSvcCache      ## per-origin h3 discovery cache (HTTP/3 builds)
@@ -125,14 +125,13 @@ when defined(naviHttp3):
     conns.clear()
 
 proc armIdleGuard(client: Navi) =
-  ## Leak-guard: a client collected without an explicit `close` still gets its idle
-  ## pooled connections closed (each holds an ~85 KB OpenSSL context, so they add up
-  ## under connection churn). Best-effort and synchronous, so it does not touch the
-  ## shared TLS session store (freeing that belongs to the deterministic `close`, and
-  ## doing it here could double-free). No-op after `close`, which has already drained
-  ## the pool. `close` remains the recommended shutdown. Not for a `sharedView`, which
-  ## borrows the owner's connections (#466).
+  ## Leak-guard: a client collected without an explicit `close` still gives back all that
+  ## `close` would: its idle connections, TLS sessions and TLS contexts. A stream or a
+  ## WebSocket that outlives it has its own hold on the context (see `TlsContextStore`).
+  ## No-op after `close`, which remains the recommended shutdown. Not for a `sharedView`,
+  ## which borrows all of it from the owner (#466).
   let pool = client.pool
+  let (sessions, contexts) = (client.config.tls.sessionCache, client.config.tls.contextStore)
   when defined(naviHttp3):
     let h3conns = client.h3conns
   client.idleGuard = newStreamGuard(proc() {.gcsafe, raises: [].} =
@@ -140,6 +139,9 @@ proc armIdleGuard(client: Navi) =
       try:
         closeIdle(pool)
         when defined(naviHttp3): closeH3Conns(h3conns)
+        closeTlsStore(sessions)
+        closeTlsCtxStore(contexts)
+        when defined(naviHttp3): h3ReleaseTlsContexts(contexts)
       except Exception: discard)
 
 proc initNaviConfig*(): NaviConfig =
