@@ -15,12 +15,15 @@ proc shouldFollowRedirect*(status, hops, limit: int; location: string): bool =
   limit > 0 and hops < limit and isRedirect(status) and location.len > 0
 
 proc dropBody(r: var Request) =
-  ## Clear the request body when a redirect rewrites the method to GET; the
-  ## trailers belong to the dropped body and go with it.
+  ## Clear the request body when a redirect rewrites the method to GET; the trailers
+  ## and the fields that describe the body go with it (RFC 9110 15.4).
   r.body = ""
   r.bodyStream = nil
   r.hasStreamedBody = false
   r.trailers = initHeaders()
+  for name in ["content-length", "content-type", "content-encoding", "content-language",
+               "content-location", "transfer-encoding", "trailer", "expect"]:
+    r.headers.del(name)
 
 proc preservesBody*(status: int, verb: HttpVerb): bool =
   ## Whether `redirectRequest` would carry the request body (and with it a streamed

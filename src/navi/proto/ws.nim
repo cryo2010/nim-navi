@@ -139,7 +139,8 @@ proc wsExtraFields*(headers: Headers): seq[(string, string)] =
     validateField("WebSocket header", k, v)
     let lk = k.toLowerAscii
     if lk in ["host", "connection", "keep-alive", "proxy-connection",
-              "proxy-authorization", "transfer-encoding", "upgrade", "http2-settings",
+              "proxy-authorization", "transfer-encoding", "content-length", "upgrade",
+              "http2-settings",
               "sec-websocket-key", "sec-websocket-accept",
               "sec-websocket-version"]: continue
     result.add((lk, v))
@@ -495,14 +496,16 @@ proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
 
 const wsHandshakeFields = ["host", "connection", "upgrade", "sec-websocket-key",
                            "sec-websocket-version", "sec-websocket-accept",
-                           "proxy-authorization"]
+                           "proxy-authorization", "content-length", "transfer-encoding"]
   ## Fields `upgradeRequest` writes itself (plus the response-only accept). A
   ## caller-supplied copy is dropped rather than appended: a second Host or
   ## Connection line is a request-smuggling primitive, and a second
   ## Sec-WebSocket-Key would leave the server answering an accept the client
   ## cannot verify. `proxy-authorization` is there because a WebSocket always goes
   ## end to end (direct or through a tunnel), so the origin would be the one to
-  ## receive it. This mirrors what `wsExtraFields` drops for h2/h3.
+  ## receive it. A handshake has no body, so `content-length` and `transfer-encoding`
+  ## would make the server take WebSocket frames for one. This mirrors what
+  ## `wsExtraFields` drops for h2/h3.
 
 proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
   ## The client's HTTP/1.1 Upgrade request for `u` with Sec-WebSocket-Key `key`.

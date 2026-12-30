@@ -59,19 +59,16 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false,
         raise newException(ValueError,
           "navi: a streamed body is sent chunked; the Transfer-Encoding request header '" &
           codings.join(",") & "' does not say so")
-  # navi owns the length too: on the chunked path a caller-supplied Content-Length is
-  # dropped rather than emitted next to Transfer-Encoding: chunked. Both framing
-  # headers on one request is the CL.TE smuggling ambiguity (RFC 9112 6.1 tells a
-  # recipient to ignore the length, but intermediaries disagree in practice), and the
-  # length is wrong anyway: the real body is the producer's, whose size is unknown
-  # here. Stripping matches h3, which already drops it via h3SkipHeaders (#294).
+  # navi owns the length too (`contentLength`). On the chunked path there is none: both
+  # framing headers on one request is the CL.TE smuggling ambiguity (RFC 9112 6.1 tells a
+  # recipient to ignore the length, but intermediaries disagree in practice) (#294).
   let target = if req.absoluteForm: req.url.absoluteTarget else: req.url.requestTarget
   result = $req.verb & " " & target & " HTTP/1.1\r\n"
   if not req.headers.contains("host"):
     result.add("Host: " & req.url.authority & "\r\n")
   var callerProxyAuth = false
   for (k, v) in req.headers.pairs:
-    if chunked and cmpIgnoreCase(k, "content-length") == 0: continue
+    if cmpIgnoreCase(k, "content-length") == 0: continue
     if cmpIgnoreCase(k, "proxy-authorization") == 0:
       # Credentials for a proxy. Without absolute form the reader is the origin
       # (direct, or inside a CONNECT or SOCKS5 tunnel), which must not see them (#483).
@@ -94,14 +91,8 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false,
         if not isForbiddenTrailer(k): names.add(k)
       if names.len > 0:
         result.add("Trailer: " & names.join(", ") & "\r\n")
-  elif not req.headers.contains("content-length"):
-    if req.body.len > 0:
-      result.add("Content-Length: " & $req.body.len & "\r\n")
-    elif req.verb in {POST, PUT, PATCH}:
-      # An empty body for a method that normally carries one: send an explicit
-      # Content-Length: 0 so servers/WAFs that require a length don't stall or 411 on
-      # a bodyless POST/PUT/PATCH (#274). GET/HEAD/etc. carry no length by default.
-      result.add("Content-Length: 0\r\n")
+  elif req.contentLength >= 0:
+    result.add("Content-Length: " & $req.contentLength & "\r\n")
   # The caller's own Expect, if any, was already emitted by the header loop above;
   # adding a second one would send two expectations for one request.
   if expectContinue and not req.headers.contains("expect"):

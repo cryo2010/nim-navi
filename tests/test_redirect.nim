@@ -76,6 +76,15 @@ suite "redirect method rewriting":
     check r.verb == GET
     check r.body == ""
 
+  test "the fields that describe a dropped body should go with it (#517)":
+    var r = req(POST, "https://a.test/x")
+    r.headers = initHeaders()
+    for name in ["Content-Length", "Content-Type", "Content-Encoding", "Transfer-Encoding",
+                 "Trailer", "Expect", "X-Trace"]: r.headers[name] = "7"
+    for status in [302, 303]:
+      check redirectRequest(r, status, "https://a.test/y").headers == initHeaders({"X-Trace": "7"})
+    check redirectRequest(r, 307, "https://a.test/y").headers == r.headers
+
   test "302 on a POST should degrade to GET":
     let r = redirectRequest(req(POST, "https://a.test/x"), 302, "https://a.test/y")
     check r.verb == GET

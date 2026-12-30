@@ -220,7 +220,11 @@ suite "websocket upgrade request (h1)":
       "Sec-WebSocket-Key": "AAAAAAAAAAAAAAAAAAAAAA==",
       "Sec-WebSocket-Version": "8",
       "Sec-WebSocket-Accept": "spoofed",
+      "Content-Length": "30",
+      "Transfer-Encoding": "chunked",
       "X-Keep": "yes"}))
+    check "Content-Length" notin req              # frames would count as a body (#517)
+    check "Transfer-Encoding" notin req
     check req.count("Host: ") == 1
     check "Host: example.test\r\n" in req
     check req.count("Connection: ") == 1

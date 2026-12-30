@@ -118,6 +118,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   that text a server echoes in a header could set a cookie or cut the body short, or it
   dropped the line. It becomes a blank in the value now, also in trailers and in the
   answer to a WebSocket handshake (#520).
+- **navi sends the length of the body it sends.** A `Content-Length` set by the caller went out
+  as it was, so that with a proxy or middleware that forwards headers and changes the body
+  the rest of a body could be read as another request, or the next request as a body. It is
+  ignored now, except for a 0 without a body, and a buffered body has its length over h2 and
+  h3 as well. A redirect that drops the body drops the fields that describe it, and a
+  WebSocket handshake sends neither `Content-Length` nor `Transfer-Encoding` (#517).
 
 ### Fixed
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**

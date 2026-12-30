@@ -400,7 +400,7 @@ suite "proxy credentials on the wire (#483)":
     for (k, _) in h2HeaderList(rq): check k != "proxy-authorization"
     for (k, _) in h2ConnectHeaderList(rq.url, "websocket", withAuth()):
       check k != "proxy-authorization"
-    check "proxy-authorization" in h3SkipHeaders
+    for (k, _) in h3HeaderList(rq): check k != "proxy-authorization"
     for (k, _) in wsExtraFields(withAuth()): check k != "proxy-authorization"
     check "bearer mine" notin
       upgradeRequest(parseUrl("ws://x.test/"), "key", withAuth()).toLowerAscii

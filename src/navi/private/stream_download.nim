@@ -132,10 +132,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
                    authority = rq.url.authority))
           conn.limitReads(client.config.readMs,
                           if totalMs > 0: max(1, remainingMs(deadline)) else: 0)
-          var fwd: seq[(string, string)]
-          for k, v in rq.headers:
-            let lk = k.toLowerAscii
-            if lk notin h3SkipHeaders: fwd.add((lk, v))
+          let fwd = h3HeaderList(rq)
           let hasBody = req0.bodyStream != nil or trailersAtEnd != nil or
                         req0.body.len > 0 or req0.trailers.len > 0
           up = if hasBody: freshUpload() else: nil

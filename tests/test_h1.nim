@@ -27,7 +27,7 @@ suite "h1 serialize":
   test "a caller-supplied Content-Length should be dropped on the chunked path (#294)":
     # Emitting it next to Transfer-Encoding: chunked is the CL.TE smuggling ambiguity,
     # and the length is wrong anyway (the real body is the producer's). navi strips it,
-    # matching h3 (h3SkipHeaders) and h2.
+    # matching h2 and h3.
     var req = Request(verb: POST, url: parseUrl("http://h/"))
     req.headers = initHeaders()
     req.headers["Content-Length"] = "5"
@@ -71,13 +71,19 @@ suite "h1 serialize":
     bare.headers["expect"] = "  100-CONTINUE  "   # case and padding insensitive
     check bare.sendsExpectContinue()
 
-  test "a caller-supplied Content-Length should survive on the buffered path":
-    var req = Request(verb: POST, url: parseUrl("http://h/"), body: "hello")
-    req.headers = initHeaders()
-    req.headers["Content-Length"] = "5"
-    let wire = serializeRequest(req)
-    check "Content-Length: 5\r\n" in wire
-    check "Transfer-Encoding" notin wire
+  test "a caller's Content-Length should never differ from the body (#517)":
+    # Any other value makes the server read the body as a request, or a request as body.
+    for (verb, body, value, sent) in [
+        (POST, "hello", "5", 5), (POST, "hello", "3", 5), (POST, "hello", "30", 5),
+        (GET, "hello", "3", 5), (POST, "", "30", 0), (GET, "", "0", 0), (HEAD, "", "0", 0),
+        (GET, "", "30", -1), (HEAD, "", "30", -1), (DELETE, "", "x", -1)]:
+      checkpoint $verb & " " & body & " " & value
+      var req = Request(verb: verb, url: parseUrl("http://h/"), body: body)
+      req.headers.add("Content-Length", value)
+      req.headers.add("content-length", value)
+      let head = serializeHead(req).toLowerAscii
+      check head.count("content-length") == ord(sent >= 0)
+      if sent >= 0: check "\r\ncontent-length: " & $sent & "\r\n" in head
 
   test "the request serializer should reject a manually-set Transfer-Encoding on a buffered body (#273)":
     var req = Request(verb: POST, url: parseUrl("http://h/"), body: "hello")

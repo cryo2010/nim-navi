@@ -212,6 +212,18 @@ proc carriesBody*(req: Request): bool =
   ## request would make the server wait for a body that never comes.
   req.body.len > 0 or req.bodyStream != nil or req.hasStreamedBody
 
+proc contentLength*(req: Request): int =
+  ## The Content-Length to send with `req`, or -1 for none. It is navi's to say, on every
+  ## protocol: a caller's value that is not the length of the body makes the server take the
+  ## rest of the body for the next request, or the next request for the rest of the body
+  ## (RFC 9110 8.6). A body from a producer has no length that is known here.
+  if req.bodyStream != nil or req.hasStreamedBody: return -1
+  # Without a body, a method that normally has one says so: servers and WAFs that require a
+  # length stall or answer 411 otherwise (#274). So does a caller who asked for a 0.
+  if req.body.len > 0 or req.verb in {POST, PUT, PATCH} or
+     req.headers.get("content-length") == "0": req.body.len
+  else: -1
+
 proc defaultRetryPolicy*(): RetryPolicy =
   ## Retry idempotent methods up to twice on transient statuses, backing off
   ## exponentially up to 10s. `initNaviConfig` uses this; override `config.retry`

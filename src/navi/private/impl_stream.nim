@@ -186,10 +186,7 @@ proc openStreamConn(client: Navi, req: Request,
         let up = upload(produced or req.body.len > 0 or req.trailers.len > 0)
         try:
           let qc = await client.getH3Conn(origin, ep.get, req)
-          var fwd: seq[(string, string)]
-          for k, v in req.headers:
-            let lk = k.toLowerAscii
-            if lk notin h3SkipHeaders: fwd.add((lk, v))
+          let fwd = h3HeaderList(req)
           let sid =
             if up == nil:
               qc.submitStream($req.verb, req.url.requestTarget, fwd, "")
