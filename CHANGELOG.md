@@ -116,6 +116,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   event per turn. A read now takes up to 8 records that have already arrived. In the
   mixed h1 stress cell that is about 11,000 events/s instead of 1,500 to 2,000, while the
   uploads beside them get about 8% less.
+- **`res.text` is valid UTF-8 whatever the server sends.** A lone UTF-16 surrogate, malformed
+  UTF-8 and a non-ASCII byte in US-ASCII went through as they were; each is U+FFFD now, as
+  in a browser. A `charset=` inside the quoted value of another parameter is no longer
+  taken for the real one. A body in a charset that navi does not know is still returned as
+  it is (#563).
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends

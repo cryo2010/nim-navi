@@ -117,8 +117,9 @@ proc ok*(r: Response): bool {.inline.} =
 
 proc text*(r: Response): string =
   ## The body decoded to UTF-8 from its charset. Uses a leading BOM if present,
-  ## else the `Content-Type` charset parameter, else UTF-8; an unrecognized
-  ## charset returns the raw bytes. Unlike `body` (raw bytes) this yields correct
+  ## else the `Content-Type` charset parameter, else UTF-8. What cannot be decoded
+  ## becomes U+FFFD, so the result is valid UTF-8; only an unrecognized charset returns
+  ## the raw bytes. Unlike `body` (raw bytes) this yields correct
   ## text for non-UTF-8 responses (ISO-8859-1, Windows-1252, UTF-16).
   decodeText(r.body, r.headers.get("content-type"))
 

@@ -47,8 +47,9 @@ echo api.get("users/42").data.to(User)
 ## Text and charsets
 
 `res.body` holds the bytes as they came. `res.text` decodes them to UTF-8, from a byte order mark or the
-charset in `Content-Type`. It knows UTF-8, US-ASCII, Latin-1, Windows-1252 and UTF-16 LE/BE, and returns
-the raw bytes for any other charset.
+charset in `Content-Type`. It knows UTF-8, US-ASCII, Latin-1, Windows-1252 and UTF-16 LE/BE, and puts
+U+FFFD in place of what cannot be decoded, so the result is valid UTF-8. For any other charset it returns
+the raw bytes.
 
 ## Decompression
 

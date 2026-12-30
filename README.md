@@ -360,7 +360,8 @@ res.status            # int, e.g. 200
 res.ok                # true for 2xx statuses
 res.headers           # the response headers
 res.body              # body as a string; view bytes using res.body.toOpenArrayByte(...)
-res.text              # body decoded to UTF-8 from its Content-Type charset (or BOM)
+res.text              # body decoded to UTF-8 from its Content-Type charset (or BOM);
+                      # U+FFFD stands for what cannot be decoded
 res.data              # body parsed as JsonNode
 res.trailers          # trailing header fields (if any)
 ```
