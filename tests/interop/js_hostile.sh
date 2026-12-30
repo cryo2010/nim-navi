@@ -13,8 +13,9 @@ srv=""
 cleanup() { [ -n "$srv" ] && kill "$srv" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 
-nim js --hints:off --path:"$root/src" -o:"$work/client.js" \
-  "$root/tests/interop/js_hostile_client.nim"
+for client in js_hostile js_exit; do
+  nim js --hints:off --path:"$root/src" -o:"$work/$client.js" "$root/tests/interop/${client}_client.nim"
+done
 
 node "$root/tests/interop/js_hostile_server.mjs" >"$work/srv.log" 2>&1 &
 srv=$!
@@ -24,5 +25,8 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 
-node --expose-gc "$work/client.js" "${1:-}" | tee "$work/out.log"
+node --expose-gc "$work/js_hostile.js" "${1:-}" | tee "$work/out.log"
 grep -q "all checks passed" "$work/out.log"          # (node exits 0 with a promise pending)
+[ -z "${1:-}" ] || exit 0
+node "$work/js_exit.js" | tee "$work/out.log"
+grep -q "all checks passed" "$work/out.log"

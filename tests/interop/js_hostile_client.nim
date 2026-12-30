@@ -29,6 +29,10 @@ template failure(T: typedesc, body: untyped): string =
       not why.startsWith("NO NIM"), $T & " expected: " & why
     why
 
+var
+  doing = ""                                 ## for the hang guard
+  ran = 0
+
 proc foreignErrors() {.async.} =             # #578
   let api = newNavi()
   for status in ["204", "205", "304"]:
@@ -82,12 +86,12 @@ proc hits(what: string): Future[int] {.async.} =
   ## What the server has counted: requests by path, or `open` bodies and bytes `sent`.
   return parseInt((await newNavi().get(Base & "/hits?" & what)).body)
 
-proc closed(count = 0): Future[void] {.async.} =
-  ## Wait until the server sees no more than `count` endless bodies.
+proc closed(what = "open"): Future[void] {.async.} =
+  ## Wait until the server sees no endless body any more, or no connection to /silent.
   for _ in 1 .. 50:
-    if (await hits("open")) <= count: return
+    if (await hits(what)) == 0: return
     await after(20)
-  doAssert false, "the client still reads"
+  doAssert false, "the client keeps a connection: " & what
 
 proc bodyCap() {.async.} =                   # #582
   let api = newNavi()
@@ -103,14 +107,29 @@ proc bodyCap() {.async.} =                   # #582
   doAssert (await hits("/endless")) == 4       # none was tried again
   doAssert (await hits("sent")) < 50_000_000
   api.config.maxResponseBytes = 5
+  api.config.timeouts.total = 5000
   doAssert (await api.get(Base & "/ok?hello")).body == "hello"
-  doAssert (await api.request(HEAD, Base & "/nobody?200")).body == ""
+  # What the head announces is enough: these bodies stop short of the cap, and hang.
+  discard failure(ResponseTooLargeError): discard await api.get(Base & "/stall")
+  let sr = await api.stream.get(Base & "/stall")
+  discard failure(ResponseTooLargeError): discard await sr.readChunk()
+  # But not for a HEAD, nor if it is the size before decoding.
+  let head = await api.request(HEAD, Base & "/endless?content-length:%205000")
+  doAssert head.headers.get("content-length") == "5000" and head.body == ""
+  doAssert (await api.get(Base & "/gzip?hello")).body == "hello"
   # An error of the sink ends the body as well.
   discard failure(KeyError):
     discard await newNavi().get(Base & "/endless?" & unannounced,
       sink = proc(c: seq[byte]): Future[void] {.async.} =
         if c.len > 0: raise newException(KeyError, "mine"))
   await closed()
+  # What a sink has got is not sent to it again.
+  let before = await hits("/cut")
+  var got = 0
+  discard failure(IOError):
+    discard await newNavi().get(Base & "/cut",
+      sink = proc(c: seq[byte]): Future[void] {.async.} = got += c.len)
+  doAssert got == 3 and (await hits("/cut")) == before + 1, $got & " bytes"
 
 proc toText(bytes: seq[byte]): string =
   for b in bytes: result.add char(b)
@@ -147,19 +166,24 @@ proc calls(): seq[(string, Call)] =
     body = proc (): Future[string] {.closure.} = never(string))
 
 proc endings() {.async.} =                   # #580, #581
+  const Total = 200
   for ending in Ending:
     for (what, call) in calls():
+      doing = what & " by " & $ending
+      let busy = await hits("/busy")
       let api = newNavi()
       let token = newCancelToken()
-      if ending == byTotal: api.config.timeouts.total = 80
+      if ending == byTotal: api.config.timeouts.total = Total
       let started = nowMs()
       let pending = call(api, token)
       {.emit: "`pending`.catch(() => {});".}
+      if what == "backoff":                  # there, once the server has answered
+        while (await hits("/busy")) == busy: await after(10)
       if ending != byTotal: await after(40)
       case ending
       of byTotal:
         let why = failure(TimeoutError): await pending
-        doAssert why == "navi: request timed out after 80 ms", what & ": " & why
+        doAssert why == "navi: request timed out after " & $Total & " ms", what & ": " & why
       of byCancel:
         token.cancel()
         discard failure(RequestCancelledError): await pending
@@ -179,15 +203,46 @@ proc endings() {.async.} =                   # #580, #581
     discard failure(TimeoutError): discard await api.get(Base & "/late")
     await after(100)
     doAssert (await hits("/late")) == 0
+  block:                                     # nor does it go on to the next one
+    let api = newNavi()
+    let token = newCancelToken()
+    var (second, pulls) = (0, 0)
+    api.config.middleware = @[
+      NaviMiddleware(proc (ctx: NaviContext): Future[void] {.async.} =
+        await after(80)
+        await ctx.next()),
+      NaviMiddleware(proc (ctx: NaviContext): Future[void] {.async.} = inc second)]
+    let pending = api.get(Base & "/ok", cancel = token)
+    {.emit: "`pending`.catch(() => {});".}
+    let uploading = newNavi().request(POST, Base & "/ok", cancel = token,
+      body = proc (): Future[string] {.async, closure.} =
+        await after(10)
+        inc pulls
+        return "x")
+    {.emit: "`uploading`.catch(() => {});".}
+    await after(30)
+    token.cancel()
+    discard failure(RequestCancelledError): discard await pending
+    discard failure(RequestCancelledError): discard await uploading
+    let pulled = pulls
+    await after(150)
+    doAssert second == 0 and pulls <= pulled + 1, $second & ", " & $(pulls - pulled)
   block:                                     # an attempt that is too slow is tried again
     let api = newNavi()
-    api.config.timeouts.attempt = 40
+    api.config.timeouts.attempt = 300
     api.config.retry.limit = 2
     api.config.retry.maxDelay = 1
     let before = await hits("/stall")
     let why = failure(TimeoutError): discard await api.get(Base & "/stall")
-    doAssert "40 ms" in why, why
+    doAssert "300 ms" in why, why
     doAssert (await hits("/stall")) == before + 3
+    # A stream is one attempt.
+    for path in ["/silent", "/stall"]:
+      let why = failure(TimeoutError):
+        let sr = await api.stream.get(Base & path)
+        while (await sr.readChunk()).len > 0: discard
+      doAssert "300 ms" in why, why
+    doAssert (await hits("/stall")) == before + 4
   for close in [false, true]:                # the opening of a WebSocket
     let api = newNavi()
     if not close: api.config.timeouts.total = 80
@@ -198,6 +253,16 @@ proc endings() {.async.} =                   # #580, #581
       api.close()
       discard failure(ClientClosedError): discard await pending
     else: discard failure(TimeoutError): discard await pending
+  await closed("waiting")
+  let sr = await newNavi().stream.get(Base & "/endless?connection:%20close")
+  await sr.close()
+  await sr.close()
+  await closed()
+  doAssert (await sr.readChunk()).len == 0
+  let parent = newNavi()                     # `extend` makes a client of its own
+  let child = parent.extend(initNaviConfig())
+  parent.close()
+  doAssert (await child.get(Base & "/ok?x")).body == "x"
 
 proc eventStreams() {.async.} =              # #585
   let api = newNavi()
@@ -205,13 +270,42 @@ proc eventStreams() {.async.} =              # #585
     discard await api.sse(Base & "/silent", idleTimeoutMs = 50)
   doAssert "timed out" in why, why
   block:                                     # silence: raise, or connect again
-    let once = await api.sse(Base & "/events", idleTimeoutMs = 50, reconnect = false)
+    let once = await api.sse(Base & "/events", idleTimeoutMs = 1000, reconnect = false)
     doAssert (await once.next()).isSome
     for _ in 1 .. 2: discard failure(TimeoutError): discard await once.next()
-    let events = await api.sse(Base & "/events", idleTimeoutMs = 50, retryMs = 1, minRetryMs = 1)
-    for n in 2 .. 4: doAssert (await events.next()).get.data == $n
+    let before = await hits("/events")
+    let events = await api.sse(Base & "/events", idleTimeoutMs = 1000, retryMs = 1, minRetryMs = 1)
+    for n in 1 .. 3: doAssert (await events.next()).get.data == $(before + n)
     events.close()
     doAssert (await events.next()).isNone
+  block:                                     # for 45 s, and not by the request timeouts
+    {.emit: """globalThis.realTimeout = globalThis.setTimeout; globalThis.asked = [];
+globalThis.setTimeout = (cb, ms) => { asked.push(ms); return realTimeout(cb, ms); };""".}
+    proc asked(ms: int): int {.importjs: "asked.filter((n) => n === #).length".}
+    let api = newNavi()
+    api.config.timeouts.total = 300
+    api.config.timeouts.attempt = 300
+    let events = await api.sse(Base & "/events", reconnect = false)
+    doAssert asked(45_000) == 1
+    await after(400)
+    doAssert (await events.next()).isSome
+    doAssert asked(45_000) == 2 and asked(300) == 0
+    events.close()
+    {.emit: "globalThis.setTimeout = realTimeout;".}
+  block:                                     # the caller may take longer than the server may
+    let api = newNavi()
+    api.config.maxResponseBytes = 5          # not for a stream without an end
+    let events = await api.sse(Base & "/events-two", idleTimeoutMs = 1000, reconnect = false)
+    doAssert (await events.next()).get.data == "one"
+    await after(1300)
+    doAssert (await events.next()).get.data == "two"
+    events.close()
+  block:                                     # the last event seen goes with a reconnect
+    let events = await api.sse(Base & "/events-id", lastEventId = "x\xC3\xA9", minRetryMs = 1)
+    for seen in ["x\xC3\xA9", "1", "2"]:
+      let data = (await events.next()).get.data
+      doAssert data == "after " & seen, data
+    events.close()
   for path in ["/events", "/events-once"]:   # wake a read, and the wait for a reconnect
     for ending in Ending:
       let api = newNavi()
@@ -249,6 +343,9 @@ proc redirects() {.async.} =                 # #584
   doAssert home["method"].getStr == "GET" and home["body"].getStr == ""
   doAssert home["cookie"].getStr == "session=abc"          # not `own`, whose path is /to
   doAssert api.cookies.len == 2
+  # Each hop gets them once.
+  let twice = (await api.get(Base & "/to?302%20/to?302%2520/echo")).data
+  doAssert twice["cookie"].getStr == "session=abc", twice["cookie"].getStr
   let kept = (await api.post(Base & "/to?307%20/echo", body = "user=me")).data
   doAssert kept["method"].getStr == "POST" and kept["body"].getStr == "user=me"
   let json = (await api.post(Base & "/to?302%20/echo", body = %*{"a": 1})).data
@@ -285,7 +382,12 @@ proc redirects() {.async.} =                 # #584
   doAssert first.status == 302 and first.headers.get("location") == "/echo"
   api.config.maxRedirects = 5
   doAssert (await api.get(Base & "/loop")).headers.get("location") == "/loop?6"
+  let tried = await hits("/to")
   discard failure(UrlError): discard await api.get(Base & "/to?302%20http://:80/x")
+  doAssert (await hits("/to")) == tried + 1  # a ValueError would come again
+  let after302 = await api.get(Base & "/endless?302%20location:%20/ok?x%0D%0Aconnection:%20close")
+  doAssert after302.body == "x"
+  await closed()                             # the body of a hop is not read
 
   # A browser does not let a script set a Cookie header. It keeps cookies and redirects
   # to itself, so navi leaves both to it.
@@ -410,6 +512,17 @@ proc digest() {.async.} =                    # #586
   doAssert got == "in:", got
   let sr = await api.stream.get(Base & "/digest?MD5")
   doAssert sr.status == 200 and (await sr.readChunk()).toText == "in:"
+  # An answer is for one target: neither another origin nor the next hop gets it.
+  for target in ["http://localhost:9540/echo", "/echo"]:
+    let there = (await api.get(Base & "/digest?MD5%20302%20" & target)).data
+    doAssert there["method"].getStr == "GET" and "auth" notin there, $there
+  let challenge = "/endless?401%20www-authenticate:%20Digest%20realm=%22a%22,nonce=%22b%22"
+  doAssert (await api.get(Base & challenge)).body == "let in"
+  await closed()                             # the body of the 401 is not read
+  block:                                     # the caller's own credentials stand
+    let sent = await hits("/digest")
+    let res = await api.get(Base & "/digest?MD5", headers = initHeaders({"authorization": "Bearer x"}))
+    doAssert res.status == 401 and (await hits("/digest")) == sent + 1
   # A challenge that cannot be met is the caller's, as is one of another origin.
   for (target, requests) in [("/digest?SHA-512", 1),
                              ("/to?302%20http://localhost:9540/digest?MD5", 1)]:
@@ -537,6 +650,8 @@ proc raisedLater() {.async.} =
 
 template check(name: string, body: untyped) =
   if ($argument()) in name:
+    doing = name
+    inc ran
     let since = nowMs()
     await body
     echo "OK: ", name, " (", int(nowMs() - since), " ms)"
@@ -553,11 +668,12 @@ proc main() {.async.} =
   check("misuse", misuse())
   check("dropped handles", dropped())
   check("errors of the runtime", foreignErrors())
+  doAssert ran > 0, "no check by the name of " & $argument()
   echo "js hostile: all checks passed"
 
 proc run() {.async.} =
   setTimeout(proc () =
-    echo "failed: a call hangs"
+    echo "failed: a call hangs: ", doing
     {.emit: "process.exit(1);".}, 60_000)
   check("errors awaited later", raisedLater())             # with no `try` around it
   try: await main()
