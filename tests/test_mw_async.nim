@@ -3,7 +3,8 @@
 ## and runs on this backend). The spec body is shared with test_mw_chronos.nim via
 ## mw_batteries_spec.nim, so a test added there runs under both backends.
 
-import std/[unittest, strutils]
+import std/[unittest, strutils, monotimes]
+from std/times import inMilliseconds
 from std/sequtils import nil
 import navi/asyncdispatch
 import navi/asyncdispatch/mw

@@ -6,8 +6,8 @@
 import std/[times, math]
 
 const
-  timerSlack = 0.25   ## seconds by which a timer may be late without lowering the rate
-  maxWaitMs = 60_000  ## the caller asks again, so a very low rate cannot overflow
+  timerSlack = 0.25     ## seconds by which a timer may be late without lowering the rate
+  maxPauseMs* = 60_000  ## how long to sleep at most before asking again
 
 type
   TokenBucket* = ref object
@@ -35,4 +35,4 @@ proc take*(b: TokenBucket, waited = false, now = epochTime()): int =
   if b.tokens >= 1.0 - 1e-6:
     b.tokens -= 1.0
     return 0
-  int(ceil(min((1.0 - b.tokens) / b.ratePerSec * 1000.0, float(maxWaitMs))))
+  int(ceil(min((1.0 - b.tokens) / b.ratePerSec * 1000.0, float(high(int32)))))

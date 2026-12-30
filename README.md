@@ -838,7 +838,7 @@ api.config.middleware = @[
 - **`rateLimit(perSec, burst = 0)`** — token bucket; over budget, a request waits
   its turn (async: awaits, in order of arrival; sync: blocks). The wait counts against
   `timeouts.total`, and a request that gives up while it waits uses up nothing of the
-  budget. `burst` defaults to `ceil(perSec)`.
+  budget. One whose turn would come too late raises `TimeoutError` without waiting for it. `burst` defaults to `ceil(perSec)`.
 - **`concurrencyLimit(maxInFlight)`** — caps concurrent in-flight requests (native
   async clients; a no-op on the serial sync client, and omitted on `navi/js`
   where the runtime manages fetch concurrency).

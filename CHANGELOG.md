@@ -525,7 +525,8 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **Requests that give up while `mw.rateLimit` holds them no longer use up its budget**
   (#547). Under a `timeouts.total` shorter than the queue, nearly every later request timed
   out too. They now wait in order of arrival, and only a request that is sent takes a
-  token. On the sync client and `navi/js` the wait, like any other time spent in
+  token. The first in the queue raises `TimeoutError` at once if its token comes too late.
+  On the sync client and `navi/js` the wait, like any other time spent in
   middleware, counts against `timeouts.total`, which it used to ignore.
   `mw.concurrencyLimit` could run more requests than its limit when one was given up, or
   one that came at the right moment overtook the queue.

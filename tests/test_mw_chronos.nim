@@ -3,7 +3,8 @@
 ## the shared async source is accepted there too). The spec body is shared with
 ## test_mw_async.nim via mw_batteries_spec.nim, so a test added there runs here too.
 
-import std/[unittest, strutils]
+import std/[unittest, strutils, monotimes]
+from std/times import inMilliseconds
 from std/sequtils import nil
 import navi/chronos
 import navi/chronos/mw

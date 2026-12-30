@@ -37,7 +37,7 @@ proc rateLimit*(perSec: float, burst = 0): NaviMiddleware =
       let ms = bucket.take(waited)
       if ms == 0: break
       if left > 0 and ms >= left: raise timedOut(totalMs)
-      sleep(ms)
+      sleep(min(ms, maxPauseMs))
       waited = true
     ctx.next()
 

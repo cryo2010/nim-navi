@@ -97,16 +97,13 @@ when defined(js):
   template paceSleep(ctx: NaviContext, w: Waiter, ms: int) = await pause(ctx, w, ms)
 else:
   # The guard around the whole request ends these waits. chronos cancels the code;
-  # asyncdispatch cannot, and trips `cancel` instead.
+  # asyncdispatch cannot, and trips `cancel` instead: `next` checks that.
   template awaitTurn(ctx: NaviContext, w: Waiter) =
     if not w.admitted:
       let hook = armCancelHook(ctx.exchange.cancel, w.turn)
       try: await w.turn
       finally: ctx.exchange.cancel.disarmHook(hook)
-      throwIfCancelled(ctx.exchange.cancel)
-  template paceSleep(ctx: NaviContext, w: Waiter, ms: int) =
-    await sleep(ms)
-    throwIfCancelled(ctx.exchange.cancel)
+  template paceSleep(ctx: NaviContext, w: Waiter, ms: int) = await sleep(ms)
 
 # --- factories -----------------------------------------------------------------
 
@@ -129,20 +126,26 @@ when not defined(js):
 proc rateLimit*(perSec: float, burst = 0): NaviMiddleware =
   ## Token-bucket throttle: at most `perSec` requests/second sustained, up to
   ## `burst` at once (default ceil(perSec)). Over budget, requests wait their turn in
-  ## the order they came. The wait counts against `timeouts.total`, and a request that
-  ## times out or is cancelled while it waits uses up nothing of the budget.
+  ## the order they came. The wait counts against `timeouts.total`: a request that is
+  ## first in the queue raises `TimeoutError` at once if its turn comes later than that.
+  ## One that times out or is cancelled while it waits uses up nothing of the budget.
   let bucket = newTokenBucket(perSec, burst)
   let gate = newGate(1)       # only the first in the queue looks at the bucket
   mkMw(ctx):
+    let totalMs = ctx.client.config.totalMs
     let me = gate.join()
     try:
       var waited = not me.value.admitted
       awaitTurn(ctx, me.value)
       while true:
+        throwIfCancelled(ctx.exchange.cancel)      # before it takes a token
+        let left = ctx.exchange.remainingMs(totalMs)
         let ms = bucket.take(waited)
         if ms == 0: break
+        # Not to wait in vain: the next in the queue has more time left.
+        if left > 0 and ms >= left: raise timedOut(totalMs)
         waited = true
-        paceSleep(ctx, me.value, ms)
+        paceSleep(ctx, me.value, min(ms, maxPauseMs))
     finally: gate.quit(me)
     chainNext(ctx)
 

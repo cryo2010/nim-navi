@@ -1,8 +1,10 @@
 ## Shared spec for the waits in `rateLimit` and `concurrencyLimit` on the async native
 ## backends, `include`d by test_mw_async.nim and test_mw_chronos.nim.
 
-proc canned(): NaviMiddleware =
+proc canned(ran = new seq[string]): NaviMiddleware =
+  ## Notes the path of each request that gets this far.
   result = proc(ctx: NaviContext): Future[void] {.async.} =
+    ran[].add ctx.req.url.path
     ctx.res = initResponse(200, "OK", "HTTP/1.1", initHeaders(), "ok")
 
 proc held(gate: Future[void], running, peak: ref int): NaviMiddleware =
@@ -21,6 +23,12 @@ proc outcome(f: Future[Response]): Future[string] {.async.} =
     return "ok"
   except navi_errors.TimeoutError: return "timeout"
   except RequestCancelledError: return "cancelled"
+
+proc leaving(left: ref int): NaviMiddleware =
+  ## Counts the requests that are done with the middleware after this one.
+  result = proc(ctx: NaviContext): Future[void] {.async.} =
+    try: await ctx.next()
+    finally: inc left[]
 
 proc settled(fs: seq[Future[string]]): Future[seq[string]] {.async.} =
   var all: seq[string]
@@ -57,25 +65,83 @@ suite "waiting middleware (" & mwBackendName & ")":
       return all
     check waitFor(run()) == @["ok"] & sequtils.repeat("cancelled", 20) & @["ok"]
 
+  test "rateLimit keeps the order, and gives up at once what cannot be in time (#547)":
+    let ran = new seq[string]
+    proc run(ran: ref seq[string]): Future[seq[string]] {.async.} =
+      let limit = rateLimit(perSec = 20, burst = 1)
+      let api = withMw(limit, canned(ran))
+      let hasty = withMw(limit, canned(ran))
+      hasty.config.timeouts.total = 1
+      let token = newCancelToken()
+      var all = @[outcome(api.get("http://mw.test/0"))]
+      # The first one waits for its token when it is cancelled, the others for their turn.
+      for _ in 0 ..< 3: all.add outcome(api.get("http://mw.test/cancelled", cancel = token))
+      for i in 1 .. 4:
+        all.add outcome(hasty.get("http://mw.test/late"))
+        all.add outcome(api.get("http://mw.test/" & $i))
+      token.cancel()
+      return await settled(all)
+    let start = getMonoTime()
+    let all = waitFor(run(ran))
+    let took = (getMonoTime() - start).inMilliseconds
+    check all == @["ok"] & sequtils.repeat("cancelled", 3) &
+                 sequtils.cycle(["timeout", "ok"], 4)
+    check ran[] == @["/0", "/1", "/2", "/3", "/4"]
+    check took >= 190              # four tokens at 20/s
+
+  test "a wait in rateLimit longer than any single sleep raises at once":
+    proc run(): Future[seq[string]] {.async.} =
+      let api = withMw(rateLimit(perSec = 0.001, burst = 1), canned())
+      api.config.timeouts.total = 70_000
+      var all = @[await outcome(api.get("http://mw.test/"))]
+      all.add await outcome(api.get("http://mw.test/"))
+      return all
+    let start = getMonoTime()
+    check waitFor(run()) == @["ok", "timeout"]
+    check (getMonoTime() - start).inMilliseconds < 10_000
+
+  test "a cancelled waiter leaves the queue before its turn comes (#547)":
+    let left = new int
+    proc run(left: ref int): Future[seq[string]] {.async.} =
+      let gate = newFuture[void]("test")
+      let api = withMw(leaving(left), concurrencyLimit(1),
+                       held(gate, new int, new int), canned())
+      let token = newCancelToken()
+      let first = outcome(api.get("http://mw.test/held"))
+      let second = outcome(api.get("http://mw.test/", cancel = token))
+      token.cancel()
+      var all = @[await second]
+      for _ in 0 ..< 100:
+        if left[] > 0: break
+        await sleep(10)
+      all.add "left " & $left[]
+      gate.complete()
+      all.add await first
+      return all
+    check waitFor(run(left)) == @["cancelled", "left 1", "ok"]
+    check left[] == 2
+
   test "a waiter that gives up does not keep a place in concurrencyLimit (#547)":
     let running = new int
     let peak = new int
-    proc run(running, peak: ref int): Future[seq[string]] {.async.} =
+    let ran = new seq[string]
+    proc run(running, peak: ref int, ran: ref seq[string]): Future[seq[string]] {.async.} =
       let gate = newFuture[void]("test")
-      let api = withMw(concurrencyLimit(1), held(gate, running, peak), canned())
+      let api = withMw(concurrencyLimit(1), held(gate, running, peak), canned(ran))
       var all = @[outcome(api.get("http://mw.test/held"))]
       let token = newCancelToken()
       api.config.timeouts.total = 50
       let late = outcome(api.get("http://mw.test/"))
       api.config.timeouts.total = 10_000
       all.add outcome(api.get("http://mw.test/", cancel = token))
-      for _ in 0 ..< 5: all.add outcome(api.get("http://mw.test/"))
+      for i in 1 .. 5: all.add outcome(api.get("http://mw.test/" & $i))
       all.add outcome(api.get("http://mw.test/", cancel = token))
       let first = await late
       gate.complete()         # the place goes to the first with the token ...
       token.cancel()          # ... which is cancelled at the same moment
       return @[first] & (await settled(all))
-    check waitFor(run(running, peak)) == @["timeout", "ok", "cancelled"] & sequtils.repeat("ok", 5) &
+    check waitFor(run(running, peak, ran)) == @["timeout", "ok", "cancelled"] & sequtils.repeat("ok", 5) &
                             @["cancelled"]
     check running[] == 0
     check peak[] == 1
+    check ran[] == @["/held", "/1", "/2", "/3", "/4", "/5"]
