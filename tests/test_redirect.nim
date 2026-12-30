@@ -21,6 +21,11 @@ suite "redirect credential stripping":
     check r.headers.get("authorization") == "Bearer secret"
     check r.headers.get("proxy-authorization") == "Basic proxy"
 
+  test "a credential in a header of its own goes along, as documented":
+    var q = req(GET, "https://a.test/x")
+    q.headers["x-api-key"] = "k"
+    check redirectRequest(q, 302, "https://b.test/y").headers.get("x-api-key") == "k"
+
   test "the Cookie header should always be dropped (recomputed from the jar)":
     let r = redirectRequest(req(GET, "https://a.test/x"), 302, "https://a.test/y")
     check not r.headers.contains("cookie")
@@ -29,6 +34,23 @@ suite "redirect credential stripping":
     let r = redirectRequest(req(GET, "https://a.test/x"), 307, "https://a.test:8443/y")
     check not r.headers.contains("authorization")
     check not r.headers.contains("proxy-authorization")
+
+suite "a caller's Host header across a redirect (#539)":
+  proc hostAfter(base, location: string): string =
+    var r = req(GET, base)
+    r.headers["host"] = "internal.example"
+    redirectRequest(r, 302, location).headers.get("host")
+
+  test "it does not go to another host or port":
+    for location in ["https://b.test/y", "//b.test/y", "https://a.test:8443/y",
+                     "http://a.test/y"]:
+      checkpoint location
+      check hostAfter("https://a.test/x", location) == ""
+
+  test "it stays for the same host and port":
+    for location in ["/y", "https://A.test/y", "https://a.test:443/y"]:
+      checkpoint location
+      check hostAfter("https://a.test/x", location) == "internal.example"
 
 suite "a redirect hop must name a host (#435)":
   # RFC 3986 resolution keeps an absolute Location verbatim when its scheme differs
@@ -70,11 +92,72 @@ suite "a redirect hop must name a host (#435)":
       "b.test"
     check redirectRequest(req(GET, "https://a.test/x"), 302, "/y").url.host == "a.test"
 
+suite "a Location is resolved as RFC 3986 says (#531)":
+  proc target(base, location: string): string =
+    $redirectRequest(req(GET, base), 302, location).url
+
+  test "the examples of RFC 3986 5.4 hold":
+    for (location, expected) in {
+        "g": "http://a/b/c/g", "./g": "http://a/b/c/g", "g/": "http://a/b/c/g/",
+        "/g": "http://a/g", "//g": "http://g", "?y": "http://a/b/c/d;p?y",
+        "g?y": "http://a/b/c/g?y", "#s": "http://a/b/c/d;p?q#s", "g#s": "http://a/b/c/g#s",
+        "g?y#s": "http://a/b/c/g?y#s", ";x": "http://a/b/c/;x", "g;x": "http://a/b/c/g;x",
+        ".": "http://a/b/c/", "./": "http://a/b/c/", "..": "http://a/b/", "../": "http://a/b/",
+        "../g": "http://a/b/g", "../..": "http://a/", "../../": "http://a/",
+        "../../g": "http://a/g", "../../../g": "http://a/g", "../../../../g": "http://a/g",
+        "/./g": "http://a/g", "/../g": "http://a/g", "g.": "http://a/b/c/g.",
+        ".g": "http://a/b/c/.g", "g..": "http://a/b/c/g..", "..g": "http://a/b/c/..g",
+        "./../g": "http://a/b/g", "./g/.": "http://a/b/c/g/", "g/./h": "http://a/b/c/g/h",
+        "g/../h": "http://a/b/c/h", "g;x=1/./y": "http://a/b/c/g;x=1/y",
+        "g;x=1/../y": "http://a/b/c/y", "g?y/./x": "http://a/b/c/g?y/./x",
+        "g?y/../x": "http://a/b/c/g?y/../x"}:
+      checkpoint location
+      check target("http://a/b/c/d;p?q", location) == expected
+
+  test "dot segments never take the slash that ends the host":
+    for location in ["/a/../../.evil.test/", "/../.evil.test/", "../../.evil.test/", "/..",
+                     "/.", "..", "/a/../..", ".evil.test/", "//a.test/../.evil.test/",
+                     "http://a.test/a/../../.evil.test/", "/a/..//../..//.evil.test/"]:
+      for base in ["http://a.test", "http://a.test/", "http://a.test/x/y"]:
+        checkpoint base & " " & location
+        let r = redirectRequest(req(GET, base), 302, location)
+        check r.url.requestTarget.startsWith("/")
+        check r.url.absoluteTarget.startsWith("http://a.test/")
+        check parseUrl(r.url.absoluteTarget).host == "a.test"
+
+  test "a base with an IPv6 address keeps its brackets":
+    check target("http://[::1]:8080/x", "/y") == "http://[::1]:8080/y"
+    check target("http://[::1]:8080/x/y", "../z") == "http://[::1]:8080/z"
+
+  test "a path without a slash gets one on the request line":
+    var u = parseUrl("http://a.test/")
+    u.raw.path = ".evil.test/"                      # as a middleware may set it
+    check u.absoluteTarget == "http://a.test/.evil.test/"
+
 suite "redirect method rewriting":
   test "303 should switch any method to GET and drop the body":
     let r = redirectRequest(req(POST, "https://a.test/x"), 303, "https://a.test/y")
     check r.verb == GET
     check r.body == ""
+
+  test "303 leaves a HEAD a HEAD":
+    let r = redirectRequest(req(HEAD, "https://a.test/x"), 303, "https://a.test/y")
+    check r.verb == HEAD
+    check r.body == ""
+
+  test "the fields that describe a body go with it, the others stay":
+    const about = ["content-type", "content-length", "content-encoding", "content-language",
+                   "content-location", "transfer-encoding", "expect", "trailer"]
+    var r = req(POST, "https://a.test/x")
+    for name in about: r.headers.add(name, "x")
+    r.headers.add("accept", "x")
+    for status in [301, 302, 303]:
+      let hop = redirectRequest(r, status, "https://a.test/y")
+      for name in about: check not hop.headers.contains(name)
+      check hop.headers.contains("accept")
+    for status in [307, 308]:
+      let hop = redirectRequest(r, status, "https://a.test/y")
+      for name in about: check hop.headers.contains(name)
 
   test "302 on a POST should degrade to GET":
     let r = redirectRequest(req(POST, "https://a.test/x"), 302, "https://a.test/y")

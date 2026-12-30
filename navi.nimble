@@ -438,6 +438,10 @@ task jsCookieJar, "navi/js opt-in cookie jar runtime test (Node)":
   # Verifies the opt-in jar replays cookies across requests on Node/undici.
   exec "bash tests/interop/js_cookiejar.sh"
 
+task jsMw, "navi/js included middleware runtime test (Node)":
+  # mw.cache and mw.rateLimit on js, against a server that numbers its answers.
+  exec "bash tests/interop/js_mw.sh"
+
 task jsSink, "navi/js response-sink runtime test (Node)":
   # Verifies the gated response sink on js: chunked delivery, bool-stop truncation,
   # the void form, the delivery rule, and throw-on-non-2xx never calling the sink.
@@ -456,6 +460,15 @@ task jsWsCodec, "navi/proto/ws frame codec under Node (js is the 32-bit `int` ta
   exec "nim js --path:src --hints:off -o:tests/js_ws_codec.js tests/js_ws_codec.nim"
   exec "node tests/js_ws_codec.js"
 
+task jsCore, "navi/core under Node (js is the 32-bit `int` target)":
+  # What a server's numbers and dates do to the shared code where `int` has 32 bits.
+  exec "nim js --path:src --hints:off -o:tests/js_core.js tests/js_core.nim"
+  exec "node tests/js_core.js"
+
+task jsUrl, "which URLs navi/js refuses, and the form of the others (Node)":
+  exec "nim js --path:src --hints:off -o:tests/js_url.js tests/js_url.nim"
+  exec "node tests/js_url.js"
+
 task jsSseRetry, "navi/js SSE reconnect-delay runtime test (Node)":
   # Verifies the floor under the SSE reconnect delay and the empty-connect backoff
   # on js: a `retry: 0` server, and one that answers 200 and closes with no events,
@@ -466,6 +479,16 @@ task jsEnd, "navi/js end-of-stream runtime test (Node)":
   # After an error every read of a streamed body or an event stream raises it, and a
   # tripped token ends both.
   exec "bash tests/interop/js_end.sh"
+
+task jsHostile, "navi/js against a server that does its worst (Node)":
+  # Broken, endless and missing bodies, silence, redirects, digest: every failure is an
+  # error of the documented type, in time.
+  exec "bash tests/interop/js_hostile.sh"
+
+task jsPolicy, "navi/js deadline and retry policy runtime test (Node)":
+  # `timeouts.total` spans the retries and the middleware of a call, `timeouts.attempt`
+  # bounds a stream, `retry.noReplay` sends once, and a retry sends the current cookies.
+  exec "bash tests/interop/js_policy.sh"
 
 task jsReplay, "navi/js keep-alive race replay + fetch error cause runtime test (Node)":
   # A request whose socket drops before any response is replayed when safe (GET, or a

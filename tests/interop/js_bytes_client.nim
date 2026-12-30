@@ -5,9 +5,9 @@
 ## `nim check`, so every byte value is asserted end to end under Node.
 ##
 ##   1. streaming sink: a 1 MiB body of every byte value, delivered over many
-##      chunks, arrives byte-exact (drainToSink).
+##      chunks, arrives byte-exact.
 ##   2. pull stream: the same body through `stream()` / `readChunk` (readOne).
-##   3. buffered fallback: `bytesOfBody` converts a Nim js string holding all 256
+##   3. buffered fallback: `asBytes` converts a Nim js string holding all 256
 ##      byte values to seq[byte] exactly (the gate-miss sink path).
 ##   4. empty body: a zero-length chunk conversion yields an empty seq, not junk.
 ##   5. upload: a request body of every byte value, and a gzip blob, reach the
@@ -64,11 +64,11 @@ proc pullRoundTrip(): Future[void] {.async.} =
 
 proc bufferedFallbackConversion() =
   let s = allBytes()
-  let b = jsbackend.bytesOfBody(s)
-  doAssert b.len == 256, "bytesOfBody length: " & $b.len
+  let b = jsbackend.asBytes(s)
+  doAssert b.len == 256, "asBytes length: " & $b.len
   for i in 0 .. 255:
-    doAssert int(b[i]) == i, "bytesOfBody byte " & $i & " is " & $int(b[i])
-  doAssert jsbackend.bytesOfBody("").len == 0, "bytesOfBody of an empty string"
+    doAssert int(b[i]) == i, "asBytes byte " & $i & " is " & $int(b[i])
+  doAssert jsbackend.asBytes("").len == 0, "asBytes of an empty string"
   echo "OK: buffered-body string -> seq[byte], all 256 values"
 
 proc emptyBody(): Future[void] {.async.} =

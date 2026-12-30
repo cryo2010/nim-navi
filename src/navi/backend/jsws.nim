@@ -10,6 +10,7 @@ when not defined(js):
   {.error: "navi/backend/jsws is JavaScript-only; compile with `nim js` via `import navi/js`.".}
 
 import std/[asyncjs, deques, jsffi]
+import ./[jserrors, jsscope]
 
 type
   WsMessageKind* = enum wmText, wmBinary, wmClose
@@ -64,6 +65,8 @@ proc jsAddError(s: JsObject, cb: proc()) {.importjs: "#.addEventListener('error'
 proc jsAddMessage(s: JsObject, cb: proc(ev: JsObject)) {.importjs: "#.addEventListener('message', #)".}
 proc jsAddClose(s: JsObject, cb: proc(ev: JsObject)) {.importjs: "#.addEventListener('close', #)".}
 proc jsSendText(s: JsObject, data: cstring) {.importjs: "#.send(#)".}
+proc utf8(bytes: JsObject): cstring {.importjs:
+  "new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(#)".}
 proc jsSendBin(s: JsObject, data: JsObject) {.importjs: "#.send(#)".}
 proc jsClose(s: JsObject, code: int, reason: cstring) {.importjs: "#.close(#, #)".}
 proc jsCloseCodeless(s: JsObject) {.importjs: "#.close()".}
@@ -107,12 +110,16 @@ proc finish(ws: WebSocket) =
 
 proc checkReceivable(ws: WebSocket) =
   ## Raise if there is nothing more to receive.
-  if ws.failure != nil: raise ws.failure
-  if ws.over: raise newException(IOError, "navi: receive on a closed WebSocket")
+  if ws.failure != nil: rethrow ws.failure
+  if ws.over: fail(IOError, "navi: receive on a closed WebSocket")
 
-proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async.} =
-  ## Construct the native WebSocket and resolve once it opens (or raise on error).
-  let raw = jsNewSocket(cstring(url))
+proc openWebSocket*(url: string, maxMessageBytes: int, scope: Scope): Future[WebSocket]
+                    {.async.} =
+  ## Construct the native WebSocket and resolve once it opens, or raise on error and at the
+  ## end of `scope`.
+  scope.check()
+  var raw: JsObject
+  refuse("invalid WebSocket URL '" & url & "'"): raw = jsNewSocket(cstring(url))
   jsSetBinary(raw)
   let ws = WebSocket(raw: raw, maxMessageBytes: maxMessageBytes)
   jsAddMessage(raw, proc(ev: JsObject) =
@@ -123,11 +130,15 @@ proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async
   jsAddClose(raw, proc(ev: JsObject) =
     ws.open = false
     ws.deliver(WsMessage(kind: wmClose, closeCode: uint16(evCode(ev)))))
-  await newPromise(proc(resolve: proc()) =
-    jsAddOpen(raw, proc() = resolve())
-    jsAddError(raw, proc() = resolve()))       # error resolves too; readyState check below
+  try:
+    await scope.run(proc(): Future[void] = newPromise(proc(resolve: proc()) =
+      jsAddOpen(raw, proc() = resolve())
+      jsAddError(raw, proc() = resolve())))    # error resolves too; readyState check below
+  except CatchableError as e:
+    raw.jsCloseCodeless()
+    rethrow e
   if jsReadyState(raw) != 1:                    # 1 == OPEN
-    raise newException(IOError, "navi: websocket failed to open")
+    fail(IOError, "navi: websocket failed to open")
   ws.open = true
   result = ws
 
@@ -136,20 +147,26 @@ proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} 
   ## call site matches the native async backends (`await ws.send(...)`). Raises `IOError`
   ## once the WebSocket is closed (or closing); the runtime would drop the message.
   if not ws.open or jsReadyState(ws.raw) != 1:
-    raise newException(IOError, "navi: send on a closed WebSocket")
+    fail(IOError, "navi: send on a closed WebSocket")
   if binary: ws.raw.jsSendBin(toU8(data))
-  else: ws.raw.jsSendText(cstring(data))
+  else:
+    var text: cstring
+    refuse("text message is not UTF-8"): text = utf8(toU8(data))
+    ws.raw.jsSendText(text)
 
 proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
   ## Await the next message. Ping/pong are handled by the runtime; a close
   ## arrives as `wmClose`. A message over `maxMessageBytes` closes the connection and
   ## raises `WsMessageTooLarge`, as every later call does then. After a close, by the
-  ## peer (once `wmClose` was returned) or your own, it raises `IOError`.
+  ## peer (once `wmClose` was returned) or your own, it raises `IOError`. Call it again only
+  ## when it has returned: a `receive` while another one is waiting raises `ValueError`.
   ws.checkReceivable()
   var m: WsMessage
   if ws.queue.len > 0:
     m = ws.queue.popFirst()
   else:
+    if ws.resolve != nil:
+      fail(ValueError, "navi: another receive() of this WebSocket is waiting")
     m = await newPromise(proc(resolve: proc(msg: WsMessage)) =
       ws.resolve = resolve)
     ws.checkReceivable()            # closed in the meantime?
@@ -159,10 +176,10 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
     if ws.open:
       ws.open = false
       ws.raw.jsCloseCodeless()      # (the runtime does not let a script send 1009)
-    ws.failure = newException(WsMessageTooLarge,
+    ws.failure = newError(WsMessageTooLarge,
       "navi: WebSocket message exceeds maxMessageBytes (" & $ws.maxMessageBytes & ")")
     ws.finish()
-    raise ws.failure
+    rethrow ws.failure
   return m
 
 proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.async.} =
@@ -183,14 +200,16 @@ proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.asyn
     ws.finish()
     return
   if code == closeNoStatus or code == closeAbnormal or code == 1015'u16:
-    raise newException(ValueError, "navi: WebSocket close code " & $code &
+    fail(ValueError, "navi: WebSocket close code " & $code &
       " is reserved and must never be sent (RFC 6455 7.4.1)")
   if reason.len > 123:               # as on the native clients (RFC 6455 5.5)
-    raise newException(ValueError, "navi: WebSocket control frame over 125 bytes")
+    fail(ValueError, "navi: WebSocket control frame over 125 bytes")
+  var text: cstring
+  refuse("close reason is not UTF-8"): text = utf8(toU8(reason))
   ws.open = false
   ws.finish()
   if code == closeNormal or code in 3000'u16 .. 4999'u16:
-    ws.raw.jsClose(int(code), cstring(reason))
+    ws.raw.jsClose(int(code), text)
   else: ws.raw.jsCloseCodeless()
 
 # --- WebSocket streaming (whole-message on js) ---

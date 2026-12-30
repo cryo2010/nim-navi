@@ -179,7 +179,9 @@ should not receive it.
   and recomputes it from the jar for the new target (so cookies are re-scoped, not
   replayed verbatim), and degrades a non-idempotent method to `GET` (dropping the
   body) on 301/302/303, matching browser/fetch behavior; 307/308 preserve method
-  and body.
+  and body. A caller's `Host` is dropped when the host or port changes. **Every other
+  header follows, a custom credential such as `X-Api-Key` included**: navi cannot tell
+  which header is a secret, and curl does the same.
 - **Proxy credentials.** `Proxy-Authorization` is written only into a `CONNECT` or
   into an absolute-form request that the proxy itself reads. The route is decided
   again for each redirect and retry, and a caller-set field is dropped wherever the
@@ -191,9 +193,11 @@ should not receive it.
   `navi/js`, which cannot honor `proxy`, refuses it.
 - **Cookie scoping.** The jar enforces RFC 6265 domain and path matching
   (`src/navi/core/cookies.nim`): a host-only cookie is not sent to a subdomain, a
-  `Domain` cookie is, a `Set-Cookie` for an unrelated domain is rejected, path
+  `Domain` cookie is, a `Set-Cookie` for an unrelated domain, for a top-level
+  domain or for part of an IP address is rejected, path
   matching respects `/` boundaries, and the `Secure` attribute is honored (a
-  Secure cookie is never sent over plaintext).
+  Secure cookie is never sent over plaintext, and a response that came over
+  plaintext cannot set, replace, delete or shadow one).
 - **Session-cache scoping.** TLS session resumption is scoped per origin
   (`host:port`), so a cached session is only ever presented back to the server it
   came from. Sessions with an `https://` proxy are kept under keys of their own.
@@ -204,6 +208,10 @@ routing), `tests/interop/http3/proxy_test.nim`.
 
 **Residual risk:** a secret placed directly in a URL (query string) is the
 application's to manage; navi re-scopes headers and cookies, not URL contents.
+So is one in a header of its own (`X-Api-Key`), which a cross-origin redirect carries
+to the new host: set `maxRedirects = 0` where the server is not trusted with that.
+There is no public suffix list: a server under `co.uk` can set a cookie that is sent
+to every other host under `co.uk`.
 
 ### Denial of Service (can a hostile server exhaust the client?)
 
@@ -236,6 +244,16 @@ indefinitely, or spin.
   frames) is bounded by the **opt-in** `websocket(..., maxMessageBytes)`; past it navi
   closes with 1009 and raises `WsMessageTooLarge`, so a peer cannot grow one message
   without bound.
+- **Cached responses.** The store of `mw.cache` is bounded in bytes and entries (64 MiB and
+  10,000 by default) whatever `max-age` says, and evicts the least recently used
+  (`src/navi/private/mw/httpcache.nim`).
+- **Cookie flood.** The jar holds at most 180 cookies per domain and 3000 in total, of
+  4096 bytes each, storing them takes about linear time, and a `Cookie` line has at most
+  8190 bytes (`src/navi/core/cookies.nim`). A full jar takes from the site with the most
+  cookies first, so one site cannot push out another's. What remains, without a public
+  suffix list: an attacker with thousands of domains, or with many under one suffix of
+  two labels or more (`a.co.uk`, `b.co.uk`, ..., or any under `k12.ma.us`), can still do
+  it, and cookies set over plain http can be pushed out by any host of the same site.
 - **`Retry-After` tarpit.** A `Retry-After` value is honored but clamped to
   `retry.maxDelay` (10 s default), so a server cannot park the client for hours
   (`src/navi/core/retry.nim`).
@@ -251,7 +269,8 @@ indefinitely, or spin.
 **Verified by:** `test_h2_hpack.nim` (decoded-list bomb), `test_h2_conn.nim` (DoS
 limits, flow control, padding), `test_entries.nim` and `test_stream_decompress.nim`
 (`maxResponseBytes`), `tests/interop/http3/hostile_test.nim` (HTTP/3), `test_ws.nim` (frame/message caps, reserved opcode, oversized
-length), `retry.nim` coverage in `test_async.nim`.
+length), `test_cookies.nim` (limits of the jar), `test_httpdate.nim` (mutated headers),
+`retry.nim` coverage in `test_async.nim`.
 
 ### Elevation of Privilege
 
@@ -279,7 +298,7 @@ application, not the library:
   constrain the accepted chain.
 - **Secret handling.** `Authorization` set via `config.auth` or a header is
   stripped across origins on redirects, but secrets placed directly in a URL
-  (query string) are the application's to manage.
+  (query string) or in a custom header (`X-Api-Key`) are the application's to manage.
 
 ## Known limitations
 
