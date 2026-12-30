@@ -370,20 +370,17 @@ proc validateTrailers*(trailers: Headers) =
         "navi: invalid trailer '" & k & "' (name or value contains CR, LF, or NUL)")
 
 proc validateRequest*(req: Request) =
-  ## Reject CR, LF, or NUL in the target host or any header name/value. On
-  ## HTTP/1.1 such a character would let an attacker-influenced header value (or a
-  ## crafted redirect Location whose host carries CRLF) split the request into
-  ## extra headers or a smuggled request; on h2/h3 the field is simply invalid.
-  ## Called on every dispatch, so both the initial request and each redirect hop
-  ## are checked, and so is a URL that a middleware has put in (`requireHttp`). The byte test itself is the shared `hasCtlChars` (headers.nim),
-  ## which the WebSocket handshake applies to its own field set.
+  ## Reject a URL that is not one for a request (`requireHttp`), and CR, LF, or NUL in
+  ## the target or any header name/value. On HTTP/1.1 such a character would let an
+  ## attacker-influenced header value (or a crafted redirect Location) split the request
+  ## into extra headers or a smuggled request; on h2/h3 the field is simply invalid.
+  ## Called on every dispatch, so both the initial request and each redirect hop are
+  ## checked, and so is a URL that a middleware has put in. The byte test itself is the
+  ## shared `hasCtlChars` (headers.nim), which the WebSocket handshake applies to its own
+  ## field set.
   req.url.requireHttp()
-  if hasCtlChars(req.url.host):
-    raise newException(ValueError,
-      "navi: invalid request host (contains CR, LF, or NUL)")
-  # The path/query are written raw onto the HTTP/1.1 request line (h1.serializeHead),
-  # so a CR/LF there splits the request line and injects headers just like a header
-  # value does. std/uri passes these through verbatim, so guard them here too (#274).
+  # Other controls and spaces are escaped in the target, but these are more likely an
+  # injection than a name, so the caller gets to know (#274).
   if hasCtlChars(req.url.requestTarget):
     raise newException(ValueError,
       "navi: invalid request target (path or query contains CR, LF, or NUL)")

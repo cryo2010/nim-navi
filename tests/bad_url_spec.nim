@@ -1,4 +1,5 @@
-## Shared spec: what is not an http(s) URL is refused before anything is dialled.
+## Shared spec: what is not an http(s) URL is refused before anything is dialled, and the
+## rest is sent in a form that a request line can carry.
 ## Instantiated by test_bad_url*.nim, which import a client and define `backendName` and
 ## `sync(x)` (await `x`, or just `x`). Not named `t*`, so the runner does not compile it alone.
 
@@ -59,3 +60,25 @@ suite "a URL that is not http(s), " & backendName:
       check (getMonoTime() - started).inMilliseconds < 1500        # nothing was retried
       sync api.close()
       check peer.finish().len == 3
+
+  test "a target should be escaped alike in the request, its digest and its redirect":
+    const raw = "/a b\x01\xc3\xa9%20?q=1 2"
+    const sent = "/a%20b%01%C3%A9%20?q=1%202"
+    let challenge = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\n"
+    for streamed in [false, true]:
+      let peer = startHeads(answer(401, challenge), answer(302, "Location: " & raw & "\r\n"),
+                            answer(200))
+      let api = client()
+      api.config.auth = digestAuth("u", "p")
+      let url = "http://127.0.0.1:" & $peer.port & raw
+      if streamed:
+        let s = sync api.stream(GET, url)
+        check s.status == 200
+        sync s.close()
+      else:
+        check (sync api.get(url)).status == 200
+      sync api.close()
+      let heads = peer.finish()
+      check heads.len == 3
+      for head in heads: check head.startsWith("GET " & sent & " HTTP/1.1\r\n")
+      check "uri=\"" & sent & "\"" in heads[1]

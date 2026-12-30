@@ -116,6 +116,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   Windows, where the two are one variable (#483).
 
 ### Fixed
+- **A space or another byte that a request line cannot carry is escaped in the target.**
+  `/a b` went out as it was, and a server could read it as another path, or as the end of
+  the line. It is now `/a%20b` in the request, a digest `uri`, the cookie path match, the
+  HTTP cache and redirects. Existing `%XX` stay as they are. A host with a space, a control
+  character, a quote or the like raises `UrlError` (#511).
 - **asyncdispatch: a stream of small TLS records no longer crawls beside busy transfers.**
   A read took one TLS record, and next to uploads or downloads each read costs a turn of
   the event loop. A server that flushes every SSE event by itself was therefore read at one

@@ -36,6 +36,10 @@ Anything else raises `UrlError`, a `ValueError`, before anything is dialled, and
 for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is not followed.
 :::
 
+A space, a control character or a non-ASCII byte in the path or the query is sent as `%XX`, and what is
+escaped already stays as it is. CR, LF and NUL raise `ValueError`. Escape what has a meaning in a URL, such as
+`?` or `&` in a name, yourself or use [`params`](#query-parameters).
+
 ## Bodies
 
 `body` is dispatched by its type. navi sets a matching `Content-Type` unless you set one yourself.

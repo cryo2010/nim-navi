@@ -46,7 +46,24 @@ proc parseUrl*(s: string): Url =
   ## Raises `UrlError` for a malformed host or port.
   Url(raw: parseChecked(s))
 
-proc `$`*(u: Url): string = $u.raw
+const notInTarget = {'\x01' .. ' ', '\x7F' .. '\xFF'} - {'\r', '\n'}
+  ## What a request target cannot carry (RFC 9112 3.2) and is sent as `%XX`. As curl does,
+  ## `"`, `<` and `>` are left alone, and so are the bytes that would end the request line:
+  ## `validateRequest` refuses CR, LF and NUL.
+
+proc encoded(part: string): string =
+  ## A path or query in the form that is sent. Existing escapes stay as they are, so a
+  ## second pass changes nothing.
+  if not part.contains(notInTarget): return part
+  for c in part:
+    if c in notInTarget: result.add '%' & toHex(c.ord, 2)
+    else: result.add c
+
+proc `$`*(u: Url): string =
+  var raw = u.raw
+  raw.path = encoded(raw.path)
+  raw.query = encoded(raw.query)
+  $raw
 
 proc scheme*(u: Url): string = u.raw.scheme
 proc host*(u: Url): string = u.raw.hostname
@@ -66,6 +83,8 @@ proc port*(u: Url): int =
   if u.raw.port.len > 0: return portOf(u.raw.port)
   if u.isTls: 443 else: 80
 
+const notInHost = {'\0' .. ' ', '\x7F', '"', '<', '>', '\\', '^', '`', '{', '|', '}'}
+
 proc requireHttp*(u: Url, relativeOk = false) =
   ## Raise `UrlError` unless `u` is an `http` or `https` URL with a host. Everything that
   ## opens a connection reads "not https" as "cleartext", so a `wss:` or `ftp:` URL that
@@ -77,6 +96,8 @@ proc requireHttp*(u: Url, relativeOk = false) =
   ## over TCP to 127.0.0.1. With TLS that was the dangerous case, because an empty host
   ## meant no SNI and no certificate identity check, so any chain-valid certificate was
   ## accepted (#435).
+  ##
+  ## A host that would break up the field or the line it is sent in is refused as well.
   ##
   ## Applied to the caller's target by `buildRequest`, to a redirect's by
   ## `redirectRequest`, and to every dispatch by `validateRequest`, since a middleware can
@@ -91,6 +112,8 @@ proc requireHttp*(u: Url, relativeOk = false) =
       $u & "'" & (if scheme in ["ws", "wss"]: " (use `websocket`)" else: ""))
   if u.host.len == 0:
     raise newException(UrlError, "navi: URL has no host: '" & $u & "'")
+  if u.host.contains(notInHost):       # it goes into Host, `CONNECT` and SNI as it is
+    raise newException(UrlError, "navi: invalid character in URL host " & u.host.escape)
 
 proc parseWsUrl*(url: string): Url =
   ## Parse a WebSocket target into the URL its transport dials: `ws://` becomes
@@ -122,14 +145,15 @@ proc originKey*(u: Url): string =
   originKey((if u.isTls: "https" else: "http"), u.host, u.port)
 
 proc path*(u: Url): string =
-  if u.raw.path.len == 0: "/" else: u.raw.path
+  ## The path in the form that is sent.
+  if u.raw.path.len == 0: "/" else: encoded(u.raw.path)
 
 proc requestTarget*(u: Url): string =
   ## The origin-form target sent on the request line: path plus query.
-  result = if u.raw.path.len == 0: "/" else: u.raw.path
+  result = u.path
   if u.raw.query.len > 0:
     result.add('?')
-    result.add(u.raw.query)
+    result.add(encoded(u.raw.query))
 
 proc authority*(u: Url): string =
   ## The request authority: the host, bracketed if it is an IPv6 literal, plus the port

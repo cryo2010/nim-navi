@@ -611,6 +611,10 @@ middleware sets and for a redirect: one to `ftp://` is an error and is not follo
 target without a scheme is resolved against `prefixUrl`; without that, only a web page's
 own URL can complete it (`navi/js`).
 
+A space, a control character or a non-ASCII byte in the path or the query is sent as `%XX`,
+and what is escaped already stays as it is. CR, LF and NUL raise `ValueError`. Escape what
+has a meaning in a URL, such as `?` or `&` in a name, yourself or use `params`.
+
 ### Retries
 
 Requests that hit a transient failure (network error or 408/413/429/500/502/503/504) are retried with capped exponential backoff, honoring `Retry-After` (both the seconds and HTTP-date forms).
