@@ -21,9 +21,6 @@ type
     ended: bool      ## the whole body and its end marker are queued
     staged: bool     ## (h2) the H2Conn has all of it, and may still wait for the window
     stopped: bool    ## nobody wants the rest
-    coalesce: bool   ## collect small chunks of a producer into one write (#299). Not for
-                     ## `stream()`, whose server may answer each before the next is made.
-    ahead: string    ## a chunk that did not fit into the write before it
 
   Duplex = ref object
     ## An h1/h2 connection used in both directions at once. Stands in for the `Conn` in
@@ -45,9 +42,8 @@ const maxQueuedControl = 1024 * 1024
   ## come nowhere near it; the answers to a flood of PING or SETTINGS would, without end.
 
 proc newUpload(req: Request, trailersAtEnd: TrailerProducer = nil,
-               cancel: CancelToken = nil, coalesce = false): UploadBody =
-  UploadBody(coalesce: coalesce,
-             bodyStream: req.bodyStream, body: req.body, trailers: req.trailers,
+               cancel: CancelToken = nil): UploadBody =
+  UploadBody(bodyStream: req.bodyStream, body: req.body, trailers: req.trailers,
              trailersAtEnd: trailersAtEnd, cancel: cancel)
 
 proc checkStopped(up: UploadBody) =
@@ -108,17 +104,11 @@ proc noteReleased(d: Duplex) =
   if d.up.staged and d.h2.sendComplete(d.sid): d.up.ended = true
 
 proc queueNext(d: Duplex) =
-  ## Ask the source for its next chunk and queue it, or the end of the body.
-  var chunk = if d.up.ahead.len > 0: move d.up.ahead else: d.up.nextChunk()
-  var last = chunk.len == 0
-  if d.up.coalesce and d.up.bodyStream != nil:
-    while not last and chunk.len < h1CoalesceSize:
-      var more = d.up.nextChunk()
-      last = more.len == 0
-      if chunk.len + more.len > h1CoalesceSize:    # keep to one TLS record
-        d.up.ahead = move more
-        break
-      chunk.add more
+  ## Ask the source for its next chunk and queue it, or the end of the body. One chunk at a
+  ## time: there is no telling how long the producer takes for the next, and meanwhile the
+  ## server would get nothing, nor be heard (#627).
+  let chunk = d.up.nextChunk()
+  let last = chunk.len == 0
   let trailers = if last: d.up.lastTrailers() else: Headers()
   if last:
     d.conn.checkDeadline()             # the producer may have run past it
@@ -241,7 +231,7 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: UploadBody, streaming: bool,
     # on this connection for it: `finish` is false then, which retires the connection. A
     # 417 is an ordinary response, not a reason to send the request again without the
     # field: `expectContinueMs = 0` is for a server that rejects it.
-    up.stopped = parser.headersReady or parser.finished
+    up.stopped = parser.refusesBody
     if up.stopped: up.release()
     # Otherwise the 100 came, or nothing did in time, and then a client SHOULD send the
     # body all the same (RFC 9110 10.1.1). A late 100 is just an interim to the parser.

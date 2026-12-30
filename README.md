@@ -1066,6 +1066,10 @@ discard api.request(POST, "https://example.com/upload",
       inc i)
 ```
 
+Each chunk is on its way before the next is asked for, so a producer may take its time.
+On HTTP/1.1 each is a write of its own: return chunks of 16 KiB or more when throughput
+matters.
+
 A closure `BodyIterator` streams the same way but ends at `finished(it)` rather than
 a `""` yield, so an empty chunk in the middle of the stream cannot truncate the
 upload (it is skipped):
@@ -1187,7 +1191,9 @@ let res = api.request(POST, "https://example.com/upload",
 
 What happens in each case:
 
-- **`100 Continue` arrives** - the body is sent and the exchange continues normally.
+- **`100 Continue` arrives** - the body is sent and the exchange continues normally, also
+  if a final status comes right behind it. Any other interim response, such as a `103
+  Early Hints`, is no go-ahead: navi goes on waiting, within the same timeout.
 - **A final status arrives instead** (413, 401, 403, ...) - the body is **never
   sent** and the producer is **never pulled**; you get that response. The connection
   is not pooled afterwards, since a server that neither closed it nor discarded the

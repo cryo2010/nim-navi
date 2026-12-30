@@ -224,6 +224,7 @@ type
                             ## has arrived, so the peer demonstrably began responding even
                             ## before the final headers -- mirrors h2's `responseBegan`,
                             ## so a later drop is a truncation, not a keep-alive race
+    continued: bool         ## one of them was a 100 Continue
     bodySkipped: bool       ## the request body was never put on the wire: an
                             ## `Expect: 100-continue` upload the server answered with a
                             ## final status instead of a 100. The peer may still be
@@ -318,6 +319,10 @@ proc answered*(p: H1Parser): bool {.inline.} =
   ## Whether a response head has arrived in full: a 1xx interim (which the parser
   ## discards) or the final one.
   p.sawInterim or p.headersReady
+
+proc continued*(p: H1Parser): bool {.inline.} = p.continued
+  ## Whether the server has sent a `100 Continue`. Another interim response, a 103 for one,
+  ## says nothing about the request body (RFC 9110 15.2).
 
 proc responseBegan*(p: H1Parser): bool {.inline.} =
   ## True once the peer has sent ANY byte of a response. Used to classify a connection
@@ -432,6 +437,7 @@ proc finishHeaders(p: var H1Parser) =
     # began responding (`responseBegan`): a subsequent close before the FINAL headers is
     # then a truncation, not a keep-alive race -- the peer demonstrably started replying.
     p.sawInterim = true
+    if p.status == 100: p.continued = true
     p.status = 0
     p.reason = ""
     p.headers = initHeaders()

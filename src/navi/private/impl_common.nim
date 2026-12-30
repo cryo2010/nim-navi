@@ -623,7 +623,7 @@ proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
   let produced = asyncStream != nil or req.bodyStream != nil
   let up =
     if h1NeedsUpload(req, produced):
-      newUpload(req, StreamSource(producer: asyncStream, cancel: req.abort, coalesce: true))
+      newUpload(req, StreamSource(producer: asyncStream, cancel: req.abort))
     else: nil
   let side = H1Side(conn: conn, up: up, readMs: client.config.readMs)
   var keep = false

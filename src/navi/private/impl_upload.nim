@@ -20,7 +20,6 @@ type
     cancel: CancelToken
     deadline: MonoTime
     bounded: bool
-    coalesce: bool
 
   StreamUpload = ref object
     producer: AsyncBodyProducer      ## awaited source, or
@@ -34,9 +33,6 @@ type
     cancel: CancelToken
     deadline: MonoTime               ## the whole-exchange deadline; see `bounded`
     bounded: bool
-    coalesce: bool      ## collect small chunks of a sync producer into one write (#299).
-                        ## Not for `stream()`, whose server may answer each before the
-                        ## next is made.
     pulled: bool        ## the source has been asked for a chunk: a producer cannot be
                         ## replayed from here on
     writing: bool       ## a write is under way (h1). It has its own limit, which ends the
@@ -66,8 +62,7 @@ proc newUpload(req: Request, source: StreamSource, onMux = false): StreamUpload 
   StreamUpload(producer: source.producer, bodyStream: req.bodyStream,
                body: if onMux: "" else: req.body, onMux: onMux,
                trailers: req.trailers, trailersAtEnd: source.trailersAtEnd,
-               cancel: source.cancel, deadline: source.deadline, bounded: source.bounded,
-               coalesce: source.coalesce)
+               cancel: source.cancel, deadline: source.deadline, bounded: source.bounded)
 
 proc release(up: StreamUpload) {.gcsafe, raises: [].} =
   ## The upload is over: let go of the caller's closures. One written next to the handle
@@ -233,7 +228,7 @@ proc h1Send(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
   ## Send the body on an http/1.1 connection, coalescing small chunks (#299) but never
   ## holding one back while the producer makes the next: the peer may be waiting for it.
   ## A sync producer cannot say whether its next chunk is ready, so each goes out alone
-  ## unless the caller says that nobody waits for it (`coalesce`).
+  ## (#627).
   var pending = ""
   template write(data: string) =
     up.writing = true
@@ -266,7 +261,7 @@ proc h1Send(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
     if pending.len + chunk.len > h1CoalesceSize: flush()
     pending.add chunk
     if not chunked and up.off == up.body.len: up.ending = true
-    if pending.len >= h1CoalesceSize or (up.bodyStream != nil and not up.coalesce): flush()
+    if pending.len >= h1CoalesceSize or up.bodyStream != nil: flush()
 
 proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
   ## The task that sends the body on an http/1.1 connection.
@@ -308,7 +303,7 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int,
   # Not in the `try`: reading on after an answer that the parser refused never ends.
   if sendErr == nil and expectMs > 0: hungUp = h1AwaitExpect(conn, parser, expectMs)
   if hungUp: raiseUnanswered(parser)   # (the producer is untouched, for a replay)
-  if sendErr != nil or parser.headersReady or parser.finished:
+  if sendErr != nil or parser.refusesBody:
     # A FINAL status instead of the 100 (413, 401, 417, ...): the server does not want the
     # body, so it never gets it. It may still wait for it, and would take the next request
     # on this connection for it, so the connection is retired (`markBodySkipped`). A 417

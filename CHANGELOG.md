@@ -989,6 +989,16 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`mw.cache` leaves alone what it cannot answer.** A GET with a body got the answer to an
   earlier one with another body, and a request with its own condition (`If-None-Match` and
   the like) got one that ignored it. Both go to the server now.
+- **An interim response other than `100 Continue` no longer releases a body that waits for
+  it.** With `expectContinueMs` a `103 Early Hints` or a 102 sent the whole body to a server
+  that was about to refuse it (#626).
+- **A final status that comes right behind the `100 Continue` no longer withholds the
+  body.** The server went on waiting for it, and the request hung (#628).
+- **http/1.1: what a producer returns is sent before it is asked for more.** `request()`
+  collected up to 16 KiB first, so with a slow producer the server got nothing for minutes,
+  timed out, or was not heard when it refused the upload. That applied to the sync client,
+  and to a sync producer on the others. Each chunk of such a producer is a write of its own
+  now: return 16 KiB or more at a time when throughput matters (#627).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

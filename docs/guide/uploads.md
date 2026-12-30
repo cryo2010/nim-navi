@@ -20,6 +20,9 @@ discard api.post("https://example.com/upload", body = proc(): string =
   result.setLen(file.readChars(result)))
 ```
 
+Each chunk is on its way before navi asks for the next, so a producer may take its time. On HTTP/1.1 each is a
+write of its own, so return chunks of 16 KiB or more when throughput matters.
+
 ## Iterators
 
 A closure iterator ends when it finishes rather than with an empty chunk. An empty chunk in the middle is
@@ -71,7 +74,8 @@ let res = api.post("https://example.com/upload", body = producer)
 
 | The server | What happens |
 | --- | --- |
-| sends `100 Continue` | navi sends the body. |
+| sends `100 Continue` | navi sends the body, also if a final status comes right behind it. |
+| sends another interim response, such as `103 Early Hints` | navi goes on waiting, within the same timeout. |
 | sends a final status, such as 413 or 401 | navi never sends the body or calls the producer. You get that response, and the connection is not reused. |
 | stays silent | navi sends the body after the timeout (RFC 9110, 10.1.1). A late `100` is ignored. |
 | sends `417 Expectation Failed` | You get that response. navi does not retry without the header, as a streamed body cannot be replayed. Set `expectContinueMs = 0` for such a server. |

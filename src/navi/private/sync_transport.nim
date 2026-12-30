@@ -20,7 +20,7 @@ proc serveOnce(client: Navi, pc: var PooledConn[Conn], req: Request, sink: BodyS
   let gated = userSink != nil and gate != nil
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
-  let up = newUpload(req, cancel = req.abort, coalesce = true)
+  let up = newUpload(req, cancel = req.abort)
   var keep = false
   if pc.h2 != nil or pc.transport.protocol == "h2":
     if pc.h2 == nil:

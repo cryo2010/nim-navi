@@ -90,14 +90,13 @@ template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
   ## Yields whether it closed the connection instead. The reads are `recvWithin`, the
   ## one bounded read that leaves the connection usable when it expires -- a per-read
   ## timeout is terminal, so it could not be used here. The loop re-reads on a partial
-  ## head, and stops as soon as ANY response is in: `answered and not
-  ## headersReady` is exactly "a 1xx (the 100) arrived", since `finishHeaders` discards
-  ## an interim and reopens the status line.
+  ## head and on any interim response but the 100, which alone is the go-ahead (#626), and
+  ## stops at a final one.
   mixin await, recvWithin
   block:
     var closed = false
     let gateEnd = getMonoTime() + initDuration(milliseconds = gateMs)
-    while not parser.answered:
+    while not (parser.continued or parser.headersReady):
       let leftMs = int((gateEnd - getMonoTime()).inMilliseconds)
       if leftMs <= 0: break
       let got = await recvWithin(transport, leftMs)
@@ -108,6 +107,12 @@ template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
         break
       parser.feed(got.data)
     closed
+
+proc refusesBody*(parser: H1Parser): bool =
+  ## After `h1AwaitExpect`: whether the server does not want the body. A final status that
+  ## comes together with the 100 is no refusal: that server may well wait for the body before
+  ## it goes on with its answer (#628). Not if the answer has ended, though.
+  parser.finished or parser.headersReady and not parser.continued
 
 template deliverChunk*(cd, sink, rawBody, encoding: typed, pause: untyped) =
   ## Feed one raw body slice through the capped decoder `cd` and `await` the
