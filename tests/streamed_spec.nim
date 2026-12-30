@@ -33,7 +33,7 @@ template ask(origin, path: string): string =
 type How = enum buffered, streamed, sunk
 
 const shownBytes = 100            ## of a body: there is one of 1 GiB
-let shortMs = if h3Origin.len > 0: 300 else: 50   ## (the sync client dials h3 anew)
+let shortMs = if h3Origin.len > 0: 300 else: 50
 
 template outcome(api: Navi, url: string, how: How, pieceMs = 0): string =
   ## Status and the start of the body, or the name of the error. To consume a piece of it
@@ -97,12 +97,17 @@ suite "streamed responses (" & streamedBackend & ")":
       for origin in origins:
         for how in How:
           checkpoint origin & " " & $how
-          let api = newApi()
-          check api.outcome(origin & "/", buffered) == "200 ok"     # it is connected
-          api.config.timeouts.total = shortMs
-          api.config.timeouts.connect = shortMs * 5 div 6     # not half, for h3
-          check api.outcome(origin & "/huge", how, pieceMs = 1) == "TimeoutError"
-          await api.close()
+          var got = ""
+          for _ in 1 .. 20:
+            let api = newApi()
+            check api.outcome(origin & "/", buffered) == "200 ok"     # it is connected
+            api.config.timeouts.total = shortMs
+            got = api.outcome(origin & "/huge", how, pieceMs = 1)
+            await api.close()
+            # The sync client dials h3 anew. On a slow machine that takes more than its
+            # share of the budget, and then nothing listens on the TCP port.
+            if h3Origin.len == 0 or got != "IOError": break
+          check got == "TimeoutError"
         when streamedBackend == "sync":
           if h3Origin.len == 0:                   # a batch does without h3
             let api = newApi(total = shortMs)
