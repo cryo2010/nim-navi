@@ -29,6 +29,10 @@ tests/test_charset
 tests/test_redirect
 tests/test_retry
 tests/test_httpdate
+tests/test_url
+tests/test_bad_url
+tests/test_bad_url_async
+tests/test_bad_url_chronos
 tests/test_hops
 tests/test_hops_async
 tests/test_hops_chronos
