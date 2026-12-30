@@ -76,11 +76,11 @@ def parse_frames(buf):
             mask, p = buf[p:p + 4], p + 4
         if len(buf) < p + ln:
             break
-        payload = bytearray(buf[p:p + ln])
-        if masked:
-            for i in range(ln):
-                payload[i] ^= mask[i & 3]
-        frames.append((opcode, bytes(payload)))
+        payload = bytes(buf[p:p + ln])
+        if masked:           # in one go: byte by byte, 4 MB take longer than a client waits
+            key = (bytes(mask) * (ln // 4 + 1))[:ln]
+            payload = (int.from_bytes(payload, "big") ^ int.from_bytes(key, "big")).to_bytes(ln, "big")
+        frames.append((opcode, payload))
         off = p + ln
     return frames, buf[off:]
 
@@ -171,12 +171,15 @@ class WsH3Protocol(QuicConnectionProtocol):
             loop.call_later(0.2, time.sleep, 2)
         elif what == "count":
             count = iter(range(600))
+            began = loop.time()
 
             def tell():
-                n = next(count, None)
-                if n is not None:
+                # Those that are due, as the timer is late on a busy machine.
+                while (n := next(count, None)) is not None:
                     self._http.send_data(sid, encode_frame(1, b"%d" % n), False)
                     self.transmit()
+                    if began + 0.002 * (n + 1) > loop.time():
+                        break
             every(0.002, tell)
         elif what == "pings":
             self._http.send_data(sid, encode_frame(9, b"?" * 100) * 200_000, False)
