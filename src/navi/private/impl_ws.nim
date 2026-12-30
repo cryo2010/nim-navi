@@ -67,7 +67,7 @@ proc newWebSocket(client: Navi, tr: WsTransport, guard: StreamGuard, headers: He
                   maxMessageBytes, keepAlive: int): WebSocket =
   WebSocket(link: WsLink(tr: tr, sendMs: client.config.totalMs, open: true),
             guard: guard, headers: headers, maxMessageBytes: maxMessageBytes,
-            readMs: client.config.readMs, keepAlive: min(keepAlive, maxBudgetMs))
+            readMs: client.config.readMs, keepAlive: budgetMs(keepAlive))
 
 proc takenBytes(tr: WsTransport): int =
   ## What the peer has taken so far.

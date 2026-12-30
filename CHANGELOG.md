@@ -163,6 +163,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **Digest: more challenges are answered.** One behind another on the same line
   (`Basic realm="x", Digest ...`), one with escaped quotes or with spaces around `=`, and
   one for a `-sess` algorithm without `qop`, for which the client nonce was never sent (#541).
+- **A timeout of `low(int)`, and an SSE `retry:` near `high(int)`, end nothing.** The first
+  was an `OverflowDefect` on the sync client. A negative timeout now means 0, no limit, and
+  a reconnect delay is cut to about 24 days, so that a server's `retry:` with a
+  `maxRetryMs` as large cannot overflow the timer (#540).
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
   request whose connection broke before an answer was still sent up to three times. Now
   no error leads to another try, neither a broken connection nor an expired

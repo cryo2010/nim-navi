@@ -157,7 +157,7 @@ proc sse*(client: Navi, target: string, verb = GET,
     baseRetryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
-    idleTimeoutMs: min(idleTimeoutMs, maxBudgetMs), parser: initSseParser(lastEventId))
+    idleTimeoutMs: budgetMs(idleTimeoutMs), parser: initSseParser(lastEventId))
   await s.openConn()
   s.started = true
   return s

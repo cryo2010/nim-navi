@@ -88,5 +88,6 @@ one step and answer.
 or HTTP/1.1 in time. With none of the three set, the limit is 30 seconds.
 
 ::: info
-Every timeout is cut to about 24 days, so a very large number means "practically never".
+Every timeout is cut to about 24 days, so a very large number means "practically never"; a negative one is
+`0`, no limit.
 :::

@@ -278,7 +278,7 @@ end-to-end suites drive).
 | `test_h2_answer.nim`, `test_h2_answer_async.nim`, `test_h2_answer_chronos.nim` | Bad h2 answers end to end (`h2_answer_spec.nim`): malformed ones are errors, a POST whose answer has begun is sent once whatever follows, and a complete answer survives a connection error behind it |
 | `test_sse_end.nim`, `test_sse_end_async.nim`, `test_sse_end_chronos.nim` | The error that ended an event stream is raised by every later `next`, and a cancelled `next` loses no event |
 | `test_ws_end_async.nim`, `test_ws_end_chronos.nim` | The end of a WebSocket (`ws_end_spec.nim`): its error is raised by every later read, a timed-out or cancelled read loses nothing, reading goes on beside a stuck send, and the keepalive spares a peer that takes a long send |
-| `test_big_timeouts.nim`, `test_big_timeouts_async.nim`, `test_big_timeouts_chronos.nim` | Every timeout at `high(int)` works (`big_timeouts_spec.nim`) |
+| `test_big_timeouts.nim`, `test_big_timeouts_async.nim`, `test_big_timeouts_chronos.nim` | Every timeout at `high(int)`, `low(int)` or -1 works (`big_timeouts_spec.nim`) |
 | `test_unsent.nim` | The progress check behind `timeouts.read` (`backend/unsent`): a level backlog is not a stall if data was accepted, small sends do not extend a read, a backlog the peer works through does; and the length of one TLS write fits a C int |
 | `test_ws_async.nim` | Async WebSocket client (navi/asyncdispatch) against an in-process echo server built from the same sans-io core |
 | `test_ws_chronos.nim` | chronos WebSocket client (navi/chronos) against the same in-process echo server |

@@ -9,6 +9,7 @@
 
 import std/[monotimes, nativesockets, times]
 when defined(linux) or defined(macosx): import std/posix
+from ./timing import deadlineAfter
 
 when defined(linux):
   var TIOCOUTQ {.importc, header: "<sys/ioctl.h>".}: culong
@@ -120,9 +121,6 @@ proc quietInterval*(pinged: var bool, busy: bool): QuietStep =
 
 proc backlog*(p: Progress): bool {.inline.} = p.left > chatter
 
-proc fromNow(ms: int): MonoTime {.raises: [].} =
-  getMonoTime() + initDuration(milliseconds = min(ms, high(int32).int))   # no overflow
-
 type ReadLimit* = object
   ## When a read has waited for too long. `timeouts.read` runs from the start of the
   ## read, from the last moment a write was waiting for room (that one has its own
@@ -138,7 +136,7 @@ type ReadLimit* = object
 proc startRead*(waits: ref SendWaits, fd: SocketHandle, ms: int): ReadLimit
     {.raises: [].} =
   ReadLimit(ms: ms, over: if waits.isNil: 0 else: waits.over, sends: look(waits, fd),
-            ends: fromNow(ms))
+            ends: deadlineAfter(ms))
 
 proc waitMs*(r: ReadLimit): int {.raises: [].} =
   ## How long to wait before asking `expired` again.
@@ -156,7 +154,7 @@ proc expired*(r: var ReadLimit, waits: ref SendWaits, fd: SocketHandle): bool
   if r.sends.uploading(waits, fd) or over != r.over or
      (not waits.isNil and waits.waiting > 0):
     r.over = over
-    r.ends = fromNow(r.ms)
+    r.ends = deadlineAfter(r.ms)
   getMonoTime() >= r.ends
 
 type SendLimit* = object
@@ -168,7 +166,7 @@ type SendLimit* = object
 
 proc startSend*(waits: ref SendWaits, fd: SocketHandle, ms: int): SendLimit
     {.raises: [].} =
-  SendLimit(ms: ms, sends: look(waits, fd), ends: fromNow(ms))
+  SendLimit(ms: ms, sends: look(waits, fd), ends: deadlineAfter(ms))
 
 proc waitMs*(s: SendLimit): int {.raises: [].} =
   ## How long to wait before asking `stalled` again; -1 for as long as it takes. Not the
@@ -181,7 +179,7 @@ proc stalled*(s: var SendLimit, waits: ref SendWaits, fd: SocketHandle): bool
     {.raises: [].} =
   ## Whether the limit is up. Call it after each wait that brought nothing.
   if s.ms <= 0: return false
-  if s.sends.progressed(waits, fd): s.ends = fromNow(s.ms)
+  if s.sends.progressed(waits, fd): s.ends = deadlineAfter(s.ms)
   getMonoTime() >= s.ends
 
 type SendWait* = object
