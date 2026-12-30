@@ -82,6 +82,15 @@ suite "AltSvcCache":
     c.record("HTTPS", "Example.COM", 443, "h3=\":443\"; ma=3600")
     check c.h3Endpoint("https", "example.com", 443).isSome
 
+  test "the case of a host should not make another endpoint":
+    # A connection to another endpoint than the current one is retired.
+    let c = newAltSvcCache()
+    for (host, alt) in [("example.com", ""), ("EXAMPLE.com", ""),
+                        ("example.com", "Example.COM")]:
+      c.record("https", host, 443, "h3=\"" & alt & ":443\"; ma=3600")
+      check c.h3Endpoint("https", host, 443) ==
+        some(AltSvcEndpoint(host: "example.com", port: 443))
+
   test "the cache should drop an origin on the clear directive":
     let c = newAltSvcCache()
     c.record("https", "example.com", 443, "h3=\":443\"; ma=3600")

@@ -110,7 +110,9 @@ proc record*(c: AltSvcCache, scheme, host: string, port: int, header: string) =
     c.entries.del(key)
     return
   var ep = a.endpoint
-  if ep.host.len == 0: ep.host = host   # ":443" means same host as the origin
+  # ":443" means same host as the origin. The case, which may be that of the caller's URL,
+  # is none of what makes two endpoints differ.
+  ep.host = toLowerAscii(if ep.host.len == 0: host else: ep.host)
   # A re-advertisement of the SAME endpoint must not clear an active backoff: an
   # origin repeats its Alt-Svc header on every TCP response, so resetting here would
   # put the client straight back on the UDP path it just failed to reach (#432). A
