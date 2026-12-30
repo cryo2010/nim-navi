@@ -506,12 +506,12 @@ proc testUsedUp() =
       api.config.timeouts.total = 0
       api.served("/ok")
       doAssert seen("joined") == connection
-      api.config.timeouts.total = 100
-      for _ in 1 .. 4:
+      for path in ["/never", "/never", "/ok", "/never"]:     # (after three h3 is left alone)
+        api.config.timeouts.total = if path == "/ok": 0 else: 100
         var why = ""
-        try: discard now api.get(origin & "/never")
+        try: discard now api.get(origin & path)
         except naviresp.TimeoutError: why = "timeout"
-        doAssert why == "timeout"
+        doAssert why == (if path == "/ok": "" else: "timeout")
     # Also while something else goes on there, which is left to finish.
     api.config.timeouts.total = 0
     let s = now api.stream.get(origin & "/drip")
@@ -579,8 +579,7 @@ proc testFailedSubmits() =
         try: discard api.send("/ok", body, 1)
         except CatchableError: failed = true
         doAssert failed and failingSubmits == 0, $body
-        pause(1)
-      api.served("/ok")
+        api.served("/ok")                       # (else h3 would be left alone)
     doAssert seen("joined") == 1
   now api.close()
   echo "failed requests gave their streams back"
@@ -832,6 +831,9 @@ proc testRefusals() =
       for _ in 1 .. 4:
         doAssert api.ask("/ok") == "HTTP/3"
         doAssert api.ask(path) == outcome
+      # But not for good, though a few may fail.
+      for _ in 1 .. 3: discard api.ask(path)
+      doAssert not api.offered
       now api.close()
   echo "an endpoint that refused everything was left alone"
 

@@ -101,7 +101,8 @@ type
 
   H3Standing* = object
     ## What a connection has shown of its endpoint, for the backoff in core/altsvc.
-    answered*: bool        ## it has answered a request, as last seen
+    answered*: bool        ## it answers requests, as last seen
+    failures: int          ## of requests since the last one that was answered
     judged: bool           ## its failure to has been counted
 
   QuicConn* = ref object
@@ -731,13 +732,15 @@ proc alive*(c: QuicConn): bool =
 # path that drops larger packets. So the callers report how each request went.
 
 proc look*(s: var H3Standing, handle: pointer) =
-  ## To be called before `handle` is closed, too.
-  if handle != nil and navi_h3_answered(handle) != 0: s.answered = true
+  ## To be called before `handle` is closed, too. A connection that has answered can lose a
+  ## request to a reset or a timeout, but one that then answers nothing works no more.
+  if handle != nil and navi_h3_answered(handle) != 0: s.answered = s.failures < 3
 
 proc report*(s: var H3Standing, handle: pointer, cache: AltSvcCache, host: string,
              port: int, endpoint: AltSvcEndpoint, failed: bool) =
   ## A request to the origin `host` and `port` was answered, or `failed` because of the
   ## `endpoint` that it went to. All that fail with one connection count once.
+  s.failures = if failed: s.failures + 1 else: 0
   s.look(handle)
   if not failed: cache.markWorking("https", host, port, endpoint)
   elif not (s.answered or s.judged):

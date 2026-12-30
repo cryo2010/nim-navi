@@ -472,11 +472,13 @@ pin or the verify callback refuses, is marked broken for a doubling backoff wind
 one per request. The same goes for an endpoint that completes the handshake, but whose
 connection has not answered anything by the time a request on it fails: the connection
 ended, the request ran into its timeout, or the server reset it, whatever the error code,
-or declined it with a GOAWAY. All that fail on one connection count once, and those on a
-connection that has answered another request do not count. An endpoint that has answered
-before is forgiven the first such connection, and an answer ends the backoff. A refused
-pin or callback is still an error for the request that met it, never a silent fallback;
-later requests go over TCP, where the pins are checked again.
+or declined it with a GOAWAY. All that fail on one connection count once. On a connection
+that has answered another request they count only from the third in a row without an answer
+in between; the async clients then also stop using it. An endpoint that has answered
+before is forgiven the first such connection, and an answer ends the backoff. Only
+connections to the endpoint that the origin offers now count. A refused pin or callback is
+still an error for the request that met it, never a silent fallback; later requests go over
+TCP, where the pins are checked again.
 
 ### Failed requests and the Nim version
 
