@@ -12,6 +12,8 @@ type
     attemptMs: int    ## what is left of `timeouts.attempt` for this attempt, all its
                       ## hops included; 0 at the start of one. It runs only while the
                       ## item's own group is served
+    origin: string    ## of the target, the only one to get an answer to a digest challenge
+    answered: bool    ## the Authorization header answers one
     jarCookie: bool   ## the Cookie header is the jar's, not one of the config
     lastResp: Response  ## the most recent response; returned in place of a retry that
                         ## the total-deadline budget no longer allows (issue #359)
@@ -192,7 +194,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
 proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   ## Fetch many URLs (GET) concurrently. Same-origin requests are multiplexed
   ## over one HTTP/2 connection when the server supports h2, otherwise run
-  ## sequentially, each through the policy layer (cookies, decompression,
+  ## sequentially, each through the policy layer (cookies, digest auth, decompression,
   ## redirects, retries). Non-2xx responses are returned (not raised) so every
   ## result is available; inspect `.ok`. A request that gets no response, once its
   ## retries are spent, raises its error, as it would by itself.
@@ -218,7 +220,8 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
 
   var pending: seq[BatchItem]
   for i, target in targets:
-    pending.add BatchItem(idx: i, req: buildRequest(client.config, GET, target))
+    let req = buildRequest(client.config, GET, target)
+    pending.add BatchItem(idx: i, req: req, origin: originKey(req.url))
 
   while pending.len > 0:
     for pi in 0 ..< pending.len:
@@ -235,6 +238,13 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
       # the middle of an attempt, after a redirect, go with those that have as much left.
       groups.mgetOrPut(originKey(pending[pi].req.url) & " " & $pending[pi].attemptMs,
                        @[]).add pi
+
+    proc again(item: var BatchItem) =
+      ## Another attempt, for which a digest answer is spent.
+      inc item.attempt
+      item.attemptMs = 0
+      if item.answered: item.req.headers.del("authorization")
+      item.answered = false
 
     var nextRound: seq[BatchItem]
     var retriers: seq[BatchItem]   # items that want another attempt after a backoff
@@ -259,30 +269,36 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
              not shouldRetryAfterError(item.attempt, isReplayable(item.req),
                                        replayableAnyMethod(item.req, e), item.req.verb,
                                        client.config.retry): raise e
-          inc item.attempt
+          again(item)
           backoff = max(backoff, backoffMs(item.attempt, Response(), client.config.retry))
           item.unanswered = true
-          item.attemptMs = 0
           retriers.add item
           continue
         var resp = move raw[k].resp
         decodeBody(resp, client.config)
         storeCookies(client.jar, item.req.url, resp)
+        let auth = if originKey(item.req.url) != item.origin: ""
+                   else: digestAnswer(client.config.auth, item.req, resp)
+        if auth.len > 0:               # as in `maybeDigest`, within the same attempt
+          item.req.headers["authorization"] = auth
+          item.answered = true
+          nextRound.add item
+          continue
         let location = resp.headers.get("location")
         # Same redirect gate and retry predicate the single-request engine uses
         # (followRedirects / shouldRetryAfterResponse in core), applied per batch
         # item so the shared connection can be reused for the round that follows.
         if shouldFollowRedirect(resp.status, item.hops, client.config.redirectLimit, location):
-          item.req = redirectRequest(item.req, resp.status, location)
+          item.req = redirectRequest(item.req, resp.status, location, item.answered)
+          item.answered = false
           inc item.hops
           nextRound.add item
         elif shouldRetryAfterResponse(item.attempt, resp.status, isReplayable(item.req),
                                       item.req.verb, client.config.retry):
-          inc item.attempt
+          again(item)
           backoff = max(backoff, backoffMs(item.attempt, resp, client.config.retry))
           item.lastResp = resp   # surface this if the deadline forbids the retry
           item.unanswered = false
-          item.attemptMs = 0
           retriers.add item
         else:
           enforceMaxResponse(resp, client.config.maxResponseBytes)

@@ -255,6 +255,15 @@ onward (pre-1.0, minor versions may include breaking changes).
   nothing: the call went on through the remaining hops, past its limit.
 - **Digest: a cookie that the challenge sets goes with the answer.** `stream()` sent the
   cookies of the first try again, so a server that keeps its nonce in a session refused it.
+- **sync: `parallel()` answers digest challenges.** Without middleware it returned the 401,
+  though `config.auth` had the credentials.
+- **async: a retry is planned with what middleware left of `timeouts.total`.** Its backoff
+  was measured against the whole limit, so that the call ended with a `TimeoutError`
+  instead of the last response.
+- **A middleware that calls `next` again runs the whole rest of the chain again.** The second
+  call skipped every middleware after the caller: with a retry step in front of `mw.cache`
+  and `mw.rateLimit`, the second try went past both. On the async clients wait for one
+  `next` before you call another.
 - **sync: a retry in `parallel()` sends the cookies of the answer before it.** It repeated
   the `Cookie` header of the first try.
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
@@ -734,7 +743,7 @@ onward (pre-1.0, minor versions may include breaking changes).
   `mw.concurrencyLimit` could run more requests than its limit when one was given up, or
   one that came at the right moment overtook the queue.
 - **`mw.cache` no longer returns outdated responses** (#546). A PUT, POST, PATCH or DELETE
-  that succeeds, or fails with no answer, drops what is stored for its URL and for those
+  that succeeds, or that ends with no answer or before one is taken (a timeout, a cancel), drops what is stored for its URL and for those
   it was redirected to. An `HttpError` from a request that a middleware makes on its own
   is no longer taken for the answer, and stored. `Age` and `Date` count toward the age.
   `Cache-Control` on a request is honored: `no-cache`, `max-age`, `min-fresh`, `max-stale`

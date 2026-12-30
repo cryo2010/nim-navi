@@ -73,6 +73,9 @@ when defined(js):
     while not w.admitted:
       await ctx.scope.sleep(-1, proc (wake: proc ()) = w.wake = wake)
   template paceSleep(ctx: NaviContext, ms: int) = await ctx.scope.sleep(ms)
+
+  template onGiveUp(ctx: NaviContext, act: CancelHook): int = ctx.scope.onEnd(act)
+  template forget(ctx: NaviContext, id: int) = ctx.scope.forget(id)
 else:
   # The guard around the whole request ends these waits. chronos cancels the code;
   # asyncdispatch cannot, and trips `cancel` instead: `next` checks that.
@@ -82,6 +85,10 @@ else:
       try: await w.turn
       finally: ctx.exchange.cancel.disarmHook(hook)
   template paceSleep(ctx: NaviContext, ms: int) = await sleep(ms)
+
+  # On chronos the token is nil: the guard waits until the cancelled code has ended.
+  template onGiveUp(ctx: NaviContext, act: CancelHook): int = ctx.exchange.cancel.armHook(act)
+  template forget(ctx: NaviContext, id: int) = ctx.exchange.cancel.disarmHook(id)
 
 # --- factories -----------------------------------------------------------------
 

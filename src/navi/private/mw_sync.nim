@@ -7,12 +7,15 @@
 # Not a standalone module -- compiled as part of navi/mw.nim.
 
 import std/[importutils, os]
-import navi/core/[exchange, retry]
+import navi/core/[cancel, exchange, retry]
 import navi/private/mw/ratelimit
 
 template mkMw(ctx, body: untyped) =
   result = (proc(ctx: NaviContext) = body)
 template chainNext(ctx: untyped) = ctx.next()
+
+template onGiveUp(ctx: NaviContext, act: CancelHook): int = 0     # nobody else is running
+template forget(ctx: NaviContext, id: int) = discard
 
 privateAccess(NaviContext)
 

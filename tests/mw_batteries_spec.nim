@@ -46,6 +46,65 @@ proc asks(api: Navi, url: string, verb, own: HttpVerb, first = true): NaviMiddle
       await ctx.next()
       if not first and ctx.req.verb == verb: discard await api.request(own, url)
 
+proc twice(): NaviMiddleware =
+  when mwBackendName == "sync":
+    result = proc(ctx: NaviContext) = (ctx.next(); ctx.next())
+  else:
+    result = proc(ctx: NaviContext) {.async.} = (await ctx.next(); await ctx.next())
+
+proc upper(runs = new int): NaviMiddleware =
+  when mwBackendName == "sync":
+    result = proc(ctx: NaviContext) =
+      inc runs[]
+      ctx.next()
+      ctx.res.body = ctx.res.body.toUpperAscii
+  else:
+    result = proc(ctx: NaviContext) {.async.} =
+      inc runs[]
+      await ctx.next()
+      ctx.res.body = ctx.res.body.toUpperAscii
+
+proc late(ms: int): NaviMiddleware =
+  when mwBackendName == "sync":
+    result = proc(ctx: NaviContext) = (sleep(ms); ctx.next())
+  else:
+    result = proc(ctx: NaviContext) {.async.} = (await sleep(ms); await ctx.next())
+
+suite "next (" & mwBackendName & ")":
+  test "a second call runs the same middleware again":
+    let s = startScript(answer(200, [fresh60], "one"))
+    let runs = new int
+    check withMw(twice(), upper(runs), cache()).body(s.url) == "ONE"      # a hit
+    check runs[] == 2
+    check s.stop().len == 1
+
+  test "nor does the rate limit let a second call pass":
+    let s = startScript(answer(200), answer(200))
+    let start = getMonoTime()
+    discard withMw(twice(), rateLimit(perSec = 5, burst = 1)).body(s.url)
+    check (getMonoTime() - start).inMilliseconds >= 190
+    check s.stop().len == 2
+
+  test "a middleware inside of the cache sees the request that is made again":
+    let tag = [("Cache-Control", "max-age=0"), ("ETag", "\"1\""), ("Vary", "Cookie")]
+    let s = startScript(answer(200, tag, "anonymous"), answer(304, tag),
+                        answer(200, [fresh60], "bob"))
+    let user = new string
+    let api = withMw(cache(), sets("cookie", user), upper())
+    check api.body(s.url) == "ANONYMOUS"
+    user[] = "sid=bob"
+    check api.body(s.url) == "BOB"
+    check s.stop().len == 3
+
+  test "a retry is planned with what a middleware left of timeouts.total":
+    let busy = answer(503, [("Retry-After", "1")])
+    let s = startScript(busy, busy)
+    let api = withMw(late(700))
+    api.config.timeouts.total = 1500
+    api.config.retry.limit = 1
+    check (waitFor api.get(s.url)).status == 503          # and not a TimeoutError
+    check s.stop().len == 1
+
 suite "cache middleware (" & mwBackendName & ", end to end)":
   test "a fresh response is served from cache without a second request":
     let s = startScript(answer(200, [fresh60], "payload"))

@@ -17,6 +17,14 @@ proc held(gate: Future[void], running, peak: ref int): NaviMiddleware =
     finally: dec running[]
     await ctx.next()
 
+proc slow(running, peak: ref int): NaviMiddleware =
+  result = proc(ctx: NaviContext): Future[void] {.async.} =
+    inc running[]
+    peak[] = max(peak[], running[])
+    await sleep(5)
+    dec running[]
+    await ctx.next()
+
 proc outcome(f: Future[Response]): Future[string] {.async.} =
   try:
     discard await f
@@ -120,6 +128,50 @@ suite "waiting middleware (" & mwBackendName & ")":
       return all
     check waitFor(run(left)) == @["cancelled", "left 1", "ok"]
     check left[] == 2
+
+  test "a second next takes a place in concurrencyLimit, too":
+    let running = new int
+    let peak = new int
+    let ran = new seq[string]
+    proc run(running, peak: ref int, ran: ref seq[string]): Future[seq[string]] {.async.} =
+      let api = withMw(twice(), concurrencyLimit(1), slow(running, peak), canned(ran))
+      var all: seq[Future[string]]
+      for i in 0 ..< 3: all.add outcome(api.get("http://mw.test/"))
+      return await settled(all)
+    check waitFor(run(running, peak, ran)) == sequtils.repeat("ok", 3)
+    check ran[].len == 6
+    check peak[] == 1
+
+  test "a PUT that the caller gives up drops the entry at once (#546)":
+    # The PUT succeeds, but a middleware is still at work when the caller stops waiting.
+    proc run(url: string, byToken: bool): Future[seq[string]] {.async.} =
+      let store = newCacheStore()
+      let reached = newFuture[void]("reached")
+      let gate = newFuture[void]("gate")
+      let audit = NaviMiddleware(proc(ctx: NaviContext): Future[void] {.async.} =
+        await ctx.next()
+        if ctx.req.verb == PUT:
+          reached.complete()
+          await gate)
+      let reader = withMw(cache(store))
+      let writer = withMw(cache(store), audit)
+      if not byToken: writer.config.timeouts.total = 1000
+      var all: seq[string]
+      all.add (await reader.get(url)).body
+      all.add (await reader.get(url)).body
+      let token = newCancelToken()
+      let put = outcome(writer.put(url, "x", cancel = token))
+      await reached
+      if byToken: token.cancel()
+      all.add await put
+      all.add (await reader.get(url)).body
+      if not gate.finished: gate.complete()
+      return all
+    for (byToken, how) in [(true, "cancelled"), (false, "timeout")]:
+      let s = startScript(answer(200, [fresh60], "v1"), answer(204),
+                          answer(200, [fresh60], "v2"))
+      check waitFor(run(s.url, byToken)) == @["v1", "v1", how, "v2"]
+      check s.stop().len == 3
 
   test "a waiter that gives up does not keep a place in concurrencyLimit (#547)":
     let running = new int

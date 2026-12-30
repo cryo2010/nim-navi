@@ -794,7 +794,8 @@ proc refreshToken(ctx: NaviContext): Future[void] {.async.} =
 
 Middleware wraps the whole request including the built-in retries and redirects,
 so it runs once per call; to act on each retry, implement the retry loop in a
-middleware. It does not apply to `websocket()`.
+middleware: each `next()` runs the whole rest of the chain again. On the async clients
+wait for one `next()` before you call another, since they share the `ctx`. It does not apply to `websocket()`.
 
 Per-instance config is captured by a middleware factory (or kept on the
 `NaviContext`). Write middleware the same way on every async client

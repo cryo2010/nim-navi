@@ -1,12 +1,14 @@
 # Shared middleware factories, `include`d by private/mw_sync (the sync client) and
 # private/mw_async (the asyncdispatch / chronos / js async trio). Each includer
-# defines two seam templates before the include, so cache / bearer / basic can be written
+# defines these seam templates before the include, so cache / bearer / basic can be written
 # once here regardless of backend:
 #
 #   mkMw(ctx, body)   assign `body` to `result` as a NaviMiddleware proc literal
 #                     (sync: a plain `proc(ctx)`; async: a `proc(ctx) {.async.}`)
 #   chainNext(ctx)    invoke the next middleware (sync: `ctx.next()`; async:
 #                     `await ctx.next()`)
+#   onGiveUp(ctx, h)  run the `CancelHook` h when the caller stops waiting for the request
+#                     while its code goes on; the result is for `forget(ctx, id)`
 #
 # The includers keep what genuinely differs between backends: how `rateLimit` waits, and
 # `concurrencyLimit` (a no-op on the serial sync client, a FIFO queue on the native async
@@ -42,19 +44,24 @@ proc settle(store: CacheStore, ctx: NaviContext, fetch: Fetch, hasBody: bool) =
     store.storeResponse(sent, ctx.res, who, began = fetch.at)
 
 proc invalidateSent(store: CacheStore, ctx: NaviContext, target: Url) =
-  ## Drop what is stored for every URL that an unsafe request for `target` went to.
+  ## Drop what is stored for every URL that an unsafe request for `target` went to, and
+  ## for what its response names if there is one.
   store.invalidate(target)
   store.invalidate(ctx.req.url)
   store.invalidate(ctx.exchange.url)
   for url in ctx.exchange.changed: store.invalidate(url)
+  store.invalidateNamed(if ctx.exchange.answered: ctx.exchange.url else: ctx.req.url, ctx.res)
+
+proc invalidates(store: CacheStore, ctx: NaviContext, target: Url): CancelHook =
+  ## For the moment when the caller gives an unsafe request for `target` up. The code
+  ## here gets to know later, and the caller may already be asking for the URL again.
+  result = proc () {.gcsafe, raises: [].} =
+    {.cast(gcsafe), cast(raises: []).}: store.invalidateSent(ctx, target)
 
 proc settleUnsafe(store: CacheStore, ctx: NaviContext, target: Url) =
-  ## Invalidate what an unsafe request changed: the URLs it went to, unless the first
-  ## answer was an error, and what the response names.
-  let ex = ctx.exchange
-  if ex.redirected or ctx.res.status in 200 .. 399:
+  ## Invalidate what an unsafe request changed: nothing if the first answer was an error.
+  if ctx.exchange.redirected or ctx.res.status in 200 .. 399:
     store.invalidateSent(ctx, target)
-    store.invalidateNamed(if ex.answered: ex.url else: ctx.req.url, ctx.res)
 
 proc checkServed(ctx: NaviContext) =
   ## For a response from the store, what the engine does for one from the network.
@@ -108,6 +115,7 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
         ex.redirected = false
         ex.error = nil
         for (k, v) in lk.revalidationHeaders: ctx.req.headers[k] = v
+        let hook = if safe: 0 else: ctx.onGiveUp(store.invalidates(ctx, target))
         try:
           chainNext(ctx)
         except CatchableError as e:
@@ -120,6 +128,7 @@ proc cache*(store = newCacheStore()): NaviMiddleware =
           # navi's throw-on-non-2xx: the answer counts all the same.
           ctx.res = failure.response
         finally:
+          ctx.forget(hook)
           for (k, _) in lk.revalidationHeaders: ctx.req.headers.del(k)
         if lk.kind != fStale or ctx.res.status != 304: break
         let sent = ctx.req.asSent(ctx.client.jar, ex)
