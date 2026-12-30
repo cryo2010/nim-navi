@@ -144,6 +144,12 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A `prefixUrl` with a query works.** The target was put behind the query:
   `https://h/v1?k=1` and `users` made `https://h/v1?k=1/users`. The query now goes with
   every request, in front of the target's own: `https://h/v1/users?k=1` (#542).
+- **sync: `timeouts.total` and `timeouts.attempt` cover all redirect hops together.** They
+  began again with every hop, so a server that redirects slowly could hold a call for 21
+  times the limit. The answer to a digest challenge, the redirect rounds of `parallel()`,
+  each `next()` of a middleware, and the requests of a `parallel()` with middleware got a
+  new budget in the same way. Now there is one deadline per call and one per attempt, as on
+  the async clients (#533).
 - **`retry.noReplay` holds whatever `retry.limit` is.** With the default limit of 2 a
   request whose connection broke before an answer was still sent up to three times. Now
   no error leads to another try, neither a broken connection nor an expired

@@ -27,6 +27,9 @@ api.config.timeouts.read    = 5_000
 api.config.timeouts.total   = 30_000
 ```
 
+`total` is one deadline for the whole call: a [middleware](/guide/middleware) that calls `next` again does not get
+more time, and the requests of a `parallel()` batch share it.
+
 The async clients enforce `total` with an outer guard that aborts the IO in flight. The sync client checks
 it at each connect and read. On `navi/js` only `total` and `attempt` apply, because `fetch` hides the other
 phases.
@@ -42,7 +45,8 @@ api.config.timeouts.attempt = 2_000    # give up on one try after 2 s and retry
 api.config.timeouts.total   = 10_000   # but never spend more than 10 s overall
 ```
 
-The budget for one try is the smaller of `attempt` and what is left of `total`.
+The budget for one try is the smaller of `attempt` and what is left of `total`. All requests of a try share it: a
+redirect hop, or the answer to a digest challenge, gets what the ones before it have left.
 
 ## What a timed-out request leaves behind
 

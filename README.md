@@ -643,14 +643,14 @@ Redirects and digest challenges are still answered with a new request, and a req
 
 ### Timeouts
 
-Set `config.timeouts.total` to bound the whole request, including all retries and their backoff (raising `TimeoutError`). The async clients (asyncdispatch/chronos/js) enforce it with an outer guard that aborts in-flight IO; the sync client enforces it cooperatively, at each connect and read boundary.
+Set `config.timeouts.total` to bound the whole request, including all retries and their backoff, redirects, and whatever middleware adds, as one deadline (raising `TimeoutError`). For `parallel()` it bounds the whole batch. The async clients (asyncdispatch/chronos/js) enforce it with an outer guard that aborts in-flight IO; the sync client enforces it cooperatively, at each connect and read boundary.
 
 ```nim
 let api = newNavi()
 api.config.timeouts.total = 5000  # 5s; 0 (default) disables. Raises TimeoutError.
 ```
 
-`timeouts.attempt` bounds a **single attempt** instead (connect plus that try's reads and redirect hops). The effective budget for a try is `min(attempt, remaining total)`. Unlike a `total` expiry, which is terminal, an `attempt` expiry is **retryable** under the normal policy, so a slow attempt is abandoned and re-tried against a fresh connection while `total` still caps the whole request:
+`timeouts.attempt` bounds a **single attempt** instead (connect plus that try's reads and redirect hops). The redirect hops of one try, and the answer to a digest challenge, share it. The effective budget for a try is `min(attempt, remaining total)`. Unlike a `total` expiry, which is terminal, an `attempt` expiry is **retryable** under the normal policy, so a slow attempt is abandoned and re-tried against a fresh connection while `total` still caps the whole request:
 
 ```nim
 let api = newNavi()

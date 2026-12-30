@@ -443,7 +443,7 @@ template run(client, req, sink: typed; asyncStream: typed = nil;
     storeCookies(client.jar, rq.url, resp)
     resp
 
-template maybeDigest(client, rreq, resp, digestOrigin: typed;
+template maybeDigest(client, rreq, resp, digestOrigin, attemptEnds: typed;
                      userSink: typed = nil; gate: typed = nil) =
   ## On a 401 Digest challenge, when digest auth is configured, the request
   ## carries no Authorization yet, and it is still on the origin the credentials
@@ -471,6 +471,7 @@ template maybeDigest(client, rreq, resp, digestOrigin: typed;
         $rreq.verb, rreq.url.requestTarget, chal.get)
       if auth.len > 0:                 # "" means the challenge algorithm is unsupported
         rreq.headers["authorization"] = auth
+        rreq.deadlineMs = attemptEnds.nextHopMs
         if gate != nil: gate.digestReady = false  # the replay's response is surfaced
         resp = run(client, rreq, BodySink(nil), nil, userSink, gate)
 
@@ -487,8 +488,13 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
   ## gate's per-hop fields (hops, limit, whether this hop is replayable, its verb,
   ## and whether digest is still armed) before each `run`, so the drain site can tell
   ## whether the response is the surfaced one.
+  ##
+  ## `startReq.deadlineMs` is the budget of all hops together: each gets what the ones
+  ## before it have left. (On the async backends the guard around the attempt cuts them
+  ## off anyway.)
   mixin BodySink
   var rreq = startReq
+  let attemptEnds = initRetryDeadline(startReq.deadlineMs)
   let digestOrigin = originKey(startReq.url)   # digest creds only for this origin
   var hops = 0
   let limit = client.config.redirectLimit
@@ -514,7 +520,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
       resp = run(client, rreq, BodySink(nil), nil, userSink, gate)
     else:
       resp = run(client, rreq, BodySink(nil), asyncStream, userSink, gate)
-    maybeDigest(client, rreq, resp, digestOrigin, userSink, gate)
+    maybeDigest(client, rreq, resp, digestOrigin, attemptEnds, userSink, gate)
     decodeBody(resp, client.config)
     let location = resp.headers.get("location")
     if shouldFollowRedirect(resp.status, hops, limit, location):
@@ -531,13 +537,20 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
       if not preservesBody(resp.status, rreq.verb):
         bodyDropped = true            # the producer goes with the body (#395)
       rreq = redirectRequest(rreq, resp.status, location)
+      rreq.deadlineMs = attemptEnds.nextHopMs
       inc hops
     else:
       break
 
+proc raiseTotalTimeout*[C](client: C) {.noreturn.} =
+  ## What the async backends' guard raises at the same moment.
+  raise newException(TimeoutError,
+    "navi: request timed out after " & $client.config.totalMs & " ms")
+
 template performRequest*(client, req0: typed; cancel: CancelToken = nil;
                          asyncStream: typed = nil; userSink: typed = nil;
-                         gate: typed = nil): Response =
+                         gate: typed = nil;
+                         callEnds: RetryDeadline = RetryDeadline()): Response =
   ## Buffered request with the full policy layer: retries with backoff, redirect
   ## following, decompression, size cap, and throw-on-non-2xx. Middleware (which
   ## can wrap, short-circuit, or observe) is composed around this by the entry
@@ -577,10 +590,12 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     # this cooperative deadline: it caps each backoff sleep and stops the retry loop
     # once the budget is spent, and threads the REMAINING budget into each attempt's
     # connect deadline via `req.deadlineMs` (issue #359). Armed once, here, so it spans
-    # every attempt. On the async backends `totalMsFor` (via `deadlineMs`) is ignored
-    # at connect and `backoffWithinDeadline` only trims a sleep the guard would preempt
-    # anyway, so behavior there is unchanged.
-    var deadline = initRetryDeadline(client.config.totalMs)
+    # every attempt; or by the caller (`callEnds`), when a middleware may call this
+    # several times for one request (#533). On the async backends `totalMsFor` (via
+    # `deadlineMs`) is ignored at connect and `backoffWithinDeadline` only trims a sleep
+    # the guard would preempt anyway, so behavior there is unchanged.
+    let deadline = if callEnds.isActive: callEnds
+                   else: initRetryDeadline(client.config.totalMs)
     # A streamed request body (`bodyStream`) can't be rewound once its producer has
     # advanced, so replaying it would send a truncated body. Such a request is never
     # retried -- not even a provably-unprocessed one, since the producer may already
@@ -589,6 +604,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     while true:
       throwIfCancelled(cancel)
       throwIfCancelled(req.abort)
+      if deadline.isSpent: raiseTotalTimeout(client)
       # This attempt's budget: the remaining whole-request time, further capped by
       # `config.timeouts.attempt` when set (issue #375). On the sync/batch paths
       # `deadlineMs` bounds connect + reads directly; on the async backends it is
@@ -634,8 +650,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
       # matching the async guard's expiry (same TimeoutError/message).
       if backoff < 0:
         if gotResp: break
-        raise newException(TimeoutError,
-          "navi: request timed out after " & $client.config.totalMs & " ms")
+        raiseTotalTimeout(client)
       await sleep(backoff)
     enforceMaxResponse(resp, client.config.maxResponseBytes)
     enforceProtocol(client.config, resp.httpVersion)  # strict: used proto in config.http

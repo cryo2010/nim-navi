@@ -1,0 +1,71 @@
+## An http/1.1 origin that takes its time, for deadlines that span several requests of one
+## call (hops_spec.nim). One thread per connection; it runs until the program ends.
+##
+##   /hop/N    after 250 ms a redirect to /hop/N+1, for ever
+##   /auth     after 250 ms a Digest challenge, or with an answer to one a redirect to itself
+##   /silent   no answer
+##   /drip     200 at once, then one byte of the body every 50 ms, for 10 s
+##   /events   a stream of the events 1 and, 600 ms later, 2
+##   /close    the connection is closed without an answer
+##   /busy     503
+##   /ok       200
+import std/[net, os, strutils, atomics]
+from std/nativesockets import SocketHandle, accept, osInvalidSocket
+
+var hits*: Atomic[int]       ## requests that have arrived
+
+const hopMs* = 250
+
+proc reply(c: Socket, head: string, body = "") =
+  # `flags = {}`: with the default std/net sends to a closed connection for ever on Windows.
+  c.send("HTTP/1.1 " & head & "\r\nContent-Length: " & $body.len & "\r\n\r\n" & body, flags = {})
+
+proc serveConn(fd: SocketHandle) {.thread.} =
+  let c = newSocket(fd, buffered = false)
+  try:
+    while true:
+      var head = ""
+      while not head.endsWith("\r\n\r\n"):
+        let ch = c.recv(1)
+        if ch.len == 0: return
+        head.add ch
+      discard hits.fetchAdd(1)
+      let path = head.split(' ')[1]
+      if path.startsWith("/hop/"):
+        sleep(hopMs)
+        c.reply("302 Found\r\nLocation: /hop/" & $(parseInt(path[5 .. ^1]) + 1))
+      elif path == "/auth":
+        sleep(hopMs)
+        if "authorization: digest" in head.toLowerAscii: c.reply("302 Found\r\nLocation: /auth")
+        else: c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"")
+      elif path == "/silent": discard
+      elif path == "/drip":
+        c.send("HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n", flags = {})
+        for _ in 0 ..< 200:
+          sleep(50)
+          c.send("x", flags = {})
+      elif path == "/events":
+        c.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: 1\n\n", flags = {})
+        sleep(600)
+        c.send("data: 2\n\n", flags = {})
+        return
+      elif path == "/close": return
+      elif path == "/busy": c.reply("503 Service Unavailable")
+      else: c.reply("200 OK", "ok")
+  except CatchableError: discard
+  finally: c.close()
+
+proc accepting(fd: SocketHandle) {.thread.} =
+  while true:
+    let (conn, _) = accept(fd)
+    if conn == osInvalidSocket: return
+    # Never freed: the thread runs for as long as the program.
+    createThread(create(Thread[SocketHandle])[], serveConn, conn)
+
+proc startHops*(): string =
+  ## Start it and return its base URL.
+  let listener = newSocket()
+  listener.bindAddr(Port(0), "127.0.0.1")
+  listener.listen()
+  result = "http://127.0.0.1:" & $listener.getLocalAddr()[1].int
+  createThread(create(Thread[SocketHandle])[], accepting, listener.getFd())

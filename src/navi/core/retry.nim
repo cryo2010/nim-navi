@@ -148,6 +148,12 @@ proc initRetryDeadline*(totalMs: int): RetryDeadline =
   else:
     RetryDeadline(active: false)
 
+proc isActive*(d: RetryDeadline): bool = d.active
+  ## Whether there is a limit at all.
+
+proc id*(d: RetryDeadline): string = (if d.active: "@" & $d.at.ticks else: "")
+  ## Tells deadlines apart; the same for copies of one, and "" for one without a limit.
+
 proc remainingMs*(d: RetryDeadline): int =
   ## Milliseconds left in the budget: `int.high` when unbounded, and never below
   ## 0 (a lapsed deadline reports 0, which callers treat as "no time for another
@@ -162,17 +168,24 @@ proc attemptBudgetMs*(d: RetryDeadline): int =
   ## fresh `totalMs`. 0 when unbounded -- meaning "fall back to config.total" (which
   ## is itself unbounded then), so an inactive deadline never fabricates a huge
   ## `deadlineMs` that would overflow the monotonic-clock arithmetic at connect.
-  if not d.active: 0 else: d.remainingMs
+  ## At least 1 otherwise, or a budget spent this very moment would become none.
+  if not d.active: 0 else: max(1, d.remainingMs)
+
+proc isSpent*(d: RetryDeadline): bool = d.active and d.remainingMs <= 0
+  ## Whether the budget has run out. Never, when unbounded.
+
+proc nextHopMs*(d: RetryDeadline): int =
+  ## The budget for the next request of one attempt, a redirect hop or the answer to a
+  ## digest challenge: the rest of the attempt's own. 0 when unbounded. Raises a timeout
+  ## when nothing is left.
+  if d.isSpent: raise newException(TimeoutError, "navi: request timed out")
+  d.attemptBudgetMs
 
 proc freshConnMs*(d: RetryDeadline, e: ref CatchableError): int =
-  ## The budget for replaying on a fresh connection what just failed with `e` on a
-  ## pooled one: the rest of the attempt's own, not a second one. 0 when unbounded.
-  ## Raises a timeout when nothing is left.
-  if not d.active: return 0
-  result = d.remainingMs
-  if result <= 0:
-    if e of TimeoutError: raise e
-    raise newException(TimeoutError, "navi: request timed out")
+  ## `nextHopMs` for replaying on a fresh connection what just failed with `e` on a
+  ## pooled one. If that was a timeout, it is the one raised.
+  if d.isSpent and e of TimeoutError: raise e
+  d.nextHopMs
 
 proc effectiveAttemptMs*(remainingTotalMs, attemptMs: int): int =
   ## The wall-clock budget for one attempt: the smaller of the per-attempt cap
