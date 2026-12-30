@@ -752,6 +752,23 @@ proc testSilentWebSocket() =
       now api.close()
   echo "a WebSocket open ran into its limits"
 
+when defined(useChronos):
+  proc testCancelledWebSocket() =
+    ## Nothing is left of a WebSocket whose open was cancelled, whether the server has not
+    ## sent its SETTINGS yet or no answer.
+    for via in [port, mute]:
+      let api = client(http = {H3})
+      let (joined, left) = (seen("joined"), seen("left"))
+      let opening = api.websocket("wss://localhost:" & $via & "/never")
+      doAssert waitUntil(if via == port: seen("open /never") == 1
+                         else: seen("joined") == joined + 1)
+      pause(50)
+      now opening.cancelAndWait()
+      doAssert opening.cancelled
+      doAssert waitUntil(seen("left") == left + 1), "left open: " & $via
+      now api.close()
+    echo "a WebSocket open was cancelled"
+
 proc testBrokenWebSocket() =
   ## A connection that fails with the datagram that accepts the WebSocket delivers what it
   ## has, and then its end.
@@ -855,5 +872,6 @@ run testProducerNotBlamed
 run testAltSvc
 run testSilentWebSocket
 run testBrokenWebSocket
+when defined(useChronos): run testCancelledWebSocket
 run testManyWebSockets
 run testFork

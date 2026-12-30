@@ -241,6 +241,10 @@ class Mute(QuicConnectionProtocol):
         super().__init__(*args, **kwargs)
         say("joined")
 
+    def quic_event_received(self, event):
+        if isinstance(event, ConnectionTerminated):
+            say("left")
+
 
 class Stingy(Origin):
     """Allows five requests, and does not end those that were given up."""
