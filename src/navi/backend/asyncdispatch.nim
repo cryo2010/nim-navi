@@ -173,6 +173,7 @@ when defined(windows):
     setSockOptInt(fd, nativesockets.IPPROTO_TCP.int, winlean.TCP_NODELAY.int, 1)
 else:
   import std/posix
+  from std/net import isDisconnectionError
   proc setNoDelay(fd: SocketHandle) =
     setSockOptInt(fd, posix.IPPROTO_TCP.int, posix.TCP_NODELAY.int, 1)
 
@@ -717,6 +718,35 @@ when defined(ssl):
           result.setLen(0); return
         raise newException(IOError, "navi: TLS read failed")
 
+proc isClosed(c: Conn): bool = not c.state.isNil and c.state[] == csClosed
+  ## The copies of a `Conn` keep the number of its socket, which the next one that this
+  ## process opens may have by now. So this is to be asked after every wait.
+
+proc plainRead(c: Conn, max: int): Future[string] =
+  ## One read of up to `max` bytes from a cleartext connection; "" means the peer closed.
+  if c.isClosed: raise newException(IOError, "navi: connection closed")
+  when defined(windows): wakeable(c.fd, recv(c.fd, max))
+  else:
+    # std's `recv` does not look whether the socket is still ours when it is woken, and
+    # `closeSocket` wakes it only after the close.
+    let fut = newFuture[string]("navi.recv")
+    var buf = newStringUninit(max)
+    addRead(c.fd, proc(_: AsyncFD): bool =
+      if c.isClosed:
+        fut.fail(newException(IOError, "navi: connection closed"))
+        return true
+      let n = posix.recv(c.fd.SocketHandle, addr buf[0], max.cint, 0)
+      if n >= 0:
+        buf.setLen(n)
+        fut.complete(move buf)
+        return true
+      let err = osLastError()
+      if err.cint == EINTR or err.cint == EAGAIN or err.cint == EWOULDBLOCK: return false
+      if isDisconnectionError({SocketFlag.SafeDisconn}, err): fut.complete("")
+      else: fut.fail(newOSError(err))
+      true)
+    wakeable(c.fd, fut)
+
 # Byte-I/O primitives the shared tunnel drivers (backend/tunnel) mix in.
 # `c` is the half-built connection: an fd, plus the session with an https:// proxy.
 proc sockWrite(c: Conn, s: string): Future[void] =
@@ -728,7 +758,7 @@ proc sockReadExactly(c: Conn, n: int): Future[string] {.async.} =
   ## Read exactly `n` bytes or raise; SOCKS5 replies are fixed-size frames.
   result = ""
   while result.len < n:
-    let chunk = await wakeable(c.fd, recv(c.fd, n - result.len))
+    let chunk = await plainRead(c, n - result.len)
     if chunk.len == 0: raise newException(IOError, "navi: SOCKS5 proxy closed the connection")
     result.add chunk
 
@@ -738,7 +768,7 @@ proc sockReadSome(c: Conn, max: int): Future[string] =
   ## https:// proxy it is one TLS record, which can be longer than `max`.
   when defined(ssl):
     if not c.ssl.isNil: return sslRead(c)
-  wakeable(c.fd, recv(c.fd, max))
+  plainRead(c, max)
 
 proc proxyConnect(c: Conn, host: string, port: int, user, pass: string) {.async.} =
   proxyConnectDriver(c, host, port, user, pass)
@@ -1192,13 +1222,13 @@ template writeOut(c: Conn, data: string) =
       raise newException(IOError, "navi: send on a closed connection")
     var off = 0
     while off < data.len:
+      if c.isClosed:                             # by `close`, during the last wait
+        raise newException(IOError, "navi: connection closed")
       when defined(posix):
         # Straight to the socket, like `sslWrite`, waiting only when it is full. The
         # send of asyncdispatch waits even if there is room, which would look like a
         # peer that is slow to take a WebSocket ping, and it keeps to itself both how
         # much of `data` is gone and that the peer has reset the connection.
-        if c.state[] == csClosed:                # by `close`, during the last wait
-          raise newException(IOError, "navi: connection closed")
         let n = posix.send(c.fd.SocketHandle, unsafeAddr data[off],
                            sendLen(data.len - off), MSG_NOSIGNAL)
         if n > 0:
@@ -1275,7 +1305,7 @@ proc startRead(c: Conn): Future[string] =
     return
   when defined(ssl):
     if not c.ssl.isNil: return sslRead(c)
-  wakeable(c.fd, recv(c.fd, naviReadBufSize))
+  plainRead(c, naviReadBufSize)
 
 proc takenBytes*(c: Conn): int =
   ## What the peer has taken of everything sent so far.

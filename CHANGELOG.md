@@ -156,6 +156,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **Sync: a `stream()` handle may be closed or dropped by its own body producer, `trailersAtEnd`
   or sink.** The producer runs inside `readChunk`, which then went on with a connection that
   was gone and crashed over HTTP/2. After a close that read returns `""` (#559).
+- **asyncdispatch: closing a connection under a read that waits for its turn no longer takes
+  the bytes of another connection.** The read went on with the number of the closed socket,
+  which the next connection of the process may have by then. That one lost the data and timed
+  out or failed. It now raises an `IOError`; a write on Windows has the same check.
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends

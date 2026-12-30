@@ -6,7 +6,7 @@ import unittest
 import std/[atomics, heapqueue, importutils, nativesockets, net, os]
 from std/openssl import SSL_shutdown
 import navi/backend/asyncdispatch as be
-import navi/backend/openssl_ctx
+import navi/backend/[fairness, openssl_ctx]
 import ./support_port, ./support_tls
 when defined(windows):
   from std/winlean import shutdown, Handle, getCurrentProcess, closeHandle, DWORD, WINBOOL
@@ -184,6 +184,32 @@ suite "waits on a connection, asyncdispatch":
       echo "  ", (if tls: "TLS " else: "plain "), (if writing: "write" else: "read"),
            ": number reused ", reused, "/10"
       check reused > 0
+
+  test "a read that waits for its turn should not take the bytes of the next socket":
+    for tls in [false, true]:
+      let peer = startSteps(tls)
+      let conn = peer.dial()
+      let number = conn.fd
+      os.sleep(naviFairSliceUs div 1000 + 1)     # the slice is spent: it yields first
+      let read = conn.recvSome()
+      check not read.finished
+      conn.closeSync()
+      let other = startSteps(tls = false)
+      let next = net.dial("127.0.0.1", Port(other.port))      # without a turn of the loop
+      let reused = next.getFd == number.SocketHandle
+      when not defined(windows): check reused
+      next.getFd.setBlocking(false)
+      register(next.getFd.AsyncFD)
+      other.tell(stSay, 5)
+      os.sleep(50)
+      check within(read, 5000)
+      check read.failed and read.error of IOError
+      let bytes = recv(next.getFd.AsyncFD, 100)
+      check within(bytes, 5000)
+      check bytes.finished and bytes.read.len == 5
+      closeSocket(next.getFd.AsyncFD)
+      peer.finish()
+      other.finish()
 
   test "a read should go on while a write is parked, and after it":
     let peer = startSteps()
