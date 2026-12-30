@@ -547,6 +547,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   response, was sent a second time even with `retry.limit = 0`. Over HTTP/3 it went on to h2
   or h1. It fails with the error now, and `retry.limit` alone decides on another attempt
   (#526).
+- **A request that times out on a pooled HTTP/1.1 connection is not sent a second time.** After
+  `timeouts.read` a GET went out again on a new connection, even with `retry.limit = 0`, so
+  a slow server got twice the load and the caller waited twice as long. It raises
+  `TimeoutError` now, and `retry.limit` decides on another attempt. The same goes for the
+  sync client's HTTP/2 connections (#561).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

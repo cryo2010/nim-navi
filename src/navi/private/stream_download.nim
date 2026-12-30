@@ -209,7 +209,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       # openStream has no outer retry loop, so this in-place fall-through is the only
       # replay (previously it replayed unconditionally, unlike the buffered path).
       if not (replayable() and replayableAfterError(req0, e)): raise
-      totalMs = deadline.freshConnMs(e)
+      totalMs = deadline.freshConnMs
 
   let transport = connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls,
                           proxy, alpn, client.config.connectMs, client.config.readMs,

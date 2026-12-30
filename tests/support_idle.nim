@@ -16,6 +16,7 @@
 ##   /interim  nothing, but the second request of a connection gets a 103 and its end
 ##   /head     the same, with the first bytes of a status line instead
 ##   /body     the same, with half of an answer
+##   /stall    nothing, but the second request of a connection gets no answer
 ##   /half     the end of the connection, in the middle of the answer
 ##   /endless  is a body without a length and without an end
 ##   /huge     nothing, but the answer has a Content-Length of 1 TB and no body
@@ -69,10 +70,14 @@ proc serve(c: Socket, arg: Conn) =
     inc served
     if path == "/huge":
       c.send("HTTP/1.1 200 OK\r\ncontent-length: 1000000000000\r\n\r\n", {})
-      return                       # hangs up only once the client has left
+      discard c.recv(1)            # until the client has left
+      return
     if path == "/endless":
       c.send("HTTP/1.1 200 OK\r\n\r\n", {})
       while true: c.send('x'.repeat(16_000), {})
+    if served > 1 and path == "/stall":
+      discard c.recv(1)            # until the client has left
+      return
     if served > 1 or path == "/half":
       case path
       of "/interim": c.send("HTTP/1.1 103 Early Hints\r\n\r\n", {})

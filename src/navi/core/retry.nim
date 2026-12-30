@@ -51,7 +51,8 @@ proc isReplayClassError*(e: ref Exception): bool =
   ## was written, then the connection dropped before any response began -- ambiguous)
   ## or `UnprocessedError` (the peer proved it was not processed). Any other error
   ## (a post-response truncation, a cancellation, a protocol error) is terminal and
-  ## must propagate. The single place the replayable-error TYPE set lives, shared by
+  ## must propagate. So is a timeout: a slow server is no closed connection, and must not
+  ## get the request twice (#561). The single place the replayable-error TYPE set lives, shared by
   ## every fall-through so the set cannot diverge (see `replayableAnyMethod`).
   e of KeepAliveRaceError or e of UnprocessedError
 
@@ -169,15 +170,12 @@ proc attemptBudgetMs*(d: RetryDeadline): int =
   ## `deadlineMs` that would overflow the monotonic-clock arithmetic at connect.
   if not d.active: 0 else: d.remainingMs
 
-proc freshConnMs*(d: RetryDeadline, e: ref CatchableError): int =
-  ## The budget for replaying on a fresh connection what just failed with `e` on a
-  ## pooled one: the rest of the attempt's own, not a second one. 0 when unbounded.
+proc freshConnMs*(d: RetryDeadline): int =
+  ## The budget for replaying on a fresh connection what just failed on a pooled one: the rest of the attempt's own, not a second one. 0 when unbounded.
   ## Raises a timeout when nothing is left.
   if not d.active: return 0
   result = d.remainingMs
-  if result <= 0:
-    if e of TimeoutError: raise e
-    raise newException(TimeoutError, "navi: request timed out")
+  if result <= 0: raise newException(TimeoutError, "navi: request timed out")
 
 proc effectiveAttemptMs*(remainingTotalMs, attemptMs: int): int =
   ## The wall-clock budget for one attempt: the smaller of the per-attempt cap

@@ -46,6 +46,19 @@ proc badAnswerSpec(name, base: string) =
             check (await api.get("/ok")).status == 200
             await api.close()
 
+    test "a request that timed out on a pooled connection should not be sent again (#561)":
+      for streamed in [false, true]:
+        scenario:
+          let api = newApi()
+          api.config.timeouts.read = 300
+          check (await api.get("/stall")).status == 200
+          let before = requests.load
+          expect TimeoutError:
+            if streamed: discard await api.stream(GET, "/stall")
+            else: discard await api.get("/stall")
+          check requests.load == before + 1
+          await api.close()
+
     test "a request should be sent again when its pooled connection ends before a response":
       scenario:
         let api = newApi()

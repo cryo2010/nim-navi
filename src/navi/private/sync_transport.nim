@@ -84,7 +84,7 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
       # a key, or a post-response truncation, is not replayed. A non-replayable streamed
       # body (`bodyStream`) is never retried (its producer cannot rewind).
       if not (isReplayable(req) and replayableAfterError(req, e)): raise
-      rq.deadlineMs = deadline.freshConnMs(e)
+      rq.deadlineMs = deadline.freshConnMs
 
   var npc = PooledConn[Conn](transport:
     connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls, proxy, alpn,

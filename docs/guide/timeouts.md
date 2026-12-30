@@ -60,7 +60,8 @@ are doing:
   and macOS; elsewhere the wait starts with the last write.
 - **HTTP/2.** It is one bound per *connection*, taken from the config that opened it. A whole `read`
   without an inbound byte means the peer has gone dark, so navi retires the connection and replays its
-  requests on a fresh one. A peer that answers PINGs but never the request is caught by `total` or `attempt`.
+  requests on a fresh one. The sync client, which has one request at a time on a connection, raises
+  `TimeoutError`. A peer that answers PINGs but never the request is caught by `total` or `attempt`.
 - **HTTP/3.** It bounds each request by itself.
 - **WebSockets.** It ends a `receive` when nothing has arrived for that long, however much you send in the
   meantime. Nothing is lost and the socket stays open: the next `receive` goes on where this one stopped.
