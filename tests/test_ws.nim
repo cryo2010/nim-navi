@@ -92,6 +92,22 @@ suite "websocket handshake response validation (RFC 6455 4.1)":
     check not validate101(head, clientKey)
     check parseHandshake(head).headers.get("x-echo") == "a Connection: Upgrade"
 
+  test "a malformed handshake response should be refused (#525)":
+    let accept = "Sec-WebSocket-Accept: " & acceptFor(clientKey) & "\r\n"
+    for bad in ["no colon\r\n", "X : a\r\n", "X: a\nY: b\r\n"]:
+      checkpoint bad
+      let head = head101("Upgrade: websocket\r\nConnection: Upgrade\r\n" & bad & accept)
+      check not validate101(head, clientKey)
+      expect WsHandshakeError: discard parseHandshake(head)
+
+  test "a header name that is not a token should be refused in every handshake (#525)":
+    for (name, value) in {"": "a", "Q ": "a", "Q:Q": "a", "X\r\nY": "a", "X": "a\r\nY: b"}:
+      checkpoint name
+      let extra = initHeaders({name: value})
+      expect ValueError:
+        discard upgradeRequest(parseUrl("http://h/"), clientKey, extra)
+      expect ValueError: discard wsExtraFields(extra)        # over h2 and h3
+
   test "validate101 should reject a non-101 status":
     check not validate101("HTTP/1.1 200 OK\r\nUpgrade: websocket\r\n" &
       "Connection: Upgrade\r\nSec-WebSocket-Accept: " & acceptFor(clientKey) &

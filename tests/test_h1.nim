@@ -112,6 +112,16 @@ suite "h1 serialize":
     buf.addChunk(repeat('y', 26))
     check buf == "head:3\r\nabc\r\n1A\r\n" & repeat('y', 26) & "\r\n"
 
+  test "validateRequest should reject a header or trailer name that is not a token (#525)":
+    for name in ["", "Q ", "Q:Q", ":path", "a/b", "\xe9"]:
+      checkpoint name
+      var req = Request(verb: GET, url: parseUrl("http://h/"))
+      req.headers.add(name, "a")
+      expect ValueError: validateRequest(req)
+      req.headers = initHeaders()
+      req.trailers.add(name, "a")
+      expect ValueError: validateRequest(req)
+
   test "validateRequest should reject CR/LF in the request path (#274)":
     var req = Request(verb: GET, url: parseUrl("http://h/a"))
     req.url = parseUrl("http://h/a")
@@ -443,6 +453,52 @@ suite "h1 parse":
       var p = initH1Parser()
       expect ValueError: p.feed("HTTP/1.1 " & bad & " OK\r\n\r\n")
 
+  test "the h1 parser should reject what is not a status line (#525)":
+    for bad in ["foo 200 OK", "HTTP/9.9 200 OK", "HTTP/1. 200 OK", "HTTP/1.x 200 OK",
+                "http/1.1 200 OK", "HTTP/1.1 000 OK", "HTTP/1.1 099 OK", "HTTP/1.1 200OK",
+                "HTTP/1.1  200 OK", "HTTP/1.1\t200 OK", "HTTP/1.1 200\tOK", "HTTP/1.1", ""]:
+      checkpoint bad
+      expect ValueError: discard parseAll(bad & "\r\nContent-Length: 0\r\n\r\n")
+    for (line, reason) in {"HTTP/1.1 200": "", "HTTP/1.0 200 ": "", "HTTP/1.1 999 a  b": "a  b"}:
+      checkpoint line
+      check parseAll(line & "\r\nContent-Length: 0\r\n\r\n").reason == reason
+
+  test "the h1 parser should reject a malformed header or trailer line (#525)":
+    for bad in ["no colon", ": no name", "a b: c", "X : a", "\x0bX: a", "\xe9: a", "X@: a"]:
+      checkpoint bad
+      expect ValueError:
+        discard parseAll("HTTP/1.1 200 OK\r\n" & bad & "\r\nContent-Length: 0\r\n\r\n")
+      expect ValueError:
+        discard parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" &
+                         bad & "\r\n\r\n")
+    # Only SP and HTAB may surround a value.
+    expect ValueError: discard parseAll("HTTP/1.1 200 OK\r\nContent-Length: \x0b5\r\n\r\nhello")
+    let r = parseAll("HTTP/1.1 200 OK\r\n!#$%&'*+-.^_`|~9: \t\x0ca \t\r\nEmpty:\r\n" &
+                     "Content-Length: 0\r\n\r\n")
+    check r.headers.get("!#$%&'*+-.^_`|~9") == "\x0ca"
+    check r.headers.contains("empty")
+
+  test "bytes that cannot be an HTTP/1 response should fail at once (#525)":
+    # None of these ends a line, or ends it with a CR as well: the parser waited for more.
+    for bad in ["\0\0\x12\x04\0\0\0\0\0", "SSH-2.0-x", "HTTP/2", "<html>",
+                "HTTP/1.1 200 OK\n", "HTTP/1.1 200 OK\nContent-Length: 0\n\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\n"]:
+      checkpoint escape(bad)
+      expect ValueError:
+        var p = initH1Parser()
+        p.feed(bad)
+      expect ValueError:
+        var p = initH1Parser()
+        for c in bad: p.feed($c)
+      expect IOError:                  # the reader of the WebSocket handshake
+        var scanned = 0
+        discard scanHeadEnd(bad, scanned)
+    # Split anywhere, a good head is no error.
+    var p = initH1Parser()
+    for c in "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n":
+      p.feed($c)
+    check p.finished
+
   test "the h1 parser should reject conflicting Content-Length values (#271)":
     var p = initH1Parser()
     var msg = ""
@@ -545,6 +601,7 @@ suite "h1 header-size cap and incremental line scan (#406)":
 
   test "an unterminated status line past the cap should raise HeaderTooLargeError":
     var p = initH1Parser()
+    p.feed("HTTP/1.1 ")
     expect HeaderTooLargeError:
       for _ in 0 ..< floods: p.feed(repeat('H', blob))
 
@@ -635,7 +692,7 @@ suite "h1 head scan (#406)":
     check buf.len == idx + 4           # stopped on the blank line, no byte over-read
 
   test "scanHeadEnd should cap an endless head with no blank line":
-    var buf = ""
+    var buf = "HTTP/1.1 101 "
     var scanned = 0
     var msg = ""
     try:

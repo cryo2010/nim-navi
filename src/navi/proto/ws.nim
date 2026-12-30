@@ -136,6 +136,7 @@ proc wsExtraFields*(headers: Headers): seq[(string, string)] =
   ## than emitted twice: duplicate fields are concatenated into "13, 8" by the
   ## receiver (RFC 9110 5.2) and fail version negotiation.
   for (k, v) in headers.pairs:
+    validateField("WebSocket header", k, v)
     let lk = k.toLowerAscii
     if lk in ["host", "connection", "keep-alive", "proxy-connection",
               "proxy-authorization", "transfer-encoding", "upgrade", "http2-settings",
@@ -522,9 +523,7 @@ proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
              "Sec-WebSocket-Key: " & key & "\r\n" &
              "Sec-WebSocket-Version: " & wsVersion & "\r\n"
   for (k, v) in extra.pairs:
-    if hasCtlChars(k) or hasCtlChars(v):
-      raise newException(ValueError,
-        "navi: invalid WebSocket header (name or value contains CR, LF, or NUL)")
+    validateField("WebSocket header", k, v)
     if k.toLowerAscii in wsHandshakeFields: continue
     head.add(k & ": " & v & "\r\n")
   head.add("\r\n")
@@ -552,16 +551,19 @@ proc rejected*(status: int, headers: Headers, how: string): ref WsHandshakeError
   result.headers = headers
 
 proc parseHandshake*(responseHead: string): tuple[status: int, headers: Headers] =
-  ## The status and the fields of an HTTP/1.1 handshake response; status 0 when the
-  ## status line is not one.
-  let lines = responseHead.splitLines
-  if lines.len == 0: return
-  let words = lines[0].split(' ', 2)
-  if words.len >= 2:
-    try: result.status = parseInt(words[1])
-    except ValueError: discard
+  ## The status and the fields of an HTTP/1.1 handshake response, by the grammar of the
+  ## h1 parser; raises `WsHandshakeError` when it is not one.
   var held = ""
-  for line in lines[1 .. ^1]: result.headers.addFieldLine(held, line)
+  try:
+    var first = true
+    for line in responseHead.split("\r\n"):
+      if hasCtlChars(line):
+        raise newException(ValueError, "h1: control character in a header line")
+      if first: result.status = parseStatusLine(line).status
+      else: result.headers.addFieldLine(held, line)
+      first = false
+  except ValueError as e:
+    raise rejected(0, initHeaders(), "invalid websocket handshake response: " & e.msg)
 
 proc validate101*(responseHead, key: string): bool =
   ## True when `responseHead` (the status line + headers) completes the opening
@@ -578,7 +580,9 @@ proc validate101*(responseHead, key: string): bool =
   var acceptOk = false
   var upgradeOk = false
   var connectionOk = false
-  for (name, value) in parseHandshake(responseHead).headers.pairs:
+  let headers = try: parseHandshake(responseHead).headers
+                except WsHandshakeError: return false
+  for (name, value) in headers.pairs:
     if cmpIgnoreCase(name, "sec-websocket-accept") == 0:
       # More than one accept field is a response-splitting tell: an intermediary
       # (or a header-injecting origin) can prepend a matching copy to a response

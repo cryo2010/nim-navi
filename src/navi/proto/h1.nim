@@ -323,6 +323,22 @@ proc lineSectionCap(p: H1Parser, extra: int) =
       "navi: h1 header section exceeds maxHeaderListBytes (" &
       $maxHeaderListBytes & " bytes)")
 
+const notHttp1Err = "h1: the server's answer is not HTTP/1"
+
+proc mayBeHttp1(buf: string, first: int): bool =
+  ## Whether a status line can begin at `first`, as far as the bytes are there. Another
+  ## protocol may never send the line end that would show it.
+  const prefix = "HTTP/1."
+  for i in 0 ..< min(prefix.len, buf.len - first):
+    if buf[first + i] != prefix[i]: return false
+  true
+
+proc hasBareLf(buf: string, first: int): bool =
+  ## Whether a line in `buf` ends without a CR. Such a head may never get the CRLF that
+  ## the caller waits for.
+  for i in first ..< buf.len:
+    if buf[i] == '\n' and (i == 0 or buf[i - 1] != '\r'): return true
+
 proc takeLine(p: var H1Parser, line: var string): bool =
   ## Pop one CRLF-terminated line from the buffer, if a full line is present.
   ## Consuming only advances `pos` (no memmove).
@@ -335,6 +351,8 @@ proc takeLine(p: var H1Parser, line: var string): bool =
   let start = max(p.pos, p.scanned - 1)
   let idx = p.buf.find("\r\n", start = start)
   if idx < 0:
+    if p.buf.hasBareLf(start):
+      raise newException(ValueError, "h1: line ended by a bare LF")
     p.scanned = p.buf.len            # everything present has now been looked at
     p.lineSectionCap(p.buf.len - p.pos)
     return false
@@ -356,9 +374,14 @@ proc scanHeadEnd*(buf: string, scanned: var int): int =
   ## is scanned once rather than re-scanned whole per read. The resume point backs up
   ## three bytes, the most of the four-byte terminator that a previous read can hold.
   ##
-  ## Raises `HeaderTooLargeError` once an unterminated head passes `maxHeaderListBytes`.
+  ## Raises `HeaderTooLargeError` once an unterminated head passes `maxHeaderListBytes`,
+  ## and an `IOError` for bytes that are not an HTTP/1 head.
   ## Shared by the sync and async WebSocket handshake readers, which read the `101`
   ## response head by hand rather than through `H1Parser` (#406).
+  if not buf.mayBeHttp1(0):
+    raise newException(IOError, notHttp1Err)
+  if buf.hasBareLf(scanned):
+    raise newException(IOError, "h1: line ended by a bare LF")
   let start = max(0, scanned - 3)
   result = buf.find("\r\n\r\n", start = start)
   scanned = buf.len
@@ -366,20 +389,6 @@ proc scanHeadEnd*(buf: string, scanned: var int): int =
     raise newException(HeaderTooLargeError,
       "navi: h1 head exceeds maxHeaderListBytes (" & $maxHeaderListBytes &
       " bytes) with no terminating blank line")
-
-proc parseStatusLine(p: var H1Parser, line: string) =
-  # e.g. "HTTP/1.1 200 OK"
-  let sp1 = line.find(' ')
-  if sp1 < 0: raise newException(ValueError, "malformed status line: " & line)
-  p.version = line[0 ..< sp1]
-  let rest = line[sp1 + 1 .. ^1]
-  let sp2 = rest.find(' ')
-  let code = if sp2 < 0: rest.strip() else: rest[0 ..< sp2]
-  if code.len != 3 or not code.allCharsInSet(Digits):
-    raise newException(ValueError, "malformed status line: " & line)
-  p.status = parseInt(code)
-  p.reason = if sp2 < 0: "" else: rest[sp2 + 1 .. ^1]
-  p.state = stHeaders
 
 proc finishHeaders(p: var H1Parser) =
   p.lineBytes = 0          # the header section ended; an interim restarts the count
@@ -429,9 +438,8 @@ proc finishHeaders(p: var H1Parser) =
     # error / smuggling vector); collapse duplicates, reject a conflict.
     var clVal = ""
     for v in p.headers.getAll("content-length"):
-      let s = v.strip()
-      if clVal.len == 0: clVal = s
-      elif s != clVal:
+      if clVal.len == 0: clVal = v
+      elif v != clVal:
         raise newException(ValueError, "h1: conflicting Content-Length values")
     # RFC 9112 6.3: Content-Length is 1*DIGIT. parseInt would accept a leading '+' (a
     # smuggling differential) and the old negative guard only caught '-'. Require pure
@@ -471,9 +479,12 @@ proc step(p: var H1Parser): bool =
   ## Advance one unit of work; returns false when it needs more bytes.
   case p.state
   of stStatusLine:
+    if not p.buf.mayBeHttp1(p.pos):
+      raise newException(ValueError, notHttp1Err)
     var line: string
     if not p.takeLine(line): return false
-    p.parseStatusLine(line)
+    (p.version, p.status, p.reason) = parseStatusLine(line)
+    p.state = stHeaders
     true
   of stHeaders:
     var line: string

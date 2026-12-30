@@ -523,6 +523,14 @@ onward (pre-1.0, minor versions may include breaking changes).
   nothing on macOS, so pre-handshake identity binding silently fell back to the
   post-handshake check and a PKCS#12 CA stack leaked once. Those builds now look
   them up in the process image (`loadLib()`).
+- **HTTP/1.1: the head of a response is checked as strictly as its framing.** The version has to
+  be `HTTP/1.x` and the status 100 to 999; a header line without a colon or with a name that
+  is no token is an error, and only blanks and tabs are trimmed from a value. What cannot be
+  an HTTP/1.1 response, such as a server that speaks HTTP/2 or ends its lines with a bare
+  LF, fails at once instead of hanging until a timeout.
+- **A request header, trailer or WebSocket header whose name is no token raises a
+  `ValueError`.** An empty name, `Q ` or `Q:Q` was sent as it was, and over h2 and h3 so was
+  a CR or LF in a WebSocket header (#525).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

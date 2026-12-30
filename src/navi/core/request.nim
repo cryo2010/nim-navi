@@ -362,21 +362,18 @@ proc toQuery*(t: Table[string, string]): seq[(string, string)] =
   for k, v in t: result.add (k, v)
 
 proc validateTrailers*(trailers: Headers) =
-  ## Reject CR, LF, or NUL in a trailer name or value. Part of `validateRequest`, and
+  ## Reject trailers that must not be sent (`validateField`). Part of `validateRequest`, and
   ## applied on its own to the fields a `TrailerProducer` returns after the body.
-  for (k, v) in trailers.pairs:
-    if hasCtlChars(k) or hasCtlChars(v):
-      raise newException(ValueError,
-        "navi: invalid trailer '" & k & "' (name or value contains CR, LF, or NUL)")
+  for (k, v) in trailers.pairs: validateField("trailer", k, v)
 
 proc validateRequest*(req: Request) =
-  ## Reject CR, LF, or NUL in the target host or any header name/value. On
+  ## Reject CR, LF, or NUL in the target host or any header value, and a header name that
+  ## is not a token. On
   ## HTTP/1.1 such a character would let an attacker-influenced header value (or a
   ## crafted redirect Location whose host carries CRLF) split the request into
   ## extra headers or a smuggled request; on h2/h3 the field is simply invalid.
   ## Called on every dispatch, so both the initial request and each redirect hop
-  ## are checked. The byte test itself is the shared `hasCtlChars` (headers.nim),
-  ## which the WebSocket handshake applies to its own field set.
+  ## are checked. The WebSocket handshake applies `validateField` to its own field set.
   if hasCtlChars(req.url.host):
     raise newException(ValueError,
       "navi: invalid request host (contains CR, LF, or NUL)")
@@ -386,10 +383,7 @@ proc validateRequest*(req: Request) =
   if hasCtlChars(req.url.requestTarget):
     raise newException(ValueError,
       "navi: invalid request target (path or query contains CR, LF, or NUL)")
-  for (k, v) in req.headers.pairs:
-    if hasCtlChars(k) or hasCtlChars(v):
-      raise newException(ValueError,
-        "navi: invalid header '" & k & "' (name or value contains CR, LF, or NUL)")
+  for (k, v) in req.headers.pairs: validateField("header", k, v)
   validateTrailers(req.trailers)
 
 type
