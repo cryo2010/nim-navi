@@ -188,8 +188,6 @@ type
                                 ## `buildRequest`, so the h1 send path sees it whichever
                                 ## body arm is in play (buffered, `bodyStream`, or an
                                 ## async producer). 0 (default) = no `Expect` gate.
-    digestAnswered*: bool       ## its Authorization is navi's answer to a digest
-                                ## challenge, which holds for this method and path only
     noReplay*: bool             ## copied from `RetryPolicy.noReplay` by `buildRequest`
     deadlineMs*: int            ## per-attempt connect/total budget override, in ms; 0
                                 ## means "use config.timeouts.total". The sync and batch

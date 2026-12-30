@@ -666,11 +666,11 @@ proc close*(c: Conn): Future[void] {.async.} =
     if not c.tls.isNil:
       await c.tls.close()   # frees the SSL (and its BIOs) and the transport
       return
-  if not c.writer.isNil: await noCancel c.writer.closeWait()
+  if not c.writer.isNil: await c.writer.closeWait()
   if c.waits.isNil or c.waits.queued == 0:   # see `ChronosTls.close`
     await gracefulShutdown(c.transport)
-  if not c.reader.isNil: await noCancel c.reader.closeWait()
-  if not c.transport.isNil: await noCancel c.transport.closeWait()
+  if not c.reader.isNil: await c.reader.closeWait()
+  if not c.transport.isNil: await c.transport.closeWait()
 
 proc closeSync*(c: Conn) =
   ## Synchronous close, for a destructor that cannot `await` (an abandoned

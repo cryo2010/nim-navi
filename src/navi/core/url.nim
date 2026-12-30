@@ -23,6 +23,12 @@ proc hostLiteral*(u: Url): string =
   let h = u.host
   if ':' in h and not h.startsWith("["): "[" & h & "]" else: h
 
+proc parsePort*(s: string): int =
+  ## 1 .. 65535, or 0 for anything else.
+  if s.len notin 1 .. 5 or not s.allCharsInSet(Digits): return 0
+  result = parseInt(s)
+  if result > 65535: result = 0
+
 proc port*(u: Url): int =
   ## Explicit port, or the scheme default (443 for https, else 80). A malformed or
   ## out-of-range port (e.g. from a crafted redirect Location) raises a clear

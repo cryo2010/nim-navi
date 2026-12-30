@@ -241,7 +241,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
     for origin, members in groups:
       # The groups run one after the other: each gets what is left of the whole-batch
       # budget, capped by the per-attempt limit when set (issue #375).
-      if deadline.isSpent: raiseTotalTimeout(client)
+      if deadline.isSpent: raiseTotalTimeout(client.config)
       let begun = pending[members[0]].attemptMs
       let attemptEnds = initRetryDeadline(if begun > 0: begun else: client.config.attemptMs)
       for m in members:
@@ -294,7 +294,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
     let sleepMs = backoffWithinDeadline(deadline, backoff)
     if sleepMs < 0:
       for item in retriers:
-        if item.unanswered: raiseTotalTimeout(client)
+        if item.unanswered: raiseTotalTimeout(client.config)
         result[item.idx] = item.lastResp
     else:
       if sleepMs > 0: sleep(sleepMs)

@@ -242,11 +242,11 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   var rreq = buildRequest(client.config, verb, target, headers, body, params = params,
                           trailers = trailers)
   if trailersAtEnd != nil: rreq.hasStreamedBody = true   # asked for only once
-  # A stream is one attempt, so `timeouts.attempt` bounds it like `timeouts.total`.
-  let budgetMs = effectiveAttemptMs(client.config.totalMs, client.config.attemptMs)
+  let budgetMs = client.config.streamMs
   let bounded = budgetMs > 0
   let deadline = deadlineAfter(budgetMs)
   let digestOrigin = originKey(rreq.url)   # digest creds only for this origin
+  var answered = false          # this hop's Authorization answers a digest challenge
   var hops = 0
   let limit = client.config.redirectLimit
   while true:
@@ -308,7 +308,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
         if auth.len > 0:
           handle.close()
           rreq.headers["authorization"] = auth
-          rreq.digestAnswered = true
+          answered = true
           if not ownCookie: rreq.headers.del("cookie")   # the 401 may have set one
           continue
     let location = handle.headers.get("location")
@@ -317,7 +317,8 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
        (mayResend or not keepsBody):
       handle.close()
       if not keepsBody: trailersAtEnd = nil
-      rreq = redirectRequest(rreq, handle.status, location)
+      rreq = redirectRequest(rreq, handle.status, location, answered)
+      answered = false
       inc hops
     else:
       return handle

@@ -202,6 +202,16 @@ proc effectiveAttemptMs*(remainingTotalMs, attemptMs: int): int =
   elif remainingTotalMs <= 0: attemptMs
   else: min(remainingTotalMs, attemptMs)
 
+proc streamMs*(opts: NaviConfigBase): int =
+  ## The deadline of a `stream()`, body included: it is one attempt, so `timeouts.attempt`
+  ## bounds it like `timeouts.total`. 0 when unbounded.
+  effectiveAttemptMs(opts.totalMs, opts.attemptMs)
+
+proc raiseTotalTimeout*(opts: NaviConfigBase) {.noreturn.} =
+  ## What the guard of the async backends raises when `timeouts.total` is up.
+  raise newException(TimeoutError,
+    "navi: request timed out after " & $opts.totalMs & " ms")
+
 proc backoffWithinDeadline*(d: RetryDeadline, backoff: int): int =
   ## The backoff sleep to actually perform before the next attempt, or -1 to stop
   ## retrying because the budget is (or would be) exhausted. When unbounded the

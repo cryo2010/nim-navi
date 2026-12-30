@@ -88,10 +88,10 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## jar and its TLS session cache, and anything it learns (a cookie, an `Alt-Svc`
   ## advertisement) lands there too. So repeated `sse()` calls cost no extra handshake,
   ## and an origin this client already knows speaks h3 is dialled over HTTP/3 from the
-  ## FIRST request, with `reconnect` off as well as on (issue #466). Only four config
+  ## FIRST request, with `reconnect` off as well as on (issue #466). Only three config
   ## values are overridden, all to 0, because an SSE stream is long-lived:
-  ## `maxResponseBytes`, `timeouts.read`, `timeouts.total` and `timeouts.attempt`.
-  ## `idleTimeoutMs` below is the stream's only read bound.
+  ## `maxResponseBytes`, `timeouts.read` and `timeouts.total`; `timeouts.attempt` is not
+  ## looked at. `idleTimeoutMs` below is the stream's only read bound.
   ##
   ## With `timeouts.read` off, the HTTP/2 PING keepalive is the only thing that can
   ## notice a peer that has gone dark on the SSE connection, so a stream ALWAYS runs
@@ -141,7 +141,6 @@ proc sse*(client: Navi, target: string, verb = GET,
   cfg.maxResponseBytes = 0
   cfg.timeouts.read = 0
   cfg.timeouts.total = 0
-  cfg.timeouts.attempt = 0      # as long-lived as `total` would have it
   # With the read bound off, the PING keepalive is the SSE connection's ONLY
   # dark-peer detector, so a stream always runs one: a client that disabled the
   # keepalive gets the default on its SSE connections rather than a connection with

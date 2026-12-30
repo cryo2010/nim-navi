@@ -8,6 +8,7 @@ import ./headers, ./url, ./request, ./response, ./cancel
 # tolerate the clash, js does not). Its exported symbols re-export unchanged. #374
 import ./cookies as cookiejar
 import ../backend/api
-export headers, url, request, response, api, cookiejar
+export headers, request, response, api, cookiejar
 # Without what only the engine and the backends use.
+export url except parsePort
 export cancel except armHook, disarmHook, CancelHook

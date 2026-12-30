@@ -40,7 +40,8 @@ proc preservesBody*(status: int, verb: HttpVerb): bool =
   of 301, 302: verb in {GET, HEAD}
   else: true            # 307/308: method and body preserved verbatim
 
-proc redirectRequest*(req: Request, status: int, location: string): Request =
+proc redirectRequest*(req: Request, status: int, location: string;
+                      digestAnswered = false): Request =
   ## Build the follow-up request for a redirect response, applying the usual
   ## method rewrites and stripping Authorization when the origin changes. Other header
   ## fields go along, credentials like `X-Api-Key` included: navi cannot tell which are.
@@ -60,11 +61,10 @@ proc redirectRequest*(req: Request, status: int, location: string): Request =
     # proxy reaches directly, so its credentials must not leak downstream.
     result.headers.del("authorization")
     result.headers.del("proxy-authorization")
-  if req.digestAnswered:
-    # An answer to a digest challenge is made of the path, so the next one needs its own,
-    # and is challenged for it only if there is no Authorization.
+  if digestAnswered:
+    # The Authorization is navi's answer to a digest challenge. It is made of the path, so
+    # the next one needs its own, and is challenged for it only if there is none.
     result.headers.del("authorization")
-    result.digestAnswered = false
   case status
   of 303:
     # 303 See Other always continues with GET and no body.

@@ -77,10 +77,10 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## reconnect over h3 pays its own QUIC handshake, resumed from the shared TLS
   ## session cache. The config the stream runs with differs from the
   ## caller's in exactly five places: `maxResponseBytes`, `timeouts.total` and
-  ## `timeouts.attempt` are off (an SSE stream is long-lived), `timeouts.read` is set FROM `idleTimeoutMs` (not
-  ## off: a blocking read needs a socket-level bound to come back from a wedged
-  ## server), and `timeouts.connect` is clamped to `idleTimeoutMs` when it is unset or
-  ## larger. The cap being OFF reaches a pooled h2 connection the caller opened WITH a
+  ## `timeouts.attempt` are off (an SSE stream is long-lived), `timeouts.read` is set
+  ## FROM `idleTimeoutMs` (not off: a blocking read needs a socket-level bound to come
+  ## back from a wedged server), and `timeouts.connect` is clamped to `idleTimeoutMs`
+  ## when it is unset or larger. The cap being OFF reaches a pooled h2 connection the caller opened WITH a
   ## cap, because the cap is applied per stream, and the caller's own requests on that
   ## connection keep theirs (#466).
   ##

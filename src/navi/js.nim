@@ -154,9 +154,6 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   ## are the runtime's. `userSink`/`gate` (when set) stream the FINAL response body to
   ## the caller's gated sink. `deadline` is that of the whole call, whichever `next`
   ## this is.
-  proc raiseTimeout() =
-    raise newException(TimeoutError,
-      "navi: request timed out after " & $client.config.totalMs & " ms")
   var resp: Response
   var attempt = 0
   var replayed = false   # this attempt's one transport-level replay is spent
@@ -172,7 +169,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   while true:
     throwIfCancelled(cancel)
     if gate != nil: gate.attempt = attempt
-    if deadline.isSpent: raiseTimeout()
+    if deadline.isSpent: raiseTotalTimeout(client.config)
     var failed = false
     var req = req0            # a new one each time, for the cookies the jar has by now
     if not client.jar.isNil: applyCookies(client.jar, req)
@@ -217,7 +214,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
     let backoff = backoffWithinDeadline(deadline, backoffMs(attempt, resp, policy))
     if backoff < 0:
       if not failed: break
-      raiseTimeout()
+      raiseTotalTimeout(client.config)
     await sleep(backoff)
   enforceMaxResponse(resp, client.config.maxResponseBytes)
   client.maybeThrow(req0, resp)      # HttpError carries the buffered body
@@ -458,8 +455,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   throwIfCancelled(cancel)             # a producer may have taken its time
   var rq = buildRequest(client.config, verb, target, headers, resolved, params = params)
   if not client.jar.isNil: applyCookies(client.jar, rq)
-  # A stream is one attempt, so `timeouts.attempt` bounds it like `timeouts.total`.
-  let budgetMs = effectiveAttemptMs(client.config.totalMs, client.config.attemptMs)
+  let budgetMs = client.config.streamMs
   let (res, controller) = await fetchOpen(rq, budgetMs, cancel)
   let hook = cancel.armHook(proc() {.gcsafe, raises: [].} = abortBody(controller))
   let handle = StreamResponse(resp: headerSnapshot(res), client: client, res: res,

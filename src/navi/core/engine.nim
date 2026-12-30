@@ -443,7 +443,7 @@ template run(client, req, sink: typed; asyncStream: typed = nil;
     storeCookies(client.jar, rq.url, resp)
     resp
 
-template maybeDigest(client, rreq, resp, digestOrigin, attemptEnds: typed;
+template maybeDigest(client, rreq, resp, digestOrigin, attemptEnds, answered: typed;
                      userSink: typed = nil; gate: typed = nil) =
   ## On a 401 Digest challenge, when digest auth is configured, the request
   ## carries no Authorization yet, and it is still on the origin the credentials
@@ -471,7 +471,7 @@ template maybeDigest(client, rreq, resp, digestOrigin, attemptEnds: typed;
         $rreq.verb, rreq.url.requestTarget, chal.get)
       if auth.len > 0:                 # "" means the challenge algorithm is unsupported
         rreq.headers["authorization"] = auth
-        rreq.digestAnswered = true
+        answered = true
         rreq.deadlineMs = attemptEnds.nextHopMs
         if gate != nil: gate.digestReady = false  # the replay's response is surfaced
         resp = run(client, rreq, BodySink(nil), nil, userSink, gate)
@@ -507,6 +507,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
   # or reject. Sticky: once dropped, no later hop has a body to send either (#395).
   var bodyDropped = false
   while true:
+    var answered = false          # this hop's Authorization answers a digest challenge
     if gate != nil:
       gate.hops = hops
       gate.redirectLimit = limit
@@ -521,7 +522,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
       resp = run(client, rreq, BodySink(nil), nil, userSink, gate)
     else:
       resp = run(client, rreq, BodySink(nil), asyncStream, userSink, gate)
-    maybeDigest(client, rreq, resp, digestOrigin, attemptEnds, userSink, gate)
+    maybeDigest(client, rreq, resp, digestOrigin, attemptEnds, answered, userSink, gate)
     decodeBody(resp, client.config)
     let location = resp.headers.get("location")
     if shouldFollowRedirect(resp.status, hops, limit, location):
@@ -537,16 +538,11 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
         break
       if not preservesBody(resp.status, rreq.verb):
         bodyDropped = true            # the producer goes with the body (#395)
-      rreq = redirectRequest(rreq, resp.status, location)
+      rreq = redirectRequest(rreq, resp.status, location, answered)
       rreq.deadlineMs = attemptEnds.nextHopMs
       inc hops
     else:
       break
-
-proc raiseTotalTimeout*[C](client: C) {.noreturn.} =
-  ## What the async backends' guard raises at the same moment.
-  raise newException(TimeoutError,
-    "navi: request timed out after " & $client.config.totalMs & " ms")
 
 template performRequest*(client, req0: typed; cancel: CancelToken = nil;
                          asyncStream: typed = nil; userSink: typed = nil;
@@ -605,7 +601,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     while true:
       throwIfCancelled(cancel)
       throwIfCancelled(req.abort)
-      if deadline.isSpent: raiseTotalTimeout(client)
+      if deadline.isSpent: raiseTotalTimeout(client.config)
       # This attempt's budget: the remaining whole-request time, further capped by
       # `config.timeouts.attempt` when set (issue #375). On the sync/batch paths
       # `deadlineMs` bounds connect + reads directly; on the async backends it is
@@ -651,7 +647,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
       # matching the async guard's expiry (same TimeoutError/message).
       if backoff < 0:
         if gotResp: break
-        raiseTotalTimeout(client)
+        raiseTotalTimeout(client.config)
       await sleep(backoff)
     enforceMaxResponse(resp, client.config.maxResponseBytes)
     enforceProtocol(client.config, resp.httpVersion)  # strict: used proto in config.http
