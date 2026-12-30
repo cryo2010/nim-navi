@@ -158,7 +158,7 @@ nimble add navi
     OpenSSL in the app and sign it with your own identity.
   - **`--app:staticlib`** has no link step, so the host application must add the
     rpath (`-Wl,-rpath,/opt/homebrew/opt/openssl@3/lib`) itself.
-- For `import navi/js`: nothing beyond Nim. Compile with `nim js` and run in a browser or on Node 18+ (which provides a global `fetch`); no `-d:ssl`, since the runtime handles TLS.
+- For `import navi/js`: nothing beyond Nim and `checksums`. Compile with `nim js` and run in a browser or on Node 18+ (which provides a global `fetch`); no `-d:ssl`, since the runtime handles TLS.
 
 ## Choosing a client
 

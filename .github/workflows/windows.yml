@@ -226,3 +226,6 @@ jobs:
       - name: Opt-in cookie jar
         shell: bash
         run: bash tests/interop/js_cookiejar.sh
+      - name: Hostile server
+        shell: bash
+        run: bash tests/interop/js_hostile.sh

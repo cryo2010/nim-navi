@@ -286,6 +286,33 @@ proc redirects() {.async.} =                 # #584
   doAssert (await browser.get(Base & "/to?302%20/echo")).status == 200
   doAssert browser.cookies.len == 0
 
+proc digest() {.async.} =                    # #586
+  let api = newNavi()
+  api.config.auth = digestAuth("user", "pass")
+  api.config.throwHttpErrors = false
+  for target in ["/digest?MD5", "/digest?SHA-256", "/digest?MD5 \xC3\xA9'", "/to?302%20/digest?MD5"]:
+    let sent = await hits("/digest")
+    doAssert (await api.get(Base & target)).body == "in:", target
+    doAssert (await hits("/digest")) == sent + 2          # one challenge, one answer
+  doAssert (await api.post(Base & "/digest?MD5", body = "hello")).body == "in:hello"
+  var got = ""
+  discard await api.get(Base & "/digest?MD5",
+    sink = proc (c: seq[byte]): Future[void] {.async.} = got.add c.toText)
+  doAssert got == "in:", got
+  let sr = await api.stream.get(Base & "/digest?MD5")
+  doAssert sr.status == 200 and (await sr.readChunk()).toText == "in:"
+  # A challenge that cannot be met is the caller's, as is one of another origin.
+  for (target, requests) in [("/digest?SHA-512", 1),
+                             ("/to?302%20http://localhost:9540/digest?MD5", 1)]:
+    let sent = await hits("/digest")
+    let res = await api.get(Base & target)
+    doAssert res.status == 401 and res.body == "who are you?"
+    doAssert (await hits("/digest")) == sent + requests
+  api.config.auth = digestAuth("user", "wrong")
+  let sent = await hits("/digest")
+  doAssert (await api.get(Base & "/digest?MD5")).status == 401
+  doAssert (await hits("/digest")) == sent + 2
+
 proc errorTypes() {.async.} =                # #583
   let api = newNavi()
   block:                                     # every read has the type, the first one and
@@ -355,6 +382,7 @@ proc main() {.async.} =
   check("timeout, cancel, close", endings())
   check("event streams", eventStreams())
   check("redirects", redirects())
+  check("digest", digest())
   check("errors of the runtime", foreignErrors())
   echo "js hostile: all checks passed"
 

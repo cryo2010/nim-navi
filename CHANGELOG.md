@@ -252,6 +252,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   on to paths they are not for, and ignored `maxRedirects`. In a browser it still does (#584).
 - **js: a web worker uses the cookie store of its browser.** navi took it for a runtime
   that has none.
+- **js: Digest authentication works.** `digestAuth` did nothing, and the 401 was returned.
+  navi now answers the challenge, with MD5 or SHA-256, for `request`, `stream()` and `sse()`.
+  `import navi/js` needs the `checksums` package for this, which nimble installs with navi
+  (#586).
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now

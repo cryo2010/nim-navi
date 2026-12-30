@@ -30,7 +30,7 @@ import navi/private/entryguard
 import navi/proto/sse
 import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs
-import navi/core/[redirect, retry]
+import navi/core/[digest, redirect, retry]
 import navi/core/sinkgate
 import navi/backend/js
 import navi/backend/[jserrors, jsscope]
@@ -168,23 +168,44 @@ proc openReplayed(client: Navi, req: Request, scope: Scope): Future[Fetched] {.a
         rethrow e
       replayed = true
 
+proc digestAnswer(client: Navi, req: Request, fetched: Fetched, head: Response): string =
+  ## The `Authorization` that answers the digest challenge of a response to `req`, or ""
+  ## if it has none that navi can answer.
+  if head.status != 401 or client.config.auth.kind != akDigest or fetched.redirected or
+     req.headers.contains("authorization"):
+    return ""
+  let challenge = bestChallenge(head.headers.getAll("www-authenticate"))
+  if challenge.isNone: return ""
+  digestAuthHeader(client.config.auth.user, client.config.auth.pass, $req.verb,
+                   req.sentTarget, challenge.get)
+
 proc exchange(client: Navi, req0: Request, scope: Scope): Future[Fetched] {.async.} =
-  ## Send the request and return the response with its body unread. Without a cookie store
-  ## of the runtime this is where cookies are applied and stored, and redirects followed.
-  if client.jar.isNil: return await client.openReplayed(req0, scope)
+  ## Send the request and return the response with its body unread. A digest challenge is
+  ## answered here. Without a cookie store of the runtime this is also where cookies are
+  ## applied and stored, and redirects followed.
   var req = req0
   var hops = 0
+  var answer = ""                        # to the digest challenge of this hop
   while true:
-    var sent = req                       # with the cookies the jar has for it by now
-    applyCookies(client.jar, sent)
+    var sent = req
+    if not client.jar.isNil: applyCookies(client.jar, sent)      # as they are by now
+    if answer.len > 0: sent.headers["authorization"] = answer
     let fetched = await client.openReplayed(sent, scope)
     let head = fetched.head
-    storeCookies(client.jar, req.url, head)
+    if not client.jar.isNil: storeCookies(client.jar, req.url, head)
+    # Only the origin that the credentials were configured for gets an answer.
+    if answer.len == 0 and originKey(req.url) == originKey(req0.url):
+      answer = client.digestAnswer(req, fetched, head)
+      if answer.len > 0:
+        fetched.abort()
+        continue
     let location = head.headers.get("location")
-    if not shouldFollowRedirect(head.status, hops, client.config.redirectLimit, location):
+    if client.jar.isNil or
+       not shouldFollowRedirect(head.status, hops, client.config.redirectLimit, location):
       return fetched
     fetched.abort()
     req = redirectRequest(req, head.status, location)
+    answer = ""                          # it was for the target of that hop
     inc hops
 
 proc runCore(client: Navi, req: Request, scope: Scope,
@@ -198,7 +219,8 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   let policy = client.config.retry
   if gate != nil:
     # js uploads are buffered (fetch cannot stream), so a js request body is always
-    # replayable. The redirect mirror stays inert: `exchange` returns the last hop.
+    # replayable. The mirrors of redirects and digest stay inert: `exchange`
+    # returns the last response of both.
     gate.retryReplayable = true
     gate.retryVerb = req.verb
     gate.policy = policy

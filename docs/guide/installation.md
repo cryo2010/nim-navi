@@ -34,7 +34,7 @@ release yet.
 | `libbrotlidec`, `libzstd` | Optional. They decode `br` and `zstd` responses and load only when a server sends one. |
 | ngtcp2, nghttp3, OpenSSL >= 3.5 and a C++ compiler | Only a [`-d:naviHttp3`](#http-3) build. |
 
-`import navi/js` needs nothing beyond Nim. Compile with `nim js` and run in a browser or on Node 18+.
+`import navi/js` needs nothing beyond Nim and `checksums`. Compile with `nim js` and run in a browser or on Node 18+.
 There is no `-d:ssl`, since the runtime handles TLS.
 
 ## OpenSSL

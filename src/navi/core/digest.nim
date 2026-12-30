@@ -17,7 +17,7 @@ export options
 # (linked in, or by soname on Linux; see backend/evpdigest); else the pure-Nim
 # `checksums` above. Digest auth is low-volume (per-401 challenge), so this is a
 # consistency/acceleration win, not a hot path.
-when defined(ssl):
+when defined(ssl) and not defined(js):
   import ../backend/evpdigest
 
 type
@@ -90,12 +90,12 @@ proc bestChallenge*(wwwAuthenticate: openArray[string]): Option[DigestChallenge]
   if bestRank > 0: some(best) else: none(DigestChallenge)
 
 proc md5hex(s: string): string =
-  when defined(ssl):
+  when defined(ssl) and not defined(js):
     if evpAvailable(): return evpMd5Hex(s)
   $toMD5(s)
 
 proc sha256hex(s: string): string =
-  when defined(ssl):
+  when defined(ssl) and not defined(js):
     if evpAvailable(): return evpSha256Hex(s)
   var h = initSha_256()
   h.update(s)

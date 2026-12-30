@@ -56,6 +56,19 @@ const paths = {
     cookie: r.headers.cookie, auth: r.headers.authorization, body: r.body.toString('latin1')}))),
   '/events-echo': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
     `data: ${r.headers.cookie}\n\n`)),
+  // Digest with ?ALGORITHM (RFC 7616), user:pass
+  '/digest': (c, r) => {
+    const [algorithm] = r.query.split(' ');
+    const hash = (s) => createHash(algorithm.startsWith('SHA') ? 'sha256' : 'md5').update(s).digest('hex');
+    const [, field] = /^Digest (.*)/.exec(r.headers.authorization ?? '') ?? [];
+    const got = Object.fromEntries([...(field ?? '').matchAll(/(\w+)="?([^",]*)"?/g)].map((m) => [m[1], m[2]]));
+    const wanted = hash([hash('user:here:pass'), 'n0nce', got.nc, got.cnonce, 'auth',
+      hash(`${r.method}:${r.target}`)].join(':'));
+    if (field && got.uri === r.target && got.response === wanted)
+      c.write(answer(200, {}, 'in:' + r.body.toString('latin1')));
+    else c.write(answer(401, {'www-authenticate':
+      `Digest realm="here", nonce="n0nce", qop="auth", algorithm=${algorithm}`}, 'who are you?'));
+  },
   '/ok': (c, r) => c.write(answer(200, {}, r.query)),
 };
 

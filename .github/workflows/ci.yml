@@ -217,6 +217,9 @@ jobs:
 
       - uses: ./.github/actions/setup-nim
 
+      - name: Install checksums
+        run: sh tests/packaging/nimble_deps.sh checksums   # digest auth; proto/ws of the echo server
+
       # The js entry is guarded to the JavaScript backend, so it must be built
       # with `nim js`; this is the only CI job that compiles it.
       - name: Compile the JavaScript backend
@@ -227,8 +230,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.24.0"
-      - name: Install checksums
-        run: sh tests/packaging/nimble_deps.sh checksums   # the native echo server pulls in proto/ws
 
       # navi/asyncdispatch and navi/chronos fall back to navi/js under `nim js`,
       # so a library written on either must compile for the browser/Node too

@@ -46,6 +46,8 @@ type
 # --- fetch / DOM bindings ---
 proc fetch(url: cstring, init: JsObject): Future[JsObject] {.importjs: "fetch(#, #)".}
 proc checkUrl(url: cstring) {.importjs: "new URL(#)".}
+proc wireTarget(url: cstring): cstring {.importjs:
+  "((u) => u.pathname + u.search)(new URL(#))".}
 proc newHeaders(): JsObject {.importjs: "new Headers()".}
 proc append(h: JsObject, name, value: cstring) {.importjs: "#.append(#, #)".}
 proc fromLatin1(s: JsObject): string {.importjs: "Array.from(#, (c) => c.charCodeAt(0))".}
@@ -104,6 +106,9 @@ proc fetchTarget(req: Request): cstring =
   result = cstring(req.url.absoluteTarget)
   let target = result
   refuse("invalid URL '" & $target & "'"): checkUrl(target)
+
+proc sentTarget*(req: Request): string = $wireTarget(cstring(req.url.absoluteTarget))
+  ## The request target as `fetch` sends it, which escapes more than navi does.
 
 proc buildInit(req: Request, signal: JsObject, follow: bool): JsObject =
   result = newJsObject()
@@ -173,6 +178,9 @@ proc head*(f: Fetched): Response =
   initResponse(f.res["status"].to(int), $f.res["statusText"].to(cstring),
                "",                    # fetch does not expose the negotiated version
                readHeaders(f.res), "")
+
+proc redirected*(f: Fetched): bool = f.res["redirected"].to(bool)
+  ## Whether `fetch` has followed a redirect to get this response.
 
 proc pull(f: Fetched): Future[JsObject] {.async.} =
   ## The next chunk of the body, a `Uint8Array` that is not empty, or nil at its end.
