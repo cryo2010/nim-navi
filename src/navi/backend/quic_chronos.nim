@@ -124,13 +124,20 @@ proc step(qc: QuicConn): Future[bool] {.async.} =
     qc.alive = false                # and then tears it down (#278)
   return navi_h3_last_io(qc.c) != before or not qc.alive
 
+proc unborrow(arg: pointer) {.gcsafe, raises: [].} =
+  ## Drop the reference that `onReadable` borrowed (see `handshake`).
+  GC_unref(cast[QuicConn](arg))
+
 proc stopIo(qc: QuicConn) =
   ## No datagram goes in or out any more. Idempotent.
   if qc.fd == asyncInvalidSocket: return
   discard removeReader2(qc.fd)
   discard unregister2(qc.fd)
   qc.fd = asyncInvalidSocket
-  GC_unref(qc)                      # release the ref the readable callback borrowed
+  # Not at once: chronos queues the callbacks of all sockets that are ready before it
+  # runs any, and `removeReader2` leaves those in the queue. `onReadable` may be one of
+  # them, with its raw pointer, so the reference is dropped behind it.
+  callSoon(unborrow, cast[pointer](qc))
 
 proc release(qc: QuicConn) =
   ## Give up the socket and free the connection. Idempotent.

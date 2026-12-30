@@ -455,7 +455,9 @@ falls back to a verified h2 one. `hostile.sh`, which `run.sh` runs for orc, arc 
 is about a server that is authentic but hostile, or a network that is: answers before the
 request is out, lost packets, floods, endless headers and bodies, refused bodies,
 connections that fail or go idle between requests, endpoints that never answer. Each test
-is a process of its own on each client, so that a crash is the failure of one test.
+is a process of its own on each client, so that a crash is the failure of one test. A few,
+such as `testGivenUpHandshake`, are about memory that is used after it was freed, which only
+the ASan run is sure to see.
 `verify_sabotage.sh` is the sabotage check of both, also
 nightly; `ci.yml` runs it with `--check`, which only makes sure that each of its edits still
 finds the text it replaces. The image's toolchain is pinned by commit, version and digest so an upstream

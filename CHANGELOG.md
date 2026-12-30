@@ -202,6 +202,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **chronos: a timeout or a cancellation at the end of an HTTP/3 handshake no longer crashes
+  the program.** chronos had already queued the callback of the socket when navi let go of
+  the connection, and then ran it on memory that was free. navi now keeps the connection
+  until that callback has run (#650).
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that

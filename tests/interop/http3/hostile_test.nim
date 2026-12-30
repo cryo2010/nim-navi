@@ -4,6 +4,10 @@
 ## of which may be given as arguments.
 include ./clients
 from navi/core/headers as naviheaders import nil
+when defined(useChronos):
+  from navi/backend/quic_chronos import openConnChronos, QuicConnChronos
+  from std/posix as unix import getsockopt, shutdown, SHUT_RD, SO_TYPE, SocketHandle,
+    SockLen, SOL_SOCKET
 when isSync:
   import std/[locks, tables]
   from std/posix import exitnow, fork, waitpid, SIGKILL, WNOHANG
@@ -935,6 +939,30 @@ when defined(useChronos):
       now api.close()
     echo "a WebSocket open was cancelled"
 
+  proc testGivenUpHandshake() =
+    ## A connect that is given up in the turn of the event loop in which its handshake ends,
+    ## with something to read on the socket. chronos has queued the callback for that by
+    ## then, and runs it after the connection is gone (#650). Only AddressSanitizer is sure
+    ## to see that.
+    for round in 1 .. 5:
+      let api = client()
+      var opening: Future[QuicConnChronos]
+      api.config.tls.verifyCallback = proc(der: string): bool {.gcsafe, raises: [].} =
+        for fd in cint(3) .. 63:                  # makes the socket readable, for good
+          var kind: cint
+          var size = SockLen(sizeof(kind))
+          if getsockopt(SocketHandle(fd), SOL_SOCKET, SO_TYPE, addr kind, addr size) == 0 and
+             kind == unix.SOCK_DGRAM: discard shutdown(SocketHandle(fd), SHUT_RD)
+        os.sleep(120)                             # no timer holds the connection any more
+        {.cast(gcsafe).}: callSoon(proc(_: pointer) {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}: opening.cancelSoon())
+        true
+      opening = openConnChronos("localhost", port, "localhost", api.config.tls)
+      doAssert waitUntil(opening.finished)
+      doAssert opening.cancelled, $round
+      now api.close()
+    echo "a handshake was given up as it ended"
+
 proc testBrokenWebSocket() =
   ## A connection that fails with the datagram that accepts the WebSocket delivers what it
   ## has, and then its end.
@@ -1199,7 +1227,9 @@ run testProducerNotBlamed
 run testAltSvc
 run testSilentWebSocket
 run testBrokenWebSocket
-when defined(useChronos): run testCancelledWebSocket
+when defined(useChronos):
+  run testCancelledWebSocket
+  run testGivenUpHandshake
 run testManyWebSockets
 run testUnread
 run testEndedThread
