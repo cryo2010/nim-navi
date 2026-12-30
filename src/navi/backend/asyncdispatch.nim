@@ -757,12 +757,9 @@ type Attempt = ref object
   fd: AsyncFD             ## `invalidFd` if there is no socket
   settled: Future[void]   ## completes when it has connected or failed; never fails
   why: string             ## why it failed, if that is known already
-  when epollWaits:
-    probe: AsyncFD        ## see `watch`
 
 proc newAttempt(): Attempt =
-  result = Attempt(fd: invalidFd, settled: newFuture[void]("navi.dial"))
-  when epollWaits: result.probe = invalidFd
+  Attempt(fd: invalidFd, settled: newFuture[void]("navi.dial"))
 
 proc settle(a: Attempt) =
   if not a.settled.finished: a.settled.complete()
@@ -774,8 +771,6 @@ proc fail(a: Attempt, e: ref CatchableError) =
 when defined(windows):
   proc failure(a: Attempt): string = a.why
     ## Of a settled attempt: why it did not connect, or "".
-
-  proc unwatch(a: Attempt) = discard
 
   proc start(a: Attempt, domain: Domain, sa: ptr SockAddr, size: cint) =
     # Not std's `connect`: when that completes, it updates the socket whoever has its
@@ -830,41 +825,13 @@ else:
       let err = getSockOptInt(a.fd.SocketHandle, SOL_SOCKET.int, SO_ERROR.int)
       if err != 0: a.why = osErrorMsg(OSErrorCode(err))
       else:
-        # SO_ERROR tells an error once, so make sure that nobody else has asked for it.
+        # SO_ERROR tells an error once, and std asks for it when epoll reports nothing but
+        # an error, as for an ICMP "no route to host". That passed for a success (#508).
         var peer: Sockaddr_storage
         var size = SockLen(sizeof(peer))
         if getpeername(a.fd.SocketHandle, cast[ptr SockAddr](addr peer), addr size) != 0:
-          a.why = osErrorMsg(osLastError())
+          a.why = "the address cannot be reached"
     a.why
-
-  proc watch(a: Attempt) =
-    ## Settle `a` when its socket is writable or has failed.
-    when epollWaits:
-      # Through an epoll of its own. When epoll reports nothing but an error, as for an
-      # ICMP "no route to host", std reads SO_ERROR, which clears it, and tells nobody.
-      # The connect then looked like a success (#508).
-      let probe = epoll_create1(O_CLOEXEC)
-      if probe < 0: raiseOSError(osLastError())
-      try: register(probe.AsyncFD)
-      except CatchableError:
-        discard posix.close(probe)
-        raise
-      a.probe = probe.AsyncFD
-      var event = EpollEvent(events: EPOLLOUT)
-      if epoll_ctl(probe, EPOLL_CTL_ADD, a.fd.cint, addr event) != 0:
-        raiseOSError(osLastError())
-      addRead(a.probe, proc(_: AsyncFD): bool =
-        a.settle()
-        true)
-    else:
-      waitWrite(a.fd).addCallback(proc() {.gcsafe.} = a.settle())
-
-  proc unwatch(a: Attempt) =
-    when epollWaits:
-      if a.probe != invalidFd:
-        let probe = a.probe
-        a.probe = invalidFd
-        closeSocket(probe)                # calls the callback of `watch` if it still waits
 
   proc start(a: Attempt, domain: Domain, protocol: cint, sa: ptr SockAddr,
              size: SockLen) =
@@ -883,7 +850,8 @@ else:
     else:
       # A connect on this machine is often over by now.
       var pfd = initPollFd(sock, pollWrite)
-      if pollWait(addr pfd, 1, 0) > 0: a.settle() else: a.watch()
+      if pollWait(addr pfd, 1, 0) > 0: a.settle()
+      else: waitWrite(a.fd).addCallback(proc() {.gcsafe.} = a.settle())
 
   proc dial(path: string): Attempt =
     ## Start to connect to a Unix socket. Raises for a path that cannot be one.
@@ -904,14 +872,8 @@ else:
 
 proc drop(a: Attempt) =
   ## Give up on an attempt, whatever its state.
-  a.unwatch()
   if a.fd != invalidFd: closeSocket(a.fd)
   a.fd = invalidFd
-
-proc connected(a: Attempt): AsyncFD =
-  ## The socket of an attempt that succeeded, which is the caller's now.
-  a.unwatch()
-  a.fd
 
 proc unixConnect(path: string, gaveUp: Future[void]): Future[AsyncFD] {.async.} =
   when not defined(posix): checkUnixPath(path)      # raises
@@ -921,7 +883,7 @@ proc unixConnect(path: string, gaveUp: Future[void]): Future[AsyncFD] {.async.} 
       attempt.drop()
       raise newException(IOError, "navi: the connect was given up")
     let why = attempt.failure
-    if why.len == 0: return attempt.connected
+    if why.len == 0: return attempt.fd
     attempt.drop()
     raise newException(IOError,
       "navi: could not connect to Unix socket " & path & ": " & why)
@@ -958,7 +920,7 @@ proc happyConnect*(ips: seq[string], port: int, gaveUp: Future[void] = nil):
         else:
           inflight.delete(i)
           let why = attempt.failure
-          if why.len == 0: return (attempt.connected, idx)
+          if why.len == 0: return (attempt.fd, idx)
           lastErr = why
           attempt.drop()
       # Start the next attempt: the first at once; the rest when nothing is in

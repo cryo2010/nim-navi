@@ -612,9 +612,12 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
       sc.unclaimed = true
   except CatchableError as e:
     sc.error = e
-  finally:                           # a Defect passes the `except`; see `awaitConnect`
-    if client.pendingMux.getOrDefault(origin, nil) == sc: client.pendingMux.del(origin)
-    if sc.waiting == 0: client.dropUnclaimed(sc, origin)
+  except Defect as e:
+    # A bug, in navi or a library. Without an outcome `openFreshConn` would connect again,
+    # and again (#506).
+    sc.error = newException(IOError, "navi: the connect failed: " & e.msg)
+  if client.pendingMux.getOrDefault(origin, nil) == sc: client.pendingMux.del(origin)
+  if sc.waiting == 0: client.dropUnclaimed(sc, origin)
 
 proc startConnect(client: Navi, rq: Request, origin: string,
                   proxy: ProxyTarget): SharedConnect =
@@ -637,10 +640,6 @@ proc awaitConnect(client: Navi, sc: SharedConnect, origin: string, abort: Cancel
   try:
     await sharedWait(sc.task, abort)
     failure = sc.error
-    if failure == nil and sc.task.failed:
-      # A bug, in navi or a library. Without an outcome `openFreshConn` would connect
-      # again, and again (#506).
-      failure = newException(IOError, "navi: the connect failed: " & sc.task.readError.msg)
     outcome.mux = sc.mux
     if claim and sc.unclaimed:
       sc.unclaimed = false
@@ -877,10 +876,11 @@ when defined(naviHttp3):
               raise
           pending.fail(e)
         raise
-      finally:
-        if not pending.finished:       # a Defect: nobody is to wait, now or later
-          client.pendingH3.del(origin)
-          pending.fail(newException(QuicError, "navi: the HTTP/3 connect failed"))
+      except Defect as e:              # a bug; nobody is to wait, now or later (#506)
+        let failure = newException(QuicError, "navi: the HTTP/3 connect failed: " & e.msg)
+        client.pendingH3.del(origin)
+        if not pending.finished: pending.fail(failure)
+        raise failure
 
   proc h3Transport(client: Navi, req: Request,
                         ep: AltSvcEndpoint): Future[Response] {.async.} =

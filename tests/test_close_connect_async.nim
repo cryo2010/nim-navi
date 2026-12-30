@@ -15,6 +15,32 @@ proc within[T](fut: Future[T], ms: int): bool = waitFor be.withinMs(fut, ms)
 
 include ./close_connect_spec
 
+suite "a connect that ends with a Defect, asyncdispatch":
+  teardown: stopLeftovers()
+
+  test "it should fail the requests that share it, and not be repeated":
+    let peer = startPeer(pkTls, "valid")
+    var cfg = initNaviConfig()
+    cfg.tls.caFile = testPki().path("ca")
+    cfg.retry.limit = 0
+    let api = newNavi(cfg)
+    let before = be.openedConnections
+    be.openedConnections = high(int)           # stands in for the bug: `connect` counts it
+    let requests = @[api.get("https://127.0.0.1:" & $peer.port & "/"),
+                     api.get("https://127.0.0.1:" & $peer.port & "/")]
+    for request in requests:
+      var got: ref CatchableError
+      check within(request, promptMs)
+      if request.finished:
+        try: discard waitFor request
+        except CatchableError as e: got = e
+      check got of IOError
+      if got != nil: check "navi: the connect failed: over- or underflow" in got.msg
+    be.openedConnections = before
+    check peer.accepts == 0
+    waitFor api.close()
+    peer.stop()
+
 suite "a connect that is given up, asyncdispatch":
   teardown: stopLeftovers()
 

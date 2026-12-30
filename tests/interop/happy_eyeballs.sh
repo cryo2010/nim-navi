@@ -44,6 +44,8 @@ done
 if [ "$(uname)" = Linux ] && { [ -n "${CI:-}" ] || [ -f /.dockerenv ]; } &&
    as_root iptables -A "${reject[@]}"; then
   unreachable=127.0.0.66
+elif [ "$(uname)" = Linux ] && [ -n "${CI:-}" ]; then
+  echo "iptables failed, and nothing else tests an unreachable address"; exit 1
 else
   echo "note: no iptables here; skipping the unreachable address"
 fi

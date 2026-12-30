@@ -182,14 +182,16 @@ suite "a closed client, " & backendName:
       let at = leafDer.len + 1
       leafDer[at] == 'x'
     let url = "https://127.0.0.1:" & $peer.port & "/"
-    let requests = @[api.get(url), api.get(url)]
+    let first = api.get(url)
+    let early = first.finished               # so that there was nothing to share any more
+    let requests = @[first, api.get(url)]
     for request in requests:
       var got = "nothing within " & $promptMs & " ms"
       if within(request, promptMs):
         try: discard waitFor request
         except CatchableError as e: got = e.msg
       check "the verify callback failed: index" in got
-    check peer.accepts <= requests.len       # one, unless it failed before the second asked
+    check peer.accepts == (if early: 2 else: 1)
     waitFor api.close()
     peer.stop()
 
