@@ -362,7 +362,7 @@ HOSTILE = [
     ("a refusal shows that an endpoint works", CPP,
      "  end_stream(it->second, app_error_code);\n  return 0;\n",
      "  c->answered = true;\n  end_stream(it->second, app_error_code);\n  return 0;\n",
-     where(["testRefusals"], only_async=["testProducerNotBlamed"])),
+     where(["testRefusals"], only_async=["testProducerNotBlamed", "testUnanswered"])),
     ("a connection stays where the endpoint was", [SYNC_CLIENT, ASYNC_CLIENT],
      ["!= some(pooled.endpoint):\n        client.evictH3(", "and result != some(pooled.endpoint):"],
      ["!= some(pooled.endpoint) and false:\n        client.evictH3(", "and false:"],
