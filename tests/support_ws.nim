@@ -74,13 +74,14 @@ proc wsHandshake(c: Socket, early = ""): bool =
 
 template wsAcceptOne(ctx: WsSrv, server, c: untyped; body: untyped) =
   ## Bind, accept one connection, run `body`, then tear both down.
+  # The files first: once the port is known, a test that ends early takes them with it.
+  let tls = if ctx.cert.len > 0: newContext(verifyMode = CVerifyNone, certFile = ctx.cert,
+                                            keyFile = ctx.key)
+            else: nil
   let server = wsBind(ctx)
   var c: Socket
   server.accept(c)
-  var tls: SslContext
-  if ctx.cert.len > 0:
-    tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert, keyFile = ctx.key)
-    tls.wrapConnectedSocket(c, handshakeAsServer)
+  if tls != nil: tls.wrapConnectedSocket(c, handshakeAsServer)
   body
   c.close(); server.close()
 
