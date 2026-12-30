@@ -653,9 +653,11 @@ proc gracefulShutdown*(transport: StreamTransport) {.async.} =
   ## bare EOF); Microsoft's own guidance is to `shutdown` first, which is what the
   ## asyncdispatch client's `shutdownConn` already does. Best effort and bounded:
   ## a peer that never drains its receive buffer must not turn `close` into a hang.
+  ## `noCancel`, as in `ChronosTls.close`: a cancellation caught here would be lost.
   if transport.isNil: return
   try:
-    discard await withTimeout(transport.shutdownWait(), shutdownGraceMs.milliseconds)
+    discard await noCancel withTimeout(transport.shutdownWait(),
+                                       shutdownGraceMs.milliseconds)
   except CatchableError: discard          # already reset / closed: nothing to flush
 
 proc close*(c: Conn): Future[void] {.async.} =
@@ -664,11 +666,11 @@ proc close*(c: Conn): Future[void] {.async.} =
     if not c.tls.isNil:
       await c.tls.close()   # frees the SSL (and its BIOs) and the transport
       return
-  if not c.writer.isNil: await c.writer.closeWait()
+  if not c.writer.isNil: await noCancel c.writer.closeWait()
   if c.waits.isNil or c.waits.queued == 0:   # see `ChronosTls.close`
     await gracefulShutdown(c.transport)
-  if not c.reader.isNil: await c.reader.closeWait()
-  if not c.transport.isNil: await c.transport.closeWait()
+  if not c.reader.isNil: await noCancel c.reader.closeWait()
+  if not c.transport.isNil: await noCancel c.transport.closeWait()
 
 proc closeSync*(c: Conn) =
   ## Synchronous close, for a destructor that cannot `await` (an abandoned
