@@ -6,6 +6,11 @@
 ##   /digest/N       a Digest challenge, or with an answer for this very path a redirect to
 ##                   /digest/N+1, and from /digest/2 a 200
 ##   /digest-to/PORT the same, with a redirect to /seen on that port
+##   /digest-cookie  a challenge that sets the cookie n=1, then 200 with the Cookie field
+##   /busy-cookie    503 that sets the cookie n=1, then 200 with the Cookie field
+##   /old-cookie     200 that sets the cookie n=0
+##   /to-slow/N   a redirect to /slow/N
+##   /slow/N   200 after N ms
 ##   /seen     200 with the Authorization field, or "none"
 ##   /silent   no answer
 ##   /drip     200 at once, then one byte of the body every 50 ms, for 10 s
@@ -42,6 +47,21 @@ proc serveConn(fd: SocketHandle) {.thread.} =
         sleep(hopMs)
         if "authorization: digest" in head.toLowerAscii: c.reply("302 Found\r\nLocation: /auth")
         else: c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"")
+      elif path.startsWith("/to-slow/"): c.reply("302 Found\r\nLocation: " & "/" & path[4 .. ^1])
+      elif path.startsWith("/slow/"):
+        sleep(parseInt(path[6 .. ^1]))
+        c.reply("200 OK", "ok")
+      elif path == "/old-cookie": c.reply("200 OK\r\nSet-Cookie: n=0; Path=/")
+      elif path in ["/digest-cookie", "/busy-cookie"]:
+        var cookie = ""
+        for line in head.splitLines:
+          if line.toLowerAscii.startsWith("cookie:"): cookie = line[7 .. ^1].strip
+        if path == "/digest-cookie" and "uri=" notin head:
+          c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"\r\n" &
+                  "Set-Cookie: n=1; Path=/")
+        elif path == "/busy-cookie" and "n=1" notin cookie:
+          c.reply("503 Service Unavailable\r\nSet-Cookie: n=1; Path=/")
+        else: c.reply("200 OK", cookie)
       elif path.startsWith("/digest"):
         if ("uri=\"" & path & "\"") notin head:
           c.reply("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"" &

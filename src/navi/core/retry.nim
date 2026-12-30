@@ -157,9 +157,6 @@ proc initRetryDeadline*(totalMs: int): RetryDeadline =
 proc isActive*(d: RetryDeadline): bool = d.active
   ## Whether there is a limit at all.
 
-proc id*(d: RetryDeadline): string = (if d.active: "@" & $d.at else: "")
-  ## Tells deadlines apart; the same for copies of one, and "" for one without a limit.
-
 proc remainingMs*(d: RetryDeadline): int =
   ## Milliseconds left in the budget: `int.high` when unbounded, and never below
   ## 0 (a lapsed deadline reports 0, which callers treat as "no time for another

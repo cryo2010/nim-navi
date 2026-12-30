@@ -3,6 +3,7 @@
 import unittest
 import std/[monotimes, times, options, strutils, atomics]
 import navi
+from navi/core/cookies import newCookieJar
 import ./support_hops
 
 const hopsBackend = "sync"
@@ -46,4 +47,12 @@ suite "one deadline for all requests of a batch (#533)":
     hits.store(0)
     expect IOError: discard api.parallel([origin & "/close"])
     check hits.load == 1
+    api.close()
+
+  test "the time that other origins take does not count for timeouts.attempt":
+    let other = startHops()
+    let api = newApi(attempt = 1000)
+    let r = api.parallel([origin & "/to-slow/200", other & "/slow/300", other & "/slow/300",
+                          other & "/slow/300"])
+    for i in 0 .. 3: check r[i].status == 200
     api.close()

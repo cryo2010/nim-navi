@@ -9,8 +9,9 @@ type
     idx: int          ## position in the caller's target list
     req: Request
     attempt, hops: int
-    attemptEnds: RetryDeadline  ## `timeouts.attempt` for this attempt, all its hops
-                                ## included; not armed yet at the start of one
+    attemptMs: int    ## what is left of `timeouts.attempt` for this attempt, all its
+                      ## hops included; 0 at the start of one. It runs only while the
+                      ## item's own group is served
     lastResp: Response  ## the most recent response; returned in place of a retry that
                         ## the total-deadline budget no longer allows (issue #359)
     unanswered: bool    ## the last attempt ended in an error, so there is no `lastResp`
@@ -226,8 +227,8 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
     var groups: OrderedTable[string, seq[int]]
     for pi in 0 ..< pending.len:
       # The members of a group share its connection and so its budget. Those that are in
-      # the middle of an attempt, after a redirect, go with those that began it together.
-      groups.mgetOrPut(originKey(pending[pi].req.url) & pending[pi].attemptEnds.id,
+      # the middle of an attempt, after a redirect, go with those that have as much left.
+      groups.mgetOrPut(originKey(pending[pi].req.url) & " " & $pending[pi].attemptMs,
                        @[]).add pi
 
     var nextRound: seq[BatchItem]
@@ -237,13 +238,13 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
       # The groups run one after the other: each gets what is left of the whole-batch
       # budget, capped by the per-attempt limit when set (issue #375).
       if deadline.isSpent: raiseTotalTimeout(client)
-      var attemptEnds = pending[members[0]].attemptEnds
-      if not attemptEnds.isActive: attemptEnds = initRetryDeadline(client.config.attemptMs)
+      let begun = pending[members[0]].attemptMs
+      let attemptEnds = initRetryDeadline(if begun > 0: begun else: client.config.attemptMs)
       for m in members:
-        pending[m].attemptEnds = attemptEnds
         pending[m].req.deadlineMs =
           effectiveAttemptMs(deadline.attemptBudgetMs, attemptEnds.attemptBudgetMs)
       var raw = client.transportGroup(pending, members)
+      for m in members: pending[m].attemptMs = attemptEnds.attemptBudgetMs
       for k in 0 ..< members.len:
         var item = pending[members[k]]
         if not raw[k].arrived:
@@ -256,7 +257,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
           inc item.attempt
           backoff = max(backoff, backoffMs(item.attempt, Response(), client.config.retry))
           item.unanswered = true
-          item.attemptEnds = RetryDeadline()
+          item.attemptMs = 0
           retriers.add item
           continue
         var resp = move raw[k].resp
@@ -276,7 +277,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
           backoff = max(backoff, backoffMs(item.attempt, resp, client.config.retry))
           item.lastResp = resp   # surface this if the deadline forbids the retry
           item.unanswered = false
-          item.attemptEnds = RetryDeadline()
+          item.attemptMs = 0
           retriers.add item
         else:
           enforceMaxResponse(resp, client.config.maxResponseBytes)
