@@ -552,6 +552,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   a slow server got twice the load and the caller waited twice as long. It raises
   `TimeoutError` now, and `retry.limit` decides on another attempt. The same goes for the
   sync client's HTTP/2 connections (#561).
+- **asyncdispatch, chronos: a malformed answer to `Expect: 100-continue` raises its error.** The
+  request hung for good, or until a timeout that hid the reason (#521).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

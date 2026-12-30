@@ -46,6 +46,15 @@ proc badAnswerSpec(name, base: string) =
             check (await api.get("/ok")).status == 200
             await api.close()
 
+    test "a malformed answer to an Expect should raise its error (#521)":
+      # The async clients went on reading after it, without end.
+      scenario:
+        let api = newApi()
+        api.config.expectContinueMs = 5000
+        check (await api.get("/garbage")).status == 200
+        expect ValueError: discard await api.post("/garbage", body = "x")
+        await api.close()
+
     test "a request that timed out on a pooled connection should not be sent again (#561)":
       for streamed in [false, true]:
         scenario:

@@ -17,6 +17,7 @@
 ##   /head     the same, with the first bytes of a status line instead
 ##   /body     the same, with half of an answer
 ##   /stall    nothing, but the second request of a connection gets no answer
+##   /garbage  nothing, but the second request of a connection gets a head that is no HTTP
 ##   /half     the end of the connection, in the middle of the answer
 ##   /endless  is a body without a length and without an end
 ##   /huge     nothing, but the answer has a Content-Length of 1 TB and no body
@@ -75,6 +76,10 @@ proc serve(c: Socket, arg: Conn) =
     if path == "/endless":
       c.send("HTTP/1.1 200 OK\r\n\r\n", {})
       while true: c.send('x'.repeat(16_000), {})
+    if served > 1 and path == "/garbage":
+      c.send("HTTP/1.1 200 OK\r\nno colon\r\n\r\n", {})
+      discard c.recv(1)
+      return
     if served > 1 and path == "/stall":
       discard c.recv(1)            # until the client has left
       return
