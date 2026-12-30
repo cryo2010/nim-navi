@@ -4,6 +4,10 @@
 ## of which may be given as arguments.
 include ./clients
 from navi/core/headers as naviheaders import nil
+when isSync:
+  import std/locks
+  from std/posix import exitnow, fork, waitpid, SIGKILL, WNOHANG
+  from navi/backend/quic {.all.} import idleLock
 
 {.compile: "endless_recv.c".}
 var flood {.importc: "navi_flood", nodecl.}: cint
@@ -735,6 +739,39 @@ proc testManyWebSockets() =
   now api.close()
   echo "WebSockets shared their threads"
 
+proc testFork() =
+  ## A child process has none of its parent's threads, which a WebSocket of the sync client
+  ## needs, nor whoever may have held a lock at the time.
+  when isSync:
+    let api = client(http = {H3})
+    proc chat(api: Navi) =
+      let socket = api.ws("/chat")
+      doAssert socket.receive().closeCode == 1000
+      socket.close()
+    api.chat()
+    let open = api.ws("/chat")                     # the parent's, whatever the child does
+    acquire(quic.idleLock)
+    let child = fork()
+    if child == 0:
+      try:
+        open.close()
+        let own = client(http = {H3})
+        for _ in 1 .. 2: own.chat()
+        own.close()
+        exitnow(0)
+      except CatchableError: exitnow(1)
+    release(quic.idleLock)
+    var status: cint
+    if not waitUntil(waitpid(child, status, WNOHANG) == child, 20_000):
+      discard kill(child, SIGKILL)
+      discard waitpid(child, status, 0)
+    doAssert status == 0, "the child: " & $status
+    doAssert open.receive().closeCode == 1000
+    open.close()
+    api.chat()
+    api.close()
+  echo "a child process opened WebSockets"
+
 let all = commandLineParams()
 template run(name: untyped) =
   if all == ["--list"]: echo astToStr(name)
@@ -766,3 +803,4 @@ run testAltSvc
 run testSilentWebSocket
 run testBrokenWebSocket
 run testManyWebSockets
+run testFork

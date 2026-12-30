@@ -1227,6 +1227,7 @@ when compileOption("threads"):
       changed: Cond
       job: WsH3Pump                  ## what it runs; nil once it is done with that
       next: ptr PumpWorker           ## in `idleWorkers`
+      forks: int                     ## which process its thread is in, see `forked`
       thr: Thread[ptr PumpWorker]
 
   const wsInboundHighWater = 256
@@ -1295,7 +1296,22 @@ when compileOption("threads"):
   var
     idleWorkers: ptr PumpWorker                    # guarded by `idleLock`
     idleLock: Lock
+    forks: int                                     # how many lie between this process and
+                                                   # the one that navi was started in
   initLock(idleLock)
+
+  when defined(posix):
+    proc pthreadAtfork(prepare, parent, child: proc() {.noconv.}): cint
+      {.importc: "pthread_atfork", header: "<pthread.h>".}
+
+    proc forked() {.noconv.} =
+      ## A fork copies the workers, but not their threads: the child has to start its own.
+      ## Nor does it copy the thread that may have held the lock.
+      idleWorkers = nil
+      initLock(idleLock)
+      inc forks
+
+    discard pthreadAtfork(nil, nil, forked)
 
   proc runJobs(w: ptr PumpWorker) {.thread.} =
     while true:
@@ -1319,6 +1335,7 @@ when compileOption("threads"):
       let w = cast[ptr PumpWorker](allocShared0(sizeof(PumpWorker)))
       initLock(w.lock)
       initCond(w.changed)
+      w.forks = forks
       try: createThread(w.thr, runJobs, w)
       except ResourceExhaustedError:
         deinitCond(w.changed)
@@ -1514,6 +1531,8 @@ when compileOption("threads"):
     ## Stop the pump, wait for its end, then free the connection and shared state.
     ## Idempotent per WebSocket (the sync ws guards on `open`).
     if p == nil: return
+    # One from before a fork is the parent's: here nothing drives it, nor ends it.
+    if p.worker.forks != forks: return
     p.stop.store(true)
     navi_h3_wake(p.conn)
     p.awaitPump()

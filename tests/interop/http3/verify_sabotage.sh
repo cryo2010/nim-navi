@@ -365,6 +365,8 @@ HOSTILE = [
     ("each WebSocket has a thread of its own", QUIC,
      "        p.worker = idleWorkers\n", "        p.worker = nil\n",
      {"sync": ["testManyWebSockets"]}),
+    ("a child process waits for its parent's threads", QUIC,
+     "    discard pthreadAtfork(nil, nil, forked)\n", "", {"sync": ["testFork"]}),
 ]
 SUITES = {"verify.sh": MUTANTS, "hostile.sh": HOSTILE}
 
