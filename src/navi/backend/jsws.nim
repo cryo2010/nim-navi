@@ -10,6 +10,7 @@ when not defined(js):
   {.error: "navi/backend/jsws is JavaScript-only; compile with `nim js` via `import navi/js`.".}
 
 import std/[asyncjs, deques, jsffi]
+from ../proto/ws import checkClose, checkText
 
 type
   WsMessageKind* = enum wmText, wmBinary, wmClose
@@ -45,6 +46,7 @@ const
   closeNormal* = 1000'u16
   closeGoingAway* = 1001'u16
   closeProtocolError* = 1002'u16
+  closeInvalidPayload* = 1007'u16  ## RFC 6455 7.4.1: text that is not valid UTF-8
   closeMessageTooBig* = 1009'u16   ## RFC 6455 7.4.1: a message exceeded a size limit
   closeNoStatus* = 1005'u16
     ## RFC 6455 7.1.5: surfaced (never sent on the wire) when a close frame carries
@@ -134,9 +136,11 @@ proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async
 proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} =
   ## Send a text (default) or binary message. Returns a (resolved) Future so the
   ## call site matches the native async backends (`await ws.send(...)`). Raises `IOError`
-  ## once the WebSocket is closed (or closing); the runtime would drop the message.
+  ## once the WebSocket is closed (or closing); the runtime would drop the message, and
+  ## `ValueError` for text that is not UTF-8.
   if not ws.open or jsReadyState(ws.raw) != 1:
     raise newException(IOError, "navi: send on a closed WebSocket")
+  if not binary: checkText(data)
   if binary: ws.raw.jsSendBin(toU8(data))
   else: ws.raw.jsSendText(cstring(data))
 
@@ -169,9 +173,9 @@ proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.asyn
   ## Close the connection. Idempotent. Returns a Future to match the native
   ## async backends (`await ws.close()`).
   ##
-  ## `code` must be one that may appear on the wire: 1005, 1006 and 1015 are
-  ## reserved for local use (RFC 6455 7.4.1) and raise `ValueError` -- but only
-  ## while a close frame would actually be sent. Once the socket is closed there is
+  ## `code` must be one that may appear on the wire (1000 to 1003, 1007 to 1014, 3000 to
+  ## 4999) and `reason` UTF-8 of up to 123 bytes. Anything else raises `ValueError`, but
+  ## only while a close frame would actually be sent. Once the socket is closed there is
   ## nothing to send, so mirroring a code `receive` reported (`ws.close(m.closeCode)`,
   ## which is 1005 or 1006 after a codeless close or an abrupt EOF) is a safe no-op.
   ## Same rule as the native clients; without it the runtime would throw its own
@@ -182,11 +186,7 @@ proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.asyn
   if not ws.open:
     ws.finish()
     return
-  if code == closeNoStatus or code == closeAbnormal or code == 1015'u16:
-    raise newException(ValueError, "navi: WebSocket close code " & $code &
-      " is reserved and must never be sent (RFC 6455 7.4.1)")
-  if reason.len > 123:               # as on the native clients (RFC 6455 5.5)
-    raise newException(ValueError, "navi: WebSocket control frame over 125 bytes")
+  checkClose(code, reason)
   ws.open = false
   ws.finish()
   if code == closeNormal or code in 3000'u16 .. 4999'u16:

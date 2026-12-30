@@ -36,7 +36,7 @@ await ws.close()
 
 It works on all four clients and takes `ws://` and `wss://` URLs. `http` and `https` are mapped to them.
 
-- `send` sends text. Pass `binary = true` to send bytes.
+- `send` sends text, which must be UTF-8, or it raises a `ValueError`. Pass `binary = true` to send bytes.
 - `receive` always returns a whole message. navi reassembles fragments and answers pings for you.
 - [Middleware](/guide/middleware) does not apply to `websocket()`.
 
@@ -59,9 +59,10 @@ A close is reported once. A `receive` after it, or after your own `close`, raise
 waiting while you close, and messages that had arrived but not been received are dropped. Once a WebSocket has
 failed, every later `receive` raises that error again.
 
-::: details Reserved codes
-1005, 1006 and 1015 never appear on the wire (RFC 6455, 7.4.1), so `close(code)` raises a `ValueError` for them
-while a frame would still go out. After the peer has closed, passing its code back with `ws.close(msg.closeCode)`
+::: details Codes and reasons that `close` takes
+`code` can be 1000 to 1003, 1007 to 1014, or 3000 to 4999 for your own use, and `reason` is UTF-8 of up to 123 bytes.
+`close` raises a `ValueError` for anything else while a frame would still go out. 1005, 1006 and 1015 never appear on
+the wire (RFC 6455, 7.4.1). After the peer has closed, passing its code back with `ws.close(msg.closeCode)`
 is a safe no-op.
 
 On `navi/js` the runtime sends no code but 1000 and 3000 to 4999. With any other, the frame has none.

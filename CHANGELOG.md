@@ -117,6 +117,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   not fit. A large frame also takes about its own size of memory, no longer four times that.
 
 ### Fixed
+- **A WebSocket refuses to send what the server has to refuse.** `send` and `write` raise
+  `ValueError` for text that is not UTF-8 (send it with `binary = true`), `close` for a reason
+  that is over 123 bytes or not UTF-8 and for every code but 1000 to 1003, 1007 to 1014 and
+  3000 to 4999, and `ping` for more than 125 bytes. All of that went out, and the server ended
+  the connection.
+- **Text from the server that is not UTF-8 closes a WebSocket with 1007**
+  (`closeInvalidPayload`), no longer with 1002.
 - **A streamed WebSocket message that is cut off raises.** When the connection was lost or
   closed between two fragments, `reader.each` ended as if the message were complete, so half a
   file was stored without an error. `each` and `readChunk` now raise `IOError`, and

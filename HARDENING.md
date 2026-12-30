@@ -303,8 +303,8 @@ consequences worth knowing when you set a cap:
   content-decoded (a `content-encoding` on the handshake's 2xx is ignored), so there
   is no decompression bomb for the cap to guard against there. Bound a WebSocket with
   `maxMessageBytes` on `websocket()` (a larger message closes with 1009 and raises
-  `WsMessageTooLarge`), and set it for untrusted servers, since it defaults to
-  unlimited.
+  `WsMessageTooLarge`), and set it for untrusted servers, since by default only a
+  single frame is limited, to 64 MiB.
 * **HTTP/3 buffered responses are capped per connection, not per request.** The h3
   driver enforces the cap while it buffers a whole response in C memory, and a shared
   h3 connection carries the cap of whichever client opened it. navi hands it the cap

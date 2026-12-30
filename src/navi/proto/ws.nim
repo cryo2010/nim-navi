@@ -94,6 +94,7 @@ const
   closeNormal* = 1000'u16
   closeGoingAway* = 1001'u16
   closeProtocolError* = 1002'u16
+  closeInvalidPayload* = 1007'u16  ## RFC 6455 7.4.1: text that is not valid UTF-8
   closeMessageTooBig* = 1009'u16   ## RFC 6455 7.4.1: a message exceeded a size limit
   closeNoStatus* = 1005'u16
     ## RFC 6455 7.1.5: surfaced (never sent on the wire) when a close frame carries
@@ -265,6 +266,9 @@ proc bufferLen*(d: WsDecoder): int = d.buf.len
   ## with the number of frames decoded.
 
 type
+  WsInvalidUtf8* = object of ValueError
+    ## The peer sent text or a close reason that is not valid UTF-8. The caller should
+    ## close with `closeInvalidPayload` (1007), see `closeCodeFor`.
   WsMessageTooLarge* = object of CatchableError
     ## A message would exceed the caller's `maxMessageBytes`. The caller should close with
     ## `closeMessageTooBig` (1009).
@@ -430,10 +434,11 @@ type
     buf: string
     fragmented: bool         ## a data message is open (a fin=false frame started it)
 
-proc isValidUtf8(s: openArray[char]): bool =
+proc isValidUtf8*(s: openArray[char]): bool =
   ## Strict UTF-8 well-formedness (RFC 3629): rejects overlong encodings, surrogate
   ## code points (U+D800..U+DFFF), values above U+10FFFF, and bad continuation bytes.
-  ## Used to fail a text message or close reason that is not valid UTF-8 (RFC 6455 8.1).
+  ## Used to fail a text message or close reason that is not valid UTF-8 (RFC 6455 8.1),
+  ## and to refuse to send one.
   ## Takes an `openArray` so the streaming scanner can validate a slice of a chunk
   ## in place, without copying it to join the bytes carried over from the last one.
   var i = 0
@@ -443,6 +448,12 @@ proc isValidUtf8(s: openArray[char]): bool =
       i + k < s.len and (uint8(s[i + k]) and 0xC0'u8) == 0x80'u8
     if b < 0x80'u8:
       inc i
+      when not defined(js):                                   # ASCII goes by the word
+        while i + 8 <= s.len:
+          var word: uint64
+          copyMem(addr word, unsafeAddr s[i], 8)
+          if (word and 0x8080808080808080'u64) != 0: break
+          i += 8
     elif b >= 0xC2'u8 and b <= 0xDF'u8:                       # 2-byte
       if not cont(1): return false
       i += 2
@@ -486,7 +497,7 @@ proc parseClose*(f: Frame): tuple[code: uint16, reason: string] =
   ## Validate a received close frame and split it into code and reason. A 1-byte
   ## body (RFC 6455 5.5.1), a code that must never appear on the wire (7.4), and a
   ## reason that is not valid UTF-8 (8.1) are protocol errors and raise
-  ## `ValueError`; the caller fails the connection with 1002.
+  ## `ValueError`; the caller fails the connection with `closeCodeFor`.
   ##
   ## RFC 6455 7.1.5: an absent status code surfaces as 1005 ("no status
   ## received"), not 1000, so a codeless close is distinguishable from an explicit
@@ -501,11 +512,33 @@ proc parseClose*(f: Frame): tuple[code: uint16, reason: string] =
       raise newException(ValueError, "navi: invalid WebSocket close code " & $result.code)
   result.reason = if f.payload.len > 2: f.payload[2 .. ^1] else: ""
   if not isValidUtf8(result.reason):     # RFC 6455 8.1: the close reason must be valid UTF-8
-    raise newException(ValueError, "navi: invalid UTF-8 in a WebSocket close reason")
+    raise newException(WsInvalidUtf8, "navi: invalid UTF-8 in a WebSocket close reason")
+
+const notText* = "navi: WebSocket text is not valid UTF-8; send other data as binary"
+
+proc checkText*(data: openArray[char]) =
+  ## Refuse to send text that is not valid UTF-8, on which the peer has to fail the
+  ## connection (RFC 6455 8.1).
+  if not isValidUtf8(data): raise newException(ValueError, notText)
+
+proc checkClose*(code: uint16, reason: string) =
+  ## Refuse to send a close frame that the peer has to take for a protocol error.
+  if not validCloseCode(code):
+    raise newException(ValueError, "navi: WebSocket close code " & $code &
+      " must not be sent (RFC 6455 7.4)")
+  if reason.len > 123:                   # with the code, what a control frame can hold
+    raise newException(ValueError, "navi: WebSocket close reason over 123 bytes")
+  if not isValidUtf8(reason):
+    raise newException(ValueError, "navi: WebSocket close reason is not valid UTF-8")
 
 proc closeCodeFor*(e: ref CatchableError): uint16 =
   ## What to tell the peer when `next` or `offer` has raised `e`.
-  if e of WsMessageTooLarge: closeMessageTooBig else: closeProtocolError
+  if e of WsMessageTooLarge: closeMessageTooBig
+  elif e of WsInvalidUtf8: closeInvalidPayload
+  else: closeProtocolError
+
+proc invalidText*(): ref WsInvalidUtf8 =
+  newException(WsInvalidUtf8, "navi: invalid UTF-8 in a WebSocket text message")
 
 proc held*(a: WsAssembler): int = a.buf.len
   ## The size so far of the fragmented message that is under way.
@@ -536,7 +569,7 @@ proc offer*(a: var WsAssembler, f: sink Frame, maxMessageBytes = 0,
     ## Complete the reassembled data message. A text message must be valid UTF-8
     ## (RFC 6455 8.1); a binary message is delivered as-is.
     if a.kind == wmText and not isValidUtf8(a.buf):
-      raise newException(ValueError, "navi: invalid UTF-8 in a WebSocket text message")
+      raise invalidText()
     result.ready = true
     result.message = WsMessage(kind: a.kind, data: move(a.buf))  # hand the buffer over
   if rejectMasked and f.masked:     # RFC 6455 5.1: a server->client frame must not be masked

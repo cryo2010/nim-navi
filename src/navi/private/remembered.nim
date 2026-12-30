@@ -40,6 +40,7 @@ proc again*(e: ref CatchableError): ref CatchableError {.gcsafe, raises: [].} =
       equal ClientClosedError
       equal ResponseTooLargeError
       equal WsMessageTooLarge
+      equal WsInvalidUtf8
       equal ProtocolError
       equal IOError
       equal ValueError

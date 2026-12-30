@@ -307,6 +307,60 @@ suite "the wire of a WebSocket, " & backendName:
             check errorOf(await r.readChunk()) == "IOError"      # and it stays that way
           discard peer.ended
 
+  test "nothing should be sent that the peer has to refuse":
+    let peer = startWsPeer(WsPeerPlan())
+    const long = "\u20ac".repeat(41)                       # 123 bytes
+    scenario:
+      let ws = await api(false).websocket(peer.url)
+      template refused(call: untyped) = check errorOf((call; true)) == "ValueError"
+      for code in [0, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65535]:
+        refused(await ws.close(uint16(code)))
+      refused(await ws.close(closeNormal, long & "."))
+      refused(await ws.close(closeNormal, "\xff"))
+      refused(await ws.send("caf\xe9"))
+      refused(await ws.ping("a".repeat(126)))
+      ws.stream(writer):
+        refused(await writer.write("\xff"))
+        await writer.write("\xe2\x82")                    # a code point in two halves
+        refused(await writer.write("a"))
+        await writer.write("\xac")
+      await ws.ping("a".repeat(125))
+      await ws.send("caf\xe9", binary = true)
+      await ws.close(4999, long)
+      await ws.close(0)                                    # nothing to send any more
+    let frames = peer.ended.frames
+    check frames.mapIt(it.payload) ==
+      @["\xe2\x82", "\xac", "", "a".repeat(125), "caf\xe9", closePayload(4999, long)]
+
+  test "text that ends in the middle of a code point should not be finished":
+    let peer = startWsPeer(WsPeerPlan())
+    scenario:
+      let ws = await api(false).websocket(peer.url)
+      template half() =
+        ws.stream(writer): await writer.write("\xe2\x82")
+      check errorOf((half(); true)) == "ValueError"
+      await ws.close()
+    check peer.ended.frames.mapIt(it.fin) == @[false]
+
+  test "text that is not UTF-8 should be answered with 1007":
+    for streamed in [false, true]:
+      for say in [part(opText, "caf\xe9"), part(opClose, closePayload(closeNormal, "\xff"))]:
+        checkpoint $(streamed, say.escape)
+        let peer = startWsPeer(WsPeerPlan(parts: says(say)))
+        scenario:
+          let ws = await api(false).websocket(peer.url)
+          template take() =
+            if streamed:
+              let r = await ws.stream()
+              discard await r.readChunk()
+            else: discard await ws.receive()
+          for _ in 1 .. 2:
+            try:
+              take()
+              check false
+            except ValueError as e: check "invalid UTF-8" in e.msg
+        check peer.ended.frames[^1].payload == closePayload(closeInvalidPayload)
+
   test "a tunnel that the answer to the handshake ends should read as 1006 (h2)":
     let peer = startWsPeer(WsPeerPlan(h2: true, ends: peNoTunnel))
     scenario:

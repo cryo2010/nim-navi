@@ -178,7 +178,15 @@ proc closedRound(api: Navi) {.async.} =
   why = ""
   try: await wordy.close(closeNormal, repeat('x', 124))
   except ValueError as e: why = e.msg
-  doAssert "over 125 bytes" in why, why
+  doAssert "over 123 bytes" in why, why
+  template refused(call: untyped) =
+    why = ""
+    try: call
+    except ValueError as e: why = e.msg
+    doAssert why.len > 0
+  refused: await wordy.send("caf\xe9")
+  refused: await wordy.close(5000)
+  refused: await wordy.close(closeNormal, "\xff")
   await wordy.send("still open")
   doAssert (await wordy.receive()).data == "still open"
   await wordy.close(closeNormal, repeat('x', 123))

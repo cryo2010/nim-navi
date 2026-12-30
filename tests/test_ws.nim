@@ -1015,9 +1015,9 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
   # body surfaced as a clean `wmClose` and was echoed back verbatim. It now runs
   # the same checks `receive` does, and a bad frame fails the connection with a
   # 1002 close of its own instead of mirroring the malformed one back (#283).
-  template badCloseAtOpen(trigger: string) =
+  template badCloseAtOpen(trigger: string, code = closeProtocolError) =
     ## Drive `stream()` straight onto the bad close `trigger` produces, and assert
-    ## the client answered 1002 and tore the transport down.
+    ## the client answered `code` and tore the transport down.
     var th: Thread[WsSrv]
     var port: int
     var sawEof = false
@@ -1030,11 +1030,11 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     expect ValueError:
       discard ws.stream()
     joinThread(th)
-    check reply == closePayload(closeProtocolError)   # 1002, not the frame echoed
+    check reply == closePayload(code)                 # not the frame echoed
     check sawEof                                      # torn down, not leaked
     ws.close()
 
-  template badCloseMidMessage(trigger: string) =
+  template badCloseMidMessage(trigger: string, code = closeProtocolError) =
     ## The same, for a bad close that interrupts a message already being streamed.
     var th: Thread[WsSrv]
     var port: int
@@ -1049,9 +1049,9 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
     check r.readChunk() == "aa"                # the opening fragment
     expect ValueError:
       discard r.readChunk()                    # the bad close
-    check r.closeCode == closeProtocolError    # what `receive` would report too
+    check r.closeCode == code                  # what `receive` would report too
     joinThread(th)
-    check reply == closePayload(closeProtocolError)
+    check reply == closePayload(code)
     check sawEof
     ws.close()
 
@@ -1061,8 +1061,8 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
   test "stream() should answer a 1-byte close payload with 1002":
     badCloseAtOpen("closeshort")
 
-  test "stream() should answer a close with an invalid-UTF-8 reason with 1002":
-    badCloseAtOpen("closeutf8")
+  test "stream() should answer a close with an invalid-UTF-8 reason with 1007":
+    badCloseAtOpen("closeutf8", closeInvalidPayload)
 
   test "stream() should answer a masked close frame with 1002":
     badCloseAtOpen("closemasked")              # RFC 6455 5.1: never masked
@@ -1070,8 +1070,8 @@ suite "websocket streaming close validation (RFC 6455 5.5.1 / 7.4)":
   test "readChunk should answer an invalid close code mid-message with 1002":
     badCloseMidMessage("midclosebad")
 
-  test "readChunk should answer an invalid-UTF-8 close reason mid-message with 1002":
-    badCloseMidMessage("midcloseutf8")
+  test "readChunk should answer an invalid-UTF-8 close reason mid-message with 1007":
+    badCloseMidMessage("midcloseutf8", closeInvalidPayload)
 
   test "readChunk should answer a masked close mid-message with 1002":
     # Rejected a step earlier than the others (in `readDataFrame`, before the close
@@ -1326,6 +1326,37 @@ suite "websocket handshake head cap (#406)":
       msg = e.msg
     check "maxHeaderListBytes" in msg
     joinThread(th)
+
+  test "the UTF-8 check should find a bad byte at any offset":
+    # (ASCII is skipped eight bytes at a time)
+    for n in 1 .. 40:
+      check isValidUtf8("a".repeat(n))
+      for i in 0 ..< n:
+        var s = "a".repeat(n)
+        s[i] = '\xff'
+        check not isValidUtf8(s)
+        s = "a".repeat(i) & "\u20ac" & "a".repeat(n - i)
+        check isValidUtf8(s)
+        s[i + 1] = 'a'
+        check not isValidUtf8(s)
+
+  test "closeCodeFor should tell the kinds of errors apart":
+    template code(value: untyped): uint16 =
+      block:
+        var got = 0'u16
+        try: discard value
+        except CatchableError as e: got = closeCodeFor(e)
+        got
+    var a: WsAssembler
+    check code(a.offer(Frame(fin: true, opcode: opText, payload: "\xff"))) ==
+      closeInvalidPayload
+    check code(parseClose(Frame(fin: true, opcode: opClose,
+                                        payload: closePayload(1000, "\xff")))) ==
+      closeInvalidPayload
+    check code(parseClose(Frame(fin: true, opcode: opClose,
+                                        payload: closePayload(1006)))) == closeProtocolError
+    check code(a.offer(Frame(fin: true, opcode: opBinary, payload: "abc"), 2)) ==
+      closeMessageTooBig
 
 suite "websocket incremental UTF-8 validation, chunk splits (#414)":
   # `scanUtf8` validates each chunk in place from an offset instead of joining the

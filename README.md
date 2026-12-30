@@ -1308,10 +1308,16 @@ its values never appear on the wire:
 The same codes surface on the streaming path (`WsReader.closeCode`) and on `navi/js`.
 Because 1005 and 1006 are reserved for local use they are never written into a close
 frame: navi's echo of a codeless close is itself a close frame with an empty body, and
-`close(code)` rejects 1005/1006/1015 while a frame would still go out. (On `navi/js` the
+`close(code)` raises `ValueError` for them, as for every code but 1000 to 1003, 1007 to 1014
+and 3000 to 4999, while a frame would still go out. (On `navi/js` the
 runtime sends no code but 1000 and 3000 to 4999: with any other the frame has none.) Mirroring a
 received code back on teardown (`ws.close(msg.closeCode)`) is a safe no-op: the socket
 is already closed by then, so nothing is sent.
+
+Text has to be UTF-8, and the reason of a close as well, with at most 123 bytes: `send` and
+`close` raise `ValueError` for anything else, since the peer would have to end the connection.
+Send other data with `binary = true`. Text from the peer that is not UTF-8 raises `ValueError`
+too, and closes with 1007.
 
 To negotiate a subprotocol, offer it in the `headers` argument and read the server's
 choice from `ws.protocol` ("" for none); `ws.headers` has the whole handshake response.
@@ -1405,8 +1411,8 @@ A close can end a streamed read instead of a message: the reader's `kind` is the
 `wmClose` and `reader.closeCode` carries the reason -- the peer's code, `closeNoStatus`
 (1005) when it sent none, or `closeAbnormal` (1006) when the transport just ended with
 no close frame. The same three codes come back from `receive` as `msg.closeCode`, and
-`closeNormal`/`closeGoingAway`/`closeProtocolError`/`closeMessageTooBig`/`closeNoStatus`/
-`closeAbnormal` are exported by all four clients. 1005, 1006 and 1015 are reserved for
+`closeNormal`/`closeGoingAway`/`closeProtocolError`/`closeInvalidPayload`/
+`closeMessageTooBig`/`closeNoStatus`/`closeAbnormal` are exported by all four clients. 1005, 1006 and 1015 are reserved for
 local use (RFC 6455 7.4.1), so `close()` refuses to send them -- but only while a frame
 would actually go out, which makes mirroring a reported code back (`ws.close(msg.closeCode)`)
 a safe no-op after the peer has already closed.
