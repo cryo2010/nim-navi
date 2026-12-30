@@ -102,8 +102,10 @@ proc path*(u: Url): string =
   if u.raw.path.len == 0: "/" else: u.raw.path
 
 proc requestTarget*(u: Url): string =
-  ## The origin-form target sent on the request line: path plus query.
-  result = if u.raw.path.len == 0: "/" else: u.raw.path
+  ## The origin-form target sent on the request line: path plus query. It always starts
+  ## with a slash, since `absoluteTarget` puts it right after the host.
+  result = u.raw.path
+  if not result.startsWith('/'): result.insert("/", 0)
   if u.raw.query.len > 0:
     result.add('?')
     result.add(u.raw.query)
@@ -133,10 +135,45 @@ proc join*(prefix: string, target: string): Url =
   if not base.endsWith('/'): base.add('/')
   return parseUrl(base & target.strip(leading = true, trailing = false, chars = {'/'}))
 
+proc removeDotSegments(path: string): string =
+  ## RFC 3986 5.2.4: `path` with its `.` and `..` segments worked in. `..` stops at the
+  ## root, and an absolute path stays one.
+  let absolute = path.startsWith('/')
+  let segments = path.split('/')
+  var kept: seq[string]
+  for i in ord(absolute) .. segments.high:
+    let segment = segments[i]
+    if segment == ".." and kept.len > 0: discard kept.pop()
+    if segment notin [".", ".."]: kept.add segment
+    elif i == segments.high: kept.add ""      # "/a/b/.." is the directory "/a/"
+  (if absolute: "/" else: "") & kept.join("/")
+
 proc resolve*(base: Url, location: string): Url =
   ## Resolve a redirect target (absolute or relative) against `base`, per
   ## RFC 3986. An absolute `location` replaces the base outright.
-  Url(raw: combine(base.raw, parseUri(location)))
+  ##
+  ## Not `uri.combine`: that one turns `/a/../../b` into `b`, without the slash. Sent to a
+  ## proxy as `http://a.test` & `b`, it names another host (#531).
+  let target = parseUri(location)
+  let sameScheme = target.scheme.len == 0 or
+                   cmpIgnoreCase(target.scheme, base.raw.scheme) == 0
+  if not sameScheme or target.hostname.len > 0:
+    result.raw = target
+    if target.scheme.len == 0: result.raw.scheme = base.raw.scheme
+    result.raw.path = removeDotSegments(target.path)
+    return
+  # No authority: that of the base, also for `https:///y` against https.
+  result = base
+  result.raw.anchor = target.anchor
+  if target.path.len == 0:
+    if target.query.len > 0: result.raw.query = target.query
+    return
+  result.raw.query = target.query
+  var path = target.path
+  if not path.startsWith('/'):               # relative to the directory of the base
+    path = base.raw.path[0 .. base.raw.path.rfind('/')] & path
+    if not path.startsWith('/'): path.insert("/", 0)
+  result.raw.path = removeDotSegments(path)
 
 proc withQuery*(u: Url, params: openArray[(string, string)]): Url =
   ## Return a copy of `u` with `params` appended to the query string.

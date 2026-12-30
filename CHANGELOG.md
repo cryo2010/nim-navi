@@ -119,6 +119,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   can forge one, and so could put a session of their own in place of yours. Without TLS a
   server can now neither replace, delete nor shadow a `Secure` cookie, nor set one, as
   RFC 6265bis 5.7 demands (#537).
+- **A redirect with `..` segments can no longer send credentials to another host through an
+  http proxy.** `Location: /a/../../.evil.test/` lost its leading slash, so that navi asked
+  the proxy for `http://a.test.evil.test/`, `Authorization` and cookies included. Without a
+  proxy the request line was invalid. A `Location` is now resolved exactly as RFC 3986
+  says (#531).
 - **sync: nothing is written to a WebSocket's connection after `close`.** A `receive` after
   your own `close` still worked through what had arrived before, and answered a ping among
   it. The pong went to the closed descriptor, which may have been another socket of the

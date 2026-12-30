@@ -112,6 +112,7 @@ suite "hostile text reaches no Defect":
       total: discard store.lookup(req)
       total:
         let r = redirectRequest(req, 302, s)
+        check r.url.requestTarget.startsWith("/")
         discard r.url.absoluteTarget
         discard r.url.originKey
       total:

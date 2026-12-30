@@ -70,6 +70,48 @@ suite "a redirect hop must name a host (#435)":
       "b.test"
     check redirectRequest(req(GET, "https://a.test/x"), 302, "/y").url.host == "a.test"
 
+suite "a Location is resolved as RFC 3986 says (#531)":
+  proc target(base, location: string): string =
+    $redirectRequest(req(GET, base), 302, location).url
+
+  test "the examples of RFC 3986 5.4 hold":
+    for (location, expected) in {
+        "g": "http://a/b/c/g", "./g": "http://a/b/c/g", "g/": "http://a/b/c/g/",
+        "/g": "http://a/g", "//g": "http://g", "?y": "http://a/b/c/d;p?y",
+        "g?y": "http://a/b/c/g?y", "#s": "http://a/b/c/d;p?q#s", "g#s": "http://a/b/c/g#s",
+        "g?y#s": "http://a/b/c/g?y#s", ";x": "http://a/b/c/;x", "g;x": "http://a/b/c/g;x",
+        ".": "http://a/b/c/", "./": "http://a/b/c/", "..": "http://a/b/", "../": "http://a/b/",
+        "../g": "http://a/b/g", "../..": "http://a/", "../../": "http://a/",
+        "../../g": "http://a/g", "../../../g": "http://a/g", "../../../../g": "http://a/g",
+        "/./g": "http://a/g", "/../g": "http://a/g", "g.": "http://a/b/c/g.",
+        ".g": "http://a/b/c/.g", "g..": "http://a/b/c/g..", "..g": "http://a/b/c/..g",
+        "./../g": "http://a/b/g", "./g/.": "http://a/b/c/g/", "g/./h": "http://a/b/c/g/h",
+        "g/../h": "http://a/b/c/h", "g;x=1/./y": "http://a/b/c/g;x=1/y",
+        "g;x=1/../y": "http://a/b/c/y", "g?y/./x": "http://a/b/c/g?y/./x",
+        "g?y/../x": "http://a/b/c/g?y/../x"}:
+      checkpoint location
+      check target("http://a/b/c/d;p?q", location) == expected
+
+  test "dot segments never take the slash that ends the host":
+    for location in ["/a/../../.evil.test/", "/../.evil.test/", "../../.evil.test/", "/..",
+                     "/.", "..", "/a/../..", ".evil.test/", "//a.test/../.evil.test/",
+                     "http://a.test/a/../../.evil.test/", "/a/..//../..//.evil.test/"]:
+      for base in ["http://a.test", "http://a.test/", "http://a.test/x/y"]:
+        checkpoint base & " " & location
+        let r = redirectRequest(req(GET, base), 302, location)
+        check r.url.requestTarget.startsWith("/")
+        check r.url.absoluteTarget.startsWith("http://a.test/")
+        check parseUrl(r.url.absoluteTarget).host == "a.test"
+
+  test "a base with an IPv6 address keeps its brackets":
+    check target("http://[::1]:8080/x", "/y") == "http://[::1]:8080/y"
+    check target("http://[::1]:8080/x/y", "../z") == "http://[::1]:8080/z"
+
+  test "a path without a slash gets one on the request line":
+    var u = parseUrl("http://a.test/")
+    u.raw.path = ".evil.test/"                      # as a middleware may set it
+    check u.absoluteTarget == "http://a.test/.evil.test/"
+
 suite "redirect method rewriting":
   test "303 should switch any method to GET and drop the body":
     let r = redirectRequest(req(POST, "https://a.test/x"), 303, "https://a.test/y")
