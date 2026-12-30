@@ -1,7 +1,8 @@
 /* A getaddrinfo for tests: a name that starts with "silent" gets no answer until
  * navi_test_dns_answer, and is 127.0.0.1 then; so is one that starts with "lost", but only
- * the first who asks has to wait; "missing.test" does not exist. The rest is the system's. Nobody waits longer than 20 s
- * in all, so that a test fails, rather than hangs, when navi does. */
+ * the first who asks after a navi_test_dns_answer(0) has to wait; "missing.test" does not
+ * exist. The rest is the system's. Nobody waits longer than 20 s in all, so that a test
+ * fails, rather than hangs, when navi does. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -45,6 +46,7 @@ int getaddrinfo(const char *host, const char *service, const struct addrinfo *hi
 void navi_test_dns_answer(int on) {
   pthread_mutex_lock(&lock);
   answering = on;
+  if (!on) lost = late = 0;
   pthread_cond_broadcast(&changed);
   pthread_mutex_unlock(&lock);
 }

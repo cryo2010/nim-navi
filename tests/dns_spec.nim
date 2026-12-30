@@ -35,9 +35,20 @@ proc age() =
       l.since = l.since - initDuration(milliseconds = joinMs)
       l = l.next
 
+proc silence() =
+  ## No answers from now on. The lookups of the test before, which may have been this one
+  ## (`checkmate --loop-in-process`), end first: who asks for the same name would share them.
+  answerDns(1)
+  for _ in 1 .. 5_000:
+    var ended: bool
+    withLock lock: ended = lookups == nil
+    if ended: break
+    discard poll(nil, 0, 1)
+  answerDns(0)
+
 suite "a name server that does not answer, " & backendName:
   test "a lookup should end with the caller's time, and serve the next caller":
-    answerDns(0)
+    silence()
     let api = bounded(connect = 30)
     let before = asked()
     check "timed out" in api.whyNot("http://silent-1.test/")
@@ -54,7 +65,7 @@ suite "a name server that does not answer, " & backendName:
     sync api.close()
 
   test "a datagram that was lost should not fail the next tries as well":
-    answerDns(0)
+    silence()
     let peer = startHeads(answer(200, body = "hello"))
     let api = bounded(connect = 100)
     let url = "http://lost.test:" & $peer.port & "/"
@@ -67,7 +78,7 @@ suite "a name server that does not answer, " & backendName:
     answerDns(1)
 
   test "the total timeout and a proxy's name should be covered":
-    answerDns(0)
+    silence()
     for connect in [0, 60_000]:
       let api = bounded(connect, total = 30)
       check "timed out" in api.whyNot("http://silent-2.test/")
@@ -78,7 +89,7 @@ suite "a name server that does not answer, " & backendName:
     answerDns(1)
 
   test "the lookup for a redirect should get what the first request left of the limit":
-    answerDns(0)
+    silence()
     let slow = startHops() & "/slow-to-name"
     for streamed in [false, true]:
       let api = bounded(connect = 60_000, total = if streamed: 0 else: 2_000)
@@ -92,7 +103,7 @@ suite "a name server that does not answer, " & backendName:
     answerDns(1)
 
   test "many silent names should not hold up the others, or lose anybody":
-    answerDns(0)
+    silence()
     let api = bounded(connect = 1)
     for i in 1 .. 100: check "timed out" in api.whyNot("http://silent-n" & $i & ".test/")
     api.config.timeouts.connect = 5_000
@@ -113,7 +124,7 @@ suite "a name server that does not answer, " & backendName:
 
   when declared(givenUpLater):
     test "the event loop should go on, and a cancel or a close should end the wait":
-      answerDns(0)
+      silence()
       let api = bounded()
       let token = newCancelToken()
       givenUpLater(token)                     # which takes a turn of the loop
@@ -142,7 +153,7 @@ when backendName == "sync":
     proc threads(): int = withLock lock: result = started
 
     test "a silent name should have three lookups at most":
-      answerDns(0)
+      silence()
       let before = asked()
       var tickets: seq[ptr Ticket]
       for i in 1 .. 6:
@@ -153,7 +164,7 @@ when backendName == "sync":
       answerDns(1)
 
     test "64 lookups should run at a time, not counting those that were given up":
-      answerDns(0)
+      silence()
       let before = asked()
       var tickets: seq[ptr Ticket]
       for i in 1 .. maxWanted + 10: tickets.add ask("silent-w" & $i & ".test")
@@ -188,7 +199,7 @@ when backendName == "sync":
       check sigismember(mine, SIGTERM) == 0      # and the caller has its own back
 
     test "there should be 512 threads at most, and few once they are idle":
-      answerDns(0)
+      silence()
       let before = asked()
       var last: ptr Ticket
       for i in 1 .. maxResolvers + 50:
