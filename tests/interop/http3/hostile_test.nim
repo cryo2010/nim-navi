@@ -260,8 +260,9 @@ proc testProducerFails() =
 proc testFlood() =
   ## More datagrams than one can read keep no request from its limits, nor from its answer.
   for (total, read) in [(500, 0), (0, 500)]:
-    let api = client(total = total, read = read)
-    api.served("/ok")
+    let api = client()
+    api.served("/ok")                              # the handshake is not what is timed
+    (api.config.timeouts.total, api.config.timeouts.read) = (total, read)
     flood = 1
     var why = ""
     let ms = timed:
