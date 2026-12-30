@@ -401,7 +401,7 @@ when defined(naviHttp3):
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,
                              req.bodyStream, fwdTrl, deadlineMs = leftMs(),
                              readMs = client.config.readMs,
-                             maxBody = uint64(max(0, client.config.maxResponseBytes)))
+                             maxBody = max(0, client.config.maxResponseBytes))
         client.h3conns[].withValue(origin, e):
           if e.conn == conn: e.lastUse = epochTime()
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)

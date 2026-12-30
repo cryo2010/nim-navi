@@ -20,6 +20,7 @@ from std/times import inMilliseconds
 import pkg/chronos
 import ../core/response   # ResponseTooLargeError, used by the shared quic_common fragment
 import ../core/cancel     # Request.abort
+from ../core/headers import wireCap
 import ./quic, ./lifetime, ./timing
 export quic
 

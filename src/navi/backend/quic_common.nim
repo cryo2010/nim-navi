@@ -82,7 +82,7 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
                     headers: seq[(string, string)], body: string,
                     producer: proc(): string {.closure, raises: [CatchableError].} = nil,
                     trailers: seq[(string, string)] = @[],
-                    abort: CancelToken = nil, readMs = 0, maxBody: uint64 = 0):
+                    abort: CancelToken = nil, readMs = 0, maxBody = 0):
                     Future[Http3Response] {.async.} =
   ## Run one buffered HTTP/3 request on the shared connection, concurrently with
   ## others. Awaits the whole response. The request body is buffered (`body`) or
@@ -116,7 +116,8 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   if pe != nil: GC_ref(pe)
   let sid = navi_h3_submit(qc.c, verb.cstring, path.cstring, reqHdr.cstring, bp,
                            csize_t(if streamed: 0 else: b.len), pull, cast[pointer](pe),
-                           reqTrl.cstring, 1, culonglong(maxBody))
+                           reqTrl.cstring, 1, culonglong(maxBody),
+                           culonglong(wireCap(maxBody)))
   if sid < 0:
     if pe != nil: GC_unref(pe)
     raise newException(QuicError, "navi HTTP/3 submit failed")
@@ -226,7 +227,7 @@ proc submitStream*(qc: QuicConn, verb, path: string,
   # which raises the same `ResponseTooLargeError`.
   result = navi_h3_submit(qc.c, verb.cstring, path.cstring, reqHdr.cstring, bp,
                           csize_t(if pull != nil: 0 else: b.len), pull, pullEnv,
-                          reqTrl.cstring, 0, 0)
+                          reqTrl.cstring, 0, 0, 0)
   if result >= 0: qc.unread.incl result
   wake(qc)
 

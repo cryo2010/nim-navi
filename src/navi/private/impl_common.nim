@@ -893,7 +893,7 @@ when defined(naviHttp3):
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
                                      req.bodyStream, fwdTrl, req.abort,
                                      client.config.readMs,
-                                     uint64(max(0, client.config.maxResponseBytes)))
+                                     max(0, client.config.maxResponseBytes))
       result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
       result.trailers = initHeaders(r.trailers)
     except QuicError:

@@ -18,7 +18,7 @@ when not defined(naviHttp3):
 
 import std/[strutils, os, times, monotimes]
 import ../core/altsvc
-from ../core/headers import maxHeaderListBytes
+from ../core/headers import maxHeaderListBytes, wireCap
 import ../core/response   # ResponseTooLargeError, raised when a body exceeds maxResponseBytes
 import ./api              # TlsConfig: the full TLS policy the QUIC leg honours (#419)
 import ./timing           # establishMs precedence + shared timeout wording
@@ -228,9 +228,10 @@ proc navi_h3_enable_wake(c: pointer) {.importc, cdecl.}
 proc navi_h3_submit*(c: pointer, verb, path, reqHeaders: cstring, body: ptr char,
                      bodyLen: csize_t, pull: H3BodyPull, pullEnv: pointer,
                      reqTrailers: cstring, buffered: cint,
-                     maxBody: culonglong): int64 {.importc, cdecl.}
+                     maxBody, maxEncoded: culonglong): int64 {.importc, cdecl.}
   ## Returns the stream id, or -1. `buffered` = 1 for a response that is taken as a whole:
-  ## no more than `maxBody` of its body is kept (0 = unlimited). A streaming read caps
+  ## no more than `maxBody` of its body is kept (0 = unlimited), or `maxEncoded` if it has a
+  ## Content-Encoding. A streaming read caps
   ## its body navi-side.
 proc navi_h3_stream_done*(c: pointer, sid: int64): cint {.importc, cdecl.}
 proc navi_h3_stream_reset*(c: pointer, sid: int64): cint {.importc, cdecl.}
@@ -794,7 +795,7 @@ proc request*(c: QuicConn, verb: string, path = "/",
               headers: openArray[(string, string)] = [], body = "",
               producer: proc(): string {.closure, raises: [CatchableError].} = nil,
               trailers: openArray[(string, string)] = [],
-              deadlineMs = 0, readMs = 0, maxBody: uint64 = 0):
+              deadlineMs = 0, readMs = 0, maxBody = 0):
               Http3Response =
   ## Issue an HTTP/3 request on an open connection and return status, body, and
   ## response headers and trailers. `verb` is the method (GET/POST/PUT/...), `headers`
@@ -838,7 +839,8 @@ proc request*(c: QuicConn, verb: string, path = "/",
   let bp = if not streamed and b.len > 0: cast[ptr char](addr b[0]) else: nil
   let sid = navi_h3_submit(c.handle, verb.cstring, path.cstring, reqHdr.cstring, bp,
                            csize_t(if streamed: 0 else: b.len), pull, cast[pointer](pe),
-                           reqTrl.cstring, 1, culonglong(maxBody))
+                           reqTrl.cstring, 1, culonglong(maxBody),
+                           culonglong(wireCap(maxBody)))
   if sid < 0:
     raise newException(QuicError, "navi HTTP/3 submit failed")
   var stalled = deadlineAfter(readMs)
@@ -948,7 +950,7 @@ proc submitStream*(c: QuicConn, verb, path: string,
   # `maxResponseBytes` is enforced navi-side per chunk by stream_download's
   # `CappedDecoder`, which raises the same `ResponseTooLargeError`.
   navi_h3_submit(c.handle, verb.cstring, path.cstring, reqHdr.cstring, nil,
-                 csize_t(0), nil, nil, reqTrl.cstring, 0, 0)
+                 csize_t(0), nil, nil, reqTrl.cstring, 0, 0, 0)
 
 type H3Turn* = proc(): int {.closure, raises: [CatchableError].}
   ## Runs before each wait of a streaming read, on the same thread. Yields the longest
