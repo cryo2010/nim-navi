@@ -333,7 +333,7 @@ when defined(ssl):
         await t.flushOut()
       of SSL_ERROR_ZERO_RETURN:
         return ""                            # peer sent close_notify
-      of SSL_ERROR_SSL:
+      of SSL_ERROR_SSL:                      # (never the transport's end: see `feedIn`)
         raise newException(IOError, "navi: TLS read failed")
       else:
         t.uncleanEof = true

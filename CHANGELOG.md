@@ -557,6 +557,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A cleartext response cut short by a reset is an error.** Without a `Content-Length` or
   chunked framing it came back as a complete 200 with whatever had arrived. A plain close
   still ends such a body, as HTTP/1.1 has it (#522).
+- **sync, asyncdispatch: a pooled TLS connection that the server drops without a close_notify is a
+  stale one.** With OpenSSL 3 a request that met it failed with "TLS read failed", where it
+  is sent again if that is safe, and raises a `KeepAliveRaceError` otherwise (#524).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

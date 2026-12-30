@@ -648,7 +648,7 @@ when defined(ssl):
         if n < 0 and (e == EAGAIN or e == EWOULDBLOCK): tsWantRead
         else: tsUncleanEnd
       else: tsUncleanEnd
-    of SSL_ERROR_SSL: tsFailed
+    of SSL_ERROR_SSL: (if transportEnded(): tsUncleanEnd else: tsFailed)
     else: tsUncleanEnd          # any other code -> treat as EOF, unauthenticated
 
   const maxRecordsPerRead* = 8

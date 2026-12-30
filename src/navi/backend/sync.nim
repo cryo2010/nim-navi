@@ -791,11 +791,12 @@ when defined(ssl):
     if err != SSL_ERROR_ZERO_RETURN and hopEnded(c.hop):
       c.markUncleanEof()
       return 0
+    if err == SSL_ERROR_SSL and not transportEnded():
+      raise newException(IOError, "navi: TLS read failed")
     case err
     of SSL_ERROR_ZERO_RETURN: 0            # peer sent close_notify: clean EOF
     of SSL_ERROR_WANT_READ: sslWantsRead
     of SSL_ERROR_WANT_WRITE: sslWantsWrite
-    of SSL_ERROR_SSL: raise newException(IOError, "navi: TLS read failed")
     else:
       # The transport ended or failed. Reported as a close, so an EOF before any
       # response keeps being classified as a keep-alive race and replayed, but it

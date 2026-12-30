@@ -82,13 +82,18 @@ proc badAnswerSpec(name, base: string) =
           check requests.load == before + 1
           await api.close()
 
-    test "a request should be sent again when its pooled connection ends before a response":
-      scenario:
-        let api = newApi()
-        let first = (await api.get("/first")).body
-        check (await api.get("/first")).body notin ["", first]
-        check (await api.put("/first", body = "x")).status == 200
-        await api.close()
+    for path in ["/first", "/drop"]:
+      test "a request should be sent again when its pooled connection ends before a response: " & path:
+        # Over TLS with a close_notify, and without one (#524).
+        scenario:
+          let api = newApi()
+          let first = (await api.get(path)).body
+          check (await api.get(path)).body notin ["", first]
+          let key = initHeaders({"idempotency-key": "k"})
+          check (await api.post(path, body = "x", headers = key)).status == 200
+          api.config.retry.noReplay = true
+          expect KeepAliveRaceError: discard await api.post(path, body = "x", headers = key)
+          await api.close()
 
 badAnswerSpec("cleartext", startOrigin(tls = false))
 when defined(ssl): badAnswerSpec("TLS", startOrigin(tls = true))
