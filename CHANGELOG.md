@@ -123,6 +123,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   it is (#563).
 - **SSE: an event from a server that ends its lines with CR arrives at once.** Each was held
   back until the next byte came, and the last one before the connection ended was lost (#556).
+- **A raw `deflate` body no longer fails in `stream()` and sinks when its first byte arrives
+  alone.** The choice between zlib and raw was made on whatever the first read held; it now
+  waits for two bytes (#555).
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends

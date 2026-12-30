@@ -207,9 +207,9 @@ type
     scratch: string          ## reused decode-output buffer (grown once, not per chunk)
     lastOut: int             ## size of the previous decode output, to pre-reserve the
                              ## next one and avoid growing it from empty every chunk
-    allowRawRetry: bool      ## a `deflate` decoder may fall back to raw (headerless)
-                             ## deflate if the auto-detecting decoder fails on chunk 1
-    triedRaw: bool           ## already switched to raw window bits (retry only once)
+    unsure: bool             ## a `deflate` body that has yet to show its first two
+                             ## bytes, which tell zlib from raw; see `isWrapped`
+    head: string             ## `unsure` only: the first byte, if that is all there is
     case kind: DecoderKind
     of dkZlib: zs: ZStream
     of dkBrotli: brs: BrotliState
@@ -220,18 +220,25 @@ const decodeScratchSize = 16384
 
 proc `=destroy`(d: var StreamDecoderObj) =
   # A custom `=destroy` suppresses the compiler's field destruction, so the managed
-  # `scratch` string must be freed explicitly or it leaks (one buffer per decoder).
+  # strings must be freed explicitly or they leak (one buffer per decoder).
   `=destroy`(d.scratch)
+  `=destroy`(d.head)
   case d.kind
   of dkZlib: discard inflateEnd(addr d.zs)
   of dkBrotli: (if d.brs != nil: brotliDestroy(d.brs))
   of dkZstd: (if d.zds != nil: discard zstdFree(d.zds))
 
-proc newZlibDecoder(windowBits: cint, allowRawRetry = false): StreamDecoder =
-  result = StreamDecoder(kind: dkZlib, scratch: newString(decodeScratchSize),
-                         allowRawRetry: allowRawRetry)
-  if inflateInit2(addr result.zs, windowBits, "1", cint(sizeof(ZStream))) != zOk:
+proc startZlib(d: StreamDecoder, windowBits: cint) =
+  if inflateInit2(addr d.zs, windowBits, "1", cint(sizeof(ZStream))) != zOk:
     raise newException(ValueError, "navi: zlib inflateInit failed")
+
+proc isWrapped(first, second: char): bool =
+  ## Whether a body that starts like this has a zlib (RFC 1950 2.2) or gzip header. The
+  ## first byte of a raw deflate body never has the 8 of a zlib header in its low half: a
+  ## stored block, with a bit set in the padding, which encoders leave zero.
+  let (a, b) = (int(first), int(second))
+  (a and 0x0F) == 8 and a shr 4 <= 7 and (a shl 8 or b) mod 31 == 0 or
+    a == 0x1F and b == 0x8B
 
 proc emitScratch(d: StreamDecoder, result: var string, produced, capRemaining: int) {.inline.} =
   ## Shared per-iteration output step for every codec: append the `produced` bytes
@@ -264,9 +271,16 @@ template decodeLoop(d: StreamDecoder, input: openArray[byte], capRemaining: int,
     res
 
 proc updateZlib(d: StreamDecoder, input: openArray[byte], capRemaining: int): string =
+  if d.unsure:
+    for b in input: d.head.add char(b)
+    if d.head.len > 0: d.state = dsMidMember
+    if d.head.len < 2: return ""
+    d.unsure = false
+    d.startZlib(if isWrapped(d.head[0], d.head[1]): wbAuto else: wbRaw)
+    let all = move d.head
+    return d.updateZlib(all.toOpenArrayByte(0, all.high), capRemaining)
   # `input` is a contiguous, GC-owned buffer that is stable for this synchronous
   # call, so point the FFI straight at it -- no throwaway copy.
-  let isFirst = d.state == dsIdle
   if d.state != dsDone and input.len != 0:
     d.zs.nextIn = cast[ptr uint8](unsafeAddr input[0])
     d.zs.availIn = cuint(input.len)
@@ -279,18 +293,6 @@ proc updateZlib(d: StreamDecoder, input: openArray[byte], capRemaining: int): st
       # possible", which is not an error, just the end of what this chunk yields.
       break
     if ret != zOk and ret != zStreamEnd:
-      if d.allowRawRetry and isFirst and not d.triedRaw and result.len == 0:
-        # A raw (headerless) deflate body fails under the header-detecting decoder.
-        # Reinit for raw deflate and retry this (first) chunk once. Matches the
-        # buffered path's wbAuto -> wbRaw fallback (see decodeBody).
-        d.triedRaw = true
-        discard inflateEnd(addr d.zs)
-        d.zs = ZStream()
-        if inflateInit2(addr d.zs, wbRaw, "1", cint(sizeof(ZStream))) != zOk:
-          raise newException(ValueError, "navi: zlib inflateInit failed")
-        d.zs.nextIn = cast[ptr uint8](unsafeAddr input[0])
-        d.zs.availIn = cuint(input.len)
-        continue
       raise newException(ValueError, "navi: malformed compressed body")
     emitScratch(d, result, d.scratch.len - int(d.zs.availOut), capRemaining)
     if ret == zStreamEnd:
@@ -385,12 +387,13 @@ proc newStreamDecoder*(encoding: string): StreamDecoder =
   ## A decoder for `encoding`, or nil for identity/unknown (pass bytes through).
   case encoding.strip.toLowerAscii
   of "gzip", "x-gzip":
-    newZlibDecoder(wbAuto)             # wbAuto detects gzip or zlib-wrapped deflate
+    let d = StreamDecoder(kind: dkZlib, scratch: newString(decodeScratchSize))
+    d.startZlib(wbAuto)                # wbAuto detects gzip or zlib-wrapped deflate
+    d
   of "deflate":
     # Officially zlib-wrapped, but some servers send raw (headerless) deflate, which
-    # wbAuto cannot detect. Allow a one-shot raw fallback on the first chunk so a
-    # streamed raw-deflate body decodes like the buffered path (decodeBody) does.
-    newZlibDecoder(wbAuto, allowRawRetry = true)
+    # wbAuto cannot detect.
+    StreamDecoder(kind: dkZlib, scratch: newString(decodeScratchSize), unsure: true)
   of "br":
     loadBrotli()                       # resolve the lazily-bound symbols first
     let s = brotliCreate(nil, nil, nil)
@@ -516,10 +519,7 @@ proc decodeBody*(resp: var Response, opts: NaviConfigBase) =
     encodings.add e
   if encodings.len == 0: return
   # The header lists encodings in the order they were applied, so undo them from the
-  # last one back to the first. Each layer goes through `decodeOneLayer`, i.e. the
-  # streaming decoder fed one chunk: the raw-deflate fallback that "deflate" needs
-  # (some servers send it headerless) is `newStreamDecoder`'s one-shot retry, so it
-  # no longer needs a decode-twice `try`/`except` here either.
+  # last one back to the first.
   let limit = opts.maxResponseBytes
   for i in countdown(encodings.high, 0):
     resp.body = decodeOneLayer(encodings[i], resp.body, limit)

@@ -55,6 +55,17 @@ suite "incremental decoder across chunk boundaries":
     check feedSliced("zstd", frame & frame & frame, 7) ==
       """{"ok":true}{"ok":true}{"ok":true}"""
 
+  test "a deflate body should decode wherever it is split, raw or not (#555)":
+    for hex in ["ab56cacf56b22a292a4dad0500", "789cab56cacf56b22a292a4dad050016e30411"]:
+      let body = hexToBytes(hex)
+      for size in 1 .. body.len:
+        check feedSliced("deflate", body, size) == """{"ok":true}"""
+
+  test "a deflate body of a single byte should count as cut short (#555)":
+    var cd = initCappedDecoder(decompress = true, cap = 0)
+    check cd.feed("\x4b", "deflate") == ""
+    check not cd.streamComplete
+
   test "the incremental decoder should reject trailing garbage after the last member":
     # Trailing bytes that cannot start another member are a malformed body, not a
     # silently ignored tail (at least as strict as curl).
@@ -208,7 +219,7 @@ suite "the buffered path runs on the streaming decoder":
   test "a raw (headerless) deflate body should decode too (#244)":
     # Officially `deflate` is zlib-wrapped, but servers send it bare. The buffered
     # path used to get that from its own decode-twice try/except; it now rides the
-    # streaming decoder's one-shot raw retry, which is the only copy of the rule.
+    # streaming decoder, which has the only copy of the rule.
     let res = rawGet(hexToBytes("ab56cacf56b22a292a4dad0500"), "deflate")
     check res.status == 200
     check res.body == """{"ok":true}"""
