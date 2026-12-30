@@ -1529,10 +1529,19 @@ when compileOption("threads"):
     hbuf.setLen(int(hlen))
     (p, int(status), parseH3Fields(hbuf))
 
+  proc inherited(p: WsH3Pump): bool =
+    ## Whether `p` is from before a fork, and so the parent's: nothing drives it here. Its
+    ## pipes are shared, so a wait would take the signals that the parent waits for.
+    p.worker.forks != forks
+
+  proc checkOurs(p: WsH3Pump) =
+    if p.inherited: raise newException(IOError, tunnelClosedErr)
+
   proc wsSend*(p: WsH3Pump, data: string, control: bool, totalMs: int) =
     ## Send a frame and wait until it is written, which takes room in the peer's window: at
     ## most `totalMs`, and at most `readMs` without the peer taking anything. A `control`
     ## frame does not wait, within the limit of `ControlBacklog`.
+    p.checkOurs()
     p.toNet.put(data)
     p.sent += data.len
     navi_h3_wake(p.conn)
@@ -1558,6 +1567,7 @@ when compileOption("threads"):
 
   proc wsGoodbye*(p: WsH3Pump, ms: int) =
     ## Give what was sent `ms` to get out, before `wsClose` drops the connection.
+    if p.inherited: return
     let ends = deadlineAfter(ms)
     while not p.over.load() and p.written.load() < p.sent and remainingMs(ends) > 0:
       navi_h3_await(p.conn, cint(remainingMs(ends)))
@@ -1571,6 +1581,7 @@ when compileOption("threads"):
 
   proc wsDataWaiting*(p: WsH3Pump, ms: int): bool =
     ## True if an inbound chunk is queued within ~`ms` (coarse poll; for ws keepalive).
+    p.checkOurs()
     var left = ms
     while true:
       if p.toApp.len > 0: return true
@@ -1596,6 +1607,7 @@ when compileOption("threads"):
     ## to a deadline instead of parking on a blocking `recv()`, and raise navi's
     ## TimeoutError once it lapses with nothing delivered -- matching h1/h2, where each
     ## read is bounded by readMs. With `readMs` 0 this is the original blocking recv.
+    p.checkOurs()
     if p.readMs <= 0: return p.wsTake()
     if not p.wsDataWaiting(p.readMs):
       raise newException(response.TimeoutError, readTimeoutMsg(p.readMs))
@@ -1604,9 +1616,7 @@ when compileOption("threads"):
   proc wsClose*(p: WsH3Pump) =
     ## Stop the pump, wait for its end, then free the connection and shared state.
     ## Idempotent per WebSocket (the sync ws guards on `open`).
-    if p == nil: return
-    # One from before a fork is the parent's: here nothing drives it, nor ends it.
-    if p.worker.forks != forks: return
+    if p == nil or p.inherited: return
     p.stop.store(true)
     navi_h3_wake(p.conn)
     p.awaitPump()

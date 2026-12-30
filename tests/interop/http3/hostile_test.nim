@@ -1012,17 +1012,36 @@ proc testFork() =
   ## A child process has none of its parent's threads, which a WebSocket of the sync client
   ## needs, nor whoever may have held a lock at the time.
   when isSync:
-    let api = client(http = {H3})
+    let api = client(http = {H3}, read = 5000)
     proc chat(api: Navi) =
       let socket = api.ws("/chat")
       doAssert socket.receive().closeCode == 1000
       socket.close()
     api.chat()
     let open = api.ws("/chat")                     # the parent's, whatever the child does
+    # What is to wake the parent, which waits for its own thread to send, wakes no child.
+    let busy = api.ws("/chat")
+    var children: seq[Pid]
+    for _ in 1 .. 4:
+      let child = fork()
+      if child == 0:
+        busy.close()
+        exitnow(0)
+      children.add child
+    var status: cint
+    for child in children:
+      while waitpid(child, status, WNOHANG) == 0:
+        let ms = timed: busy.send(repeat('x', 60_000))
+        doAssert ms < 500, "a send took " & $ms & " ms"
+    busy.close()
     acquire(quic.idleLock)
     let child = fork()
     if child == 0:
       try:
+        var why = ""
+        try: discard open.receive()
+        except IOError: why = "not ours"
+        if why.len == 0: exitnow(2)
         open.close()
         let own = client(http = {H3})
         for _ in 1 .. 2: own.chat()
@@ -1030,7 +1049,6 @@ proc testFork() =
         exitnow(0)
       except CatchableError: exitnow(1)
     release(quic.idleLock)
-    var status: cint
     if not waitUntil(waitpid(child, status, WNOHANG) == child, 20_000):
       discard kill(child, SIGKILL)
       discard waitpid(child, status, 0)
