@@ -502,9 +502,9 @@ proc websocket*(client: Navi, url: string,
 proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} =
   ## Send a text (default) or binary message. Client frames are masked. Raises
   ## `IOError` once the WebSocket is closed (or closing), rather than writing into
-  ## a torn-down transport and failing with whatever the socket layer says, and as long
-  ## as a `stream(writer)` block is open, in this task or another. Text must be UTF-8, or
-  ## it raises `ValueError`.
+  ## a torn-down transport and failing with whatever the socket layer says, and
+  ## `WsBusyError` as long as a `stream(writer)` block is open, in this task or another.
+  ## Text must be UTF-8, or it raises `ValueError`.
   if not ws.open: raise newException(IOError, "navi: send on a closed WebSocket")
   ws.checkNoWriter()
   if not binary: checkText(data)
