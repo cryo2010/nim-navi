@@ -352,10 +352,10 @@ proc mayBeHttp1(buf: string, first: int): bool =
     if buf[first + i] != prefix[i]: return false
   true
 
-proc hasBareLf(buf: string, first: int): bool =
-  ## Whether a line in `buf` ends without a CR. Such a head may never get the CRLF that
-  ## the caller waits for.
-  for i in first ..< buf.len:
+proc hasBareLf(buf: string, first, stop: int): bool =
+  ## Whether a line in `buf[first ..< stop]` ends without a CR. Such a head may never get
+  ## the CRLF that the caller waits for.
+  for i in first ..< stop:
     if buf[i] == '\n' and (i == 0 or buf[i - 1] != '\r'): return true
 
 proc takeLine(p: var H1Parser, line: var string): bool =
@@ -370,7 +370,7 @@ proc takeLine(p: var H1Parser, line: var string): bool =
   let start = max(p.pos, p.scanned - 1)
   let idx = p.buf.find("\r\n", start = start)
   if idx < 0:
-    if p.buf.hasBareLf(start):
+    if p.buf.hasBareLf(start, p.buf.len):
       raise newException(ValueError, "h1: line ended by a bare LF")
     p.scanned = p.buf.len            # everything present has now been looked at
     p.lineSectionCap(p.buf.len - p.pos)
@@ -399,10 +399,11 @@ proc scanHeadEnd*(buf: string, scanned: var int): int =
   ## response head by hand rather than through `H1Parser` (#406).
   if not buf.mayBeHttp1(0):
     raise newException(IOError, notHttp1Err)
-  if buf.hasBareLf(scanned):
-    raise newException(IOError, "h1: line ended by a bare LF")
   let start = max(0, scanned - 3)
   result = buf.find("\r\n\r\n", start = start)
+  # What follows the head is not text: the first WebSocket frames may come with it.
+  if buf.hasBareLf(scanned, if result < 0: buf.len else: result):
+    raise newException(IOError, "h1: line ended by a bare LF")
   scanned = buf.len
   if result < 0 and buf.len > maxHeaderListBytes:
     raise newException(HeaderTooLargeError,

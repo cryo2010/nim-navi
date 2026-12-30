@@ -512,6 +512,16 @@ suite "h1 parse":
       expect IOError:                  # the reader of the WebSocket handshake
         var scanned = 0
         discard scanHeadEnd(bad, scanned)
+    # Nor is what follows the head: these are the first WebSocket frames.
+    for split in [false, true]:
+      const head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"
+      var buf = ""
+      var scanned = 0
+      if split:
+        buf = head[0 .. ^3]
+        check scanHeadEnd(buf, scanned) == -1
+      buf = head & "\x81\x0a0123456789\n\n"
+      check scanHeadEnd(buf, scanned) == head.len - 4
     # Split anywhere, a good head is no error.
     var p = initH1Parser()
     for c in "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n":
