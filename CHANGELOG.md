@@ -117,6 +117,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   not fit. A large frame also takes about its own size of memory, no longer four times that.
 
 ### Fixed
+- **The WebSocket handshake over http/1.1 passes over a 100 or 103**, which it took for the
+  server's refusal. Over h2 and h3 it always has.
+- **A WebSocket handshake that selects what you did not offer fails**, as RFC 6455 demands:
+  an extension or subprotocol that is not in your headers, or two subprotocols. It raises
+  `WsHandshakeError`.
+- **`websocket()` resolves a relative URL against `prefixUrl`**, on all four clients.
 - **sync: a WebSocket over h2 whose handshake answer also ends the tunnel no longer hangs.**
   `receive` waited for good for an end that had already come. It now reports 1006 at once,
   as the async clients do.

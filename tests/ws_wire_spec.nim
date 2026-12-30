@@ -48,6 +48,27 @@ suite "the wire of a WebSocket, " & backendName:
   for h2 in [false, true]:
     let over = if h2: " (h2)" else: " (h1)"
 
+    test "an answer should select nothing that was not offered" & over:
+      const extensions = "Sec-WebSocket-Extensions"
+      const protocol = "Sec-WebSocket-Protocol"
+      for (offered, answered, ok) in [
+          (@[], @[(extensions, "permessage-deflate; client_max_window_bits=15")], false),
+          (@[], @[(protocol, "chat")], false),
+          (@[(protocol, "chat, news")], @[(protocol, "Chat")], false),
+          (@[(protocol, "chat, news")], @[(protocol, "chat"), (protocol, "news")], false),
+          (@[(protocol, "chat, news")], @[(protocol, "news")], true),
+          (@[(protocol, "chat")], @[(protocol, ""), (extensions, "")], true),
+          (@[(extensions, "x-own; a=1")], @[(extensions, "X-Own")], true)]:
+        checkpoint $(offered, answered)
+        let peer = startWsPeer(WsPeerPlan(h2: h2, fields: answered))
+        scenario:
+          var ws: WebSocket
+          let failed = errorOf(
+            (ws = await api(h2).websocket(peer.url, initHeaders(offered)); true))
+          check failed == (if ok: "" else: "WsHandshakeError")
+          if ws != nil: await ws.close()
+        check peer.ended.frames.len == ord(ok)          # its close
+
     test "a message should be refused as soon as a header tells that it is too large" & over:
       for say in [header(opBinary, 60 shl 20) & "abc",
                   part(opBinary, "a".repeat(600), fin = false) & header(opContinuation, 401)]:
@@ -81,6 +102,27 @@ suite "the wire of a WebSocket, " & backendName:
       check (await ws.receive()).data == "next"
       await ws.close()
     discard peer.ended
+
+  test "interim responses ahead of the 101 should be passed over (h1)":
+    let peer = startWsPeer(WsPeerPlan(
+      interim: "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n",
+      fields: @[("x-final", "yes")], parts: says(part(opText, "hi"))))
+    scenario:
+      let ws = await api(false).websocket(peer.url)
+      check ws.headers.get("x-final") == "yes"
+      check not ws.headers.contains("link")
+      check (await ws.receive()).data == "hi"
+      await ws.close()
+    discard peer.ended
+
+  test "a relative target should be resolved against prefixUrl":
+    let peer = startWsPeer(WsPeerPlan())
+    scenario:
+      let client = api(false)
+      client.config.prefixUrl = peer.url & "api"
+      let ws = await client.websocket("/chat?room=1")
+      await ws.close()
+    check peer.ended.request.startsWith("GET /api/chat?room=1 HTTP/1.1")
 
   test "a tunnel that the answer to the handshake ends should read as 1006 (h2)":
     let peer = startWsPeer(WsPeerPlan(h2: true, ends: peNoTunnel))

@@ -765,7 +765,7 @@ proc websocket*(client: Navi, url: string,
   ## A URL with no host (`wss:///path`) raises `ValueError`, matching the native
   ## clients and `buildRequest` rather than leaving the runtime to reject it (#435).
   discard keepAlive
-  var u = url
+  var u = $join(client.config.prefixUrl, url)
   if u.startsWith("http://"): u = "ws://" & u["http://".len .. ^1]
   elif u.startsWith("https://"): u = "wss://" & u["https://".len .. ^1]
   parseUrl(u).requireHost()

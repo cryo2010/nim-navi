@@ -273,25 +273,28 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
       except CatchableError: discard
   let key = genKey()
   conn.sendAll(upgradeRequest(u, key, headers))
-  # Read the 101 head through the shared `scanHeadEnd`: it resumes the blank-line
+  # Read the 101 head through the shared `finalHeadEnd`: it resumes the blank-line
   # search where the last read stopped (a `notin` per read re-scanned the whole
   # buffer, quadratic in head size) and caps an unterminated head at
   # maxHeaderListBytes, so an origin that answers with endless non-CRLF bytes raises
-  # instead of growing this buffer until the process dies (#406).
+  # instead of growing this buffer until the process dies (#406). It passes over a 100 or
+  # a 103.
   var buf = ""
-  var scanned = 0
-  var headEnd = scanHeadEnd(buf, scanned)
+  var start, scanned = 0
+  var headEnd = finalHeadEnd(buf, start, scanned)
   while headEnd < 0:
     let chunk = conn.recvSome()
     if chunk.len == 0:
       raise newException(IOError, "navi: websocket handshake closed by peer")
     buf.add chunk
-    headEnd = scanHeadEnd(buf, scanned)
+    headEnd = finalHeadEnd(buf, start, scanned)
   headEnd += 4
-  let answer = parseHandshake(buf[0 ..< headEnd])
-  if not validate101(buf[0 ..< headEnd], key):
+  let head = buf[start ..< headEnd]
+  let answer = parseHandshake(head)
+  if not validate101(head, key):
     raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
-      buf[0 ..< headEnd].splitLines[0])
+      head.splitLines[0])
+  checkNegotiated(headers, answer.status, answer.headers)
   rearm(conn, client.config.readMs)     # `total` was for the open (see `sendRaw`)
   result = WebSocket(tr: WsTransport(kind: wkH1, conn: conn), open: true,
                      readMs: client.config.readMs,
@@ -376,6 +379,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
     raise rejected(answer.status, initHeaders(answer.headers),
       "WebSocket over h2 rejected with :status " & $answer.status)
+  checkNegotiated(headers, answer.status, initHeaders(answer.headers))
   rearm(conn, client.config.readMs)      # `total` was for the open (see `sendRaw`)
   let w = WsH2(sock: conn, h2: h2, sid: sid)
   w.takeTunnel()                         # what came along with the 2xx, its end included
@@ -409,10 +413,14 @@ when defined(naviHttp3):
                                     wsExtraFields(headers), client.config.connectMs,
                                     client.config.readMs, client.config.totalMs,
                                     u.authority)
-      if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
+      try:
+        if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
+          raise rejected(status, initHeaders(fields),
+            "WebSocket over h3 rejected with :status " & $status)
+        checkNegotiated(headers, status, initHeaders(fields))
+      except CatchableError:
         wsClose(pump)
-        raise rejected(status, initHeaders(fields),
-          "WebSocket over h3 rejected with :status " & $status)
+        raise
       result = WebSocket(tr: WsTransport(kind: wkH3, pump: pump), open: true,
                          readMs: client.config.readMs,
                          sendMs: client.config.totalMs, headers: initHeaders(fields),
@@ -442,7 +450,8 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## another interval passes with still nothing back -- so a dead peer is detected
   ## instead of blocking forever.
   let httpset = client.config.http
-  let u = parseWsUrl(url)   # ws:// -> http://, wss:// -> https:// (#435)
+  # ws:// -> http://, wss:// -> https:// (#435)
+  let u = parseWsUrl($join(client.config.prefixUrl, url))
   checkHandshake(u, headers)
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport
     return client.websocketH1(u, headers, maxMessageBytes, keepAlive)

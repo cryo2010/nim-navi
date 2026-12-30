@@ -58,8 +58,10 @@ proc binaryRound(api: Navi) {.async.} =
 
   await ws.close()
 
-proc echoRound(api: Navi) {.async.} =
-  let ws = await api.websocket(base & "/chat")
+proc echoRound() {.async.} =
+  let prefixed = newNavi()
+  prefixed.config.prefixUrl = base
+  let ws = await prefixed.websocket("/chat")
 
   await ws.send("hello from navi/js")
   let m1 = await ws.receive()
@@ -168,7 +170,7 @@ proc closedRound(api: Navi) {.async.} =
 
 proc main() {.async.} =
   let api = newNavi()
-  await api.echoRound()
+  await echoRound()
   await api.binaryRound()
   await api.closedRound()
   await api.closeCodeRound("/close-code", explicitCode)

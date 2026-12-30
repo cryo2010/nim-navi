@@ -13,7 +13,7 @@
 ## 64-bit length guard is exercised on a real 32-bit `int` and not only on the
 ## 64-bit hosts the unit suite runs on.
 
-import std/[strutils, base64]
+import std/[strutils, base64, sequtils]
 import ../core/[url, headers]
 
 # SHA-1 for the accept hash: prefer OpenSSL EVP (hardware SHA) when TLS is linked
@@ -620,6 +620,28 @@ proc rejected*(status: int, headers: Headers, how: string): ref WsHandshakeError
   result = newException(WsHandshakeError, "navi: " & how)
   result.status = status
   result.headers = headers
+
+proc listItems(headers: Headers, name: string): seq[string] =
+  ## The elements of all the fields `name`, which are comma-separated lists.
+  for value in headers.getAll(name):
+    for part in value.split(','):
+      if part.strip.len > 0: result.add part.strip
+
+proc checkNegotiated*(offered: Headers, status: int, answer: Headers) =
+  ## Refuse an answer to the handshake that selects what the client did not offer, or more
+  ## than one subprotocol: the client has to fail the connection then (RFC 6455 4.1).
+  let protocols = answer.listItems("sec-websocket-protocol")
+  if protocols.len > 1 or
+     (protocols.len == 1 and protocols[0] notin offered.listItems("sec-websocket-protocol")):
+    raise rejected(status, answer,
+      "websocket server selected a subprotocol that was not offered: " &
+      protocols.join(", ").escape)
+  proc name(extension: string): string = extension.split(';')[0].strip.toLowerAscii
+  let known = offered.listItems("sec-websocket-extensions").mapIt(it.name)
+  for extension in answer.listItems("sec-websocket-extensions"):
+    if extension.name notin known:
+      raise rejected(status, answer,
+        "websocket server selected an extension that was not offered: " & extension.escape)
 
 proc parseHandshake*(responseHead: string): tuple[status: int, headers: Headers] =
   ## The status and the fields of an HTTP/1.1 handshake response; status 0 when the

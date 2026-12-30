@@ -1293,7 +1293,8 @@ await ws.close()
 `receive` returns a `WsMessage`: `kind` is `wmText`, `wmBinary`, or `wmClose`; `data`
 is the payload (or the reason on a close); `closeCode` is set on `wmClose`. navi
 answers pings automatically and reassembles fragmented messages, so `receive` always
-yields a whole message. Middleware does not apply to `websocket()`.
+yields a whole message. A relative URL is resolved against `prefixUrl`, as for a request.
+Middleware does not apply to `websocket()`.
 
 `closeCode` reports what the peer actually sent, following RFC 6455 7.1.5, and two of
 its values never appear on the wire:
@@ -1314,8 +1315,8 @@ is already closed by then, so nothing is sent.
 
 To negotiate a subprotocol, offer it in the `headers` argument and read the server's
 choice from `ws.protocol` ("" for none); `ws.headers` has the whole handshake response.
-A server that refuses the handshake raises `WsHandshakeError` (an `IOError`) with its
-`status` and `headers`. `ws.abort()` drops the connection without a close frame, which
+A server that refuses the handshake, or selects a subprotocol or an extension that you did
+not offer, raises `WsHandshakeError` (an `IOError`) with its `status` and `headers`. `ws.abort()` drops the connection without a close frame, which
 the server sees as 1006. (Native clients only.)
 
 Pass `maxMessageBytes` to bound a reassembled message; a peer can otherwise grow a

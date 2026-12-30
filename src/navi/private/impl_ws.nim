@@ -344,21 +344,23 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
   # uses try/except rather than defer).
   try:
     await conn.sendAll(upgradeRequest(u, key, headers))
-    # Same bounded, resumable head read as the sync handshake: see `scanHeadEnd` (#406).
+    # Same bounded, resumable head read as the sync handshake: see `finalHeadEnd` (#406).
     var buf = ""
-    var scanned = 0
-    var headEnd = scanHeadEnd(buf, scanned)
+    var start, scanned = 0
+    var headEnd = finalHeadEnd(buf, start, scanned)
     while headEnd < 0:
       let chunk = await conn.recvSome()
       if chunk.len == 0:
         raise newException(IOError, "navi: websocket handshake closed by peer")
       buf.add chunk
-      headEnd = scanHeadEnd(buf, scanned)
+      headEnd = finalHeadEnd(buf, start, scanned)
     headEnd += 4
-    let answer = parseHandshake(buf[0 ..< headEnd])
-    if not validate101(buf[0 ..< headEnd], key):
+    let head = buf[start ..< headEnd]
+    let answer = parseHandshake(head)
+    if not validate101(head, key):
       raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
-        buf[0 ..< headEnd].splitLines[0])
+        head.splitLines[0])
+    checkNegotiated(headers, answer.status, answer.headers)
     result = client.newWebSocket(WsTransport(kind: wkH1, conn: conn),
                                  connGuard(conn, nil), answer.headers,
                                  maxMessageBytes, keepAlive)
@@ -403,6 +405,7 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
     if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
       raise rejected(answer.status, initHeaders(answer.headers),
         "WebSocket over h2 rejected with :status " & $answer.status)
+    checkNegotiated(headers, answer.status, initHeaders(answer.headers))
     result = client.newWebSocket(WsTransport(kind: wkH2, mux: mux, stream: stream),
                                  client.orphanGuard(mux), initHeaders(answer.headers),
                                  maxMessageBytes, keepAlive)
@@ -434,6 +437,7 @@ when defined(naviHttp3):
       if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
         raise rejected(status, initHeaders(fields),
           "WebSocket over h3 rejected with :status " & $status)
+      checkNegotiated(headers, status, initHeaders(fields))
       result = client.newWebSocket(WsTransport(kind: wkH3, qc: qc, h3sid: sid,
                                                readMs: client.config.readMs),
                                    client.orphanGuard(qc), initHeaders(fields),
@@ -445,7 +449,8 @@ when defined(naviHttp3):
 proc doWebsocket(client: Navi, url: string,
                  headers: Headers, maxMessageBytes, keepAlive: int,
                  abort: CancelToken): Future[WebSocket] {.async.} =
-  let u = parseWsUrl(url)   # ws:// -> http://, wss:// -> https:// (#435)
+  # ws:// -> http://, wss:// -> https:// (#435)
+  let u = parseWsUrl($join(client.config.prefixUrl, url))
   checkHandshake(u, headers)
   let httpset = client.config.http
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport

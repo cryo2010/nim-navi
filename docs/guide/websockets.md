@@ -81,7 +81,8 @@ except WsHandshakeError as e:
   echo "refused with ", e.status
 ```
 
-A server that refuses the handshake raises `WsHandshakeError`, an `IOError` with its `status` and `headers`. This
+A server that refuses the handshake, or selects a subprotocol or an extension that you did not offer, raises
+`WsHandshakeError`, an `IOError` with its `status` and `headers`. This
 section applies to the native clients: on `navi/js` the runtime does the handshake and ignores custom headers.
 
 ## Limits
