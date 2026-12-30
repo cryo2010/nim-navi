@@ -1,7 +1,7 @@
 ## A WebSocket server for ws_wire_spec.nim that says exactly what it is told to, whether it
 ## is a WebSocket's to say or not, over http/1.1 or in an HTTP/2 tunnel (TLS, RFC 8441).
 ## One connection, on a thread of its own.
-import std/[net, openssl, os, strutils]
+import std/[nativesockets, net, openssl, os, strutils]
 import ./support_port
 import navi/proto/ws
 import navi/proto/h2/[frame, hpack]
@@ -11,6 +11,8 @@ type
     peStay        ## keep the connection until the client closes it
     peHangUp      ## close it
     peSilent      ## never answer the handshake
+    peNoSettings  ## h2: not even send the SETTINGS that come before it
+    peGarbage     ## h2: go on with bytes that are not TLS
     peNoTunnel    ## h2: the answer to the handshake ends the stream
     peReset       ## h2: reset the stream when the client sends something in it
     peGoAway      ## h2: GOAWAY, and close the connection
@@ -33,13 +35,20 @@ type
     port*: int
     shared: ptr PeerObj
 
+proc hear(c: Socket, size = 16384): string =
+  ## What the client sends next, "" at its end. A test that has failed may leave its
+  ## WebSocket open: `ended` must not wait for that one for good.
+  var fds = @[c.getFd]
+  if selectRead(fds, 15_000) == 0: raise newException(IOError, "the client is silent")
+  c.recv(size)
+
 proc serveH1(p: ptr PeerObj, c: Socket) =
   while "\r\n\r\n" notin p.request:
-    let b = c.recv(1)
+    let b = c.hear(1)
     if b.len == 0: return
     p.request.add b
   if p.plan.ends == peSilent:
-    discard c.recv(1)
+    discard c.hear(1)
     return
   var key = ""
   for line in p.request.splitLines:
@@ -50,12 +59,12 @@ proc serveH1(p: ptr PeerObj, c: Socket) =
   c.send(head & "\r\n", {})
   for part in p.plan.parts:
     c.send(part.say, {})
-    if part.ack: p.got.add c.recv(16384)
+    if part.ack: p.got.add c.hear()
   if p.plan.ends == peHangUp:
     hangUp(c.getFd)
     return
   while true:
-    let data = c.recv(16384)
+    let data = c.hear()
     if data.len == 0: break
     p.got.add data
 
@@ -76,12 +85,15 @@ proc serveH2(p: ptr PeerObj, c: Socket) =
                        keyFile = dir / "localhost.key.pem")
   discard SSL_CTX_set_alpn_select_cb(ctx.context, pickAlpn, nil)
   ctx.wrapConnectedSocket(c, handshakeAsServer)
+  if p.plan.ends == peNoSettings:
+    while c.hear().len > 0: discard
+    return
   c.send(encodeSettings({settingsEnableConnectProtocol: 1'u32}), {})
   var dec = initHpackDecoder()
   var frames: FrameDecoder
   var preface = connectionPreface.len
   while true:
-    let data = c.recv(16384)
+    let data = c.hear()
     if data.len == 0: break
     let skip = min(preface, data.len)
     preface -= skip
@@ -113,6 +125,7 @@ proc serveH2(p: ptr PeerObj, c: Socket) =
           c.sayGoodbye()
           hangUp(c.getFd)
           return
+        of peGarbage: newSocket(c.getFd, buffered = false).send("not a TLS record", {})
         else: discard
 
 proc serve(p: ptr PeerObj) {.thread.} =

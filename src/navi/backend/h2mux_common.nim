@@ -869,10 +869,10 @@ proc tunnelEnd*(mux: H2Mux, e: ref CatchableError): ref CatchableError =
   ## What the failure `e` of a tunnel means: a `TimeoutError` if the peer was silent for
   ## `timeouts.read` or has stopped taking data, nil if the tunnel or its connection is
   ## simply gone (reset, GOAWAY, hung up), else `e`.
-  if mux.deliberateClose or e of response.TimeoutError: e
+  if e of response.TimeoutError: e
   elif mux.readTimedOut: newException(response.TimeoutError, mux.readerError)
   elif mux.readerError.len > 0: e                  # say, a TLS record that is corrupt
-  elif e of IOError or e of UnprocessedError: nil
+  elif e of IOError: nil
   else: e
 
 proc openConnect*(mux: H2Mux, headers: seq[(string, string)]): Future[H2Stream] {.async.} =

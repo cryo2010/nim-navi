@@ -30,6 +30,13 @@ template errorOf(value: untyped): string =
     except CatchableError as e: got = $e.name
     got
 
+template errorMsg(value: untyped): string =
+  block:
+    var got = ""
+    try: discard value
+    except CatchableError as e: got = e.msg
+    got
+
 template sentBy(peer: WsPeer): string =
   ## What the client sent, "." for the end of a message: `one|two.` has two fragments.
   var all = ""
@@ -88,6 +95,7 @@ suite "the wire of a WebSocket, " & backendName:
           let ws = await api(h2).websocket(peer.url, maxMessageBytes = 1000)
           check errorOf(await ws.receive()) == "WsMessageTooLarge"
           check errorOf(await ws.receive()) == "WsMessageTooLarge"
+          await ws.abort()                       # (in case it is still open)
         let frames = peer.ended.frames
         check frames.len == 1 and frames[0].opcode == opClose
         check frames[0].payload == closePayload(closeMessageTooBig)
@@ -264,11 +272,12 @@ suite "the wire of a WebSocket, " & backendName:
 
   for h2 in [false, true]:
     test "a server that says nothing for timeouts.read should be a timeout, h2: " & $h2:
-      for ends in [peSilent, peStay]:
+      for ends in [peSilent, peNoSettings, peStay]:
+        if ends == peNoSettings and not h2: continue
         let peer = startWsPeer(WsPeerPlan(h2: h2, ends: ends))
         scenario:
-          let api = api(h2, read = 200)
-          if ends == peSilent:
+          let api = api(h2, read = 1000)     # which bounds the open, too
+          if ends != peStay:
             check errorOf(await api.websocket(peer.url)) == "TimeoutError"
           else:
             let ws = await api.websocket(peer.url)
@@ -276,6 +285,37 @@ suite "the wire of a WebSocket, " & backendName:
             check errorOf(await ws.receive()) == "TimeoutError"
             await ws.close()
         discard peer.ended
+
+  test "a TLS connection that breaks should not pass for one that ended (h2)":
+    let peer = startWsPeer(WsPeerPlan(h2: true, ends: peGarbage,
+                                      parts: says(part(opText, "hi"))))
+    scenario:
+      let ws = await api(true).websocket(peer.url)
+      check (await ws.receive()).data == "hi"
+      check errorOf(await ws.receive()) == "IOError"
+      await ws.close()
+    discard peer.ended
+
+  when backendName == "chronos":
+    test "the end of a cut-off message should be known when its goodbye is cancelled (h2)":
+      let peer = startWsPeer(WsPeerPlan(h2: true, parts: says(
+        part(opText, "half", fin = false) & part(opClose, closePayload(closeGoingAway)))))
+      scenario:
+        let ws = await api(true).websocket(peer.url)
+        let r = await ws.stream()
+        check (await r.readChunk()) == "half"
+        let stuck = ws.send("a".repeat(1 shl 20))     # more than the peer has room for
+        let last = r.readChunk()
+        for _ in 1 .. 2:                       # of the close frame, and of the tunnel
+          await sleepAsync(50.ms)
+          check not last.finished
+          last.cancelSoon()
+        check errorOf(await last) == "CancelledError"
+        check r.closeCode == closeGoingAway
+        check "in the middle of a message" in errorMsg(await r.readChunk())
+        check errorOf((await stuck; true)) != ""
+        await ws.close()
+      discard peer.ended
 
   for h2 in [false, true]:
     test "a message that is cut off should raise, h2: " & $h2:
@@ -349,16 +389,21 @@ suite "the wire of a WebSocket, " & backendName:
         let peer = startWsPeer(WsPeerPlan(parts: says(say)))
         scenario:
           let ws = await api(false).websocket(peer.url)
+          var r: WsReader
           template take() =
-            if streamed:
-              let r = await ws.stream()
+            if not streamed: discard await ws.receive()
+            else:
+              if r == nil: r = await ws.stream()
               discard await r.readChunk()
-            else: discard await ws.receive()
-          for _ in 1 .. 2:
-            try:
-              take()
-              check false
-            except ValueError as e: check "invalid UTF-8" in e.msg
+          try:
+            take()
+            check false
+          except ValueError as e:
+            check "invalid UTF-8" in e.msg
+            # Again while the first is still being handled: an equal one is raised then.
+            check errorOf((take(); true)) == "WsInvalidUtf8"
+          check errorOf((take(); true)) == "WsInvalidUtf8"
+          if r != nil: check r.closeCode == closeInvalidPayload
         check peer.ended.frames[^1].payload == closePayload(closeInvalidPayload)
 
   test "a tunnel that the answer to the handshake ends should read as 1006 (h2)":
