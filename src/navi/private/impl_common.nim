@@ -897,8 +897,7 @@ when defined(naviHttp3):
     var cancelled = e != nil and req.abort.cancelled or e of RequestCancelledError
     when declared(CancelledError): cancelled = cancelled or e of CancelledError
     if cancelled:
-      let (attempt, total) = (client.config.attemptMs, client.config.totalMs)
-      let limit = if attempt > 0 and total > 0: min(attempt, total) else: max(attempt, total)
+      let limit = totalMsFor(client.config, req)
       failed = limit > 0 and (getMonoTime() - since).inMilliseconds >= limit div 2
     if failed or e == nil:
       qc.report(client.altSvc, req.url.host, req.url.port, failed)
