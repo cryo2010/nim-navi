@@ -150,6 +150,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   the end of the body.** `next()` crashed if `close()` came while it was reconnecting or
   if another `next()` overlapped. A `drain()` over HTTP/1.1 whose handle was closed ended
   without an error, as if the body were complete (#558).
+- **An exception of your own from an async body producer or `trailersAtEnd` arrives as it is
+  over HTTP/1.1.** It came out as an `IOError` there, so whether `except MyError` caught it
+  depended on the negotiated protocol (#562).
 - **A buffered response over 8 MiB arrives over HTTP/3.** The client granted no more window
   than that for it, so the request hung until a timeout.
 - **An error from a body producer is reported as such over HTTP/3** when `request()` sends

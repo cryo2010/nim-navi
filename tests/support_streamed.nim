@@ -41,6 +41,7 @@ proc answerTo(path: string): Answer =
   of "/stacked-cut": encoded("gzip, br", stackedCut)
   of "/five": encoded("gzip, gzip, gzip, gzip, gzip", five)
   of "/six": encoded("gzip, gzip, gzip, gzip, gzip, gzip", five)
+  of "/silent": Answer()           # takes the request, and that is all
   of "/held": Answer(status: 200, pieces: @["one"], open: true)
   of "/slow": Answer(status: 200, pieces: @["one", "two"], gapMs: 200)
   of "/events":                     # and the connection ends
@@ -70,6 +71,9 @@ proc serveH1(c: Socket) =
       head.add b
     let a = answerTo(head.split(' ')[1])
     hits.atomicInc
+    if a.status == 0:
+      while c.recv(4096).len > 0: discard
+      return
     var lines = "HTTP/1.1 " & $a.status & " x\r\n"
     for (k, v) in a.fields: lines.add k & ": " & v & "\r\n"
     let bodiless = a.status == 204
@@ -110,6 +114,7 @@ proc serveH2(c: Socket) =
         if k == ":path": path = v
       let a = answerTo(path)
       hits.atomicInc
+      if a.status == 0: continue
       let last = a.pieces.len == 0 and not a.open
       c.send(encodeHeaders(f.streamId, enc.encode(@[(":status", $a.status)] & a.fields),
                            endStream = last, endHeaders = true), {})

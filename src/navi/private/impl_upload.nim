@@ -131,7 +131,10 @@ proc raiseUpload(up: StreamUpload, e: ref CatchableError) {.noreturn,
   ## cancellation of the caller's own await always goes through untouched.
   when declared(CancelledError):
     if e of CancelledError: raise e
-  if up.failure != nil: raise up.failure.again
+  let why = if up.failure != nil: up.failure else: e
+  if getCurrentException() == why:         # raised by name in its own `except`, it would
+    {.cast(raises: [CatchableError]).}: raise          # come out of `again` as another type
+  if up.failure != nil: raise why.again
   raise e
 
 proc checkStopped(up: StreamUpload) =

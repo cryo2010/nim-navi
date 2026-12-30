@@ -131,6 +131,35 @@ suite "streamed responses (" & streamedBackend & ")":
             await s.close()
             await api.close()
 
+    test "an exception of the body producer should arrive as it is (#562)":
+      type OwnError = object of CatchableError
+      proc producer(chunks: int): AsyncBodyProducer =
+        ## That many, then an error; or, if it is 0, the end of the body.
+        var left = chunks
+        return proc(): Future[string] {.async.} =
+          await sleepAsync(ms(5))
+          if chunks == 0: return ""
+          dec left
+          if left < 0: raise newException(OwnError, "own")
+          return "x"
+      proc lateTrailers(): Headers {.raises: [CatchableError].} =
+        raise newException(OwnError, "own")
+      scenario:
+        for origin in origins:
+          for how in ["request", "stream", "trailersAtEnd"]:
+            checkpoint origin & " " & how
+            let api = newApi()
+            var got = "a response"
+            try:
+              case how
+              of "request": discard await api.post(origin & "/silent", producer(2))
+              of "stream": discard await api.stream(POST, origin & "/silent", body = producer(2))
+              else: discard await api.stream(POST, origin & "/silent", body = producer(0),
+                                             trailersAtEnd = lateTrailers)
+            except CatchableError as e: got = $e.name
+            check got == "OwnError"
+            await api.close()
+
     test "a body whose handle is closed under a pending read is not complete (#558)":
       scenario:
         for origin in origins:
