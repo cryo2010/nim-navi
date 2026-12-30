@@ -30,10 +30,23 @@ const raceCauseCodes = ["ECONNRESET", "EPIPE", "ECONNABORTED",
   ## (ECONNREFUSED, ENOTFOUND, UND_ERR_CONNECT_TIMEOUT) are deliberately absent.
 
 proc rethrow*(e: ref Exception) {.noreturn.} =
-  ## Raise the stored `e` as it is. On this backend `raise e` renames it to the static
-  ## type of the expression, and turns it into a plain JS `Error` if no `try` of the
-  ## program is under way, which it cannot know of one that starts to `await` later.
-  {.emit: ["throw ", e, ";"].}
+  ## Raise `e` as it is. A `raise` does two things to it on this backend: it renames it to
+  ## the static type of the expression, `CatchableError` for one that was stored, and if no
+  ## `try` in the program is under way, it throws a plain JS `Error` instead. That is no
+  ## Nim exception, though a `try` may well be around the `await` that comes later.
+  ##
+  ## If none is, the runtime reports the error, for which it looks at `stack`.
+  let report = cstring("Error: unhandled exception: " & e.msg & " [" & $e.name & "]")
+  {.emit: [e, ".stack = ", report, ";\nthrow ", e, ";"].}
+
+proc newError*(T: typedesc, msg: string): ref T =
+  ## `newException` with the name that otherwise only a `raise` sets.
+  result = newException(T, msg)
+  result.name = cstring($T)
+
+template fail*(T: typedesc, msg: string) =
+  ## `raise newException(T, msg)`, but always a Nim exception; see `rethrow`.
+  rethrow newError(T, msg)
 
 proc caught*(prefix: string, sending = false): ref CatchableError =
   ## The error being handled as a Nim exception, for the start of a bare `except`. A Nim
@@ -60,15 +73,13 @@ proc caught*(prefix: string, sending = false): ref CatchableError =
   elif code.len > 0: msg.add " (" & code & ")"
   elif cmsg.len > 0: msg.add " (" & cmsg & ")"
   if sending and code in raceCauseCodes:
-    result = newException(KeepAliveRaceError, msg)
-    result.name = "KeepAliveRaceError"
+    result = newError(KeepAliveRaceError, msg)
   else:
-    result = newException(IOError, msg)
-    result.name = "IOError"
+    result = newError(IOError, msg)
 
 template refuse*(what: string, call: untyped) =
   ## Run a `call` into the runtime that throws if the caller's arguments are wrong, as a
   ## `ValueError`.
   try: call
   except:  # noqa: bare - see the module comment
-    raise newException(ValueError, "navi: " & what & ": " & getCurrentExceptionMsg())
+    fail(ValueError, "navi: " & what & ": " & getCurrentExceptionMsg())

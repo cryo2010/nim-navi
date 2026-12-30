@@ -162,7 +162,7 @@ proc drainToSink*(res: JsObject, sink: BodySink, cap: int) {.async.} =
     let bytes = u8ToBytes(chunk["value"])
     seen += bytes.len
     if cap > 0 and seen > cap:
-      raise newException(ResponseTooLargeError,
+      fail(ResponseTooLargeError,
         "navi: response exceeded maxResponseBytes")
     await sink(bytes)
 
@@ -229,7 +229,7 @@ proc fetchExchange*(req: Request, sink: BodySink, timeout = 0,
            # so a typed `except` would re-raise it. Surface it as a Nim exception
            # the retry loop and user `try/except` can handle like any transport error.
     if wantCancel and cancel.cancelled:
-      raise newException(RequestCancelledError, "navi: request cancelled")
+      fail(RequestCancelledError, "navi: request cancelled")
     rethrow caught("navi: fetch failed: ", sending = true)
   finally:
     cancel.disarmHook(hook)

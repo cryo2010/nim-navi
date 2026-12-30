@@ -34,6 +34,7 @@ export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/retry
 import navi/core/sinkgate
 import navi/backend/js
+import navi/backend/jserrors
 import navi/backend/jsws
 
 claimEntry("navi/js")
@@ -141,9 +142,10 @@ proc clearTlsSecrets*(client: Navi) =
 # --- request core (wrapped by middleware in request/stream) ---
 proc maybeThrow(client: Navi, req: Request, resp: Response) =
   if client.config.wantsThrow and not resp.ok:
-    raise (ref HttpError)(
-      msg: $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason,
-      response: resp)
+    let e = newError(HttpError,
+      $req.verb & " " & $req.url & " -> " & $resp.status & " " & resp.reason)
+    e.response = resp
+    rethrow e
 
 proc runCore(client: Navi, req0: Request, cancel: CancelToken,
              userSink: BodySink = nil, gate: SinkGate = nil): Future[Response] {.async.} =
@@ -260,7 +262,7 @@ proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   result = proc(data: seq[byte]): Future[void] {.async.} =
     gate.fed = true
     if not (await s(data)):
-      raise newException(SinkStopSignal, "navi: sink requested early stop")
+      fail(SinkStopSignal, "navi: sink requested early stop")
 
 proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
   ## Adapt a caller's void js sink (always continue) into the internal `BodySink`,
@@ -311,7 +313,7 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
   ## iterator wrapper only returns "" at the true end of body, so buffering cannot
   ## truncate it. `trailers` are rejected: `fetch` cannot send request trailers.
   if trailers.len > 0:
-    raise newException(ValueError,
+    fail(ValueError,
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
   let resolved = await bufferBody(body, asyncStream)
   let req = buildRequest(client.config, verb, target, headers, resolved,
@@ -439,7 +441,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
                     {.async.} =
   ## `stream` with its body argument resolved, as `requestResolved` is to `request`.
   if hasTrailers:
-    raise newException(ValueError,
+    fail(ValueError,
       "navi: request trailers are not supported on the js backend (fetch cannot send them)")
   throwIfCancelled(cancel)
   let resolved = await bufferBody(body, asyncStream)
@@ -488,14 +490,14 @@ proc failWith(sr: StreamResponse, e: ref CatchableError) =
     abortBody(sr.controller)
   var seen = e
   if sr.cancel.cancelled and not (e of RequestCancelledError):
-    seen = newException(RequestCancelledError, "navi: request cancelled")
+    seen = newError(RequestCancelledError, "navi: request cancelled")
   if sr.phase != spClosed: sr.failed = seen
-  raise seen
+  rethrow seen
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
   if sr.failed != nil: sr.failed
-  else: newException(IOError, "navi: stream already drained or closed")
+  else: newError(IOError, "navi: stream already drained or closed")
 
 proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
   ## Pull the next body chunk as bytes, or an empty seq once the body is fully read.
@@ -507,7 +509,7 @@ proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
   ## seq is only ever the real end of it: a read after an error raises that error again. A
   ## handle that the caller has closed gives an empty one.
   if sr.phase != spOpen:
-    if sr.failed != nil: raise sr.failed
+    if sr.failed != nil: rethrow sr.failed
     return newSeq[byte](0)
   try:
     throwIfCancelled(sr.cancel)
@@ -521,7 +523,7 @@ proc readChunk*(sr: StreamResponse): Future[seq[byte]] {.async.} =
       return bytes
     sr.seen += bytes.len
     if sr.cap > 0 and sr.seen > sr.cap:
-      raise newException(ResponseTooLargeError,
+      fail(ResponseTooLargeError,
         "navi: response exceeded maxResponseBytes")
     return bytes
   except CatchableError as e: sr.failWith(e)
@@ -531,11 +533,11 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## per chunk so a slow sink paces reads from the stream. Consumes the handle:
   ## call once. On error the body is aborted and the error re-raised. Prefer
   ## the `each` template for the common case.
-  if sr.phase != spOpen: raise sr.unreadable
+  if sr.phase != spOpen: rethrow sr.unreadable
   while true:
     let chunk = await sr.readChunk()
     if chunk.len == 0:
-      if sr.phase == spClosed: raise sr.unreadable      # by the sink
+      if sr.phase == spClosed: rethrow sr.unreadable      # by the sink
       break
     try: await sink(chunk)
     except CatchableError as e: sr.failWith(e)
@@ -590,12 +592,12 @@ proc openConn(s: SseStream): Future[void] {.async.} =
   let snap = headerSnapshot(res)
   if snap.status != 200:
     abortBody(controller)
-    raise newException(IOError, "navi: SSE got status " & $snap.status &
+    fail(IOError, "navi: SSE got status " & $snap.status &
       " (expected 200)")
   if not snap.headers.get("content-type").toLowerAscii.startsWith("text/event-stream"):
     let ct = snap.headers.get("content-type")
     abortBody(controller)
-    raise newException(IOError,
+    fail(IOError,
       "navi: SSE expected Content-Type text/event-stream, got '" & ct & "'")
   s.res = res
   s.controller = controller
@@ -688,7 +690,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## `reconnect` off, an event over `maxSseEventBytes`, and `RequestCancelledError` once
   ## the stream's `cancel` token is tripped.
   while true:
-    if s.failed != nil: raise s.failed
+    if s.failed != nil: rethrow s.failed
     if s.closed: return none(SseEvent)
     let ev = s.parser.next()
     if ev.isSome:
@@ -704,7 +706,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
         await s.openConn()
       except RequestCancelledError as e:
         s.giveUp(e)
-        raise e
+        rethrow e
       except CatchableError:
         if s.closed: return none(SseEvent)
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
@@ -719,10 +721,10 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       if s.closed: continue                  # by `close`, under the read
       var why = e
       if s.cancel.cancelled and not (e of RequestCancelledError):
-        why = newException(RequestCancelledError, "navi: request cancelled")
+        why = newError(RequestCancelledError, "navi: request cancelled")
       if not s.reconnect or why of RequestCancelledError:
         s.giveUp(why)
-        raise why
+        rethrow why
       abortBody(s.controller)
       s.dropConn()
       continue
@@ -738,7 +740,7 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       # A maxSseEventBytes breach leaves a parse state that is of no use, so it ends the
       # stream, and with it the runtime's connection.
       s.giveUp(e)
-      raise e
+      rethrow e
 
 template each*(s: SseStream; ev, body: untyped): untyped =
   ## Consume events until the stream ends, binding `ev` to each `SseEvent`. A real

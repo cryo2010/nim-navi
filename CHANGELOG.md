@@ -219,6 +219,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   `websocket()` with a URL that the runtime refuses, now a `ValueError`. A fragment in such a
   URL is dropped, as on the native clients. A bad URL or header of a request is a
   `ValueError` too, and is no longer retried (#578).
+- **js: errors keep their type.** Those of `stream()`, `sse()` and `ws.receive` called
+  themselves `CatchableError` (`e.name`), whatever they were. And one that was raised before
+  the program had come to its `try`, as when several requests run at once and are awaited
+  one by one, arrived as a plain JavaScript error that no typed `except` catches (#583).
 - **LibreSSL: a root that the server also sends cross-signed by an old, weak root is
   accepted when both are trusted.** navi refused the connection for the old root's SHA-1
   signature or short key, though the new root needs neither. The trusted roots are now

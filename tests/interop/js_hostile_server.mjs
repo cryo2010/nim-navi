@@ -1,6 +1,7 @@
 // The server for js_hostile.sh. It speaks HTTP/1.1 on the bare socket, since node:http would
 // not send half of this. Each path is one behaviour.
 import net from 'node:net';
+import { createHash } from 'node:crypto';
 
 const HOST = '127.0.0.1', PORT = 9540;
 const hits = {};                      // requests by path
@@ -14,6 +15,20 @@ const answer = (status, headers = {}, body = '') => Buffer.concat([
 
 const paths = {
   '/nobody': (c, r) => c.write(`HTTP/1.1 ${r.query} X\r\n\r\n`),
+  '/cut': (c, r) => c.write('HTTP/1.1 200 X\r\ncontent-length: 10\r\n\r\nabc', () => c.destroy()),
+  '/events-cut': (c, r) => {
+    c.write('HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\ncontent-length: 99\r\n\r\n' +
+      'data: one\n\n');
+    setTimeout(() => c.destroy(), 50);
+  },
+  '/ws': (c, r) => {
+    const accept = createHash('sha1').update(r.headers['sec-websocket-key'] +
+      '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    c.write('HTTP/1.1 101 X\r\nupgrade: websocket\r\nconnection: upgrade\r\n' +
+      `sec-websocket-accept: ${accept}\r\n\r\n`);
+    c.write(Buffer.concat([Buffer.from([0x81, r.query.length]), Buffer.from(r.query, 'latin1')]));
+  },
+  '/status': (c, r) => c.write(answer(r.query)),
   '/ok': (c, r) => c.write(answer(200, {}, r.query)),
 };
 

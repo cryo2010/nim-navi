@@ -108,8 +108,8 @@ proc finish(ws: WebSocket) =
 
 proc checkReceivable(ws: WebSocket) =
   ## Raise if there is nothing more to receive.
-  if ws.failure != nil: raise ws.failure
-  if ws.over: raise newException(IOError, "navi: receive on a closed WebSocket")
+  if ws.failure != nil: rethrow ws.failure
+  if ws.over: fail(IOError, "navi: receive on a closed WebSocket")
 
 proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async.} =
   ## Construct the native WebSocket and resolve once it opens (or raise on error).
@@ -129,7 +129,7 @@ proc openWebSocket*(url: string, maxMessageBytes = 0): Future[WebSocket] {.async
     jsAddOpen(raw, proc() = resolve())
     jsAddError(raw, proc() = resolve()))       # error resolves too; readyState check below
   if jsReadyState(raw) != 1:                    # 1 == OPEN
-    raise newException(IOError, "navi: websocket failed to open")
+    fail(IOError, "navi: websocket failed to open")
   ws.open = true
   result = ws
 
@@ -138,7 +138,7 @@ proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} 
   ## call site matches the native async backends (`await ws.send(...)`). Raises `IOError`
   ## once the WebSocket is closed (or closing); the runtime would drop the message.
   if not ws.open or jsReadyState(ws.raw) != 1:
-    raise newException(IOError, "navi: send on a closed WebSocket")
+    fail(IOError, "navi: send on a closed WebSocket")
   if binary: ws.raw.jsSendBin(toU8(data))
   else: ws.raw.jsSendText(cstring(data))
 
@@ -161,10 +161,10 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
     if ws.open:
       ws.open = false
       ws.raw.jsCloseCodeless()      # (the runtime does not let a script send 1009)
-    ws.failure = newException(WsMessageTooLarge,
+    ws.failure = newError(WsMessageTooLarge,
       "navi: WebSocket message exceeds maxMessageBytes (" & $ws.maxMessageBytes & ")")
     ws.finish()
-    raise ws.failure
+    rethrow ws.failure
   return m
 
 proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.async.} =
@@ -185,10 +185,10 @@ proc close*(ws: WebSocket, code = closeNormal, reason = ""): Future[void] {.asyn
     ws.finish()
     return
   if code == closeNoStatus or code == closeAbnormal or code == 1015'u16:
-    raise newException(ValueError, "navi: WebSocket close code " & $code &
+    fail(ValueError, "navi: WebSocket close code " & $code &
       " is reserved and must never be sent (RFC 6455 7.4.1)")
   if reason.len > 123:               # as on the native clients (RFC 6455 5.5)
-    raise newException(ValueError, "navi: WebSocket control frame over 125 bytes")
+    fail(ValueError, "navi: WebSocket control frame over 125 bytes")
   ws.open = false
   ws.finish()
   if code == closeNormal or code in 3000'u16 .. 4999'u16:

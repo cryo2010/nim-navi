@@ -61,16 +61,75 @@ proc foreignErrors() {.async.} =             # #578
   discard failure(ValueError):
     discard await api.get(Base & "/ok", headers = initHeaders({"a": "x\r\nb: y"}))
 
+proc errorTypes() {.async.} =                # #583
+  let api = newNavi()
+  block:                                     # every read has the type, the first one and
+    let sr = await api.stream.get(Base & "/cut")               # those that repeat it
+    for _ in 1 .. 2:
+      discard failure(IOError):
+        while (await sr.readChunk()).len > 0: discard
+    discard failure(IOError): await sr.drain(
+      proc(c: seq[byte]): Future[void] {.async.} = discard)
+  block:
+    let sr = await api.stream.get(Base & "/ok?x")
+    discard failure(KeyError): sr.each(chunk): raise newException(KeyError, "mine")
+    discard failure(KeyError): discard await sr.readChunk()
+  block:
+    let token = newCancelToken()
+    let sr = await api.stream.get(Base & "/ok?x", cancel = token)
+    token.cancel()
+    for _ in 1 .. 2: discard failure(RequestCancelledError): discard await sr.readChunk()
+  block:
+    let api = newNavi()
+    api.config.maxResponseBytes = 2
+    let sr = await api.stream.get(Base & "/ok?long")
+    for _ in 1 .. 2: discard failure(ResponseTooLargeError): discard await sr.readChunk()
+  block:
+    let token = newCancelToken()
+    for cancelled in [false, true]:
+      let events = await api.sse(Base & "/events-cut", reconnect = cancelled, cancel = token)
+      doAssert (await events.next()).get.data == "one"
+      if cancelled: token.cancel()
+      for _ in 1 .. 2:
+        if cancelled:
+          discard failure(RequestCancelledError): discard await events.next()
+        else:
+          discard failure(IOError): discard await events.next()
+  block:
+    let ws = await api.websocket("ws://" & Host & "/ws?hello", maxMessageBytes = 3)
+    for _ in 1 .. 2: discard failure(WsMessageTooLarge): discard await ws.receive()
+
+proc raisedLater() {.async.} =
+  # Nim's `raise` looks for a `try` that is under way and throws a plain JS error without
+  # one. It misses the one around an `await` that starts only after the request has failed.
+  let api = newNavi()
+  let ws = await api.websocket("ws://" & Host & "/ws?hello", maxMessageBytes = 3)
+  let missing = api.get(Base & "/status?404")
+  let tooLong = ws.receive()
+  let refused = api.request(GET, Base & "/ok", trailers = initHeaders({"a": "b"}))
+  let hostless = api.get("http:///")
+  let quiet = proc(f: Future[Response]) = {.emit: "`f`.catch(() => {});".}
+  for f in [missing, refused, hostless]: quiet(f)
+  {.emit: "`tooLong`.catch(() => {});".}
+  await after(50)
+  discard failure(HttpError): discard await missing
+  discard failure(WsMessageTooLarge): discard await tooLong
+  discard failure(ValueError): discard await refused
+  discard failure(ValueError): discard await hostless
+
+template check(name: string, body: untyped) =
+  if ($argument()) in name:
+    let since = nowMs()
+    await body
+    echo "OK: ", name, " (", int(nowMs() - since), " ms)"
+
 proc main() {.async.} =
-  template check(name: string, body: untyped) =
-    if ($argument()) in name:
-      let since = nowMs()
-      await body
-      echo "OK: ", name, " (", int(nowMs() - since), " ms)"
+  check("error types", errorTypes())
   check("errors of the runtime", foreignErrors())
   echo "js hostile: all checks passed"
 
 proc run() {.async.} =
+  check("errors awaited later", raisedLater())             # with no `try` around it
   try: await main()
   except: echo "failed: ", getCurrentExceptionMsg()        # node shows no Nim message
   {.emit: "process.exit();".}                    # connections the server holds on to
