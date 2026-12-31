@@ -583,7 +583,9 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
       else: discard
   except CatchableError as e:
     raiseCancellation(e)
-    sr.requireOpen()       # what `close` does to a read is not an error of the exchange
+    # What `close` does to a read is not an error of the exchange. An upload that failed
+    # is, even if the response was read to its end by then.
+    if sr.phase == spClosed or sr.failed != nil: raise sr.unreadable
     await sr.fail(e)
     raiseUpload(sr.up, e)
 
