@@ -837,8 +837,9 @@ proc websocket*(client: Navi, url: string,
                 maxMessageBytes = 0, keepAlive = 0): Future[WebSocket] {.async.} =
   ## Open a WebSocket over the runtime's native `WebSocket`. Accepts `ws://` /
   ## `wss://` (or http/https, which are mapped to ws/wss). Use `send`, `receive`,
-  ## and `close`. `headers` is ignored: a browser WebSocket cannot set custom
-  ## handshake headers, and the runtime handles ping/pong.
+  ## and `close`. `headers` is ignored, and so are `config.headers`, `config.auth` and the
+  ## client's cookie jar: a browser WebSocket cannot set handshake headers. What goes out
+  ## with the handshake, cookies included, is the runtime's to decide, and so is ping/pong.
   ##
   ## `maxMessageBytes` (0 = unlimited) rejects an oversized message on delivery, for parity
   ## with the native backends (closing without a code: the runtime does not let a script

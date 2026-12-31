@@ -96,6 +96,65 @@ suite "the wire of a WebSocket, " & backendName:
         await ws.close()
       discard peer.ended
 
+  for h2 in [false, true]:
+    let over = if h2: " (h2)" else: " (h1)"
+
+    test "the handshake should carry what the config and the jar have for its URL" & over:
+      proc lines(request: string): seq[string] =
+        for line in request.splitLines:
+          let at = line.find(": ")
+          if at > 0: result.add line[0 ..< at].toLowerAscii & line[at .. ^1]
+      let peers = [
+        startWsPeer(WsPeerPlan(h2: h2, tls: true,
+          fields: @[("Set-Cookie", "sid=1; Path=/; Secure")])),
+        startWsPeer(WsPeerPlan(h2: h2, tls: true)),
+        startWsPeer(WsPeerPlan(h2: h2, tls: true))]
+      scenario:
+        let client = api(h2)
+        client.config.headers = initHeaders({"X-Api": "config", "X-Both": "config"})
+        client.config.auth = basicAuth("me", "pw")
+        for i, peer in peers:
+          let own = if i < 2: @[("x-both", "own")]
+                    else: @[("Authorization", "Bearer own"), ("Cookie", "c=own")]
+          let ws = await client.websocket(peer.url, initHeaders(own))
+          await ws.close()
+      let first = peers[0].ended.request.lines
+      let second = peers[1].ended.request.lines
+      let third = peers[2].ended.request.lines
+      check "x-api: config" in first
+      check "x-both: own" in first and "x-both: config" notin first
+      check "authorization: Basic bWU6cHc=" in first
+      check first.countIt(it.startsWith("cookie")) == 0
+      check "cookie: sid=1" in second            # what the first answer has set
+      check "authorization: Bearer own" in third
+      check third.countIt(it.startsWith("authorization")) == 1
+      check "cookie: c=own" in third
+      check third.countIt(it.startsWith("cookie")) == 1
+
+  test "the answer that refuses a handshake should set its cookies as well":
+    let peers = [startWsPeer(WsPeerPlan(status: "401 Unauthorized",
+                                        fields: @[("Set-Cookie", "login=1; Path=/")])),
+                 startWsPeer(WsPeerPlan())]
+    scenario:
+      let client = api(false)
+      check errorOf(await client.websocket(peers[0].url)) == "WsHandshakeError"
+      let ws = await client.websocket(peers[1].url)
+      await ws.close()
+    discard peers[0].ended
+    check "\r\ncookie: login=1\r\n" in peers[1].ended.request.toLowerAscii
+
+  test "a cookie for TLS only should not go out without it":
+    let peers = [startWsPeer(WsPeerPlan(tls: true,
+                   fields: @[("Set-Cookie", "a=1; Secure"), ("Set-Cookie", "b=2")])),
+                 startWsPeer(WsPeerPlan())]
+    scenario:
+      let client = api(false)
+      for peer in peers:
+        let ws = await client.websocket(peer.url)
+        await ws.close()
+    discard peers[0].ended
+    check "\r\ncookie: b=2\r\n" in peers[1].ended.request.toLowerAscii
+
   test "no line break or NUL should get into the handshake, on any protocol":
     scenario:
       for http in [{H1}, {H2}, {H3}]:

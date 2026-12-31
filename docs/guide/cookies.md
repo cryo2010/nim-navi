@@ -16,6 +16,9 @@ discard api.get("https://example.com/account")   # which is sent here
 
 A `Cookie` header you pass yourself is sent as it is, and the jar stays out of that request.
 
+The handshake of a [WebSocket](/guide/websockets) is a request like any other here. On `navi/js` the runtime does it, and
+its own cookies are the only ones that go along.
+
 ## Inspecting the jar
 
 `api.cookies` is a read-only snapshot:

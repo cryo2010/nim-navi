@@ -194,7 +194,9 @@ class WsH3Protocol(QuicConnectionProtocol):
                     e.stream_id, [(b":status", b"403"), (b"x-reason", b"no entry")],
                     end_stream=True)
             elif hd.get(b":method") == b"CONNECT" and hd.get(b":protocol") == b"websocket":
-                answer = [(b":status", b"200"), (b"x-origin", b"interop")]
+                answer = [(b":status", b"200"), (b"x-origin", b"interop"),
+                          (b"set-cookie", b"met=1; Secure"),
+                          (b"x-got", hd.get(b"authorization", b"") + b"|" + hd.get(b"cookie", b""))]
                 if hd[b":path"] == b"/pick":                # which the client did not offer
                     answer.append((b"sec-websocket-protocol", b"chat"))
                 elif hd[b":path"] == b"/extend":

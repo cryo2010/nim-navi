@@ -15,7 +15,7 @@ import navi/core/public
 import navi/core/[engine, pool, session, decompress, redirect, retry, proxy, h2glue]
 import navi/core/[cookies, digest, cancel, url, sinkgate, exchange]
 from navi/core/headers import contentEncoding
-from navi/core/request import attach
+from navi/core/request import attach, addAuth
 from navi/core/response import oneReadErr
 import navi/proto/h1
 import navi/proto/h2/conn

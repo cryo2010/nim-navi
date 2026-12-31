@@ -1360,6 +1360,10 @@ Text has to be UTF-8, and the reason of a close as well, with at most 123 bytes:
 Send other data with `binary = true`. Text from the peer that is not UTF-8 raises `ValueError`
 too, and closes with 1007.
 
+The handshake carries `config.headers`, `config.auth` (Basic and Bearer; a Digest challenge
+is not answered) and the cookies of the jar, as a request to the same URL would, and the
+`headers` argument wins over them. Cookies that the answer sets are kept, also if it refuses.
+
 To negotiate a subprotocol, offer it in the `headers` argument and read the server's
 choice from `ws.protocol` ("" for none); `ws.headers` has the whole handshake response.
 A server that refuses the handshake, or selects a subprotocol or an extension that you did
@@ -1476,8 +1480,8 @@ the block exits; `closeCode` comes from the runtime's `CloseEvent`, which report
 same 1005 and 1006 the native clients synthesise.
 
 On `navi/js` the WebSocket wraps the runtime's native one, so custom handshake
-`headers` are ignored and the runtime handles ping/pong; the send/receive/close
-surface is otherwise the same.
+`headers`, `config.headers` and `config.auth` are ignored, and the runtime decides which
+cookies go along and handles ping/pong; the send/receive/close surface is otherwise the same.
 
 ## Advanced
 

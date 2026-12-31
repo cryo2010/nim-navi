@@ -46,7 +46,8 @@ server.on('stream', (stream, headers) => {
     stream.respond({ ':status': 403, 'x-reason': 'no entry' });
     stream.end();
   } else if (headers[':method'] === 'CONNECT' && headers[':protocol'] === 'websocket') {
-    const answer = { ':status': 200, 'x-origin': 'interop' };
+    const answer = { ':status': 200, 'x-origin': 'interop', 'set-cookie': 'met=1; Secure',
+      'x-got': `${headers.authorization || ''}|${headers.cookie || ''}` };
     const offered = headers['sec-websocket-protocol'];
     if (offered) answer['sec-websocket-protocol'] = offered.split(',').pop().trim();
     stream.respond(answer);

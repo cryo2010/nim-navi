@@ -36,6 +36,12 @@ proc header(a: Auth): string =
   of akBearer: "Bearer " & a.token
   of akDigest, akNone: ""   # digest is added by the engine after the challenge
 
+proc addAuth*(headers: var Headers, auth: Auth) =
+  ## Add the `Authorization` for `auth`, unless there is one. None for digest: it needs the
+  ## server's nonce, so the engine adds that after the 401 challenge.
+  if auth.header.len > 0 and not headers.contains("authorization"):
+    headers.add("authorization", auth.header)
+
 type
   HttpVerb* = enum
     GET = "GET"
@@ -576,10 +582,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
     result.hasStreamedBody = true   # a sync producer is non-replayable (see isReplayable)
   if resolved.contentType.len > 0 and not result.headers.contains("content-type"):
     result.headers.add("content-type", resolved.contentType)
-  # Digest can't be precomputed (it needs the server's nonce), so its header is
-  # empty here and added by the engine after the 401 challenge.
-  if opts.auth.header.len > 0 and not result.headers.contains("authorization"):
-    result.headers.add("authorization", opts.auth.header)
+  result.headers.addAuth(opts.auth)
   if opts.wantsDecompress and not result.headers.contains("accept-encoding"):
     result.headers.add("accept-encoding", "gzip, deflate, br, zstd")
   # Identify the client and advertise a catch-all Accept unless the caller set

@@ -32,6 +32,9 @@ You can change it on a live client. It applies from the next request on.
 - **Redirects** to another origin do not get the `Authorization` header. A key that you send in a header of its own,
   such as `X-Api-Key`, does go along: see [Redirects](/guide/requests#redirects).
 
+A [WebSocket](/guide/websockets#subprotocols-and-handshakes) handshake gets Basic and Bearer too on the native clients,
+but not Digest.
+
 ## Tokens that expire
 
 To fetch or refresh a token as you go, use a [middleware](/guide/middleware#awaiting):

@@ -16,5 +16,6 @@ export headers except validateField, parseStatusLine, addFieldLine, parseSeconds
                       connectionFields, contentEncoding
 export url except requireHttp, parseWsUrl, parsePort
 export request except contentLength, setOnExpiry, expireAttempt, armExpiry, exchangeOf,
-                      attach, raiseHttpError, isSafe, noteStart, noteRedirect, noteAnswer
+                      attach, raiseHttpError, isSafe, noteStart, noteRedirect, noteAnswer,
+                      addAuth
 export cancel except armHook, disarmHook, CancelHook

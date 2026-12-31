@@ -356,6 +356,7 @@ proc doWebsocketH1(client: Navi, u: Url, headers: Headers,
     headEnd += 4
     let head = buf[start ..< headEnd]
     let answer = parseHandshake(head)
+    client.keepCookies(u, answer.headers)
     if not validate101(answer, key):
       raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
         head.splitLines[0])
@@ -401,6 +402,7 @@ proc doWebsocketH2(client: Navi, u: Url, headers: Headers,
     let reqHeaders = initHeaders(wsExtraFields(headers))
     let stream = await mux.openConnect(h2ConnectHeaderList(u, "websocket", reqHeaders))
     let answer = stream.respSnapshot
+    client.keepCookies(u, initHeaders(answer.headers))
     if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
       raise rejected(answer.status, initHeaders(answer.headers),
         "WebSocket over h2 rejected with :status " & $answer.status)
@@ -433,6 +435,7 @@ when defined(naviHttp3):
       let (sid, status, fields) = await guard(limit.answerMs,
         qc.openConnect(u.requestTarget, wsExtraFields(headers), "websocket",
                        limit.readMs), nil)
+      client.keepCookies(u, initHeaders(fields))
       if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
         raise rejected(status, initHeaders(fields),
           "WebSocket over h3 rejected with :status " & $status)
@@ -451,7 +454,7 @@ proc doWebsocket(client: Navi, url: string,
                  abort: CancelToken): Future[WebSocket] {.async.} =
   # ws:// -> http://, wss:// -> https:// (#435)
   let u = parseWsUrl($join(client.config.prefixUrl, url))
-  checkHandshake(u, headers)
+  let headers = client.handshakeHeaders(u, headers)
   let httpset = client.config.http
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport
     return await client.doWebsocketH1(u, headers, maxMessageBytes, keepAlive, abort)
@@ -477,6 +480,10 @@ proc websocket*(client: Navi, url: string,
   ## CONNECT instead, exclude H1 -- `config.http = {H2}` for h2 (RFC 8441) or
   ## `{H3}` for h3 (RFC 9220, needs `-d:naviHttp3`). The whole open is bounded by
   ## `timeout`. Use `send`, `receive`, and `close`.
+  ##
+  ## The handshake carries `config.headers`, `config.auth` and the client's cookies, as a
+  ## request to the same URL would, and `headers`, which win over those. The cookies that
+  ## the answer sets are kept. Middleware does not apply.
   ##
   ## `maxMessageBytes` caps a reassembled message: as soon as a frame's header goes past it
   ## `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted

@@ -308,6 +308,7 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
   headEnd += 4
   let head = buf[start ..< headEnd]
   let answer = parseHandshake(head)
+  client.keepCookies(u, answer.headers)
   if not validate101(answer, key):
     raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
       head.splitLines[0])
@@ -393,6 +394,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
     if h2.streamDone(sid):               # fatal conn error or GOAWAY before the 2xx
       raise newException(IOError, "navi: websocket h2 tunnel closed before it opened")
   let answer = h2.respSnapshot(sid)
+  client.keepCookies(u, initHeaders(answer.headers))
   if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
     raise rejected(answer.status, initHeaders(answer.headers),
       "WebSocket over h2 rejected with :status " & $answer.status)
@@ -430,6 +432,7 @@ when defined(naviHttp3):
                                     wsExtraFields(headers), client.config.connectMs,
                                     client.config.readMs, client.config.totalMs,
                                     u.authority)
+      client.keepCookies(u, initHeaders(fields))
       try:
         if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
           raise rejected(status, initHeaders(fields),
@@ -453,6 +456,10 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## for h3 (RFC 9220, needs `-d:naviHttp3`); both require `wss`. Use `send`,
   ## `receive`, and `close`.
   ##
+  ## The handshake carries `config.headers`, `config.auth` and the client's cookies, as a
+  ## request to the same URL would, and `headers`, which win over those. The cookies that
+  ## the answer sets are kept. Middleware does not apply.
+  ##
   ## `maxMessageBytes` caps a reassembled message: as soon as a frame's header goes past it
   ## `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted
   ## servers, since a peer can otherwise grow one message without bound via continuation
@@ -470,7 +477,7 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   let httpset = client.config.http
   # ws:// -> http://, wss:// -> https:// (#435)
   let u = parseWsUrl($join(client.config.prefixUrl, url))
-  checkHandshake(u, headers)
+  let headers = client.handshakeHeaders(u, headers)
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport
     return client.websocketH1(u, headers, maxMessageBytes, keepAlive)
   elif H2 in httpset and u.isTls:                    # opt-in h2 (RFC 8441): config.http = {H2}

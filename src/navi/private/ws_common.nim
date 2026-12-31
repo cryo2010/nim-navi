@@ -35,6 +35,20 @@ proc protocol*(ws: WebSocket): string =
   ## `Sec-WebSocket-Protocol` header; "" when it selected none.
   ws.headers.get("sec-websocket-protocol")
 
+proc handshakeHeaders(client: Navi, u: Url, own: Headers): Headers =
+  ## What to send along with the handshake: like any request to `u` it gets
+  ## `config.headers`, `config.auth` and the cookies of the jar, unless the caller's `own`
+  ## has the field. (No digest: that needs a challenge first, and none is answered here.)
+  var req = Request(url: u, headers: merge(client.config.headers, own))
+  req.headers.addAuth(client.config.auth)
+  applyCookies(client.jar, req)
+  checkHandshake(u, req.headers)
+  req.headers
+
+proc keepCookies(client: Navi, u: Url, answer: Headers) =
+  ## Those that the answer to the handshake sets, whether it accepts the WebSocket or not.
+  storeCookies(client.jar, u, Response(headers: answer))
+
 proc checkReceivable(ws: WebSocket) =
   ## Raise if there is nothing more to receive. For every frame, also one that has been
   ## read already: after a `close` it must be neither delivered nor answered.

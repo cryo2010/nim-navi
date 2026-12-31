@@ -73,6 +73,12 @@ On `navi/js` the runtime sends no code but 1000 and 3000 to 4999. With any other
 
 ## Subprotocols and handshakes
 
+The handshake carries what a request to the same URL would: `config.headers`, [`config.auth`](/guide/authentication)
+and the [cookies](/guide/cookies) of the client. The `headers` that you pass win over all of them, and cookies that
+the server sets in its answer are kept. Digest authentication is the exception, since navi does not answer a challenge
+to a handshake. Fields of the handshake itself, such as `Host` and `Upgrade`, are navi's own and dropped if you set
+them, and `user:password@` in the URL is ignored, as in a request.
+
 Offer subprotocols in the headers, and read the server's choice from `ws.protocol`, which is `""` for none.
 `ws.headers` has the whole handshake response.
 
@@ -87,7 +93,8 @@ except WsHandshakeError as e:
 
 A server that refuses the handshake, or selects a subprotocol or an extension that you did not offer, raises
 `WsHandshakeError`, an `IOError` with its `status` and `headers`. This
-section applies to the native clients: on `navi/js` the runtime does the handshake and ignores custom headers.
+section applies to the native clients: on `navi/js` the runtime does the handshake. It decides which cookies go along,
+and your `headers`, `config.headers` and `config.auth` are ignored.
 
 ## Limits
 

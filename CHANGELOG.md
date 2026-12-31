@@ -207,6 +207,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   OpenSSL, and the next one made it give up the session, with all that had not been read yet.
   `receive` then reported 1006 at once. It now returns those messages first, as it did on
   chronos and without TLS. The sync client lost them over HTTP/2 as well.
+- **The WebSocket handshake carries `config.headers`, `config.auth` and the client's cookies
+  (#668).** They were left out without a word, so a server that wants a token refused with
+  401. The `headers` argument wins, `Secure` cookies only go out over `wss`, and cookies that
+  the answer sets are kept. A Digest challenge is not answered. On `navi/js` the runtime
+  decides what goes along, as before.
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that
