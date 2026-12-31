@@ -111,7 +111,7 @@ proc cut(tr: WsTransport): Future[void] {.async.} =
     of wkH2: await tr.mux.close()
     of wkH3:
       when defined(naviHttp3): await tr.qc.closeConn()
-  except CatchableError: discard
+  except CatchableError as e: raiseCancellation(e)
 
 proc forgetRead(ws: WebSocket) =
   ## Nobody may come back for the read under way any more, which ends with the transport.
@@ -512,20 +512,30 @@ proc ping*(ws: WebSocket, data = ""): Future[void] {.async.} =
   if data.len > 125: raise newException(ValueError, "navi: WebSocket ping over 125 bytes")
   await ws.sendRaw(encodeFrame(opPing, data), control = true)
 
+proc lastFrame(ws: WebSocket, payload: string): Future[void] {.async.} =
+  ## Send a close frame, best effort. The one who is cancelled here (chronos) gets that
+  ## error and not what it was waiting for, or a loop around it would go on.
+  try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, payload)))
+  except CatchableError as e:
+    when declared(CancelledError):
+      if e of CancelledError:
+        await noCancel ws.abort()
+        raise e
+
 proc failClose(ws: WebSocket, e: ref CatchableError): Future[void] {.async.} =
   ## Fail the connection after the protocol error `e` (RFC 6455 7.1.7): tell the peer why
   ## (best effort), then tear the transport down. Idempotent, and it never raises
-  ## over the error that triggered it, so a caller can `raise` straight after. Nothing
+  ## over the error that triggered it, unless it is cancelled, so a caller can `raise`
+  ## straight after. Nothing
   ## that was read after the error is of any use, so a later receive gets `e` again.
   if ws.failure == nil: ws.failure = e
   ws.dec = default(WsDecoder)
   ws.asmb = default(WsAssembler)
   if ws.open:
     ws.open = false
-    try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, closePayload(closeCodeFor(e)))))
-    except CatchableError: discard
+    await ws.lastFrame(closePayload(closeCodeFor(e)))
   try: await ws.closeRaw()
-  except CatchableError: discard
+  except CatchableError as e: raiseCancellation(e)
 
 proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
   ## Await a full message, answering pings and reassembling fragments. A close
@@ -574,8 +584,7 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
     of wrCloseEcho:
       ws.over = true
       if ws.open:
-        try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, o.replyPayload)))
-        except CatchableError: discard
+        await ws.lastFrame(o.replyPayload)
         ws.open = false
         await ws.closeRaw()
     of wrNone: discard
@@ -642,8 +651,7 @@ proc closeOnFrame(ws: WebSocket, f: Frame): Future[void] {.async.} =
   ## After an EOF there is nothing left to do of either.
   ws.over = true
   if ws.open:
-    try: await ws.goodbye(ws.sendRaw(encodeFrame(opClose, f.payload)))
-    except CatchableError: discard
+    await ws.lastFrame(f.payload)
     ws.open = false
     await ws.closeRaw()
 
@@ -750,7 +758,7 @@ proc leaveMessage(ws: WebSocket): Future[void] {.async.} =
   ws.open = false
   ws.over = true
   try: await ws.closeRaw()
-  except CatchableError: discard
+  except CatchableError as e: raiseCancellation(e)
 
 proc drain*(r: WsReader, sink: BodySink): Future[void] {.async.} =
   ## Deliver the message's chunks to `sink`; on a sink error close the connection (a

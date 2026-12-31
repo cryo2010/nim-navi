@@ -34,12 +34,14 @@ type
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
     abort: CancelToken       ## `Request.abort`, kept here because `req` is the
                              ## middleware's to replace
+    cancel: CancelToken      ## the caller's own token, or nil
     givenUp: GiveUp          ## when the request counts as given up
     exchange: Exchange       ## for navi's own middleware
     chain: seq[NaviMiddleware]  ## `config.middleware` as it was when the call began, and
     settings: CallSettings   ## the other settings; `req` is the middleware's to replace
     deadline: RetryDeadline  ## `timeouts.total`, to see what still fits in: a wait, or a
                              ## retry. The guard around the request enforces it
+    step: Step               ## the middleware that is running
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.naviMwClosure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -891,6 +893,7 @@ proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySi
       # else fall through to a fresh connection below
 
   # 3. Open a fresh connection (coalescing concurrent cold h2 connects).
+  throwIfCancelled(req.abort)
   let (conn, mux) = await client.openFreshConn(req, proxy, origin, wantH2)
   if mux != nil:
     result = await client.muxRequest(mux, req, sink, asyncStream, userSink, gate)
@@ -1106,6 +1109,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           answered = true
         except CatchableError as e:
           if not (e of QuicError or e of UnprocessedError): raise
+          throwIfCancelled(rq.abort)
           # A QUIC failure only falls back to h2/h1 under the same discipline the
           # h1/h2 fall-through uses (#378). A bare `QuicError` is provably pre-submit
           # (never connected / stream never opened), so nothing reached the server and
@@ -1219,12 +1223,8 @@ proc cookies*(client: Navi): seq[StoredCookie] =
   ## on `client.jar`.
   for c in client.jar: result.add c
 
-proc next*(ctx: NaviContext): Future[void] {.async.} =
-  ## Run the rest of the chain: the next middleware, or -- once they are
-  ## exhausted -- the request itself. The outcome lands in `ctx.res`.
-  ## A middleware may call it again, to retry for one: the same rest runs once more.
-  ## Not before the first call has ended, though: there is one `ctx` for all of them.
-  throwIfCancelled(ctx.abort)
+proc runRest(ctx: NaviContext): Future[void] {.async.} =
+  ## The rest of the chain, or the request.
   if ctx.idx >= ctx.chain.len:
     ctx.req.abort = ctx.abort
     ctx.req.attach ctx.exchange
@@ -1233,18 +1233,57 @@ proc next*(ctx: NaviContext): Future[void] {.async.} =
                                     ctx.userSink, ctx.gate, ctx.deadline))[])
   else:
     let at = ctx.idx
+    let outer = ctx.step
+    let step = newStep()
     inc ctx.idx
+    ctx.step = step
     # The public NaviMiddleware type is a plain closure (portable to js), so it
     # carries no chronos raises annotation. Middleware raise at most CatchableError
     # (navi's error contract; CancelledError is one, so cancellation still flows),
     # which we assert here to satisfy chronos's strict effect tracking.
     try:
       {.cast(raises: [CatchableError]).}:
-        await ctx.chain[at](ctx)
-    finally: ctx.idx = at
+        step.pass(ctx.abort, ctx.chain[at](ctx))
+    finally:
+      ctx.idx = at
+      ctx.step = outer
+
+proc next*(ctx: NaviContext): Future[void] {.async.} =
+  ## Run the rest of the chain: the next middleware, or -- once they are
+  ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
+  ## Not before the first call has ended, though: there is one `ctx` for all of them.
+  ##
+  ## Once `timeouts.total` is up or the call was cancelled it only raises, and the call ends
+  ## with that error whatever the middleware does. One that asks yet again is ended.
+  let step = ctx.step
+  let told = step.told
+  template over(): bool =      # (`abort` follows `cancel` a turn of the event loop later)
+    ctx.abort.cancelled or ctx.cancel.cancelled or ctx.deadline.isSpent
+  step.asking = true
+  defer:
+    step.asking = false
+    if ctx.abort.cancelled:
+      step.told = true
+      step.leaveSoon()
+  if step.asked: await fairYield()   # a loop around this may do so without any wait, and
+  step.asked = true                  # the guard and everyone else need their turn too
+  var failure: ref CatchableError
+  if not over:
+    try: await ctx.runRest()
+    except CatchableError as e: failure = e
+    if failure == nil: return
+    if not over: raise failure
+  # The guard has to be the first to notice.
+  while not ctx.abort.cancelled: await sleepAsync(msOf(1))
+  if told: {.cast(raises: [CatchableError]).}: step.refuse()
+  if failure != nil: raise failure
+  if ctx.deadline.isSpent: raiseTotalTimeout(ctx.settings[])
+  throwIfCancelled(ctx.abort)
 
 proc runChain(ctx: NaviContext): Future[Reply] {.async.} =
   await ctx.next()
+  throwIfCancelled(ctx.abort)
   # The attempts are over. One that failed has left its own token, tripped, in the gate,
   # and a middleware may answer for it.
   if ctx.gate != nil: ctx.gate.abort = ctx.abort
@@ -1313,8 +1352,9 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
     return move(r[])
   let ctx = NaviContext(req: req, clientv: client, asyncStream: asyncStream,
                         chain: client.config.middleware, settings: req.callSettings,
-                        userSink: userSink, gate: gate, abort: abort, givenUp: givenUp,
-                        exchange: newExchange(abort, not userSink.isNil),
+                        userSink: userSink, gate: gate, abort: abort, cancel: cancel,
+                        givenUp: givenUp,
+                        exchange: newExchange(abort, not userSink.isNil), step: newStep(),
                         deadline: initRetryDeadline(client.config.totalMs))
   let r = await guard(client.config.totalMs, runChain(ctx), cancel, abort)
   return move(r[])

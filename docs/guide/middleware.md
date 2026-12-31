@@ -127,6 +127,10 @@ proc refreshToken(ctx: NaviContext): Future[void] {.async.} =
 - A step runs **once per call**. It wraps the built-in retries and redirects, so to act on each attempt, do
   the retrying in a middleware of your own: each `next()` runs all the steps after it again. Wait for one `next()`
   before you call another. Several at a time are not supported, since they share the `ctx`.
+- Once [`timeouts.total`](/guide/timeouts) is up or the call was [cancelled](/guide/cancellation), `next()` only
+  raises, and the call ends with that error even if a step catches it and sets `ctx.res`. A loop that goes on after
+  every error is ended too, if it catches `CatchableError` and not every `Exception`. On the async clients the call
+  does not wait for a step that is still busy by then.
 - It wraps `request()` and the verb procs. It does not apply to `stream()`, `sse()` or `websocket()`, so
   streamed responses are not cached. Neither is a response that goes to a [sink](/guide/downloads), but a hit
   is given to it.

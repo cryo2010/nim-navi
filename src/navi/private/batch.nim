@@ -211,7 +211,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
                         chain: client.config.middleware, settings: req.callSettings,
                         exchange: newExchange(nil))
       try:
-        ctx.next()
+        ctx.run()
         result[i] = ctx.res
       except HttpError as e:
         result[i] = e.response          # keep parallel's non-throwing contract

@@ -377,16 +377,31 @@ suite "the wire of a WebSocket, " & backendName:
         check (await r.readChunk()) == "half"
         let stuck = ws.send("a".repeat(1 shl 20))     # more than the peer has room for
         let last = r.readChunk()
-        for _ in 1 .. 2:                       # of the close frame, and of the tunnel
-          await sleepAsync(50.ms)
-          check not last.finished
-          last.cancelSoon()
+        await sleepAsync(50.ms)
+        check not last.finished
+        last.cancelSoon()
         check errorOf(await last) == "CancelledError"
         check r.closeCode == closeGoingAway
         check "in the middle of a message" in errorMsg(await r.readChunk())
         check errorOf((await stuck; true)) != ""
         await ws.close()
       discard peer.ended
+
+    test "a receive that is cancelled during its goodbye should end so (h2, #642)":
+      # It gave the close message, and a loop around it went on in spite of the cancellation.
+      for say in [part(opClose, closePayload(closeGoingAway)), part(opContinuation, "?")]:
+        let peer = startWsPeer(WsPeerPlan(h2: true, parts: says(say)))
+        scenario:
+          let ws = await api(true).websocket(peer.url)
+          let stuck = ws.send("a".repeat(1 shl 20))     # more than the peer has room for
+          let last = ws.receive()
+          await sleepAsync(50.ms)
+          check not last.finished
+          await last.cancelAndWait()
+          check last.cancelled
+          check errorOf((await stuck; true)) != ""
+          await ws.close()
+        discard peer.ended
 
   for h2 in [false, true]:
     test "a message that is cut off should raise, h2: " & $h2:

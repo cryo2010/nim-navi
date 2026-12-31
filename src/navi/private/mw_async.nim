@@ -86,7 +86,7 @@ else:
       finally: ctx.exchange.cancel.disarmHook(hook)
   template paceSleep(ctx: NaviContext, ms: int) = await sleep(ms)
 
-  # On chronos the token is nil: the guard waits until the cancelled code has ended.
+  # Runs nothing on chronos, where the cancelled code ends itself (`newCancelMark`).
   template onGiveUp(ctx: NaviContext, act: CancelHook): int = ctx.exchange.cancel.armHook(act)
   template forget(ctx: NaviContext, id: int) = ctx.exchange.cancel.disarmHook(id)
 

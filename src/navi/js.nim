@@ -31,6 +31,7 @@ import navi/proto/sse
 from navi/proto/ws import checkHandshake
 import navi/core/public
 from navi/core/url import parseWsUrl
+from navi/core/cancel import CallEnded
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/[digest, redirect, retry]
 import navi/core/[sinkgate, exchange]
@@ -51,6 +52,12 @@ export jsws.WebSocket, jsws.WsMessage, jsws.WsMessageKind,
        jsws.readChunk, jsws.drain, jsws.write
 
 type
+  Step = ref object
+    ## A middleware that is running, and what its `next` has told it.
+    asked: bool              ## it has called one before
+    told: bool               ## one has failed because the call is over
+    pauseMs: int             ## the last wait of one that asks in vain
+
   NaviContext* = ref object
     ## Carried through the middleware chain. A middleware reads and mutates it,
     ## then `await ctx.next()` runs the rest of the chain (which fills `res`).
@@ -64,6 +71,7 @@ type
     exchange: Exchange       ## for navi's own middleware
     chain: seq[NaviMiddleware]  ## `config.middleware` as it was when the call began, and
     settings: CallSettings   ## the other settings; `req` is the middleware's to replace
+    step: Step               ## the middleware that is running
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.closure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -286,21 +294,47 @@ proc cookies*(client: Navi): seq[StoredCookie] =
   if client.jar.isNil: return @[]
   for c in client.jar: result.add c
 
-proc next*(ctx: NaviContext): Future[void] {.async.} =
-  ## Run the rest of the chain: the next middleware, or -- once they are
-  ## exhausted -- the request itself. The outcome lands in `ctx.res`.
-  ## A middleware may call it again, to retry for one: the same rest runs once more.
-  ## Not before the first call has ended, though: there is one `ctx` for all of them.
-  ctx.scope.check()            # a middleware may have taken its time
+proc runRest(ctx: NaviContext): Future[void] {.async.} =
+  ## The rest of the chain, or the request.
   if ctx.idx >= ctx.chain.len:
     ctx.req.attach ctx.exchange
     ctx.req.attach ctx.settings
     ctx.res = await runCore(ctx.clientv, ctx.req, ctx.scope, ctx.userSink, ctx.gate)
   else:
     let at = ctx.idx
+    let outer = ctx.step
     inc ctx.idx
+    ctx.step = Step()
     try: await ctx.chain[at](ctx)
-    finally: ctx.idx = at
+    except:  # noqa: bare - see jserrors
+      let e = getCurrentException()
+      if e != nil and e of CallEnded: ctx.scope.check()
+      raise
+    finally:
+      ctx.idx = at
+      ctx.step = outer
+
+proc next*(ctx: NaviContext): Future[void] {.async.} =
+  ## Run the rest of the chain: the next middleware, or -- once they are
+  ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
+  ## Not before the first call has ended, though: there is one `ctx` for all of them.
+  ##
+  ## Once `timeouts.total` is up or the call was cancelled it only raises, and the call ends
+  ## with that error whatever the middleware does. One that asks yet again is ended.
+  let step = ctx.step
+  let told = step.told
+  # A loop around this may do so without any wait but for promises that are settled, and
+  # the runtime fires no timer before the last of those is through.
+  if step.asked: await sleep(step.pauseMs)
+  step.asked = true
+  try:
+    if ctx.scope.why == nil: await ctx.runRest()
+    elif told:
+      step.pauseMs = max(10, min(2 * step.pauseMs, high(int32).int))
+      rethrow newError(CallEnded, "navi: the call is over")
+    else: ctx.scope.check()
+  finally: step.told = ctx.scope.why != nil
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()
@@ -384,7 +418,7 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
       if chain.len == 0:
         return await runCore(client, req, scope, userSink, gate)
       return await runChain(NaviContext(req: req, clientv: client, scope: scope, chain: chain,
-                                        settings: req.callSettings,
+                                        settings: req.callSettings, step: Step(),
                                         userSink: userSink, gate: gate,
                                         exchange: newExchange(nil, not userSink.isNil))))
   finally:

@@ -685,6 +685,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
       if backoff < 0:
         if gotResp: break
         raiseTotalTimeout(req.settings)
+      throwIfCancelled(req.abort)
       await sleep(backoff)
     enforceMaxResponse(resp, req.settings.maxResponseBytes)
     enforceProtocol(req.settings, resp.httpVersion)  # strict: used proto in config.http

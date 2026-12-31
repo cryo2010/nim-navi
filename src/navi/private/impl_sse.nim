@@ -398,7 +398,8 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       if handle != nil:
         try: await handle.close()
         except CatchableError: discard
-      try: discard await readFut
+      await readFut.sharedWait()     # (a cancellation of this `next` is not an end of it)
+      try: discard readFut.read()
       except CatchableError: discard
       continue
     if s.reading != readFut: continue   # another `next` has taken it, against the rules

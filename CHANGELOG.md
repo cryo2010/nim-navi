@@ -202,6 +202,15 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- chronos: a cancelled or timed-out call ends with that error whatever its middleware does.
+  One that caught every `CatchableError` caught the cancellation too, so its fallback was
+  returned, or its retries went on. `cancel()` is not lost any more either if it comes
+  together with an answer that is to be retried, nor the cancellation of a `receive` that is
+  saying goodbye to a WebSocket peer. (#642, #649)
+- `timeouts.total` and `cancel()` end a call also when a middleware goes on calling `next()`
+  after every error. On all four clients such a loop kept the call going for ever, and on the
+  async ones it kept the event loop busy, so that nothing else in the program ran. `next()`
+  now only raises once the call is over, and a middleware that asks yet again is ended. (#641)
 - **A change of the config no longer reaches into requests that are under way.** `auth`,
   `maxResponseBytes`, `decompress`, `maxRedirects` and more were read again in the middle of a
   call, so that a digest challenge could be answered with the credentials that were meant for

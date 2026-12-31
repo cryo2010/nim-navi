@@ -147,6 +147,28 @@ proc guard[T](totalMs: int; fut: Future[T]; cancel: CancelToken;
     cancel.disarmHook(hook)
     if not cancelFut.finished: cancelFut.complete()
 
+type Step = ref object
+  ## A middleware that is running, and what its `next` has told it.
+  asking: bool          ## it waits for a `next`
+  asked: bool           ## it has called one before
+  told: bool            ## one has failed because the call is over
+  pauseMs: int          ## the last wait of `refuse`
+
+proc newStep(): Step = Step()
+proc leaveSoon(step: Step) = discard      ## the guard waits for nobody
+
+template pass(step: Step, abort: CancelToken, work: Future[void]) =
+  ## Wait for a middleware.
+  try: await work
+  except CallEnded: raise newException(RequestCancelledError, "navi: request cancelled")
+
+template refuse(step: Step) =
+  ## The middleware was told that the call is over, and asks again: end it. One that
+  ## catches even this gets it later and later, so that it takes next to no time.
+  if step.pauseMs > 0: await sleepAsync(step.pauseMs)
+  step.pauseMs = max(10, min(2 * step.pauseMs, high(int32).int))
+  raise newException(CallEnded, "navi: the call is over")
+
 proc sharedWait[T](task: Future[T]; abort: CancelToken = nil) {.async.} =
   ## Wait for a task that others wait for too, without reading its outcome. Raises
   ## `RequestCancelledError` once `abort` is tripped; the task goes on.

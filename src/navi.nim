@@ -52,6 +52,9 @@ type
     chain: seq[NaviMiddleware]  ## `config.middleware` as it was when the call began, and
     settings: CallSettings   ## the other settings; `req` is the middleware's to replace
     deadline: RetryDeadline  ## `timeouts.total`, for all that the chain does together
+    told: bool               ## a `next` of the middleware that is running has failed
+                             ## because the call is over
+    ended: ref CatchableError   ## what the call ends with then
   NaviMiddleware* = proc(ctx: NaviContext) {.closure.}
     ## A middleware step: read/modify `ctx.req`, call `ctx.next()` to proceed --
     ## or skip it to short-circuit -- then read/modify `ctx.res`. Run in order;
@@ -536,10 +539,8 @@ proc cookies*(client: Navi): seq[StoredCookie] =
   ## on `client.jar`.
   for c in client.jar: result.add c
 
-proc next*(ctx: NaviContext) =
-  ## Run the rest of the chain: the next middleware, or -- once they are
-  ## exhausted -- the request itself. The outcome lands in `ctx.res`.
-  ## A middleware may call it again, to retry for one: the same rest runs once more.
+proc runRest(ctx: NaviContext) =
+  ## The rest of the chain, or the request.
   if ctx.idx >= ctx.chain.len:
     ctx.req.attach ctx.exchange
     ctx.req.attach ctx.settings
@@ -548,8 +549,49 @@ proc next*(ctx: NaviContext) =
   else:
     let at = ctx.idx
     inc ctx.idx
+    ctx.told = false
     try: ctx.chain[at](ctx)
+    except CallEnded: raise ctx.ended
     finally: ctx.idx = at
+
+proc next*(ctx: NaviContext) =
+  ## Run the rest of the chain: the next middleware, or -- once they are
+  ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
+  ##
+  ## Once `timeouts.total` is up or the call was cancelled it only raises, and the call ends
+  ## with that error whatever the middleware does. One that asks yet again is ended.
+  template over(): bool =
+    ctx.ended != nil or ctx.cancel.cancelled or ctx.deadline.isSpent
+  let told = ctx.told
+  try:
+    if not over:
+      try:
+        ctx.runRest()
+        return
+      except TimeoutError, RequestCancelledError:
+        let e = (ref CatchableError)(getCurrentException())
+        # (the timer of a socket can go off a little early)
+        if not over and not (e of TimeoutError and ctx.deadline.remainingMs < 20): raise
+        if ctx.ended == nil: ctx.ended = e
+        raise
+    if ctx.ended == nil:
+      ctx.ended =
+        if ctx.cancel.cancelled:
+          newException(RequestCancelledError, "navi: request cancelled")
+        else: newException(TimeoutError, "navi: request timed out after " &
+                                         $ctx.settings[].totalMs & " ms")
+    if told: {.cast(raises: [CatchableError]).}:
+      raise newException(CallEnded, "navi: the call is over")
+    raise ctx.ended
+  finally: ctx.told = ctx.ended != nil
+
+proc run(ctx: NaviContext) =
+  ## The whole chain. A middleware may have caught the error that ended the call.
+  try: ctx.next()
+  except CatchableError:
+    if ctx.ended == nil: raise
+  if ctx.ended != nil: raise ctx.ended
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   ## Adapt a caller's gated sink into the internal `BodySink` the engine drains into:
@@ -588,7 +630,7 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                         chain: client.config.middleware, settings: req.callSettings,
                         userSink: userSink, gate: gate, deadline: deadline,
                         exchange: newExchange(cancel, not userSink.isNil))
-  ctx.next()
+  ctx.run()
   deliverRest(ctx)
   ctx.res
 
