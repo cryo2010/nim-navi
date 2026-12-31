@@ -73,6 +73,9 @@ other connections.
 :::
 
 A server ends a stream for good by answering a reconnect with `204 No Content`: `next()` then returns `none`.
+On the native clients a reconnect that can never succeed ends it too, and `next()` raises the error: a `ProtocolError`
+when the server no longer speaks what `config.http` allows, or a `UrlError` for a redirect to something other than `http`
+or `https`.
 
 On the async clients `close()` also ends a `next()` that another task is waiting in, at once: it returns `none`, even
 in the middle of a reconnect delay.

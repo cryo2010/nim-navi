@@ -290,11 +290,13 @@ proc reopen(s: SseStream) {.async.} =
   let wake = armCancelHook(s.stop, woken)
   let byCaller = s.cancel.armHook(trip)
   let byClient = onClose(store, trip)
+  var final: ref CatchableError
   try:
     let delay = max(1, sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
     if not store.isClosed and not await settlesWithin(woken, delay):
       await s.openConn(s.stop)
-  except CatchableError:
+  except CatchableError as e:
+    if e.isFinal: final = e
     s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
   finally:
     forget(store, byClient)
@@ -305,13 +307,15 @@ proc reopen(s: SseStream) {.async.} =
   if store.isClosed: s.closed = true           # it can never connect again
   elif s.cancel.cancelled:
     await s.giveUp(newException(RequestCancelledError, "navi: request cancelled"))
+  elif final != nil: await s.giveUp(final)
 
 proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## The next event, or none once the stream ends. Reconnects transparently on a
   ## drop when enabled, resending Last-Event-ID.
   ##
   ## An error ends the stream, and every later `next` raises it again: a drop or an idle
-  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, and
+  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, a reconnect that can
+  ## never succeed (`ProtocolError`, `UrlError`), and
   ## `RequestCancelledError` once the stream's `cancel` token is tripped.
   ##
   ## On chronos a `next` that is cancelled takes no event with it: the one after it goes on

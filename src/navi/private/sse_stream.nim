@@ -244,7 +244,8 @@ proc next*(s: SseStream): Option[SseEvent] =
   ## drop when enabled, resending Last-Event-ID.
   ##
   ## An error ends the stream, and every later `next` raises it again: a drop or an idle
-  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, and
+  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, a reconnect that can
+  ## never succeed (`ProtocolError`, `UrlError`), and
   ## `RequestCancelledError` once the stream's `cancel` token is tripped (which is noticed
   ## before each read).
   if s.failed != nil: raise s.failed.again
@@ -268,6 +269,9 @@ proc next*(s: SseStream): Option[SseEvent] =
       except CatchableError as e:
         if e of ClientClosedError: s.closed = true   # it can never connect again
         if s.closed: return none(SseEvent)
+        if e.isFinal:
+          s.giveUp(e)
+          raise
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
         continue
     var chunk = ""

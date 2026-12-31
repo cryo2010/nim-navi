@@ -1233,7 +1233,9 @@ Because `next()` is a pull (it returns `none` at end), `each` is a real loop, so
 `params` (POST-SSE, auth), `lastEventId` (resume a prior stream), `reconnect`
 (default true), and `retryMs`/`minRetryMs`/`maxRetryMs` (reconnect backoff). The
 initial response must be `200 text/event-stream`, or `sse()` raises. A server that
-answers a reconnect with `204` ends the stream for good: `next()` returns `none`.
+answers a reconnect with `204` ends the stream for good: `next()` returns `none`. On the
+native clients a reconnect that can never succeed, for a `ProtocolError` or `UrlError`, ends
+it with that error.
 
 `minRetryMs` (default 100, capped by `maxRetryMs`) is a **floor under every
 reconnect delay**, including one the server asked for with `retry:`, so a `retry: 0`

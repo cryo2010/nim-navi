@@ -2,6 +2,7 @@
 import unittest
 import std/options
 import navi/asyncdispatch
+import ./support_heads
 import ./support_heirs
 import ./support_ssecut
 

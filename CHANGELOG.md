@@ -23,6 +23,7 @@ onward (pre-1.0, minor versions may include breaking changes).
   speaks only HTTP/1.1 got the request and carried it out, and then the call raised
   `ProtocolError`; `stream` and `sse` did not raise at all. navi now looks at the outcome of
   the TLS handshake first, for `request`, `stream`, `sse` and `parallel`, and does not retry.
+  An event stream whose reconnect meets such a server ends with that error.
   An `http://` URL is not dialled at all unless the set has `H1`, also for `{H3}`, since only
   an `https://` origin can offer HTTP/3 (#636).
 - **A damaged certificate is an error wherever it is.** One behind a good one in `caBundle`,
