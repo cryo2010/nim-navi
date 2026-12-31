@@ -67,6 +67,8 @@ MTLS_EXPIRED = "mtls-expired: refused, the client certificate is not sent"
 MTLS_PIN = "mtls: wrong SPKI pin, the client certificate is not sent"
 MTLS_SENT = ["mtls: sent the client certificate once accepted, verify=true",
              "mtls-expired: sent the client certificate once accepted, verify=false"]
+# Material that a mutant does not load is not found to be damaged either.
+IN_PART = "a config that OpenSSL would only read in part: refused, nothing sent"
 ALT_PIN = "Alt-Svc to an h3 origin with the wrong SPKI pin: refused once, then left alone"
 IN_TIME = ["Alt-Svc to a silent h3 origin, only timeouts.%s set: over h2 in time" % limit
            for limit in ("total", "attempt")]
@@ -147,7 +149,7 @@ LOSERS = "    for a in live: await a.abandon()\n"
 # lists, and the file is one too if they differ.
 MUTANTS = [
     ("TlsConfig never asks for verification", API,
-     WANTS + "not tls.insecureSkipVerify", WANTS + "false", ALL),
+     WANTS + "not tls.insecureSkipVerify", WANTS + "false", ALL + [IN_PART]),
     ("the connection forgets it wants verification", CPP,
      "c->want_verify = verify != 0;", "c->want_verify = false;", ALL),
     ("the verify result is read and ignored", CPP,
@@ -221,7 +223,7 @@ MUTANTS = [
     ("the client's last flight goes out before the check", CHRONOS,
      REFUSAL, "    discard await step(qc)\n" + REFUSAL, {"chronos": BY_NAVI}),
     ("the client certificate is ignored", CPP,
-     "  if (!apply_client_cert(ctx.get(), t)) return nullptr;\n", "", MTLS_SENT),
+     "  if (!apply_client_cert(ctx.get(), t)) return nullptr;\n", "", MTLS_SENT + [IN_PART]),
     ("the handshake may use up the request's budget", ALTSVC,
      "  else: max(1, budgetMs div 2)\n", "  else: budgetMs\n", IN_TIME),
     ("the handshake does not know the request's budget", SYNC_CLIENT,
