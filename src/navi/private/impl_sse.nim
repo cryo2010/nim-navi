@@ -77,6 +77,17 @@ proc openConn(s: SseStream, abort: CancelToken): Future[void] {.async.} =
   s.handle = handle
   s.silence = 0                    # a fresh connection gets a full idle window
 
+template stoppable(s: SseStream, body: untyped) =
+  ## `body` with `s.stop` tripped by the stream's `cancel` token and the client's `close`.
+  let store = s.client.config.tls.contextStore
+  let trip = proc() {.closure, gcsafe, raises: [].} = s.stop.cancel()
+  let byCaller = s.cancel.armHook(trip)
+  let byClient = onClose(store, trip)
+  try: body
+  finally:
+    forget(store, byClient)
+    s.cancel.disarmHook(byCaller)
+
 proc sse*(client: Navi, target: string, verb = GET,
           headers = initHeaders(), body = "",
           params: seq[(string, string)] = @[],
@@ -165,7 +176,11 @@ proc sse*(client: Navi, target: string, verb = GET,
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
     idleTimeoutMs: budgetMs(idleTimeoutMs), parser: initSseParser(lastEventId))
-  await s.openConn(cancel)
+  s.stoppable:
+    try: await s.openConn(s.stop)
+    except RequestCancelledError:
+      if s.client.config.tls.contextStore.isClosed: raise closedError()
+      raise
   s.started = true
   return s
 
@@ -290,19 +305,15 @@ proc reopen(s: SseStream) {.async.} =
   ## ends it early is the stream's `close`, its `cancel` token, or the client's `close`.
   let store = s.client.config.tls.contextStore
   let woken = newFuture[void]("navi.sse")
-  proc trip() {.gcsafe, raises: [].} = s.stop.cancel()
   let wake = armCancelHook(s.stop, woken)
-  let byCaller = s.cancel.armHook(trip)
-  let byClient = onClose(store, trip)
   try:
-    let delay = max(1, sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
-    if not store.isClosed and not await settlesWithin(woken, delay):
-      await s.openConn(s.stop)
+    s.stoppable:
+      let delay = max(1, sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
+      if not store.isClosed and not await settlesWithin(woken, delay):
+        await s.openConn(s.stop)
   except CatchableError:
     s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
   finally:
-    forget(store, byClient)
-    s.cancel.disarmHook(byCaller)
     s.stop.disarmHook(wake)
     if not woken.finished: woken.complete()
   if s.handle != nil or s.closed: return

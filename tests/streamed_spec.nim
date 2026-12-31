@@ -494,6 +494,22 @@ suite "streamed responses (" & streamedBackend & ")":
               check (await s.next()).isNone
               await s.close()
 
+    test "closing the client should end the open of an event stream (#663)":
+      scenario:
+        for origin in origins:
+          checkpoint origin
+          let api = newApi()
+          discard ask(origin, "/reset")
+          let opening = api.sse(origin & "/silent", idleTimeoutMs = 0)
+          while ask(origin, "/count") != "1": await sleepAsync(ms(1))
+          check not opening.finished
+          await api.close()
+          var got = "nothing"
+          try:
+            if await opening.withTimeout(ms(5_000)): discard await opening
+          except CatchableError as e: got = $e.name
+          check got == "ClientClosedError"
+
     test "an exception of the body producer should arrive as it is (#562)":
       type OwnError = object of CatchableError
       proc producer(chunks: int): AsyncBodyProducer =

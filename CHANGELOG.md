@@ -225,7 +225,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   was reported as a truncated response, as if the server had closed the connection (#660).
 - **asyncdispatch, chronos: closing the client ends an event stream that waits for its next
   event.** `next()` went on waiting, for good if there was no `idleTimeoutMs`. It now returns
-  `none`. So it does on the sync client with `reconnect` off, which raised an error (#663).
+  `none`. So it does on the sync client with `reconnect` off, which raised an error. An
+  `sse()` that still waits for its answer ends at once too, with `ClientClosedError` (#663).
 - **An event id with a blank at an end no longer stops an event stream for good.** Sent back
   as `Last-Event-ID` it made each reconnect over h2 and h3 a malformed request. The header
   now goes without the blanks. The application still sees the id as it came (#664).
