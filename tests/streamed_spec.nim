@@ -267,7 +267,8 @@ suite "streamed responses (" & streamedBackend & ")":
         let api = newApi()
         var sr: StreamResponse
         var early = false
-        sr = await api.stream(POST, origin & "/slow", body = producerOf(proc(): string =
+        # Not "/slow": that answers at once, and then nobody may ask for the body.
+        sr = await api.stream(POST, origin & "/whole", body = producerOf(proc(): string =
           early = sr == nil
           when streamedBackend == "sync": sr.close()
           else: discard sr.close()
