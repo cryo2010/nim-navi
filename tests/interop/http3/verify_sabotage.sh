@@ -225,12 +225,12 @@ MUTANTS = [
     ("the handshake may use up the request's budget", ALTSVC,
      "  else: max(1, budgetMs div 2)\n", "  else: budgetMs\n", IN_TIME),
     ("the handshake does not know the request's budget", SYNC_CLIENT,
-     "h3ConnectMs(client.config.connectMs, leftMs())", "client.config.connectMs",
+     "h3ConnectMs(req.settings.connectMs, leftMs())", "req.settings.connectMs",
      {"sync": IN_TIME + [FALLBACK["request"]]}),
     ("the handshake does not know the request's budget", ASYNC_CLIENT,
-     "h3ConnectMs(client.config.connectMs,\n"
-     "                                         totalMsFor(client.config, req)), 0,",
-     "client.config.connectMs, 0,", where(IN_TIME, backends=("asyncdispatch", "chronos"))),
+     "h3ConnectMs(req.settings.connectMs,\n"
+     "                                         totalMsFor(req.settings, req)), 0,",
+     "req.settings.connectMs, 0,", where(IN_TIME, backends=("asyncdispatch", "chronos"))),
     ("the request gets a budget of its own after the handshake", SYNC_CLIENT,
      "max(1, remainingMs(deadline)) else: 0\n    let origin",
      "budgetMs else: 0\n    let origin", {"sync": [ONE_ATTEMPT]}),

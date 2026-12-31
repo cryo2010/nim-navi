@@ -141,8 +141,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   of 60 or a second of 61 in the `Expires` of a cookie, in `Retry-After`, or, with
   `mw.cache()`, in `Expires` or `Date`, raised a Defect that no handler catches. navi now
   reads dates with a parser of its own that cannot raise, and takes all three forms of
-  RFC 9110. A long `Retry-After` with `retry.maxDelay = 0` overflowed the timer in the same
-  way; the wait is cut to about 24 days. An `Alt-Svc` port over 65535 is ignored (#530).
+  RFC 9110. A long `Retry-After` without a limit in `retry.maxDelay` overflowed the timer in
+  the same way; no wait is longer than about 24 days now. An `Alt-Svc` port over 65535 is
+  ignored (#530).
 - **A cookie can no longer be set for a whole top-level domain or for parts of an IP
   address.** `Domain=com` was accepted, and so was `Domain=0.0.1` from 127.0.0.1, whose
   cookie then went to 10.0.0.1. Such a cookie is refused, unless the attribute names the
@@ -242,15 +243,17 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **An IPv6 zone in a URL raises `UrlError`.** `http://[fe80::1%25en0]/` was accepted, but the
   zone was ignored for the connect and sent to the server in the `Host` header. The same goes
   for one in a proxy URL (#635).
-- chronos: a cancelled or timed-out call ends with that error whatever its middleware does.
+- **chronos: a cancelled or timed-out call ends with that error whatever its middleware
+  does.**
   One that caught every `CatchableError` caught the cancellation too, so its fallback was
   returned, or its retries went on. `cancel()` is not lost any more either if it comes
   together with an answer that is to be retried, nor the cancellation of a `receive` that is
-  saying goodbye to a WebSocket peer. (#642, #649)
-- `timeouts.total` and `cancel()` end a call also when a middleware goes on calling `next()`
-  after every error. On all four clients such a loop kept the call going for ever, and on the
-  async ones it kept the event loop busy, so that nothing else in the program ran. `next()`
-  now only raises once the call is over, and a middleware that asks yet again is ended. (#641)
+  saying goodbye to a WebSocket peer (#642, #649).
+- **`timeouts.total` and `cancel()` end a call also when a middleware goes on calling
+  `next()` after every error.** On all four clients such a loop kept the call going for ever,
+  and on the async ones it kept the event loop busy, so that nothing else in the program ran.
+  `next()` now only raises once the call is over, and a middleware that asks yet again is
+  ended (#641).
 - **A change of the config no longer reaches into requests that are under way.** `auth`,
   `maxResponseBytes`, `decompress`, `maxRedirects` and more were read again in the middle of a
   call, so that a digest challenge could be answered with the credentials that were meant for
@@ -669,9 +672,11 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **js: a silent server no longer holds an event stream for ever.** `sse()` has the
   `idleTimeoutMs` of the native clients, 45 s by default, for its opening and each read.
   `events.close()` and `cancel()` end the wait for a reconnect at once, not after it (#585).
-- **js: `api.close()` is final.** It did nothing. Requests on a closed client now raise
-  `ClientClosedError`, also those under way, and its event streams end. An open WebSocket
-  carries on. A second `events.next()` or `ws.receive()` while one is waiting raises a
+- **js: `api.close()` is final.** It did nothing. A request that still has to be sent, be it a
+  new one, a retry or the next hop of a redirect, now raises `ClientClosedError`, and one that
+  the server already has goes on to its end, as on the native clients. A `stream()` ends
+  with that error (#616), and event streams end. An open WebSocket carries on.
+  A second `events.next()` or `ws.receive()` while one is waiting raises a
   `ValueError`; it left the first one waiting for ever (#585).
 - **js: off a browser navi follows redirects itself**, as on the native clients. The
   runtime did, which lost every cookie that a redirect set, so a login failed, sent cookies
@@ -1098,13 +1103,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - `navi/js`: a request with a body from a producer is sent once, as on the native clients. It
   was sent again after a 503, for a 307 or 308 and for a Digest challenge; now you get that
   answer. A browser still follows a 307 by itself (#613).
-- `navi/js`: an event stream or a WebSocket whose server sends without a pause gives timers and other
-  requests their turn. They waited for up to 340 ms (#614).
+- `navi/js`: an event stream or a WebSocket whose server sends without a pause gives timers
+  and other requests their turn. They waited for up to 340 ms (#614).
 - `navi/js` in a page: `//host/path` goes to that host, and not to the page's own server, and
   `websocket()` takes a relative URL, as the other calls do (#615).
-- `navi/js`: `close()` lets a request that the server already has go on to its end, as on the
-  native clients. It raised `ClientClosedError`, which now only comes for what still has to be
-  sent, and for a `stream()` (#616).
 
 ### Changed
 - **`retry.maxDelay = 0` means no wait.** 0 or less used to mean no limit, so a server
