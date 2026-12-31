@@ -233,6 +233,11 @@ proc h1Send(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
   template write(data: string) =
     up.writing = true
     try: await sendAll(conn, data)
+    except TimeoutError as e:
+      # Noted here, not further up: it has closed the connection (chronos), and the reader
+      # may see that before the error has come through `limited`.
+      if up.err == nil and not up.stopped: up.err = e
+      raise
     finally: up.writing = false
   template flush() =
     # In slices, whatever size the producer deals in: each write done is a sign that the
@@ -273,7 +278,6 @@ proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
     # shutting the connection down without the last chunk is what tells the server, and
     # it wakes a parked read, which then raises `up.err`.
     if up.stopped: return
-    if up.err == nil and e of TimeoutError: up.err = e
     up.stop()
     if up.err != nil: shutdownConn(conn)
   finally: up.release()
