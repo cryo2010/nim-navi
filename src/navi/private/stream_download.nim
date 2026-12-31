@@ -366,9 +366,7 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
-  if sr.failed != nil:
-    releaseDefect(sr.failed)
-    sr.failed.again
+  if sr.failed != nil: sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
 proc fail(sr: StreamResponse, e: ref CatchableError) =
@@ -377,7 +375,7 @@ proc fail(sr: StreamResponse, e: ref CatchableError) =
   if sr.phase == spOpen:
     sr.noteSent()
     sr.phase = spDrained
-  if sr.phase != spClosed: sr.failed = e
+  if sr.phase != spClosed: sr.failed = afterwards(e)
   sr.endExchange()
 
 proc readChunk*(sr: StreamResponse): string =
@@ -391,7 +389,7 @@ proc readChunk*(sr: StreamResponse): string =
   ## timeout, a cancellation. So "" is only ever the real end of the body: a read after an
   ## error raises that error again. A handle that the caller has closed gives "".
   if sr.phase != spOpen:
-    if sr.failed != nil: raise sr.unreadable
+    if sr.failed != nil: raise sr.failed.again
     return ""
   if sr.reading: raise newException(IOError, oneReadErr)
   sr.reading = true
@@ -399,6 +397,7 @@ proc readChunk*(sr: StreamResponse): string =
   defer:
     sr.reading = false
     GC_unref(sr)
+  var bug: ref Defect
   try:
     throwIfCancelled(sr.cancel)
     case sr.kind
@@ -456,9 +455,11 @@ proc readChunk*(sr: StreamResponse): string =
       else: discard
   except CatchableError as e:
     sr.fail(e)
-    if sr.phase == spClosed: return ""         # by the body producer
-    releaseDefect(e)
-    raise
+    bug = takeDefect(e)
+    if bug == nil:
+      if sr.phase == spClosed: return ""       # by the body producer
+      raise
+  if bug != nil: raise bug
 
 proc drain*(sr: StreamResponse, sink: BodySink) =
   ## Deliver the response body to `sink` as it arrives (decoded and size-capped),
@@ -477,12 +478,12 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
     if c.len == 0:
       if sr.phase == spClosed: raise sr.unreadable      # by the sink
       break
-    try:
-      holdingDefects: sink(c)
-    except CatchableError as e:
-      sr.fail(e)
-      releaseDefect(e)
-      raise
+    releasingDefects:
+      try:
+        holdingDefects: sink(c)
+      except CatchableError as e:
+        sr.fail(e)
+        raise
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each decoded chunk with `chunk`

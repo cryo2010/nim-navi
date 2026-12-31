@@ -483,7 +483,7 @@ proc lasting(e: ref CatchableError): ref CatchableError =
     if e of CancelledError:
       return newException(RequestCancelledError,
                           "navi: a read was cancelled, which ended the stream", e)
-  e
+  afterwards(e)
 
 proc fail(sr: StreamResponse, e: ref CatchableError) {.async.} =
   ## End the exchange with an error, which every later read raises as well: the body is
@@ -499,24 +499,23 @@ proc fail(sr: StreamResponse, e: ref CatchableError) {.async.} =
     when defined(naviHttp3): sr.qc.freeStream(sr.h3sid)
     else: discard
 
-proc failWith(sr: StreamResponse, e: ref CatchableError) {.async.} =
+proc failWith(sr: StreamResponse, e: ref CatchableError): Future[ref Defect] {.async.} =
   ## End the exchange with `e`, or with the upload's failure that it came from, and raise
   ## that. The read has seen to its own errors, and to its cancellation on chronos. What
   ## is left is an exchange that is still open: asyncdispatch cannot take a read back, so
   ## closing is what ends one; and a chunk that chronos drops, since the caller was
-  ## cancelled just as it arrived, is a hole in the body.
+  ## cancelled just as it arrived, is a hole in the body. A `Defect` is returned instead,
+  ## to be raised after the caller's `except` (see core/helddefect).
   if sr.phase == spOpen: await sr.fail(e)
   try: raiseUpload(sr.up, e)
   except CatchableError as seen:
     if sr.phase != spClosed: sr.failed = lasting(seen)     # not what followed from it
-    releaseDefect(seen)
-    raise                                       # (`raise seen` would link it to itself)
+    result = takeDefect(seen)
+    if result == nil: raise                     # (`raise seen` would link it to itself)
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
-  if sr.failed != nil:
-    releaseDefect(sr.failed)
-    sr.failed.again
+  if sr.failed != nil: sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
 proc requireOpen(sr: StreamResponse) =
@@ -609,11 +608,12 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
   ## body forever -- matching the sync backend, whose `Conn` deadline persists from
   ## connect across every body read. Unbounded (totalMs == 0) reads plainly.
   if sr.phase != spOpen:
-    if sr.failed != nil: raise sr.unreadable
+    if sr.failed != nil: raise sr.failed.again
     return ""
   if sr.reading: raise newException(IOError, oneReadErr)
   sr.reading = true
   defer: sr.reading = false
+  var bug: ref Defect
   try:
     let budget = if sr.bounded: sr.remainingMs() else: 0
     if sr.bounded and budget <= 0 or sr.cancel.cancelled:
@@ -623,7 +623,8 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
     # With no limits, or if it is done, there is nothing to arm.
     if read.finished or (not sr.bounded and sr.cancel.isNil): return await read
     return await guard(budget, read, sr.cancel)
-  except CatchableError as e: await sr.failWith(e)
+  except CatchableError as e: bug = await sr.failWith(e)
+  if bug != nil: raise bug
 
 proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
   ## Deliver the response body to `sink` as it arrives (decoded and size-capped),
@@ -653,11 +654,13 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
       {.cast(gcsafe).}:
         {.cast(raises: [CatchableError]).}:
           holdingDefects: await sink(chunk)
+  var bug: ref Defect
   try:
     throwIfCancelled(sr.cancel)
     if guarded: discard await guard(budget, pour(), sr.cancel, abort)
     else: discard await pour()
-  except CatchableError as e: await sr.failWith(e)
+  except CatchableError as e: bug = await sr.failWith(e)
+  if bug != nil: raise bug
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each decoded chunk with `chunk`

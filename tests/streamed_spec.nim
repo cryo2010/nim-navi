@@ -482,6 +482,8 @@ suite "streamed responses (" & streamedBackend & ")":
           scenario:
             let api = newApi(total = 5_000)
             var got, seen = ""
+            var sr: StreamResponse
+            let before = getCurrentException()
             var pulls = 0
             proc bug(): string = raise newException(FieldDefect, "a bug")
             proc chunk(): string =
@@ -507,12 +509,16 @@ suite "streamed responses (" & streamedBackend & ")":
                 sr.each(piece): discard bug()
               else:
                 let path = if place == "read": "/slow" else: "/silent"
-                let sr = await api.stream(POST, origin & path, body = producer,
-                                          trailersAtEnd = trailers)
+                sr = await api.stream(POST, origin & path, body = producer,
+                                      trailersAtEnd = trailers)
                 for i in 1 .. 2: got.add await sr.readChunk()
             except FieldDefect as e: seen = e.msg
             except CatchableError as e: seen = $e.name
+            check getCurrentException() == before      # (a cycle would never go away)
             check seen.startsWith("a bug")       # asyncdispatch adds a trace
+            if place == "read":                  # the handle remembers, but not as a Defect
+              try: got.add await sr.readChunk()
+              except IOError as e: check "a bug" in e.msg
             check got == (if place == "read": "one" else: "")
             discard ask(origin, "/go")           # for a "/slow" that nobody reads
             check api.outcome(origin & "/", buffered) == "200 ok"
