@@ -140,6 +140,12 @@ proc serveH1(c: Socket) =
       if line.toLowerAscii.startsWith("last-event-id:"):
         lastId = line[len("last-event-id: ") .. ^1]
     let verb = head.split(' ')[0]
+    if head.split(' ')[1] == "/whole":     # answers a chunked body only once it has it
+      var body = ""
+      while not body.endsWith("0\r\n\r\n"):
+        let b = c.recv(1)
+        if b.len == 0: return
+        body.add b
     let a = take(head.split(' ')[1], lastId, verb)
     if a.status == 0:
       while c.recv(4096).len > 0: discard
