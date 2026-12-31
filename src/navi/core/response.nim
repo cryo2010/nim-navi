@@ -108,12 +108,13 @@ proc initResponse*(status: int; reason, httpVersion: string; headers: Headers;
     # `data` reparse each call instead of caching (see the nil branch there).
     new(result.dataCache)
 
-proc enforceMaxResponse*(size, limit: int) =
-  ## Raise `ResponseTooLargeError` if a body of `size` bytes exceeds `limit` (0 = off).
+proc enforceMaxResponse*(size, limit: int, configured = -1) =
+  ## Raise `ResponseTooLargeError` if a body of `size` bytes exceeds `limit` (0 = off),
+  ## which may stand for a `configured` one.
   if limit > 0 and size > limit:
     raise newException(ResponseTooLargeError,
       "navi: response body of " & $size & " bytes exceeds " &
-      "maxResponseBytes (" & $limit & ")")
+      "maxResponseBytes (" & $(if configured >= 0: configured else: limit) & ")")
 
 proc enforceMaxResponse*(r: Response, limit: int) =
   ## Raise `ResponseTooLargeError` if a buffered body exceeds `limit` (0 = off).

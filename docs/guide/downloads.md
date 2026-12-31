@@ -52,7 +52,9 @@ There is a proc for every verb (`api.stream.get`, `api.stream.post` and so on). 
   the connection to the [pool](/guide/connection-pool). The native handles also close when they are
   destroyed, but on `navi/js` nothing does that for you.
 - **You cannot `break` out of `each`.** Its body runs as a proc, so `break`, `continue` and `return` do not
-  reach the loop. To stop early, raise from the body, which closes the connection. For a loop you control,
+  reach the loop. To stop early, raise from the body, which closes the connection. Later reads raise that error
+  again (while you are still in the `except` it may arrive as an `IOError` with the original as its `parent`, if it
+  is of a type of your own). For a loop you control,
   call `readChunk` until it returns `""`:
 
   ```nim

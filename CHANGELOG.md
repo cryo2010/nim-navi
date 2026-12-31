@@ -229,6 +229,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   its calls were declared to raise any `Exception`. `request(GET, url, sink = ...)` no longer
   needs the headers and the body spelled out, and the first streaming example of the README
   compiles (#665).
+- **`sse()` no longer takes `text/event-streamx` for an event stream**, a `retry:` that no
+  `int` holds counts as the longest delay instead of being ignored, and a
+  `ResponseTooLargeError` for a compressed body names the `maxResponseBytes` that was set.
 - **The open of a WebSocket over HTTP/3 always ends.** A server that never answered it held
   the call for good on asyncdispatch and chronos if only `timeouts.connect` or
   `timeouts.read` was set, and on the sync client with only `read`. The limit is `connect`

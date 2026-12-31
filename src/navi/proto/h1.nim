@@ -218,6 +218,7 @@ type
     streaming: bool         ## when set, body bytes accumulate in `pending` for
                             ## the engine to drain and hand to a sink, not `body`
     maxBody: int            ## most bytes `body` may take, 0 for no limit: see `limitBody`
+    maxDecoded: int         ## the `maxResponseBytes` that this comes from
     pending: string         ## streaming body received since the last `takeBody`
     headRequest: bool       ## response is to a HEAD request -> never has a body
     sawInterim: bool        ## a 1xx interim response (100 Continue / 103 Early Hints)
@@ -266,7 +267,7 @@ proc emitBody(p: var H1Parser, first, n: int) =
   if p.streaming:
     p.pending.addRange(p.buf, first, n)
   else:
-    enforceMaxResponse(p.body.len + n, p.maxBody)
+    enforceMaxResponse(p.body.len + n, p.maxBody, p.maxDecoded)
     p.body.addRange(p.buf, first, n)
 
 proc setStreaming*(p: var H1Parser, streaming: bool) =
@@ -308,9 +309,10 @@ proc limitBody*(p: var H1Parser, maxBody: int) =
   ## not end the body, so its size cannot be left to be checked at the end. For after the
   ## headers. The limit is for the decoded body, which is checked once there is one: an
   ## encoded body may take a bit more (`wireCap`).
+  p.maxDecoded = maxBody
   p.maxBody = if maxBody <= 0 or p.contentEncoding.len == 0: maxBody else: wireCap(maxBody)
   let expected = if p.state == stBody and p.bodyMode == bmLength: p.remaining else: 0
-  enforceMaxResponse(p.body.len + expected, p.maxBody)
+  enforceMaxResponse(p.body.len + expected, p.maxBody, p.maxDecoded)
 
 proc headersReady*(p: H1Parser): bool {.inline.} =
   ## True once the status line and all headers are parsed (the body may still be
