@@ -31,7 +31,9 @@ const paths = {
   // ?SUBPROTOCOL that nobody offered. And one that tells what was offered.
   '/ws-protocol': (c, r) => paths['/ws'](c, r, `sec-websocket-protocol: ${r.query}\r\n`),
   '/ws-offer': (c, r) => paths['/ws'](c, {...r, query: r.headers['sec-websocket-protocol'] ?? 'nothing'}),
-  // ?N messages in one write
+  // ?N chunks in one write, or ?N messages
+  '/chunks-many': (c, r) => c.write('HTTP/1.1 200 X\r\ntransfer-encoding: chunked\r\n\r\n' +
+    '1\r\nx\r\n'.repeat(r.query) + '0\r\n\r\n'),
   '/ws-many': (c, r) => {
     paths['/ws'](c, {...r, query: 'x'});
     c.write(Buffer.from(Array(r.query - 1).fill([0x81, 1, 0x78]).flat()));

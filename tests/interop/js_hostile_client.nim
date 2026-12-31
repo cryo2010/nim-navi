@@ -474,16 +474,21 @@ turn();""".}
     proc turns(): int {.importjs: "turns@".}
     let events = await api.sse(Base & "/events-many?20", reconnect = false)
     let ws = await api.websocket("ws://" & Host & "/ws-many?20")
-    await after(100)                         # all have arrived, for both
-    for ofSocket in [false, true]:
-      var before = 0
-      for i in 1 .. 20:
-        if ofSocket: doAssert (await ws.receive()).data == "x"
-        else: doAssert (await events.next()).isSome
-        if i == 1: before = turns()
+    let body = await api.stream.get(Base & "/chunks-many?20")
+    await after(100)                         # all have arrived, of each
+    for what in ["event", "message", "chunk"]:
+      var before, got = 0
+      while got < 20:
+        case what
+        of "event": doAssert (await events.next()).isSome
+        of "message": doAssert (await ws.receive()).data == "x"
+        else:
+          if (await body.readChunk()).len == 0: break      # Node before 26 joins them
+        inc got
+        if got == 1: before = turns()
         let since = nowMs()
         while nowMs() - since < 3: discard   # a caller that is busy
-      doAssert turns() - before >= 15, $(turns() - before) & " turns, " & $ofSocket
+      doAssert turns() - before >= got - 5, $(turns() - before) & " turns, " & what
     await ws.close()
     {.emit: "clearImmediate(turning);".}
   for missing in ["setImmediate", "MessageChannel"]:       # as in a browser, and in Workers
