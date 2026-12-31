@@ -1416,8 +1416,8 @@ let ws = await api.websocket("wss://example.com/socket")
 Availability: **h2** (RFC 8441) and **h3** (RFC 9220) Extended CONNECT are both
 supported on all three native clients (`navi` sync, `navi/asyncdispatch`,
 `navi/chronos`). The sync h2 path runs over a dedicated blocking h2 connection,
-and a sync h3 WebSocket runs a background pump thread that keeps the QUIC
-connection alive between the blocking `send`/`receive` calls (the API is
+and a sync h3 WebSocket runs a background pump thread, for as long as it is open,
+that keeps the QUIC connection alive between the blocking `send`/`receive` calls (the API is
 unchanged), so it needs a `--threads:on` build (the default on navi's supported
 Nim). Over h2/h3 the handshake uses the `:protocol` pseudo-header (no
 `Sec-WebSocket-Key`/`Accept`). If `config.http` allows no usable transport (e.g.

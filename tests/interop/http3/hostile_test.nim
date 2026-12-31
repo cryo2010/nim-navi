@@ -5,9 +5,9 @@
 include ./clients
 from navi/core/headers as naviheaders import nil
 when isSync:
-  import std/[locks, tables]
+  import std/tables
   from std/posix import exitnow, fork, waitpid, SIGKILL, WNOHANG
-  from navi/backend/quic {.all.} import idleLock, openWsH3, wsClose, wsRecv, wsSend, WsH3Pump
+  from navi/backend/quic {.all.} import openWsH3, wsClose, wsRecv, wsSend, WsH3Pump
 
 {.compile: "endless_recv.c".}
 var flood {.importc: "navi_flood", nodecl.}: cint
@@ -952,27 +952,32 @@ proc testBrokenWebSocket() =
   echo "a WebSocket saw the end of its connection"
 
 proc testManyWebSockets() =
-  ## The sync client's threads serve one WebSocket after the other: Nim keeps the memory of
-  ## one that has ended.
+  ## The thread that a WebSocket of the sync client has ends with it, and leaves no memory:
+  ## Nim would keep whatever it had on its Nim heap (#678).
   let api = client(http = {H3})
-  proc threads(): seq[string] =
-    when defined(linux):
-      for kind, path in walkDir("/proc/self/task"): result.add path
   proc open(n: int) =
     var sockets: seq[typeof(api.ws(""))]
     for _ in 1 .. n: sockets.add api.ws("/chat")
     for socket in sockets:
       doAssert (now socket.receive()).closeCode == 1000
       now socket.close()
+  when defined(linux):
+    proc threads(): int =
+      for _ in walkDir("/proc/self/task"): inc result
+    proc dataKb(): int =
+      for line in lines("/proc/self/status"):
+        if line.startsWith("VmData:"): return parseInt(line.splitWhitespace()[1])
   open(1)                        # (which also starts the thread that looks names up)
-  let before = threads()
-  open(3)
-  let started = threads()
-  when isSync and defined(linux): doAssert started.len == before.len + 2
-  for _ in 1 .. 10: open(3)
-  doAssert threads() == started, "new threads"
+  when defined(linux):
+    let before = threads()
+    for _ in 1 .. 5: open(4)
+    doAssert waitUntil(threads() == before), $before & " threads became " & $threads()
+    let kept = dataKb()
+    for _ in 1 .. 25: open(4)
+    when not defined(useMalloc):                # which AddressSanitizer runs with
+      doAssert dataKb() - kept < 4 * 1024, $(dataKb() - kept) & " KB more"
   now api.close()
-  echo "WebSockets shared their threads"
+  echo "WebSockets left no threads"
 
 when defined(linux):
   type MallInfo {.importc: "struct mallinfo2", header: "<malloc.h>".} = object
@@ -1022,7 +1027,7 @@ proc testEndedThread() =
 
 proc testFork() =
   ## A child process has none of its parent's threads, which a WebSocket of the sync client
-  ## needs, nor whoever may have held a lock at the time.
+  ## needs.
   when isSync:
     let api = client(http = {H3}, read = 5000)
     proc chat(api: Navi) =
@@ -1046,7 +1051,6 @@ proc testFork() =
         let ms = timed: busy.send(repeat('x', 60_000))
         doAssert ms < 500, "a send took " & $ms & " ms"
     busy.close()
-    acquire(quic.idleLock)
     let child = fork()
     if child == 0:
       try:
@@ -1060,7 +1064,6 @@ proc testFork() =
         own.close()
         exitnow(0)
       except CatchableError: exitnow(1)
-    release(quic.idleLock)
     if not waitUntil(waitpid(child, status, WNOHANG) == child, 20_000):
       discard kill(child, SIGKILL)
       discard waitpid(child, status, 0)

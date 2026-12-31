@@ -1002,6 +1002,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   also after `close()`. A `Defect` in a producer on asyncdispatch came out of the event
   loop, and the request never ended. The caller now gets the `Defect` from the call. chronos
   still ends the program with it, as it does for every `Defect` (#672, #677).
+- **The thread of a sync WebSocket over HTTP/3 ends with the WebSocket.** It stayed, idle,
+  for the next one, so a program kept as many threads as it once had such WebSockets open
+  (#678).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as
