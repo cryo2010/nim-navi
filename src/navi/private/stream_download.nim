@@ -167,9 +167,10 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
           let e = getCurrentException()
           # The inner handler above already freed the stream and closed the
           # connection; all that is left is whether this request may be replayed.
-          if not replayable(): raise
-          if not (if e of UnprocessedError: replayableAfterError(rq, e)
-                  else: mayFallBackFromH3(rq, e of QuicSubmittedError)): raise
+          if not replayable() or
+             not (if e of UnprocessedError: replayableAfterError(rq, e)
+                  else: mayFallBackFromH3(rq, e of QuicSubmittedError)):
+            {.cast(raises: [CatchableError]).}: raise      # (see h3Transport)
           # otherwise fall back to the h2/h1 transport below
           if totalMs > 0: totalMs = max(1, remainingMs(deadline))
 

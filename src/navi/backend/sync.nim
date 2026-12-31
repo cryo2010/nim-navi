@@ -207,7 +207,7 @@ proc arm(s: TunnelSock): int {.discardable.} =
   if result > 0: setIoTimeout(s.fd, result)
 
 when defined(ssl):
-  proc handshakeWait(budget: EstablishBudget): TlsWait
+  proc handshakeWait(budget: EstablishBudget): TlsWait {.raises: [].}
   proc tlsTransfer(s: TunnelSock, buf: pointer, n: int, write: bool): int =
     ## One SSL_write (all of `n`) or SSL_read (up to `n`; 0 is the end of the stream)
     ## on the session with an https:// proxy. Bounded like the handshake: non-blocking,

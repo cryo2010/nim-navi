@@ -211,6 +211,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **HTTP/3: a request no longer goes out on a connection that the server has dropped for
   being idle.** It failed after 10 s, and a POST could not be sent again. navi now looks at
   the idle timeout that both sides agreed on before it uses a connection again (#549).
+- **A sink or body producer of the sync client can use the client.** It did not compile, as
+  its calls were declared to raise any `Exception`. `request(GET, url, sink = ...)` no longer
+  needs the headers and the body spelled out, and the first streaming example of the README
+  compiles (#665).
 - **The open of a WebSocket over HTTP/3 always ends.** A server that never answered it held
   the call for good on asyncdispatch and chronos if only `timeouts.connect` or
   `timeouts.read` was set, and on the sync client with only `read`. The limit is `connect`

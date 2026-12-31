@@ -912,22 +912,17 @@ A value out of bounds raises `ValueError` with the next request. A change applie
 Download example:
 ```nim
 let api = newNavi()
-
-proc saveChunk(chunk: string) =
-  # INSERT file write
-
-let res = await api.get(url, sink = saveChunk)
+let file = open("out.bin", fmWrite)
+let res = api.get(url, sink = proc(chunk: string) = file.write(chunk))
+file.close()
 ```
 
 Alternatively:
 
 ```nim
-let api = newNavi()
-
-let res = await api.stream.get(url)
-
+let res = api.stream.get(url)
 res.each(chunk):
-  await saveChunk(chunk)
+  file.write(chunk)
 ```
 
 `api.stream.get(url)` returns a handle whose status and headers are available

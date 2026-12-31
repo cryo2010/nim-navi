@@ -452,7 +452,8 @@ when defined(naviHttp3):
            mayFallBackFromH3(req, e of QuicSubmittedError, e of UnprocessedError):
           retried = true
           continue
-        raise
+        # (Nim takes a bare `raise` for one of any `Exception` here.)
+        {.cast(raises: [CatchableError]).}: raise
       except CatchableError as e:
         # TimeoutError / ResponseTooLargeError / a body-length mismatch: the stream is
         # gone but the peer may still be transmitting on it, so the connection is not
@@ -508,7 +509,8 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           # its producer may already have been pulled, so only a replayable (buffered)
           # body may be handed to h2/h1.
           if not mayFallBackFromH3(req, e of QuicSubmittedError,
-                                   e of UnprocessedError): raise
+                                   e of UnprocessedError):
+            {.cast(raises: [CatchableError]).}: raise
           # fall through to the h2/h1 transport below, with what is left of the budget
           if budgetMs > 0: fallbackMs = max(1, remainingMs(deadline))
         if answered:
@@ -558,7 +560,10 @@ proc next*(ctx: NaviContext) =
   else:
     let at = ctx.idx
     inc ctx.idx
-    try: mws[at](ctx)
+    try:
+      # A middleware is free to have any effect, but what it raises is no `Exception`: with
+      # that, no sink or body producer could make a request (they raise `CatchableError`).
+      {.cast(raises: [CatchableError]).}: mws[at](ctx)
     finally: ctx.idx = at
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
@@ -619,7 +624,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
                   cancel, trailers)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
-                 headers: Headers, body: B, sink: GatedBodySink,
+                 headers = initHeaders(), body: B = "", sink: GatedBodySink,
                  form: seq[(string, string)] = @[],
                  params: seq[(string, string)] = @[],
                  cancel: CancelToken = nil,
@@ -637,7 +642,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
                   cancel, trailers, wrapSink(sink, gate), gate)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
-                 headers: Headers, body: B, sink: BodySink,
+                 headers = initHeaders(), body: B = "", sink: BodySink,
                  form: seq[(string, string)] = @[],
                  params: seq[(string, string)] = @[],
                  cancel: CancelToken = nil,

@@ -1170,7 +1170,8 @@ when defined(ssl):
   proc buildContext(cfg: TlsConfig, alpn: openArray[string]): SslContext =
     ## A verified context with resumption armed (when enabled). Arming happens once
     ## here, not per connection, since the context is shared.
-    result = newTlsContext(cfg, alpn)
+    {.cast(raises: [CatchableError]).}:       # std/net and std/openssl declare `Exception`
+      result = newTlsContext(cfg, alpn)
     if cfg.wantsResume and not cfg.sessionCache.isNil:
       enableResumption(result, cast[TlsSessionCache](cfg.sessionCache))
 
