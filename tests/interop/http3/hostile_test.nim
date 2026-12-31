@@ -1137,6 +1137,18 @@ proc testSilentWebSocket() =
       now api.close()
   echo "a WebSocket open ran into its limits"
 
+proc testOutlivingWebSocket() =
+  ## An open WebSocket carries on when its client is closed, as over h1 and h2: it gets all
+  ## that the server has for it, for which its connection has to give back window.
+  let api = client(http = {H3})
+  let socket = api.ws("/much")
+  now api.close()
+  for i in 1 .. 256:
+    let message = now socket.receive()
+    doAssert (message.kind, message.data.len) == (wmBinary, 16384), $i
+  now socket.close()
+  echo "a WebSocket outlived its client"
+
 when defined(useChronos):
   proc testCancelledWebSocket() =
     ## Nothing is left of a WebSocket whose open was cancelled, whether the server has not
@@ -1450,6 +1462,7 @@ run testRefusals
 run testProducerNotBlamed
 run testAltSvc
 run testSilentWebSocket
+run testOutlivingWebSocket
 run testBrokenWebSocket
 when defined(useChronos):
   run testCancelledWebSocket

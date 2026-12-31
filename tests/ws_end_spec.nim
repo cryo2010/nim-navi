@@ -74,6 +74,23 @@ suite "the end of a WebSocket, " & backendName:
       for how in waitFor run(): check "closed WebSocket" in how
       joinThread(th)
 
+  test "it should not end with the client":
+    var th: Thread[WsSrv]
+    var port: int
+    startWsEcho(th, port)
+    proc run(): Future[bool] {.async.} =
+      let api = newNavi(initNaviConfig())
+      let ws = await api.websocket("ws://127.0.0.1:" & $port & "/")
+      let parked = ws.receive()
+      await api.close()
+      await pause(50)
+      doAssert not parked.finished
+      await ws.send("still here")
+      result = (await parked.within(5000)).data == "still here"
+      await ws.close()
+    check waitFor run()
+    joinThread(th)
+
   test "a long limit should not leave a timer behind for every message":
     var th: Thread[WsSrv]
     var port: int

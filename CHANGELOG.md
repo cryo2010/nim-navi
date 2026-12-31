@@ -782,7 +782,7 @@ onward (pre-1.0, minor versions may include breaking changes).
   `events.close()` and `cancel()` end the wait for a reconnect at once, not after it (#585).
 - **js: `api.close()` is final.** It did nothing. A request that still has to be sent, be it a
   new one, a retry or the next hop of a redirect, now raises `ClientClosedError`, and one that
-  the server already has goes on to its end, as on the native clients. A `stream()` ends
+  the server already has goes on to its end. A `stream()` ends
   with that error (#616), and event streams end. An open WebSocket carries on.
   A second `events.next()` or `ws.receive()` while one is waiting raises a
   `ValueError`; it left the first one waiting for ever (#585).
@@ -1225,6 +1225,9 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **With `--mm:arc`, `timeouts.attempt` no longer leaks on HTTP/2 and HTTP/3.** On the
   asyncdispatch and chronos clients each request left 1 to 2 KB behind, and a client that
   was dropped without `close()` kept its connections open (#673).
+- **asyncdispatch, chronos: an upload from an async producer is not sent again without its
+  body.** That happened after a retried status, or a redirect that keeps the body, when a
+  middleware had put a `Request` of its own in the place of the one it was given.
 - **A `Defect` in a sink or a body producer ends the request as any other error does.** On
   the sync client, and for a sink on asyncdispatch, its connection stayed open for good,
   also after `close()`. A `Defect` in a producer on asyncdispatch came out of the event

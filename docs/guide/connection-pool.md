@@ -46,6 +46,14 @@ await api.close()
 
 :::
 
+What is under way at that moment ends in different ways:
+
+- An open WebSocket carries on until you close it. An event stream ends.
+- On the async clients a request or a `stream()` over HTTP/1.1 carries on to its end. One over HTTP/2 or HTTP/3, whose
+  connection is shared, fails with `ClientClosedError`.
+- On the sync client an open `stream()` carries on, over any protocol.
+- On `navi/js` a request that the server already has carries on, and a `stream()` fails with `ClientClosedError`.
+
 A client that is dropped without `close()` gives back its connections and TLS state too, but only when the garbage
 collector gets to it. An async client leaves the connections to its event loop, so they stay open if that never runs
 again, as in a thread that ends: `close()` the client there.

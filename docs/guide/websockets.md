@@ -58,6 +58,9 @@ says what happened:
 | `closeNoStatus` (1005) | The close frame had no code, which is legal and not the same as 1000 |
 | `closeAbnormal` (1006) | The connection ended without a close frame |
 
+Closing the client does not close a WebSocket that is open: it carries on until you close it, on all clients and
+protocols.
+
 A close is reported once. A `receive` after it, or after your own `close`, raises an `IOError`. So does one that is
 waiting while you close, and messages that had arrived but not been received are dropped. Once a WebSocket has
 failed, every later `receive` raises that error again.

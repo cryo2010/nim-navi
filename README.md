@@ -1352,7 +1352,8 @@ does not mean that the peer got it. If the connection ends at about that time, `
 `IOError` or not, depending on timing; `receive` still returns what had arrived, and then the
 close. A relative URL is resolved against `prefixUrl`, as for a request, and without that
 against the page's own URL (`navi/js`).
-Middleware does not apply to `websocket()`.
+Middleware does not apply to `websocket()`. An open WebSocket does not end with
+`api.close()`: close it yourself.
 
 `closeCode` reports what the peer actually sent, following RFC 6455 7.1.5, and two of
 its values never appear on the wire:
