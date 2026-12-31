@@ -236,10 +236,11 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`timeouts.attempt` bounds the opening of a `websocket()`**, on all clients, as it does that
   of a `stream()`. With only `attempt` set, a server that did not answer was waited for without
   end (#633).
-- **`sse()` raises a `TimeoutError` that names the timeout which expired.** On asyncdispatch and
-  chronos any timeout during the opening was an `IOError` about "45000 ms", even that of
-  `timeouts.connect`; on `navi/js` it was an `IOError` as well. A connect timeout on the sync
-  client names the configured limit, not what name lookup had left of it (#634).
+- **`sse()` raises a `TimeoutError` that names the timeout which expired**, also when it is
+  `idleTimeoutMs`. On asyncdispatch and chronos any timeout during the opening was an
+  `IOError` about "45000 ms", even that of `timeouts.connect`; on `navi/js` it was an
+  `IOError` as well. A connect timeout on the sync client names the configured limit, not what
+  name lookup had left of it (#634).
 - **An IPv6 zone in a URL raises `UrlError`.** `http://[fe80::1%25en0]/` was accepted, but the
   zone was ignored for the connect and sent to the server in the `Host` header. The same goes
   for one in a proxy URL (#635).
@@ -258,9 +259,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   `maxResponseBytes`, `decompress`, `maxRedirects` and more were read again in the middle of a
   call, so that a digest challenge could be answered with the credentials that were meant for
   the next request. A call now keeps the settings and the middleware it began with, and so
-  does the opening of a WebSocket. Over
-  HTTP/2 on the async clients, `decompress` for a `stream()` was that of whoever had opened the
-  connection (#646).
+  does the opening of a WebSocket. Over HTTP/2 on the async clients, `decompress` for a
+  `stream()` was that of whoever had opened the connection (#646).
 - **The cache keeps several variants of a URL.** With `Vary` there was room for one, so that
   requests which alternate between, say, two `Accept-Language` values never got a hit. Up to
   16 are kept now, within the limits of the store, and an unsafe request drops them all (#648).
@@ -287,12 +287,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   so does an endless run of empty CONTINUATION frames, which had no limit.
 - **HTTP/2, async clients: an expired `timeouts.read` is a `TimeoutError` (#619).** It was a
   `KeepAliveRaceError`, or an `IOError` once the response had begun, and with
-  `retry.limit = 0` an idempotent request was silently sent again. As over HTTP/1.1, only
-  `retry.limit` now allows another attempt. A WebSocket send that it ends raises
-  `TimeoutError` too. The limit runs only while somebody waits for the server: it no longer
-  ends a WebSocket or a download that nobody reads from just now, nor cuts short a request
-  that starts on a connection which had been silent for a while. A connection that stays silent
-  gets no new requests, even if each of them gives up before the limit.
+  `retry.limit = 0` an idempotent request was silently sent again. As over HTTP/1.1, only `retry.limit` now
+  allows another attempt. A WebSocket send that it ends raises `TimeoutError` too. The limit
+  runs only while somebody waits for the server: it no longer ends a WebSocket (#670) or a
+  download that nobody reads from just now, nor cuts short a request that starts on a
+  connection which had been silent for a while. A connection that stays silent gets no new
+  requests, even if each of them gives up before the limit.
 - **Requests that share a connect which fails no longer stall the event loop (#618).** All got
   the same exception object, and its trace grew with each: with asyncdispatch 1000 requests
   took over 6 seconds. Each now gets an error of its own, over HTTP/3 as well.
@@ -392,11 +392,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   its calls were declared to raise any `Exception`. `request(GET, url, sink = ...)` no longer
   needs the headers and the body spelled out, and the first streaming example of the README
   compiles (#665).
-- **asyncdispatch, chronos: an `sse()` that gets no answer within `idleTimeoutMs` raises
-  `TimeoutError`**, as on the other clients, and no longer an `IOError`.
 - **`sse()` no longer takes `text/event-streamx` for an event stream**, a `retry:` that no
   `int` holds counts as the longest delay instead of being ignored, and a
-  `ResponseTooLargeError` for a compressed body names the `maxResponseBytes` that was set.
+  `ResponseTooLargeError` for a compressed body names the `maxResponseBytes` that was set
+  (#666).
 - **The open of a WebSocket over HTTP/3 always ends.** A server that never answered it held
   the call for good on asyncdispatch and chronos if only `timeouts.connect` or
   `timeouts.read` was set, and on the sync client with only `read`. The limit is `connect`
