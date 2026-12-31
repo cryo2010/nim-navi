@@ -426,7 +426,7 @@ is no runtime setting: it is one slice per thread, shared by every client on it.
 
 ### HTTP/2 limits
 
-The HTTP/2 bounds (HPACK decoded-list cap, 128 KiB CONTINUATION accumulation cap,
+The HTTP/2 bounds (128 KiB per header section, 256 KiB decoded, 1 MiB for one passed over,
 bounded flow-control window, server push disabled) are always on and not
 configurable, because their safe values are not a tuning decision. They need no
 hardening; they are described in [THREAT_MODEL.md](THREAT_MODEL.md#denial-of-service-can-a-hostile-server-exhaust-the-client).

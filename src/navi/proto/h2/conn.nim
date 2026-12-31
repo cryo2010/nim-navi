@@ -39,8 +39,7 @@ type
                           ## did not process it
     resetByPeer: bool     ## `reset`, by a RST_STREAM of the peer's
     tooLarge: bool        ## response body exceeded maxBodyBytes (we RST'd it)
-    hdrBuf: string
-    hdrEndStream: bool
+    fieldsTooLarge: bool  ## a header or trailer section was over a limit (we RST'd it)
     sawFinal: bool        ## the final (non-1xx) response HEADERS block has arrived
     began: bool           ## anything of a response has arrived, a 1xx interim say, so the
                           ## peer demonstrably took up the request even before `sawFinal`
@@ -106,8 +105,10 @@ type
     sawSettings: bool            ## the peer's initial (non-ACK) SETTINGS has been processed
     contHeaderStream: uint32     ## while non-zero, a header block is open on this stream and
                                  ## only a CONTINUATION on it may follow (RFC 9113 6.10)
-    discardHdr: string           ## header-block fragment being assembled for a reset/unknown
-                                 ## stream, decoded-then-discarded to keep HPACK in sync
+    hdrBuf: string               ## that header block, as far as it has come. It belongs to the
+                                 ## connection: HPACK needs it whatever becomes of the stream
+    hdrWire: int                 ## the size of its frames
+    hdrEndStream: bool           ## its HEADERS frame had END_STREAM
     fatal: string                ## non-empty once a connection error tore the conn down
     goneAway*: bool
     goAwayLastId: uint32
@@ -134,6 +135,11 @@ const
   maxReplenish = 4 * 1024 * 1024
     ## Batch flow-control replenishment: emit a WINDOW_UPDATE only when consumed-
     ## but-unacked bytes reach half the window or this, instead of one per DATA frame.
+  maxHeaderWire = 8 * maxHeaderListBytes
+    ## What the frames of one header block may come to. A section over `maxHeaderListBytes`
+    ## costs only its stream, but the block has to be taken in to its end for that, and until
+    ## then nothing else can arrive: one with no end is a CONTINUATION flood (CVE-2024-27316),
+    ## which fails the connection.
 
 proc initH2Conn*(maxBody = 0, streamWindow = 0, connWindow = 0): H2Conn =
   ## The windows are what the peer may send on a stream and in all before we give
@@ -432,15 +438,19 @@ proc hasNoContent(s: Stream): bool =
   ## Whether the response is one that never has content (RFC 9110 6.4.1).
   s.isHead or s.resp.status in [204, 304]
 
+proc fail(s: Stream, sid: uint32, code: uint32, outbuf: var string) =
+  ## A stream error (RFC 9113 5.4.2): reset the stream. The connection goes on.
+  outbuf.add encodeRstStream(sid, code)
+  s.reset = true
+  s.ended = true
+  closeSendSide(sid, s, outbuf)                # drop any queued body; no DATA after RST
+
 proc malformedResponse(s: Stream, sid: uint32, outbuf: var string) =
   ## RFC 9113 8.1.1: a malformed response is a STREAM error (RST_STREAM), not a
   ## connection error -- the header block was already HPACK-decoded, so the shared
   ## dynamic table stays in sync and the connection survives. The driver surfaces the
   ## reset as a failed request.
-  outbuf.add encodeRstStream(sid, errProtocolError)
-  s.reset = true
-  s.ended = true
-  closeSendSide(sid, s, outbuf)                # drop any queued body; no DATA after RST
+  s.fail(sid, errProtocolError, outbuf)
 
 proc declaredLength(value: string): int =
   ## A Content-Length value, or -1 if it is not one: digits only, though the same number
@@ -458,14 +468,19 @@ proc applyHeaders(c: H2Conn, s: Stream, sid: uint32, outbuf: var string) =
   # dropped -- otherwise the dynamic table desyncs and later blocks corrupt. Decoded
   # fields are then validated (RFC 9113 8.2.1/8.2.2/8.3): a violation is a stream
   # error, kept separate from a COMPRESSION_ERROR (which the caller raises).
+  var fields: seq[HeaderPair]
+  if not c.dec.decode(c.hdrBuf, fields, keep = c.hdrBuf.len <= maxHeaderListBytes):
+    s.fieldsTooLarge = true
+    s.fail(sid, errCancel, outbuf)
+    return
   var status = 0
   var statusSeen = false
   var headers: seq[(string, string)]
   var sawRegular = false
   var malformed = false
   var length = -1
-  for (name, value) in c.dec.decode(s.hdrBuf):
-    if malformed: continue                     # keep draining to finish HPACK cleanly
+  for (name, value) in fields:
+    if malformed: break
     if name.len == 0:
       malformed = true; continue               # empty field name (8.2.1)
     if name[0] == ':':
@@ -493,7 +508,6 @@ proc applyHeaders(c: H2Conn, s: Stream, sid: uint32, outbuf: var string) =
       if n < 0 or (length >= 0 and n != length): malformed = true; continue   # (8.1.1)
       length = n
     headers.add((name, value))
-  s.hdrBuf.setLen(0)
   if malformed:
     malformedResponse(s, sid, outbuf); return
   if s.sawFinal:
@@ -501,7 +515,7 @@ proc applyHeaders(c: H2Conn, s: Stream, sid: uint32, outbuf: var string) =
     # non-pseudo fields so the caller can read them off the response. Trailers MUST
     # carry END_STREAM; without it the response can never complete -- malformed.
     for h in headers: s.resp.trailers.add(h)
-    if s.hdrEndStream:
+    if c.hdrEndStream:
       s.ended = true
       closeSendSide(sid, s, outbuf)  # complete response: abort an unsent body (8.1)
     else: malformedResponse(s, sid, outbuf)
@@ -511,7 +525,7 @@ proc applyHeaders(c: H2Conn, s: Stream, sid: uint32, outbuf: var string) =
     # belong to the final response, and it MUST NOT carry END_STREAM (8.1). A 1xx with
     # END_STREAM is malformed (it would otherwise hang the request, `ended` unset);
     # otherwise discard it and wait for the final response in a later HEADERS block.
-    if s.hdrEndStream: malformedResponse(s, sid, outbuf)
+    if c.hdrEndStream: malformedResponse(s, sid, outbuf)
     return
   if not statusSeen or status < 100 or status > 599:
     malformedResponse(s, sid, outbuf); return             # missing/invalid :status
@@ -520,7 +534,7 @@ proc applyHeaders(c: H2Conn, s: Stream, sid: uint32, outbuf: var string) =
   s.contentLength = length
   for h in headers: s.resp.headers.add(h)
   s.encoded = s.resp.headers.contentEncoding.len > 0
-  if s.hdrEndStream:
+  if c.hdrEndStream:
     s.ended = true
     closeSendSide(sid, s, outbuf)    # complete response: abort an unsent body (8.1)
 
@@ -530,6 +544,12 @@ proc connFail(c: H2Conn, code: uint32, reason: string, outbuf: var string) =
   if c.fatal.len == 0:
     c.fatal = reason
     outbuf.add encodeGoAway(0, code)
+
+proc isIdle(c: H2Conn, streamId: uint32): bool =
+  ## Whether the stream was never opened: one of ours that is still to come, or one of the
+  ## server's, which may open none (server push is off). A frame on it is a connection error
+  ## (RFC 9113 5.1), other than PRIORITY.
+  streamId mod 2 == 0'u32 or streamId >= c.nextId
 
 proc stripPadding(c: H2Conn, off: var int, n: var int, outbuf: var string): bool =
   ## Narrow `off`/`n` -- a range inside the peeked frame's payload, which is still
@@ -575,13 +595,18 @@ proc handleSettings(c: H2Conn, f: Frame, outbuf: var string) =
       # 4.2), or the peer may fail the connection with a COMPRESSION_ERROR.
       if value < defaultTableSize: c.tableUpdateDue = true
     elif id == settingsEnablePush:
-      if value > 1'u32:                               # RFC 9113 6.5.2: must be 0 or 1
-        c.connFail(errProtocolError, "SETTINGS_ENABLE_PUSH must be 0 or 1", outbuf)
+      if value != 0'u32:                              # RFC 9113 6.5.2: only 0 from a server
+        c.connFail(errProtocolError, "SETTINGS_ENABLE_PUSH from a server must be 0", outbuf)
         return
     elif id == settingsMaxConcurrentStreams:
       c.maxConcurrent = int(value)
     elif id == settingsEnableConnectProtocol:
-      c.peerConnectProtocol = value == 1'u32   # RFC 8441: 1 enables Extended CONNECT
+      # RFC 8441 3: 1 enables Extended CONNECT, 0 is the default, and there is no way back.
+      if value > 1'u32 or (value == 0'u32 and c.peerConnectProtocol):
+        c.connFail(errProtocolError,
+          "SETTINGS_ENABLE_CONNECT_PROTOCOL must be 0 or 1, and stay 1", outbuf)
+        return
+      c.peerConnectProtocol = value == 1'u32
     elif id == settingsInitialWindowSize:
       # A value above 2^31-1 is a FLOW_CONTROL_ERROR (RFC 9113 6.5.2); reject
       # it before the delta arithmetic can corrupt every stream's send window.
@@ -613,6 +638,8 @@ proc handleData(c: H2Conn, h: FrameHeader, outbuf: var string) =
   ## return here, so a rejected frame still leaves the decoder advanced.
   if h.streamId == 0:                          # RFC 9113 6.1: DATA is never on stream 0
     c.connFail(errProtocolError, "DATA on stream 0", outbuf); return
+  if c.isIdle(h.streamId):
+    c.connFail(errProtocolError, "DATA on an idle stream", outbuf); return
   # Every DATA payload -- pad length byte and padding included (RFC 9113 6.9.1)
   # -- counts against the connection flow-control window, even on a stream we
   # have reset or never opened. Skipping that leaks the window and eventually
@@ -645,9 +672,7 @@ proc handleData(c: H2Conn, h: FrameHeader, outbuf: var string) =
       # connection window back here -- otherwise this frame's payload leaks from the
       # connection window and a long-lived mux slowly stalls at conn-window 0. The
       # STREAM window is not replenished: the stream is dead, so its window is moot.
-      outbuf.add encodeRstStream(h.streamId, errFlowControlError)
-      s.reset = true; s.ended = true
-      closeSendSide(h.streamId, s, outbuf)     # drop any queued body; no DATA after RST
+      s.fail(h.streamId, errFlowControlError, outbuf)
       if h.length > 0: c.replenishConn(h.length, outbuf)
     else:
       # Locate the content inside the payload (RFC 9113 6.1: a padded frame leads
@@ -683,9 +708,8 @@ proc handleData(c: H2Conn, h: FrameHeader, outbuf: var string) =
       let over = if s.encoded: s.resp.body.len > wireCap(bodyLimit)
                  else: s.bodyTotal > bodyLimit
       if bodyLimit > 0 and over:               # over the size cap: RST
-        outbuf.add encodeRstStream(h.streamId, errCancel)
-        s.reset = true; s.ended = true; s.tooLarge = true
-        closeSendSide(h.streamId, s, outbuf)   # drop any queued body; no DATA after RST
+        s.tooLarge = true
+        s.fail(h.streamId, errCancel, outbuf)
         c.replenishConn(h.length, outbuf)      # still owe the connection window
       else:
         if h.length > 0:
@@ -715,45 +739,36 @@ proc handleWindowUpdate(c: H2Conn, f: Frame, outbuf: var string) =
     c.connFail(errFrameSizeError, "WINDOW_UPDATE length not 4", outbuf)
     return
   let inc = int(readU32(f.payload, 0) and 0x7fffffff'u32)
-  if inc == 0:                                 # RFC 9113 6.9: a 0 increment is illegal --
-    if f.streamId == 0:                        # connection error, or a stream error (RST)
+  if f.streamId == 0:                          # connection-level
+    if inc == 0:                               # RFC 9113 6.9: illegal
       c.connFail(errProtocolError, "WINDOW_UPDATE increment 0 on the connection", outbuf)
-    else:
-      let s = c.streams.getOrDefault(f.streamId)
-      if s != nil:
-        outbuf.add encodeRstStream(f.streamId, errProtocolError)   # live stream: RST it
-        s.reset = true; s.ended = true
-        closeSendSide(f.streamId, s, outbuf)   # drop any queued body; no DATA after RST
-      elif f.streamId mod 2 == 0'u32 or f.streamId >= c.nextId:
-        # Idle stream: RFC 9113 5.1/6.4 forbid RST_STREAM on an idle stream, so a bad
-        # WINDOW_UPDATE here is a connection PROTOCOL_ERROR, not a stream RST.
-        c.connFail(errProtocolError, "WINDOW_UPDATE(0) on an idle stream", outbuf)
-      # else a closed stream we have already forgotten: ignore
-    return
-  if f.streamId == 0:                        # connection-level
     # A window that would exceed 2^31-1 is a FLOW_CONTROL_ERROR (RFC 9113 6.9.1);
     # rejecting it also prevents `connSendWindow` from overflowing to a negative.
-    if c.connSendWindow.int64 + inc.int64 > 0x7fffffff'i64:
+    elif c.connSendWindow.int64 + inc.int64 > 0x7fffffff'i64:
       c.connFail(errFlowControlError, "connection send window overflow", outbuf)
-      return
-    c.connSendWindow += inc
+    else: c.connSendWindow += inc
+    return
+  if c.isIdle(f.streamId):
+    c.connFail(errProtocolError, "WINDOW_UPDATE on an idle stream", outbuf)
+    return
+  let s = c.streams.getOrDefault(f.streamId)
+  # Nothing more is sent on a stream that has ended, so its window means nothing. Above all
+  # it cannot take back a response that is complete (#623).
+  if s == nil or s.ended: return
+  if inc == 0: s.fail(f.streamId, errProtocolError, outbuf)
+  elif s.sendWindow.int64 + inc.int64 > 0x7fffffff'i64:
+    s.fail(f.streamId, errFlowControlError, outbuf)
   else:
-    let s = c.streams.getOrDefault(f.streamId)
-    if s != nil:
-      if s.sendWindow.int64 + inc.int64 > 0x7fffffff'i64:  # stream error: RST it
-        outbuf.add encodeRstStream(f.streamId, errFlowControlError)
-        s.reset = true; s.ended = true
-        closeSendSide(f.streamId, s, outbuf)   # drop any queued body; no DATA after RST
-      else:
-        s.sendWindow += inc
-        c.enlist(f.streamId, s)
+    s.sendWindow += inc
+    c.enlist(f.streamId, s)
 
 proc handleHeadersOrContinuation(c: H2Conn, h: FrameHeader, outbuf: var string) =
   ## RFC 9113 6.2/6.10: assemble a (possibly multi-frame) header block on a stream.
   ## Strips HEADERS padding/priority, buffers the fragment across CONTINUATION, and
   ## on END_HEADERS decodes it -- delivering to the stream, or (for a reset/unknown
   ## stream) decode-then-discard to keep the shared HPACK table in sync. The 6.10
-  ## open/close gate and the CONTINUATION-flood size cap run here too.
+  ## open/close gate and the CONTINUATION-flood size cap run here too. There is one buffer:
+  ## no other block can begin before this one has ended.
   ##
   ## Takes the peeked frame HEADER, not a `Frame`: the fragment is still in the
   ## decoder buffer, padding and the priority block are skipped by offset
@@ -768,8 +783,7 @@ proc handleHeadersOrContinuation(c: H2Conn, h: FrameHeader, outbuf: var string) 
   # nextId) stream is illegal for a client (RFC 9113 5.1.1); a late frame on an
   # already-completed odd stream below nextId (s == nil) stays tolerated. The 6.10
   # gate already rejects a stray CONTINUATION, so this guards HEADERS only.
-  if h.typ == uint8(ftHeaders) and s == nil and
-     (h.streamId mod 2 == 0'u32 or h.streamId >= c.nextId):
+  if h.typ == uint8(ftHeaders) and c.isIdle(h.streamId):
     c.connFail(errProtocolError, "HEADERS on an idle or server-initiated stream", outbuf)
     return
   # Open (or close) the header block per END_HEADERS, so the 6.10 gate above knows
@@ -791,48 +805,36 @@ proc handleHeadersOrContinuation(c: H2Conn, h: FrameHeader, outbuf: var string) 
         return
       fragOff += 5
       fragLen -= 5
-  if s != nil and not s.ended:
-    s.began = true
-    if s.hdrBuf.len + fragLen > maxHeaderListBytes:  # CONTINUATION flood (CVE-2024-27316):
-      # fail the whole connection, not just the stream. An undecoded header block
-      # can't be skipped without desyncing the connection-wide HPACK table, and a
-      # stream RST would leave the 6.10 gate armed -- so GOAWAY, as Go/nghttp2 do.
-      # Checked before the append, so the flooding fragment is never even copied.
-      c.connFail(errEnhanceYourCalm, "header block exceeds the size cap", outbuf)
-      return
-    c.frames.appendPayload(s.hdrBuf, fragOff, fragLen)
-    if h.typ == uint8(ftHeaders):
-      s.hdrEndStream = (h.flags and flagEndStream) != 0
-    if (h.flags and flagEndHeaders) != 0:
-      # Any HPACK decoding failure (truncated block, integer overflow, a
-      # table-size update over the advertised max, or a header list past
-      # SETTINGS_MAX_HEADER_LIST_SIZE) is a connection-level COMPRESSION_ERROR.
-      try: c.applyHeaders(s, h.streamId, outbuf)
-      except ValueError as e:
-        c.connFail(errCompressionError, e.msg, outbuf)
-        return
-  else:
-    if h.typ == uint8(ftHeaders) and s != nil and not s.reset:
+    c.hdrBuf.setLen(0)
+    c.hdrWire = 0
+    c.hdrEndStream = (h.flags and flagEndStream) != 0
+    if s != nil and s.ended and not s.reset:
       # HEADERS after END_STREAM, as for DATA: STREAM_CLOSED (RFC 9113 5.1). The response is
       # complete and stays as it is.
       outbuf.add encodeRstStream(h.streamId, errStreamClosed)
-    # Ended, reset or already-deleted (cancelled / never-opened) stream. HPACK is
-    # stateful: EVERY header block on the connection must still be decoded to
-    # keep the shared dynamic table in sync (RFC 7541), or a later indexed
-    # reference on a reused connection resolves to the wrong pair -- silently
-    # misattributed headers, or a spurious COMPRESSION_ERROR. So decode the
-    # block and discard the result; only delivery is skipped. Buffer across
-    # CONTINUATION frames the same way, decoding on END_HEADERS.
-    if c.discardHdr.len + fragLen > maxHeaderListBytes:  # CONTINUATION flood: GOAWAY, as above
-      c.connFail(errEnhanceYourCalm, "header block exceeds the size cap", outbuf)
-      return
-    c.frames.appendPayload(c.discardHdr, fragOff, fragLen)
-    if (h.flags and flagEndHeaders) != 0:
-      try: discard c.dec.decode(c.discardHdr)
-      except ValueError as e:
-        c.connFail(errCompressionError, e.msg, outbuf)
-        return
-      c.discardHdr.setLen(0)
+  let wanted = s != nil and not s.ended
+  if wanted: s.began = true
+  c.hdrWire += 9 + h.length                    # with the frame header: empty ones count too
+  if c.hdrWire > maxHeaderWire:
+    c.connFail(errEnhanceYourCalm, "header block exceeds the size cap", outbuf)
+    return
+  c.frames.appendPayload(c.hdrBuf, fragOff, fragLen)
+  if (h.flags and flagEndHeaders) == 0: return
+  # HPACK is stateful: EVERY header block on the connection must be decoded to keep the
+  # shared dynamic table in sync (RFC 7541), or a later indexed reference resolves to the
+  # wrong pair -- silently misattributed headers, or a spurious COMPRESSION_ERROR. So the
+  # block of a stream that is ended, reset or gone is decoded too, for nothing else.
+  #
+  # Any HPACK decoding failure (truncated block, integer overflow, a table-size update over
+  # the advertised max) is a connection-level COMPRESSION_ERROR.
+  try:
+    if wanted: c.applyHeaders(s, h.streamId, outbuf)
+    else:
+      var none: seq[HeaderPair]
+      discard c.dec.decode(c.hdrBuf, none, keep = false)
+  except ValueError as e:
+    c.connFail(errCompressionError, e.msg, outbuf)
+  if c.hdrBuf.len > defaultMaxFrameSize: c.hdrBuf = ""    # not kept for the next one
 
 proc handleGoAway(c: H2Conn, f: Frame, outbuf: var string) =
   ## RFC 9113 6.8: a GOAWAY is at least 8 octets (lastStreamId + errorCode) on the
@@ -865,6 +867,8 @@ proc handleRstStream(c: H2Conn, f: Frame, outbuf: var string) =
     c.connFail(errProtocolError, "RST_STREAM on stream 0", outbuf); return
   if f.payload.len != 4:                        # RFC 9113 6.4: exactly 4 octets
     c.connFail(errFrameSizeError, "RST_STREAM length not 4", outbuf); return
+  if c.isIdle(f.streamId):                      # (6.4 again)
+    c.connFail(errProtocolError, "RST_STREAM on an idle stream", outbuf); return
   let s = c.streams.getOrDefault(f.streamId)
   if s != nil and not s.ended:
     # RFC 9113 8.1: a server may send END_STREAM and then RST_STREAM(NO_ERROR) to
@@ -924,8 +928,11 @@ proc handle(c: H2Conn, f: Frame, outbuf: var string) =
     c.handleRstStream(f, outbuf)
   of uint8(ftWindowUpdate):
     c.handleWindowUpdate(f, outbuf)
+  of uint8(ftPriority):                        # deprecated: its content is ignored
+    if f.streamId == 0:                        # RFC 9113 6.3
+      c.connFail(errProtocolError, "PRIORITY on stream 0", outbuf)
   else:
-    discard # PRIORITY, the frames `feed` handles off the decoder buffer, and
+    discard # the frames `feed` handles off the decoder buffer, and
             # unknown types: ignore
 
 proc receive*(c: H2Conn, data: string): string =
@@ -1016,6 +1023,11 @@ proc streamTooLarge*(c: H2Conn, streamId: uint32): bool =
   let s = c.streams.getOrDefault(streamId)
   s != nil and s.tooLarge
 
+proc streamFieldsTooLarge*(c: H2Conn, streamId: uint32): bool =
+  ## The stream was RST because a header or trailer section was over a limit.
+  let s = c.streams.getOrDefault(streamId)
+  s != nil and s.fieldsTooLarge
+
 proc streamDisowned*(c: H2Conn, streamId: uint32): bool =
   ## Whether the peer's GOAWAY leaves the stream out before it has ended.
   let s = c.streams.getOrDefault(streamId)
@@ -1030,6 +1042,10 @@ proc streamUnprocessed*(c: H2Conn, streamId: uint32): bool =
   let s = c.streams.getOrDefault(streamId)
   if s != nil and s.ended: s.refused
   else: c.goneAway and streamId > c.goAwayLastId and (s == nil or not s.began)
+
+const h2FieldsTooLargeErr* =
+  "navi: http/2 header section exceeds " & $maxHeaderListBytes & " bytes, or " &
+  $defaultMaxHeaderList & " decoded"
 
 const bodyLengthErr* =
   "navi: response body length does not match the declared Content-Length"
@@ -1136,13 +1152,6 @@ proc resetStream*(c: H2Conn, streamId: uint32): string =
   let s = c.streams.getOrDefault(streamId)
   if s != nil:
     result = encodeRstStream(streamId, errCancel)
-    if c.contHeaderStream == streamId:
-      # A peer header block is still open on this stream (HEADERS seen, END_HEADERS
-      # not). Deleting the stream drops its buffered prefix (`hdrBuf`); the remaining
-      # CONTINUATION frames would then take the s==nil path and decode only the tail,
-      # desyncing HPACK or spuriously failing the whole connection (issue #266). Move
-      # the prefix into `discardHdr` so the full block still feeds the decoder.
-      c.discardHdr.add s.hdrBuf
     c.streams.del(streamId)
 
 proc nextStreamExhausted*(c: H2Conn): bool = c.nextId >= 0x7fffffff'u32

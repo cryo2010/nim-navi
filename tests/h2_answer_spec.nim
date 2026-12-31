@@ -46,6 +46,30 @@ suite "h2 answers (" & answerBackend & ")":
           check api.outcome("/ok", streamed) == "200 fine"    # only the stream is gone
           await api.close()
 
+  test "a header section over a limit costs its own stream only (#620)":
+    scenario:
+      for path in ["/big-head", "/bomb", "/big-trailers", "/big-103"]:
+        for streamed in [false, true]:
+          checkpoint path & ", streamed: " & $streamed
+          let api = newApi()
+          connections.store(0)
+          check api.outcome("/ok", streamed) == "200 fine"
+          when answerBackend != "sync":
+            let other = await api.stream(GET, answers & "/begun")
+          requests.store(0)
+          check api.outcome(path, streamed) ==
+            (if path == "/big-trailers" and streamed: "body: " else: "") & "HeaderTooLargeError"
+          check requests.load == 1
+          when answerBackend != "sync":          # the other one is not touched
+            let gone = await api.stream(GET, answers & "/open")
+            await gone.close()                   # brings the rest of it
+            var rest = ""
+            while (let c = await other.readChunk(); c.len > 0): rest.add c
+            check rest == "fine"
+            check connections.load == 1
+          check api.outcome("/ok", streamed) == "200 fine"
+          await api.close()
+
   test "content where there can be none is ignored, and the connection stays (#529)":
     scenario:
       for path in ["/204", "/304", "/204-on"]:             # the last one does not end it
@@ -160,7 +184,8 @@ suite "h2 answers (" & answerBackend & ")":
 
   test "a complete response is returned, whatever comes after it in the same read":
     scenario:
-      for path in ["/then-error", "/then-goaway", "/late-headers"]:
+      for path in ["/then-error", "/then-goaway", "/late-headers", "/then-window",
+                   "/then-overflow"]:
         for streamed in [false, true]:
           checkpoint path & ", streamed: " & $streamed
           requests.store(0)

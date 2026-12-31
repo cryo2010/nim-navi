@@ -202,9 +202,19 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **HTTP/2: an oversized header section costs its own request only (#620).** One over 128 KiB,
+  or 256 KiB decoded, raised an `IOError` and, on the async clients, took down every other
+  request on the connection. It now raises `HeaderTooLargeError`, as over HTTP/1.1 and
+  HTTP/3, and the connection goes on. One of more than 1 MiB still ends the connection, and
+  so does an endless run of empty CONTINUATION frames, which had no limit.
 - **Requests that share a connect which fails no longer stall the event loop (#618).** All got
   the same exception object, and its trace grew with each: with asyncdispatch 1000 requests
   took over 6 seconds. Each now gets an error of its own, over HTTP/3 as well.
+- **HTTP/2: a complete response is no longer lost to a bad WINDOW_UPDATE behind it (#623).**
+- **HTTP/2: more protocol errors of the server are noticed (#625).** ENABLE_PUSH other than 0,
+  ENABLE_CONNECT_PROTOCOL above 1 or taken back, PRIORITY on stream 0, and DATA, RST_STREAM or
+  WINDOW_UPDATE on a stream that was never opened now end the connection, as RFC 9113 and
+  RFC 8441 say.
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that

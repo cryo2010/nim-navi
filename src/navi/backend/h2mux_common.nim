@@ -350,6 +350,8 @@ proc resetError(mux: H2Mux, st: H2Stream): ref CatchableError {.gcsafe, raises: 
   ## The exception a RST_STREAM maps to. Read before `takeResponse` clears the flags.
   if mux.h2.streamTooLarge(st.id):
     newException(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
+  elif mux.h2.streamFieldsTooLarge(st.id):
+    newException(HeaderTooLargeError, h2FieldsTooLargeErr)
   elif mux.h2.streamUnprocessed(st.id): mux.unprocessed(st)
   else: newException(IOError, "navi: http/2 stream reset")
 

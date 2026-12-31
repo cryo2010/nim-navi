@@ -250,6 +250,7 @@ type H2Terminal* = object
   ## bools that are easy to transpose.
   connErr*: string          ## non-empty => connection-level error text
   tooLarge*: bool           ## response exceeded maxResponseBytes
+  fieldsTooLarge*: bool     ## a header or trailer section of it was over the limit
   unprocessed*: bool        ## peer proved the request was not processed
   wasReset*: bool           ## RAW stream reset (RST_STREAM seen) -- NOT coerced with
                             ## `status == 0`, so the race branch below is not pre-empted
@@ -267,6 +268,7 @@ type H2Terminal* = object
 proc h2Terminal*(h2: H2Conn, sid: uint32, decoderComplete = true): H2Terminal =
   ## Read off `h2` how `sid` ended. Before `takeResponse`, which drops the stream.
   H2Terminal(connErr: h2.connError, tooLarge: h2.streamTooLarge(sid),
+    fieldsTooLarge: h2.streamFieldsTooLarge(sid),
     unprocessed: h2.streamUnprocessed(sid), wasReset: h2.streamReset(sid),
     responseBegan: h2.responseBegan(sid), noResponse: not h2.headersReady(sid),
     done: h2.streamDone(sid), ended: h2.streamEnded(sid),
@@ -298,6 +300,8 @@ template raiseH2Terminal*(t: H2Terminal) =
   if t.tooLarge:
     raise newException(ResponseTooLargeError,
       "navi: response exceeded maxResponseBytes")
+  if t.fieldsTooLarge:
+    raise newException(HeaderTooLargeError, h2FieldsTooLargeErr)
   if t.unprocessed:
     raise newException(UnprocessedError, "navi: http/2 request not processed")
   if t.wasReset:
