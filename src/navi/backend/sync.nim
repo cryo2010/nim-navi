@@ -901,7 +901,8 @@ proc tryRecv*(c: Conn): tuple[blocked: bool, data: string] =
   ## chunk, "" meaning that the peer closed. A TLS record that has arrived only in part
   ## (or carries no application data) reads as `blocked`, where `recvSome` would wait
   ## for the rest and hold up the write side.
-  if not c.waitReadable(0): return (true, "")
+  # (No `poll` first: it takes macOS far longer than the read, and an upload of small
+  # chunks looks for an answer twice for each.)
   var buf = newStringUninit(naviReadBufSize)     # not `result`, see `recvSome`
   var n: int
   when defined(ssl):

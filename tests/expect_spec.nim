@@ -3,6 +3,8 @@
 ## test_expect_chronos.nim, which import their client and define `expectBackend` and the
 ## shims `scenario` and `sinkInto`.
 from std/os import nil
+from std/monotimes import getMonoTime, `-`
+from std/times import initDuration, `<`
 let origin = startExpecting()
 
 proc newApi(expectMs = 0): Navi =
@@ -58,6 +60,19 @@ suite "http/1.1 request bodies (" & expectBackend & ")":
         pulls = 0
         check api.outcome("/hints-refused", once, how) == "413 nope"
         check pulls == 0
+        await api.close()
+
+  test "a flood of interim responses holds up nothing else (#626)":
+    # Least of all the timer of the total timeout, which needs a turn of the event loop.
+    scenario:
+      for how in ways:
+        checkpoint how
+        let api = newApi(expectMs = 20_000)
+        api.config.timeouts.total = 500
+        proc none(): string = ""
+        let begun = getMonoTime()
+        check api.outcome("/hints-flood", none, how) == "TimeoutError"
+        check getMonoTime() - begun < initDuration(seconds = 10)
         await api.close()
 
   test "a final head right behind the 100 does not withhold the body (#628)":

@@ -1442,6 +1442,7 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
   ## parked on the socket and would swallow the bytes the real response read then
   ## needs. Parking it in `Conn.parked` hands those bytes to the next read instead.
   if ms <= 0: return (true, "")
+  yieldSlice()
   let readFut = c.startRead()
   if not await withinMs(readFut, ms):
     # A `close` that landed while we were waiting has already run `discardParked`,

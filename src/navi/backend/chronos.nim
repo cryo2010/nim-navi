@@ -625,6 +625,7 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
   ## leaves both futures alone, so the unfinished read is parked intact and the next
   ## read resumes it.
   if ms <= 0: return (true, "")
+  yieldSlice()
   let readFut = c.startRead()
   let timer = sleepAsync(ms.milliseconds)
   discard await race(readFut, timer)

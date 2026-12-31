@@ -43,6 +43,8 @@ proc serve(fd: SocketHandle) {.thread.} =
           c.send("HTTP/1.1 200 OK\r\n" & fine & "fine", {})
         of "/hints-refused":
           c.send("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 413 X\r\n" & fine & "nope", {})
+        of "/hints-flood":
+          while true: c.send(repeat("HTTP/1.1 103 Early Hints\r\n\r\n", 4000), {})
         of "/together":
           # The final head right behind the 100, and the rest only for the body.
           c.send("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n" & fine, {})
