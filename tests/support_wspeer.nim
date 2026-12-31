@@ -26,7 +26,9 @@ type
   WsPeerPlan* = object
     h2*: bool
     tls*: bool                 ## h1: over TLS (h2 always is)
-    status*: string            ## h1: instead of the 101, "401 Unauthorized"
+    status*: string            ## instead of the 101 or the 200: "401 Unauthorized"
+    when defined(posix):
+      cut*: bool               ## h2: `cutWrites` on the client and send it a PING, then answer
     interim*: string           ## h1: sent ahead of the 101
     fields*: seq[(string, string)]   ## added to the answer to the handshake
     parts*: seq[WsPeerPart]
@@ -158,10 +160,15 @@ proc serveH2(p: ptr PeerObj, c: Socket) =
         let sid = f.streamId
         for (k, v) in dec.decode(f.payload): p.request.add k & ": " & v & "\r\n"
         if p.plan.ends == peSilent: continue
-        var fields = @[(":status", "200")]
+        when defined(posix):
+          if p.plan.cut:
+            cutWrites(c.getPeerAddr()[1].int)
+            c.send(encodePing("12345678"), {})
+        let refused = p.plan.status.len > 0
+        var fields = @[(":status", if refused: p.plan.status[0 .. 2] else: "200")]
         for (name, value) in p.plan.fields: fields.add (name.toLowerAscii, value)
-        c.send(encodeHeaders(sid, HpackEncoder().encode(fields),
-                             endStream = p.plan.ends == peNoTunnel, endHeaders = true), {})
+        c.send(encodeHeaders(sid, HpackEncoder().encode(fields), endHeaders = true,
+                             endStream = refused or p.plan.ends == peNoTunnel), {})
         if sayParts(sid): return
 
 proc serve(p: ptr PeerObj) {.thread.} =

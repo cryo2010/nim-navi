@@ -96,6 +96,13 @@ suite "the wire of a WebSocket, " & backendName:
         await ws.close()
       discard peer.ended
 
+  when defined(posix):
+    test "a refusal that has arrived should survive a write that fails (h2)":
+      let peer = startWsPeer(WsPeerPlan(h2: true, cut: true, status: "403 Forbidden"))
+      scenario:
+        check errorOf(await api(true).websocket(peer.url)) == "WsHandshakeError"
+      discard peer.ended
+
   for h2 in [false, true]:
     let over = if h2: " (h2)" else: " (h1)"
 

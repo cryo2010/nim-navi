@@ -10,7 +10,9 @@
 ## yields `chunk` `n` times.
 import std/[strutils, times, sets]
 from std/os import getCurrentProcessId, getEnv
-when defined(posix): from std/posix import fcntl, F_GETFD
+when defined(posix):
+  from std/posix import fcntl, F_GETFD
+  from ./support_port import cutWrites
 
 type Leg = object
   name, base: string
@@ -126,6 +128,27 @@ proc duplexSpec(leg: Leg) =
         checkpoint "outcome: " & api.outcome(id, "complete")
         check api.outcome(id, "complete").startsWith("1 complete " & $wanted(40).len & " ")
         await api.close()
+
+    when defined(posix):
+      if H3 notin leg.http:
+        test "an answer that has arrived survives writes that fail":
+          scenario:
+            var want = ""
+            for i in 0 ..< 100: want.add $i & ","
+            for streamed in [true, false]:
+              checkpoint "streamed " & $streamed
+              let api = newApi(leg)
+              let id = fresh()
+              let body = chunks(20):
+                if i == 1:
+                  while burstPort(id) == 0: await nap(2)
+                  cutWrites(burstPort(id))
+              if streamed:
+                let sr = await api.stream(POST, "/burst/" & id, body = body)
+                check readAll(sr) == want
+              else:
+                check (await api.request(POST, "/burst/" & id, body = body)).body == want
+              await api.close()
 
     test "after an error every read raises it, and none tells of an end of the body":
       scenario:

@@ -387,10 +387,11 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
     if chunk.len == 0:
       raise newException(IOError, "navi: websocket h2 handshake closed by peer")
     let toSend = h2.feed(chunk)
-    if toSend.len > 0:
+    if toSend.len > 0:                   # a refusal may be on its way all the same
       try: conn.sendAll(toSend)
-      except CatchableError:
+      except TimeoutError:
         if not h2.headersReady(sid): raise
+      except CatchableError: discard
     if h2.headersReady(sid): break       # a refusal may end the stream along with it
     if h2.streamReset(sid):
       raise newException(IOError, "navi: websocket h2 tunnel reset before it opened")

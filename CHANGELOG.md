@@ -206,7 +206,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   when a send crosses the peer's close (#667).** The first send that failed left a record in
   OpenSSL, and the next one made it give up the session, with all that had not been read yet.
   `receive` then reported 1006 at once. It now returns those messages first, as it did on
-  chronos and without TLS. The sync client lost them over HTTP/2 as well.
+  chronos and without TLS. The sync client lost them over HTTP/2 as well, and there also an
+  answer that refuses the handshake.
 - **The WebSocket handshake carries `config.headers`, `config.auth` and the client's cookies
   (#668).** They were left out without a word, so a server that wants a token refused with
   401. The `headers` argument wins, `Secure` cookies only go out over `wss`, and cookies that
