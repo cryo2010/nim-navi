@@ -221,17 +221,24 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       if not (replayable() and replayableAfterError(req0, e)): raise
       totalMs = deadline.nextHopMs
 
-  let transport = client.dial(rq, proxy, totalMs)
-  var npc = PooledConn[Conn](transport: transport)
-  if transport.protocol == "h2":
-    npc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
-                        client.config.h2ConnWindow)
-    try: transport.sendAll(npc.h2.preamble())
-    except CatchableError:
-      try: transport.close()
-      except CatchableError: discard
-      raise
-  return openOn(npc)
+  var replays = ord(found)
+  let ends = initRetryDeadline(totalMs)
+  while true:
+    let transport = client.dial(rq, proxy, totalMs)
+    var npc = PooledConn[Conn](transport: transport)
+    if transport.protocol == "h2":
+      npc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
+                          client.config.h2ConnWindow)
+      try: transport.sendAll(npc.h2.preamble())
+      except CatchableError:
+        try: transport.close()
+        except CatchableError: discard
+        raise
+    try: return openOn(npc)
+    except UnprocessedError as e:
+      if replays >= maxReplays or not (replayable() and replayableOnFresh(req0, e)): raise
+      inc replays
+      totalMs = ends.nextHopMs
 
 proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Headers,
                     params: seq[(string, string)], cancel: CancelToken,

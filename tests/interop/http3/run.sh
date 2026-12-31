@@ -78,6 +78,13 @@ echo ">>> building and running the h3 test of a name server that does not answer
 nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 -o:/tmp/dns_test "$DIR/dns_test.nim"
 /tmp/dns_test
 
+echo ">>> building and running the h3 test of a failed connect that many share (#618)"
+for client in "" -d:naviChronos; do
+  nim c --hints:off --path:"$ROOT/src" -d:ssl -d:naviHttp3 $client \
+    -o:/tmp/connect_error_test "$DIR/connect_error_test.nim"
+  /tmp/connect_error_test
+done
+
 echo ">>> building and running the h3 ALPN gate test (#445)"
 # The peer this probe needs is a QUIC listener that completes the handshake and then
 # selects no ALPN protocol at all. Caddy cannot play that part (it always selects h3)

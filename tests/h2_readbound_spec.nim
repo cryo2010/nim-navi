@@ -6,17 +6,16 @@
 ##
 ## `timeouts.read` is the TRANSPORT's per-read bound on a shared h2 connection, taken
 ## from the config that opened it: its expiry means the peer has gone dark, so the
-## reader exits, `failAll` fails every in-flight stream with a REPLAYABLE class
-## (keep-alive race / unprocessed) and the mux stops being reusable, so the router
-## retires it and the next request reconnects and replays.
+## reader exits, `failAll` fails every stream that has waited that long with a
+## `TimeoutError`, as on h1 (#619), and the mux stops being reusable, so the router
+## retires it and the next request reconnects.
 ##
 ## This is the regression guard for an earlier attempt at #466 that made the bound
 ## per STREAM and left the socket read unbounded: a black-holed peer's mux then
-## stayed `canReuse` forever and every later request failed with a NON-replayable
-## `TimeoutError`. A per-stream bound also cannot see the difference between a peer
-## that is slow on one stream and a peer that is gone, which is the distinction the
-## replay classification is built on. SSE streams, which must run with no read bound
-## at all, get their own connections instead (`sharedView` in impl_common).
+## stayed `canReuse` forever and every later request timed out on it. A per-stream
+## bound also cannot see the difference between a peer that is slow on one stream and a
+## peer that is gone. SSE streams, which must run with no read bound at all, get their own
+## connections instead (`sharedView` in impl_common).
 
 proc reqHeaders(path: string): seq[(string, string)] =
   @[(":method", "GET"), (":scheme", "http"), (":authority", "127.0.0.1"),
@@ -31,7 +30,7 @@ proc failureOf(mux: H2Mux, path: string): Future[string] {.async.} =
   return ""
 
 suite "http/2 connection-level read bound (" & h2BackendName & ", #466)":
-  test "a peer that goes dark fails the request replayably and retires the mux":
+  test "a peer that goes dark times the request out and retires the mux":
     # The peer completes the h2 preface and then never speaks again -- a black-holed
     # path, a hard-rebooted server: the socket stays open, so only a read bound can
     # notice. The keepalive is OFF here, so the read bound is the sole detector.
@@ -50,9 +49,7 @@ suite "http/2 connection-level read bound (" & h2BackendName & ", #466)":
       await mux.close()
       return (outcome, tookMs, reusable, second)
     let (outcome, tookMs, reusable, second) = waitFor run()
-    # Replayable, NOT a TimeoutError: the whole connection died, and the request was
-    # never answered, so the router may re-issue it on a fresh one.
-    check outcome in ["KeepAliveRaceError", "UnprocessedError"]
+    check outcome == "TimeoutError"      # only `retry.limit` allows another attempt
     check tookMs >= 700                  # it waited out its bound
     check tookMs < 3000                  # ...and did not hang
     check not reusable                   # the mux was retired, not left in the table

@@ -1,17 +1,20 @@
 ## An HTTP/2 origin over TLS whose answers are out of order, malformed or cut short, for
 ## h2_answer_spec.nim. The path says which; what is wrong comes in one write with what is
 ## right, so the client finds both in the same read.
-import std/[atomics, net, openssl, os, strutils]
+import std/[atomics, net, openssl, os, sequtils, strutils]
 from std/nativesockets import SocketHandle, accept, osInvalidSocket
 import navi/proto/h2/[frame, hpack]
 import ./support_exit
 
 var requests*, connections*: Atomic[int]   ## what arrived since they were last reset
 var open*: Atomic[int]                     ## connections that have not ended
-let silent = newSocket()                   ## it listens, but says nothing
+var noSlots*: Atomic[bool]                 ## new connections allow no stream until the client
+                                           ## has seen that
+var early*: Atomic[int]                    ## requests that came all the same
+let silent = newSocket()                   ## it listens, but says nothing (`away`)
 silent.bindAddr(Port(0), "127.0.0.1")
 silent.listen()
-let away = "https://127.0.0.1:" & $silent.getLocalAddr()[1].int & "/"
+let away* = "https://127.0.0.1:" & $silent.getLocalAddr()[1].int & "/"
 
 proc pickAlpn(ssl: SslPtr; output: ptr cstring; outlen: cstring; input: cstring;
               inlen: cuint; arg: pointer): cint {.cdecl.} =
@@ -22,7 +25,14 @@ proc pickAlpn(ssl: SslPtr; output: ptr cstring; outlen: cstring; input: cstring;
 
 proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   proc head(fields: openArray[HeaderPair], last = false): string =
-    encodeHeaders(sid, enc.encode(fields), endStream = last, endHeaders = true)
+    let coded = enc.encode(fields)
+    let step = 16000
+    result = encodeHeaders(sid, coded[0 ..< min(step, coded.len)], endStream = last,
+                           endHeaders = coded.len <= step)
+    for at in countup(step, coded.high, step):
+      result.add encodeContinuation(sid, coded[at ..< min(at + step, coded.len)],
+                                    endHeaders = at + step >= coded.len)
+  let big = ("x-big", '&'.repeat(140_000))         # (which Huffman does not make shorter)
   proc body(s: string): string = encodeData(sid, s, endStream = true)
   let refusal = encodeRstStream(sid, errRefusedStream)
   let ok = head([(":status", "200"), ("content-length", "4")])
@@ -55,10 +65,23 @@ proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   of "/204-on": head([(":status", "204")]) & encodeData(sid, "junk", endStream = false)
   # No answer, but only on the first connection.
   of "/stuck": (if connections.load == 1: "" else: ok & body("fine"))
+  # A header section over a limit: on the wire, decoded, in the trailers or before the answer.
+  of "/big-head": head([(":status", "200"), big]) & body("fine")
+  of "/bomb": head(@[(":status", "200")] & newSeqWith(9000, ("x", ""))) & body("fine")
+  of "/big-trailers": ok & encodeData(sid, "fine", endStream = false) & head([big], last = true)
+  of "/big-103": head([(":status", "103"), big]) & ok & body("fine")
+  # Nothing at all, for as long as the connection lasts.
+  of "/silent": ""
   # The rest of it comes when the client gives another stream up.
   of "/begun": ok & encodeData(sid, "fi", endStream = false)
   # Here it is so.
   of "/refused-once": (if requests.load == 1: refusal else: ok & body("fine"))
+  of "/refused": refusal
+  of "/dropped-first": (if connections.load == 1: encodeGoAway(0, errNoError) else: ok & body("fine"))
+  of "/deaf-ws": head([(":status", "200")])      # its window is never opened again
+  of "/echo-ws": head([(":status", "200")])      # what the client sends comes back
+  of "/then-window": ok & body("fine") & encodeWindowUpdate(sid, 0)
+  of "/then-overflow": ok & body("fine") & encodeWindowUpdate(sid, 0x7fffffff'u32).repeat(2)
   # The response is complete, whatever becomes of the connection.
   of "/then-error": ok & body("fine") & encodeWindowUpdate(0, 0)
   of "/then-goaway": ok & body("fine") & encodeGoAway(0, errProtocolError)
@@ -66,6 +89,12 @@ proc answer(path: string, sid: uint32, enc: HpackEncoder): string =
   of "/last": encodePing("12345678") & ok & body("fine") & encodeGoAway(sid, errNoError)
   of "/late-headers": ok & body("fine") & head([("x-late", "1")], last = true)
   else: ""
+
+proc unmasked(frame: string): string =
+  ## A short WebSocket frame of a client as one of a server.
+  let size = frame[1].ord and 0x7f
+  result = frame[0] & char(size)
+  for i in 0 ..< size: result.add char(frame[6 + i].ord xor frame[2 + i mod 4].ord)
 
 proc serve(fd: SocketHandle) {.thread.} =
   {.cast(gcsafe).}:
@@ -77,7 +106,10 @@ proc serve(fd: SocketHandle) {.thread.} =
                            keyFile = dir / "localhost.key.pem")
       discard SSL_CTX_set_alpn_select_cb(ctx.context, pickAlpn, nil)
       ctx.wrapConnectedSocket(c, handshakeAsServer)
-      c.send(encodeSettings([(settingsEnableConnectProtocol, 1'u32)]), {})
+      var closed = noSlots.load
+      c.send(encodeSettings(@[(settingsEnableConnectProtocol, 1'u32)] &
+        (if closed: @[(settingsMaxConcurrentStreams, 0'u32)] else: @[])), {})
+      if closed: c.send(encodePing("noslots!"), {})
       let enc = HpackEncoder()
       var dec = initHpackDecoder()
       var frames: FrameDecoder
@@ -94,10 +126,17 @@ proc serve(fd: SocketHandle) {.thread.} =
         while frames.next(f):
           if f.typ == uint8(ftSettings) and (f.flags and flagAck) == 0:
             c.send(encodeSettingsAck(), {})
+          elif f.typ == uint8(ftPing) and closed:
+            # The client knows, and what it sent all the same is here by now.
+            closed = false
+            c.send(encodeSettings([(settingsMaxConcurrentStreams, 100'u32)]), {})
           elif f.typ == uint8(ftHeaders):
             for (k, v) in dec.decode(f.payload):
               if k == ":path": path = v
               if k == ":method": verb = v
+            if closed: early.atomicInc
+          elif f.typ == uint8(ftData) and path == "/echo-ws" and f.payload.len > 0:
+            c.send(encodeData(f.streamId, unmasked(f.payload), endStream = false), {})
           if f.typ == uint8(ftRstStream) and begun != 0:
             c.send(encodeData(begun, "ne", endStream = true), {})
             begun = 0

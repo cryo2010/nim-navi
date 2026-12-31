@@ -232,13 +232,16 @@ indefinitely, or spin.
   the overflowing chunk is never delivered (`src/navi/core/decompress.nim`,
   `response.nim`). For HTTP/2 the stream is RST. This is **opt-in** (default `0`,
   unbounded), so set it for untrusted servers.
-- **HPACK bomb.** The decoder accumulates the decoded field-list size and raises
-  *during* decode once it passes its cap, rather than expanding first, and rejects
-  a dynamic-table size update above the advertised maximum
+- **HPACK bomb.** The decoder adds up the decoded field-list size and drops the list
+  *during* decode once it passes its cap, rather than expanding first. That costs the
+  stream (`HeaderTooLargeError`); the rest of the block is only followed for the dynamic
+  table, up to 4 MiB of copies, or the connection ends. So it does for a dynamic-table
+  size update above the advertised maximum
   (`src/navi/proto/h2/hpack.nim`).
 - **CONTINUATION flood.** A peer streaming endless CONTINUATION frames to grow one
-  header list is bounded by a per-stream 128 KiB accumulation cap; the stream is
-  RST past it (`src/navi/proto/h2/conn.nim`).
+  header list is cut off with the connection once the frames of one section come to 1 MiB,
+  empty ones included. A section over 128 KiB that does end costs only its stream
+  (`src/navi/proto/h2/conn.nim`).
 - **TLS records without data.** HelloRequests, session tickets and KeyUpdates give the caller
   nothing, and OpenSSL processes as many as there are in one call. After 256 reads from the
   connection navi makes it stop, looks at the timeouts and lets the event loop have a turn. That

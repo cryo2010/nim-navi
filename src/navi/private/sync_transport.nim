@@ -91,11 +91,17 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
       if not (isReplayable(req) and replayableAfterError(req, e)): raise
       rq.deadlineMs = deadline.nextHopMs
 
-  var npc = PooledConn[Conn](transport:
-    client.dial(rq, proxy, totalMsFor(rq.settings, rq)))
-  # A failed exchange closes the just-opened transport before re-raising, instead of
-  # leaking the fd/TLS handle.
-  try: result = client.serveOnce(npc, rq, sink, key, userSink, gate)
-  except CatchableError:
-    npc.transport.close()
-    raise
+  var replays = ord(found)
+  let deadline = initRetryDeadline(totalMsFor(rq.settings, rq))
+  while true:
+    var npc = PooledConn[Conn](transport:
+      client.dial(rq, proxy, totalMsFor(rq.settings, rq)))
+    # A failed exchange closes the just-opened transport before re-raising, instead of
+    # leaking the fd/TLS handle.
+    try: return client.serveOnce(npc, rq, sink, key, userSink, gate)
+    except CatchableError as e:
+      npc.transport.close()
+      if replays >= maxReplays or (gate != nil and gate.fed) or
+         not (isReplayable(req) and replayableOnFresh(req, e)): raise
+      inc replays
+      rq.deadlineMs = deadline.nextHopMs

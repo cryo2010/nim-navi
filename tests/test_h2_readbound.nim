@@ -33,3 +33,23 @@ proc connectBoundMux(port: int, readMs: int): Future[H2Mux] {.async.} =
   raise lastErr
 
 include ./h2_readbound_spec
+
+when not defined(windows):                # whose timers and memory are too coarse for this
+  test "the bound leaves nothing behind each time that nobody waited for the peer":
+    var th: Thread[PeerArg]
+    var port = 0
+    startPeer(th, port, answerPings = false)
+    proc run(): Future[int] {.async.} =
+      let mux = await connectBoundMux(port, readMs = 4)
+      let st = mux.openRequest(reqHeaders("/slow"), "")      # and nobody asks for the answer
+      await napMs(300)
+      GC_fullCollect()
+      let before = getOccupiedMem()
+      await napMs(1500)
+      GC_fullCollect()
+      result = getOccupiedMem() - before
+      check mux.canReuse
+      mux.dropStream(st)
+      await mux.close()
+    check waitFor(run()) < 8_000                             # (it was 35 KB)
+    joinThread(th)

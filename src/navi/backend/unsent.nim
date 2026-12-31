@@ -157,6 +157,9 @@ proc expired*(r: var ReadLimit, waits: ref SendWaits, fd: SocketHandle): bool
     r.ends = deadlineAfter(r.ms)
   getMonoTime() >= r.ends
 
+proc renew*(r: var ReadLimit, ms: int) {.raises: [].} = r.ends = deadlineAfter(ms)
+  ## Let it run for `ms` more.
+
 type SendLimit* = object
   ## When a write has waited for too long: once the peer has taken nothing for `ms`,
   ## counted from the last time it was seen to take something. 0 is no limit.

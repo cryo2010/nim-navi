@@ -37,7 +37,7 @@ raise for a status, whatever this setting says. Check `ok` or `status` on what t
 | `TimeoutError` | A [timeout](/guide/timeouts) expired. |
 | `RequestCancelledError` | The request's [`CancelToken`](/guide/cancellation) was cancelled. |
 | `ResponseTooLargeError` | The body is over [`maxResponseBytes`](/guide/responses#size-limits). |
-| `HeaderTooLargeError` | The response's header section is over 128 KiB. |
+| `HeaderTooLargeError` | A header or trailer section of the response is over 128 KiB, or over 256 KiB decoded on HTTP/2. |
 | `ProtocolError` | The server does not speak a protocol that [`config.http`](/guide/http2-and-http3#choosing-protocols) allows. |
 | `UnprocessedError` | The server did not process the request, and trying again did not help. It is safe to send again. |
 | `KeepAliveRaceError` | The connection closed after the request was sent and before a response began. The server may have acted on it. An `IOError`. |

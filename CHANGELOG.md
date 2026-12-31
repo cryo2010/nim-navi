@@ -279,6 +279,34 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A `__Host-` cookie without `Path=/` is refused.** One without the attribute was stored if
   the default path happened to be `/`, as was one with an empty or relative `Path`, where
   RFC 6265bis has the attribute present and `/` (#644).
+- **HTTP/2: an oversized header section costs its own request only (#620).** One over 128 KiB,
+  or 256 KiB decoded, raised an `IOError` and, on the async clients, took down every other
+  request on the connection. It now raises `HeaderTooLargeError`, as over HTTP/1.1 and
+  HTTP/3, and the connection goes on. One of more than 1 MiB still ends the connection, and
+  so does an endless run of empty CONTINUATION frames, which had no limit.
+- **HTTP/2, async clients: an expired `timeouts.read` is a `TimeoutError` (#619).** It was a
+  `KeepAliveRaceError`, or an `IOError` once the response had begun, and with
+  `retry.limit = 0` an idempotent request was silently sent again. As over HTTP/1.1, only
+  `retry.limit` now allows another attempt. A WebSocket send that it ends raises
+  `TimeoutError` too. The limit runs only while somebody waits for the server: it no longer
+  ends a WebSocket or a download that nobody reads from just now, nor cuts short a request
+  that starts on a connection which had been silent for a while. A connection that stays silent
+  gets no new requests, even if each of them gives up before the limit.
+- **Requests that share a connect which fails no longer stall the event loop (#618).** All got
+  the same exception object, and its trace grew with each: with asyncdispatch 1000 requests
+  took over 6 seconds. Each now gets an error of its own, over HTTP/3 as well.
+- **A request that the server did not process is tried again on a new connection as well
+  (#624).** If it was refused on the connection it had opened itself it failed at once,
+  although others that had joined it there were sent again. The same went for a whole
+  `parallel()` batch. It is now sent again up to twice, and never with `retry.noReplay`.
+- **WebSocket over HTTP/2, sync client: it waits until the server allows a stream (#621)**, like
+  the async clients, instead of opening one against a limit of 0. One that the server
+  refuses is an `UnprocessedError` on every client; here it was an `IOError` (#622).
+- **HTTP/2: a complete response is no longer lost to a bad WINDOW_UPDATE behind it (#623).**
+- **HTTP/2: more protocol errors of the server are noticed (#625).** ENABLE_PUSH other than 0,
+  ENABLE_CONNECT_PROTOCOL above 1 or taken back, PRIORITY on stream 0, and DATA, RST_STREAM or
+  WINDOW_UPDATE on a stream that was never opened now end the connection, as RFC 9113 and
+  RFC 8441 say.
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that

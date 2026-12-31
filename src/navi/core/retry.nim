@@ -70,6 +70,15 @@ proc replayableAfterError*(req: Request, e: ref Exception): bool =
   not req.noReplay and isReplayClassError(e) and
     (isIdempotent(req.verb) or replayableAnyMethod(req, e))
 
+const maxReplays* = 2
+  ## How often one attempt may send a request again by `replayableAfterError`.
+
+proc replayableOnFresh*(req: Request, e: ref Exception): bool =
+  ## `replayableAfterError` for a request that failed on the connection opened for it. That
+  ## one was not closed while idle, so a drop says nothing; a proof that the request was
+  ## not processed is as good here as on any other (#624).
+  e of UnprocessedError and replayableAfterError(req, e)
+
 proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): bool =
   ## Whether an HTTP/3 attempt that failed with a `QuicError` may be re-sent over
   ## h2/h1. `submitted` is false when the failure is provably pre-submit (the QUIC

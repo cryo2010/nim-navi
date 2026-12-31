@@ -769,7 +769,7 @@ proc awaitConnect(client: Navi, sc: SharedConnect, origin: string, abort: Cancel
   var failure: ref CatchableError
   try:
     await sharedWait(sc.task, abort)
-    failure = sc.error
+    if sc.error != nil: failure = sc.error.share
     outcome.mux = sc.mux
     if claim and sc.unclaimed:
       sc.unclaimed = false
@@ -842,6 +842,15 @@ proc openFreshConn(client: Navi, rq: Request, proxyTarget: ProxyTarget, origin: 
     if got.mux != nil and (own or got.mux.canReuse): return (default(Conn), got.mux)
     if got.mux == nil: enforceProtocol(rq.settings, plainHttpVersion)
 
+proc openNextConn(client: Navi, rq: Request, proxyTarget: ProxyTarget, origin: string,
+                  wantH2: bool, replays: int): Future[tuple[conn: Conn, mux: H2Mux]] {.async.} =
+  ## `openFreshConn`, but a first replay takes a shared connection if there is one by now:
+  ## a refused stream says nothing about the others on its connection.
+  if wantH2 and replays in 1 ..< maxReplays:
+    let mux = await client.resolveReusableMux(origin, rq)
+    if mux != nil: return (default(Conn), mux)
+  return await client.openFreshConn(rq, proxyTarget, origin, wantH2)
+
 proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySink,
                     asyncStream: AsyncBodyProducer = nil,
                     userSink: BodySink = nil, gate: SinkGate = nil): Future[Reply] {.async.} =
@@ -855,6 +864,7 @@ proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySi
   let origin = connKey(req.url, proxy)
   let wantH2 = req.settings.wantsH2 and req.url.isTls
   client.pruneDeadMuxes()          # evict muxes that died since the last request (#312)
+  var replays = 0                  # how often `req` was given another connection
 
   if wantH2:
     # 1. A live shared connection, or one currently being established. A reused mux
@@ -872,7 +882,6 @@ proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySi
     # and coalesce onto it rather than each racer opening -- and orphaning -- its own
     # connection. `resolveReusableMux` (below) does the muxes/pendingMux lookup; we run
     # it at most twice (the initial dispatch, then one retry after a replayable race).
-    var attempted = false            # whether we already dispatched on a resolved mux
     while true:
       let mux = await client.resolveReusableMux(origin, req)
       if mux == nil: break           # no live/pending mux (or it turned out h1): fall through
@@ -888,8 +897,8 @@ proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySi
         # (a post-response truncation, a cancellation) is terminal and propagates.
         if (gate != nil and gate.fed) or
            not (isReplayable(req) and replayableAfterError(req, e)): raise
-        if attempted: break          # already retried once: stop coalescing, go fresh
-        attempted = true             # loop once more through resolveReusableMux
+        inc replays
+        if replays == maxReplays: break    # stop coalescing, go fresh
 
   # 2. A pooled http/1.1 connection.
   var (found, pc) = client.takeIdle(origin, req.settings.http)
@@ -913,15 +922,21 @@ proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySi
       # streamed body is never retried.
       if not (isReplayable(req) and replayableAfterError(req, e)):
         raise
-      # else fall through to a fresh connection below
+      inc replays                      # fall through to a fresh connection below
 
-  # 3. Open a fresh connection (coalescing concurrent cold h2 connects).
-  throwIfCancelled(req.abort)
-  let (conn, mux) = await client.openFreshConn(req, proxy, origin, wantH2)
-  if mux != nil:
-    result = await client.muxRequest(mux, req, sink, asyncStream, userSink, gate)
-  else:
-    result = await client.h1OnConn(conn, origin, req, sink, asyncStream, userSink, gate)
+  # 3. Open a fresh connection (coalescing concurrent cold h2 connects). If the server says
+  # there that it did not process the request, go on as those do that joined the connect.
+  while true:
+    throwIfCancelled(req.abort)
+    let (conn, mux) = await client.openNextConn(req, proxy, origin, wantH2, replays)
+    try:
+      if mux != nil:
+        return await client.muxRequest(mux, req, sink, asyncStream, userSink, gate)
+      return await client.h1OnConn(conn, origin, req, sink, asyncStream, userSink, gate)
+    except UnprocessedError as e:
+      if replays >= maxReplays or (gate != nil and gate.fed) or
+         not (isReplayable(req) and replayableOnFresh(req, e)): raise
+      inc replays
 
 when defined(naviHttp3):
   proc closeOrphanQuic(qc: QuicConn) {.async.} =
@@ -983,6 +998,7 @@ when defined(naviHttp3):
       if client.pendingH3.hasKey(origin):
         let shared = client.pendingH3[origin]
         await sharedWait(shared, req.abort)
+        if shared.failed: raise (ref CatchableError)(shared.error).share
         let qc = shared.read
         if qc == nil or not qc.usable:
           raise newException(QuicError, "navi: the new HTTP/3 connection takes no requests")

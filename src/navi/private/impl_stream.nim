@@ -226,6 +226,7 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
           if not (if e of UnprocessedError: replayableAfterError(req, e)
                   else: mayFallBackFromH3(req, e of QuicSubmittedError)): raise
 
+  var replays = 0                  # how often `req` was given another connection
   if wantH2:
     # A reused mux can be torn down before headers arrive (keep-alive race /
     # provably-unprocessed). streamOpen has no outer retry loop, so -- like the buffered
@@ -235,7 +236,6 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
     # through, so a cancellation or a post-header error still propagates. On a replayable
     # error, re-enter the lookup once (via `resolveReusableMux`) to coalesce onto a
     # concurrent racer's fresh connect rather than each racer opening its own.
-    var attempted = false
     while true:
       let mux = await client.resolveReusableMux(origin, req)
       if mux == nil: break           # no live/pending mux (or it turned out h1): fall through
@@ -248,8 +248,8 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
         return await client.openH2(mux, req, up, origin)
       except CatchableError as e:
         if not (replayable(up) and replayableAfterError(req, e)): raise
-        if attempted: break          # already retried once: stop coalescing, go fresh
-        attempted = true             # loop once more through resolveReusableMux
+        inc replays
+        if replays == maxReplays: break    # stop coalescing, go fresh
 
   var (found, pc) = client.takeIdle(origin, req.settings.http)
   if found:
@@ -276,11 +276,19 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
       # been processed); a non-rewindable streamed body is never re-sent. streamOpen has
       # no outer retry loop, so this in-place fall-through is the only replay.
       if not (replayable(up) and replayableAfterError(req, e)): raise
+      inc replays
 
-  throwIfCancelled(req.abort)
-  let (conn, mux) = await client.openFreshConn(req, proxy, origin, wantH2)
-  if mux != nil: return await client.openH2(mux, req, h2UploadOf(), origin)
-  return await client.openH1(conn, req, upload(h1Duplex), origin)
+  while true:                        # as in `transportInner`
+    throwIfCancelled(req.abort)
+    let (conn, mux) = await client.openNextConn(req, proxy, origin, wantH2, replays)
+    let up = if mux != nil: h2UploadOf() else: upload(h1Duplex)
+    try:
+      if mux != nil: return await client.openH2(mux, req, up, origin)
+      return await client.openH1(conn, req, up, origin)
+    except UnprocessedError as e:
+      if replays >= maxReplays or
+         not (replayable(up) and replayableOnFresh(req, e)): raise
+      inc replays
 
 proc streamOpen(client: Navi, req: Request, source: StreamSource,
                 abort: CancelToken): Future[StreamResponse] {.async.} =

@@ -390,9 +390,10 @@ the cap counts decoded bytes, so the two together bound a compression bomb.
 connection, not a per-stream one: it is the transport's socket read timeout, bound
 once from the config that opened the connection and carried for its whole life. A
 whole `read` with no inbound byte on the connection means the peer has gone dark, so
-the reader exits, every in-flight stream on that connection fails with a replayable
-error class, and the connection is retired and replaced. It is therefore navi's
-dead-connection detector, and it cannot be two values at once -- which is why an
+the reader exits, every stream that waited on that connection fails with a
+`TimeoutError`, and the connection is retired and replaced. It runs while somebody waits
+for the peer, or no stream is open at all. It is therefore navi's dead-connection
+detector, and it cannot be two values at once -- which is why an
 `sse()` stream, which must run with no read bound, rides a **separate SSE-only** h2
 connection per origin instead of yours (all of one client's streams share that one;
 see [Server-Sent Events](README.md#server-sent-events)).
@@ -426,7 +427,7 @@ is no runtime setting: it is one slice per thread, shared by every client on it.
 
 ### HTTP/2 limits
 
-The HTTP/2 bounds (HPACK decoded-list cap, 128 KiB CONTINUATION accumulation cap,
+The HTTP/2 bounds (128 KiB per header section, 256 KiB decoded, 1 MiB for one passed over,
 bounded flow-control window, server push disabled) are always on and not
 configurable, because their safe values are not a tuning decision. They need no
 hardening; they are described in [THREAT_MODEL.md](THREAT_MODEL.md#denial-of-service-can-a-hostile-server-exhaust-the-client).
