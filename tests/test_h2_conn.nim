@@ -131,6 +131,15 @@ suite "h2 client DoS limits":
     check c.connError.len > 0              # bounded, and fails the connection (GOAWAY) --
     check firstFrameOfType(toSend, ftGoAway)   # nothing else can arrive before the block ends
 
+  test "header blocks that are over do not count towards that cap":
+    let c = newServerConn()
+    for _ in 1 .. 120:                     # 1.8 MB in all
+      let id = c.openStream()
+      discard c.feed(encodeHeaders(id, HpackEncoder().encode(
+        [(":status", "200"), ("x", repeat("&", 15000))]), endStream = true, endHeaders = true))
+      check c.takeResponse(id).status == 200
+    check c.connError == ""
+
   test "so should a flood of empty CONTINUATION frames, also behind a stream that is gone":
     for gone in [false, true]:
       let c = newServerConn()

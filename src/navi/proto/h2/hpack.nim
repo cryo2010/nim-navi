@@ -208,8 +208,10 @@ proc decode*(dec: var HpackDecoder, headerBlock: string, fields: var seq[HeaderP
     if (b and 0x80) != 0:                      # indexed header field
       let index = decodeInteger(headerBlock, i, 7)
       # Looked at before it is copied, so an indexed-reference bomb costs next to nothing.
-      listSize += dec.sizeAt(index)
-      if result and listSize <= dec.maxList: pair = dec.lookup(index)
+      let size = dec.sizeAt(index)
+      if result:                       # (or it could overflow where an int has 32 bits)
+        listSize += size
+        if listSize <= dec.maxList: pair = dec.lookup(index)
     elif (b and 0x40) != 0:                    # literal, incremental indexing
       pair = dec.decodeLiteral(headerBlock, i, 6)
       dec.dyn.add(pair[0], pair[1])
