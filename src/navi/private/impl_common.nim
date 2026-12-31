@@ -546,6 +546,13 @@ proc reply(r: sink Response): Reply =
   new result
   result[] = r
 
+proc retiring(mux: H2Mux): CancelHook =
+  ## For `setOnExpiry`. Made in a proc of its own: a closure of the async proc that sends
+  ## the request would hold that one's whole environment, with the request in it, which
+  ## holds the closure. `--mm:arc` never frees such a cycle, nor the client in it (#673).
+  proc() {.gcsafe, raises: [].} =
+    {.cast(raises: []).}: mux.retire()
+
 proc muxRequest(client: Navi, mux: H2Mux, req: Request,
                 sink: BodySink,
                 asyncStream: AsyncBodyProducer = nil,
@@ -566,8 +573,7 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   # shared between the client and anything that `extend`s nothing of it, and the cap
   # is live configuration the caller may change between requests (#466), so the mux
   # applies it per stream.
-  req.setOnExpiry(proc() {.gcsafe, raises: [].} =
-    {.cast(raises: []).}: mux.retire())
+  req.setOnExpiry retiring(mux)
   if userSink.isNil or gate.isNil:
     # The buffered request path: `sink` is always nil here (stream() drains via the
     # handle's own h2OpenDuplex, not muxRequest), so this buffers into r.body.
@@ -914,6 +920,11 @@ when defined(naviHttp3):
       client.h3conns.del(origin)
       client.trackOrphan(qc.retire(client.config.tls.contextStore))
 
+  proc retiringH3(client: Navi, origin: string, qc: QuicConn): CancelHook =
+    ## The h3 twin of `retiring`.
+    proc() {.gcsafe, raises: [].} =
+      {.cast(raises: []).}: client.retireH3(origin, qc)
+
   proc h3Advertised(client: Navi, url: Url): Option[AltSvcEndpoint] =
     ## Where the origin offers h3 now. A connection to where it did before is retired.
     result = client.altSvc.h3Advertised("https", url.host, url.port)
@@ -1040,8 +1051,7 @@ when defined(naviHttp3):
     let origin = originKey(req.url)
     let since = getMonoTime()
     let qc = await client.getH3Conn(origin, req)
-    req.setOnExpiry(proc() {.gcsafe, raises: [].} =
-      {.cast(raises: []).}: client.retireH3(origin, qc))
+    req.setOnExpiry retiringH3(client, origin, qc)
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
                                      req.bodyStream, fwdTrl, req.abort,

@@ -103,6 +103,19 @@ proc droppedSpec(name, url: string, count: ptr Atomic[int]) =
         await pair()
         dropped(count[], all)
 
+    test "so does one with timeouts.attempt":
+      # In a proc of its own: it once left a reference cycle, which `--mm:arc` never frees
+      # (#673). So only the runs with arc would notice.
+      scenario:
+        var all: seq[Held]
+        step one:
+          let api = newApi()
+          api.config.timeouts.attempt = 8_000
+          check (await api.get(url)).status == 200
+          all.add api.held
+        for i in 0 ..< 5: await one()
+        dropped(count[], all)
+
     test "so does one that leaves a Table, or that is dropped with reset":
       scenario:
         var all: seq[Held]

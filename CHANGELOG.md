@@ -994,6 +994,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   `type T = typeof(newNavi())`, Nim makes a copy of the type that `reset`, and so `del` and
   `clear` of a `Table`, does not destroy: the connections stayed open for the life of the
   process (#659).
+- **With `--mm:arc`, `timeouts.attempt` no longer leaks on HTTP/2 and HTTP/3.** On the
+  asyncdispatch and chronos clients each request left 1 to 2 KB behind, and a client that
+  was dropped without `close()` kept its connections open (#673).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as
