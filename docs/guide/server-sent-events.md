@@ -59,6 +59,9 @@ A connection that closes **without delivering an event** doubles the delay, up t
 delivered an event resets it. With `minRetryMs` as the floor, a server that answers and closes at once is backed
 off from rather than hammered, and a `retry: 0` cannot turn the stream into a busy loop.
 
+The reconnect sends the id of the last event as `Last-Event-ID`, without blanks at its ends, which a header cannot
+have. The `id` of the event keeps them.
+
 ## Closing
 
 Call `close()` when you are done, so that the stream's connection is released. It does not touch the client's
@@ -73,17 +76,21 @@ other connections.
 :::
 
 A server ends a stream for good by answering a reconnect with `204 No Content`: `next()` then returns `none`.
+On the native clients a reconnect that can never succeed ends it too, and `next()` raises the error: a `ProtocolError`
+when the server no longer speaks what `config.http` allows, or a `UrlError` for a redirect to something other than `http`
+or `https`.
 
 On the async clients `close()` also ends a `next()` that another task is waiting in, at once: it returns `none`, even
 in the middle of a reconnect delay.
 
-Closing the *client* ends its event streams instead of letting them reconnect. On `navi/js`, `events.close()` returns
+Closing the *client* ends its event streams: a `next()` that waits returns `none`, and nothing reconnects. On `navi/js`, `events.close()` returns
 nothing, so leave out the `await`.
 
 ## Limits and timeouts
 
 An event stream is open-ended, so four settings of the client do not apply to it: `maxResponseBytes`,
-`timeouts.total`, `timeouts.attempt` and `timeouts.read`. `idleTimeoutMs` takes over from the last one. A single event is capped at
+`timeouts.total`, `timeouts.attempt` and `timeouts.read`. `idleTimeoutMs` takes over from the last one, and also
+bounds the opening, beside `timeouts.connect`: when either expires, `sse()` raises a `TimeoutError`. A single event is capped at
 16 MiB. To bound a whole stream, count in your loop.
 
 The rest of the client's live configuration does apply.

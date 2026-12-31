@@ -86,7 +86,7 @@ else:
       finally: ctx.exchange.cancel.disarmHook(hook)
   template paceSleep(ctx: NaviContext, ms: int) = await sleep(ms)
 
-  # On chronos the token is nil: the guard waits until the cancelled code has ended.
+  # Runs nothing on chronos, where the cancelled code ends itself (`newCancelMark`).
   template onGiveUp(ctx: NaviContext, act: CancelHook): int = ctx.exchange.cancel.armHook(act)
   template forget(ctx: NaviContext, id: int) = ctx.exchange.cancel.disarmHook(id)
 
@@ -123,11 +123,11 @@ proc rateLimit*(perSec: float, burst = 0): NaviMiddleware =
       awaitTurn(ctx, me.value)
       while true:
         throwIfCancelled(ctx.exchange.cancel)      # before it takes a token
-        if ctx.deadline.isSpent: raiseTotalTimeout(ctx.client.config)
+        if ctx.deadline.isSpent: raiseTotalTimeout(ctx.settings[])
         let ms = bucket.take(waited)
         if ms == 0: break
         # Not to wait in vain: the next in the queue has more time left.
-        if ms >= ctx.deadline.remainingMs: raiseTotalTimeout(ctx.client.config)
+        if ms >= ctx.deadline.remainingMs: raiseTotalTimeout(ctx.settings[])
         waited = true
         paceSleep(ctx, min(ms, maxPauseMs))
     finally: gate.quit(me)

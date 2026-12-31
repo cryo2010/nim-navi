@@ -78,7 +78,9 @@ config.http = {H1, H2}   # no HTTP/3 for this client
 let api = newNavi(config)
 ```
 
-The set is strict. If the server speaks none of the protocols in it, the request raises `ProtocolError` instead of using
-another one. For `{H3}` alone, navi still makes the first request over HTTP/2 or HTTP/1.1 to discover HTTP/3.
+The set is strict. If the server speaks none of the protocols in it, `request`, `stream`, `sse` and `parallel` raise
+`ProtocolError` instead of using another one, before they send the request, and without a retry. An `http://` URL takes
+HTTP/1.1, so it needs `H1` in the set. For `{H3}` alone, navi still makes the first request to an `https://` origin over
+HTTP/2 or HTTP/1.1 to discover HTTP/3.
 
 On `navi/js` the runtime picks the protocol, and `config.http` has no effect.

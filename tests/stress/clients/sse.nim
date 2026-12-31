@@ -15,9 +15,11 @@ import std/[times, strutils]
 import ../common/[config, reporter, servers, leakcheck]
 when defined(useChronos):
   import navi/chronos
+  from navi/backend/chronos import sleep
   const backend = "chronos"
 else:
   import navi/asyncdispatch
+  from navi/backend/asyncdispatch import sleep
   const backend = "asyncdispatch"
 include ../common/httpset
 include ../common/chaos

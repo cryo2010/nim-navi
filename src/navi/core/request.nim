@@ -36,6 +36,12 @@ proc header(a: Auth): string =
   of akBearer: "Bearer " & a.token
   of akDigest, akNone: ""   # digest is added by the engine after the challenge
 
+proc addAuth*(headers: var Headers, auth: Auth) =
+  ## Add the `Authorization` for `auth`, unless there is one. None for digest: it needs the
+  ## server's nonce, so the engine adds that after the 401 challenge.
+  if auth.header.len > 0 and not headers.contains("authorization"):
+    headers.add("authorization", auth.header)
+
 type
   HttpVerb* = enum
     GET = "GET"
@@ -59,7 +65,8 @@ type
     limit*: int                     ## retry attempts, 0 disables (default 2)
     methods*: set[HttpVerb]         ## verbs eligible for retry (idempotent by default)
     statuses*: seq[int]             ## response statuses that trigger a retry
-    maxDelay*: int                  ## upper bound on the wait between attempts, ms
+    maxDelay*: int = 10_000         ## upper bound on the wait between attempts, ms;
+                                    ## 0 (or less) retries at once
     noReplay*: bool                 ## never re-send a request that failed without an
                                     ## answer: the error of the first try is raised,
                                     ## whatever `limit` is. That covers the retries
@@ -165,6 +172,9 @@ type
     ## forwarding another request, a running checksum) does not have to buffer the body
     ## first. The fields are sent after those given up front as `trailers`.
 
+  CallSettings* = ref NaviConfigBase
+    ## What `freeze` keeps of the config for one call.
+
   Request* = object
     verb*: HttpVerb
     url*: Url
@@ -212,6 +222,7 @@ type
                                 ## do if this attempt times out. See `setOnExpiry`.
     exchange: Exchange          ## what the middleware wants to know about the sending of
                                 ## this request (see `exchangeOf`); set by `next`
+    frozen: CallSettings        ## see `settings`
 
 proc armExpiry*(req: var Request) = new(req.onExpiry)
   ## Let `setOnExpiry` take effect on `req` and all copies of it that are made from now on.
@@ -231,6 +242,28 @@ proc exchangeOf*(req: Request): Exchange = req.exchange
   ## nil without middleware.
 
 proc attach*(req: var Request, e: Exchange) = req.exchange = e
+
+proc freeze*(opts: NaviConfigBase): CallSettings =
+  ## The settings that decide about a call after it has begun, as they are now. The config
+  ## of a client can be changed at any time, and what is under way must not end up with the
+  ## credentials or the limits of the next request. Not here is what makes a connection
+  ## (`tls`, but for what tells it apart, and the h2 windows) and what is in the `Request`
+  ## already.
+  CallSettings(
+    http: opts.http, tls: TlsConfig(insecureSkipVerify: opts.tls.insecureSkipVerify),
+    decompress: opts.decompress, throwHttpErrors: opts.throwHttpErrors,
+    maxRedirects: opts.maxRedirects, retry: opts.retry,
+    maxResponseBytes: opts.maxResponseBytes, auth: opts.auth, proxy: opts.proxy,
+    unixSocket: opts.unixSocket, timeouts: opts.timeouts,
+    resolvedProxy: opts.resolvedProxy)
+
+proc settings*(req: Request): lent NaviConfigBase = req.frozen[]
+  ## What applies to the call that `req` belongs to, whatever has become of the client's
+  ## config since it began.
+
+proc callSettings*(req: Request): CallSettings = req.frozen
+proc attach*(req: var Request, s: CallSettings) = req.frozen = s
+  ## For a request that a middleware has put in the place of the one it was given.
 
 proc noteStart*(req: Request) =
   ## For the `Exchange`: an attempt begins. A later digest answer or a redirect
@@ -293,8 +326,7 @@ proc defaultRetryPolicy*(): RetryPolicy =
   RetryPolicy(
     limit: 2,
     methods: {GET, HEAD, PUT, DELETE, OPTIONS},
-    statuses: @[408, 413, 429, 500, 502, 503, 504],
-    maxDelay: 10_000)
+    statuses: @[408, 413, 429, 500, 502, 503, 504])
 
 # Readers take the base by value; a derived NaviConfig slices to it cleanly.
 proc wantsDecompress*(opts: NaviConfigBase): bool = opts.decompress
@@ -413,6 +445,21 @@ proc enforceProtocol*(opts: NaviConfigBase, httpVersion: string) =
     "navi: negotiated " & $used & ", which config.http (" & $opts.http &
     ") does not allow; widen config.http or accept the downgrade")
 
+const plainHttpVersion* = "HTTP/1.1"
+  ## What an unencrypted connection speaks, there being no ALPN.
+
+proc alpnVersion*(protocol: string): string =
+  ## The HTTP version of a connection on which ALPN chose `protocol` ("" for none), in the
+  ## form of `Response.httpVersion`.
+  if protocol == "h2": "HTTP/2" else: plainHttpVersion
+
+proc enforceCleartext*(opts: NaviConfigBase, url: Url) =
+  ## `enforceProtocol` for an `http://` URL, before anything is dialled. `{H3}` alone is no
+  ## exception here: only an `https` origin can offer h3.
+  if not url.isTls and opts.http.card > 0 and H1 notin opts.http:
+    raise newException(ProtocolError, "navi: an http:// URL takes HTTP/1.1, which " &
+      "config.http (" & $opts.http & ") does not allow")
+
 proc mergeBase*[T: NaviConfigBase](base, overrides: T): T =
   ## Layer `overrides`' addressing/identity fields over `base` for `.extend`,
   ## preserving `base`'s policy knobs and derived fields (e.g. middleware). The
@@ -471,25 +518,32 @@ type
     contentType*: string   ## Content-Type the body implies; "" keeps the caller's
     stream*: BodyProducer  ## set for a streamed (chunked) upload; nil otherwise
 
+proc setTyped(body: var ResolvedBody, content: var string, contentType: string) =
+  ## Takes the text out of `content`. With a `swap`, because an assignment is a copy on
+  ## js, where a body takes eight times its size (#609).
+  body.typed = true
+  swap(body.content, content)
+  body.contentType = contentType
+
 proc toBody*(s: string): ResolvedBody =
   ## Raw string body: not a typed body, so `form` still outranks it. Content is the
   ## string verbatim, with no implied Content-Type.
-  ResolvedBody(typed: false, content: s)
+  result.content = s
 
 proc toBody*(json: JsonNode): ResolvedBody =
   ## JSON body: `$json` with an application/json Content-Type. A nil node is "no
   ## body", so it does not outrank `form` (returns the default `ResolvedBody`).
-  if json == nil: ResolvedBody()
-  else: ResolvedBody(typed: true, content: $json, contentType: "application/json")
+  if json == nil: return
+  var text = $json
+  result.setTyped(text, "application/json")
 
 proc toBody*(multipart: Multipart): ResolvedBody =
   ## multipart/form-data body. An empty part list is "no body" (returns the default
   ## `ResolvedBody`); otherwise `encodeMultipart` supplies the body and the
   ## boundary-carrying Content-Type.
-  if multipart.len == 0: ResolvedBody()
-  else:
-    let (body, contentType) = encodeMultipart(multipart)
-    ResolvedBody(typed: true, content: body, contentType: contentType)
+  if multipart.len == 0: return
+  var encoded = encodeMultipart(multipart)
+  result.setTyped(encoded.body, encoded.contentType)
 
 proc toBody*(stream: BodyProducer): ResolvedBody =
   ## Streamed (chunked) upload from a pull-based producer. A nil producer is "no
@@ -526,7 +580,8 @@ proc toBody*[T: not proc](body: T): ResolvedBody =
   ## (omit `body` for no body, or pass a typed nil like `JsonNode(nil)`).
   when body is typeof(nil):
     {.error: "body = nil is ambiguous; omit `body` instead".}
-  ResolvedBody(typed: true, content: $toJson(body), contentType: "application/json")
+  var text = $toJson(body)
+  result.setTyped(text, "application/json")
 
 proc resolveBody(body: ResolvedBody, form: seq[(string, string)]): ResolvedBody =
   ## Resolve the body arguments into the winning source, normalized: a concrete
@@ -538,12 +593,13 @@ proc resolveBody(body: ResolvedBody, form: seq[(string, string)]): ResolvedBody 
   ## a `ResolvedBody`, not a tuple: the js codegen cannot represent a nil closure
   ## inside a tuple (it emits `null.bind(null)`), while a nil object field is fine.
   if body.typed:
-    body
+    result = body
   elif form.len > 0:
-    ResolvedBody(content: encodeQuery(form),
-                 contentType: "application/x-www-form-urlencoded")
+    var encoded = encodeQuery(form)
+    swap(result.content, encoded)          # (not an assignment, see `setTyped`)
+    result.contentType = "application/x-www-form-urlencoded"
   else:
-    ResolvedBody(content: body.content)
+    result.content = body.content
 
 proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
                    headers: Headers = initHeaders(),
@@ -560,6 +616,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   ## a trailing HEADERS block on h2/h3); they are per-request and not merged with
   ## the client's default headers.
   opts.checkH2Windows()
+  result.frozen = opts.freeze()
   result.verb = verb
   result.url = join(opts.prefixUrl, target)
   if params.len > 0:
@@ -567,8 +624,8 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   result.url.requireHttp(relativeOk = true)
   result.headers = merge(opts.headers, headers)
   result.trailers = trailers
-  let resolved = resolveBody(body, form)
-  result.body = resolved.content
+  var resolved = resolveBody(body, form)
+  swap(result.body, resolved.content)
   result.bodyStream = resolved.stream
   result.expectContinueMs = budgetMs(opts.expectContinueMs)
   result.noReplay = opts.retry.noReplay
@@ -576,10 +633,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
     result.hasStreamedBody = true   # a sync producer is non-replayable (see isReplayable)
   if resolved.contentType.len > 0 and not result.headers.contains("content-type"):
     result.headers.add("content-type", resolved.contentType)
-  # Digest can't be precomputed (it needs the server's nonce), so its header is
-  # empty here and added by the engine after the 401 challenge.
-  if opts.auth.header.len > 0 and not result.headers.contains("authorization"):
-    result.headers.add("authorization", opts.auth.header)
+  result.headers.addAuth(opts.auth)
   if opts.wantsDecompress and not result.headers.contains("accept-encoding"):
     result.headers.add("accept-encoding", "gzip, deflate, br, zstd")
   # Identify the client and advertise a catch-all Accept unless the caller set

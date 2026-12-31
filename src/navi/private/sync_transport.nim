@@ -18,9 +18,9 @@ proc serveOnce(client: Navi, pc: var PooledConn[Conn], req: Request, sink: BodyS
   ## re-raising; the pool/close below runs only on success, so a pooled connection is
   ## never double-closed.
   let gated = userSink != nil and gate != nil
-  let decompress = client.config.wantsDecompress
-  let cap = client.config.maxResponseBytes
-  let up = newUpload(req, cancel = req.abort, coalesce = true)
+  let decompress = req.settings.wantsDecompress
+  let cap = req.settings.maxResponseBytes
+  let up = newUpload(req, cancel = req.abort)
   var keep = false
   if pc.h2 != nil or pc.transport.protocol == "h2":
     if pc.h2 == nil:
@@ -32,13 +32,21 @@ proc serveOnce(client: Navi, pc: var PooledConn[Conn], req: Request, sink: BodyS
                          client.config.h2ConnWindow)
       pc.transport.sendAll(pc.h2.preamble())
     let d = h2OpenDuplex(pc.transport, pc.h2, req, up, cap)
-    result = h2Finish(d, pc.h2, d.sid, (if gated: userSink else: sink),
-                      (if gated: gate else: nil), decompress, cap)
+    let head = toResponse(pc.h2.respSnapshot(d.sid))
+    if gate.superseded(head.status, head):
+      d.h2Discard()
+      result = passed(head)
+    else:
+      result = h2Finish(d, pc.h2, d.sid, head, (if gated: userSink else: sink),
+                        (if gated: gate else: nil), decompress, cap)
     keep = d.finish() and pc.h2.canReuse
   else:
     var parser: H1Parser
     let d = h1OpenDuplex(pc.transport, req, up, streaming = sink != nil or gated, parser)
-    if gated:
+    if gate.superseded(parser.status, parser.toResponse()):
+      keep = d.h1Discard(parser)
+      result = passed(parser.toResponse())
+    elif gated:
       result = h1GatedFinish(d, parser, userSink, gate, keep, decompress, cap)
     else:
       h1DrainBody(d, parser, sink, keep, decompress, cap)
@@ -54,18 +62,18 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
   ## `userSink`/`gate` (when set) stream the FINAL response body to the caller's gated
   ## sink; nil for the buffered/stream() paths.
   var rq = req
-  let proxy = resolveProxy(client.config, rq.url)
+  let proxy = resolveProxy(rq.settings, rq.url)
   rq.applyProxy(proxy)
-  let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
+  rq.settings.enforceCleartext(rq.url)
   let key = connKey(rq.url, proxy)
 
-  var (found, pc) = client.takeIdle(key)
+  var (found, pc) = client.takeIdle(key, rq.settings.http)
   if found:
-    # navi's live-config contract: `client.config.timeouts.*` are read per request,
+    # navi's live-config contract: `rq.settings.timeouts.*` are read per request,
     # so a connection taken from the idle pool must adopt the CURRENT read timeout
     # and per-attempt total deadline, not the ones it was opened with (issue #360).
-    let deadline = initRetryDeadline(totalMsFor(client.config, rq))
-    rearm(pc.transport, client.config.readMs, totalMsFor(client.config, rq))
+    let deadline = initRetryDeadline(totalMsFor(rq.settings, rq))
+    rearm(pc.transport, rq.settings.readMs, totalMsFor(rq.settings, rq))
     try:
       return client.serveOnce(pc, rq, sink, key, userSink, gate)
     except CatchableError as e:
@@ -83,13 +91,17 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
       if not (isReplayable(req) and replayableAfterError(req, e)): raise
       rq.deadlineMs = deadline.nextHopMs
 
-  var npc = PooledConn[Conn](transport:
-    connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls, proxy, alpn,
-            client.config.connectMs, client.config.readMs,
-            totalMsFor(client.config, rq)))
-  # A failed exchange closes the just-opened transport before re-raising, instead of
-  # leaking the fd/TLS handle.
-  try: result = client.serveOnce(npc, rq, sink, key, userSink, gate)
-  except CatchableError:
-    npc.transport.close()
-    raise
+  var replays = ord(found)
+  let deadline = initRetryDeadline(totalMsFor(rq.settings, rq))
+  while true:
+    var npc = PooledConn[Conn](transport:
+      client.dial(rq, proxy, totalMsFor(rq.settings, rq)))
+    # A failed exchange closes the just-opened transport before re-raising, instead of
+    # leaking the fd/TLS handle.
+    try: return client.serveOnce(npc, rq, sink, key, userSink, gate)
+    except CatchableError as e:
+      npc.transport.close()
+      if replays >= maxReplays or (gate != nil and gate.fed) or
+         not (isReplayable(req) and replayableOnFresh(req, e)): raise
+      inc replays
+      rq.deadlineMs = deadline.nextHopMs

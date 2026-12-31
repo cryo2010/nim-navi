@@ -3,18 +3,21 @@
 ## written per backend. See `h2mux_common.nim` for the design.
 
 import std/[deques, monotimes, sequtils, tables]
+from std/strutils import find
 from std/times import inMilliseconds
 import pkg/chronos
 import ../proto/h2/conn
+export conn.H2Response
 import ./fairness                # sliceRestart after a real park (#462)
 from ../proto/h2/frame import encodePing   # keepalive PING (a non-stream control frame)
 from ../core/headers import contentEncoding
 import ../core/response          # for ResponseTooLargeError
 import ../core/request           # for BodyProducer
 import ./lifetime                # closedError
-from ./timing import deadlineAfter, handoutMs
-from ./unsent import QuietStep, quietInterval
-import ../core/cancel            # for giving a request up
+from ./timing import deadlineAfter, handoutMs, readTimeoutMsg, remainingMs, writeTimeoutMsg
+from ../core/sinkgate import maxDiscardBytes, discardMs
+from ./unsent import QuietStep, quietInterval, renew, waitMs
+import ../core/[cancel, helddefect]   # for giving a request up
 import ../core/decompress        # for streaming response decompression
 import ./chronos as be           # for Conn / BodySink
 from ./chronos_timers import withinMs
@@ -48,10 +51,11 @@ proc firstOf(ms: int, fut: Future[void]) {.async.} =
   discard await race(timer, fut)
   if not timer.finished: await timer.cancelAndWait()
 
-proc readInGrace(conn: be.Conn, read: Future[string], ms: int): Future[bool] {.async.} =
-  ## Whether `read` finishes within `ms`. If not, the connection is over.
-  result = await withinMs(read, ms)
-  if not result: await read.cancelAndWait()
+proc lands(read: Future[string], ms: int): Future[bool] = withinMs(read, ms)
+  ## Whether `read` finishes within `ms`. It is left running if not.
+
+proc dropRead(conn: be.Conn, read: Future[string]): Future[void] = read.cancelAndWait()
+  ## Give up a pending read; the connection is over.
 
 template hangUp(mux: untyped) =
   ## End the reader's parked read by closing the transport, which sends what is still

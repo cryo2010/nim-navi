@@ -79,6 +79,29 @@ proc byteExact() {.async.} =                 # #579
   let why = failure(ValueError): await ws.send("\xFF")
   doAssert "UTF-8" in why, why
   await ws.send("\xFF", binary = true)
+  # Node would throw for this one where nothing can catch it (#617).
+  for selected in ["x", "none"]:
+    discard failure(IOError):
+      discard await api.websocket("ws://" & Host & "/ws-protocol?" & selected)
+  # What navi does for that leaves alone the dispatcher that Node would use, with its limits,
+  # and does not take that of another undici which the program has loaded.
+  {.emit: """globalThis.RealWebSocket = WebSocket;
+globalThis.WebSocket = class extends WebSocket {
+  constructor(url, init) { super(url, init); globalThis.given = init.dispatcher; }
+};
+globalThis.major = parseInt(process.versions.undici) < 8 ? 1 : 2;
+globalThis.ofNode = globalThis[Symbol.for('undici.globalDispatcher.' + major)];
+ofNode.webSocketLimit = 'kept';
+globalThis.other = Symbol.for('undici.globalDispatcher.' + (3 - major));
+globalThis.before = globalThis[other];
+globalThis[other] = {dispatch: () => { throw new Error('of another undici'); }};""".}
+  let offer = await api.websocket("ws://" & Host & "/ws-offer")
+  doAssert (await offer.receive()).data == "nothing"
+  await offer.close()
+  proc limit(): cstring {.importjs: "given.webSocketLimit@".}
+  doAssert limit() == "kept"
+  {.emit: """globalThis.WebSocket = RealWebSocket; delete ofNode.webSocketLimit;
+globalThis[other] = before;""".}
   await ws.send("\xEF\xBB\xBFok")
   await ws.close()
 
@@ -193,7 +216,11 @@ proc endings() {.async.} =                   # #580, #581
         discard failure(RequestCancelledError): await pending
       of byClose:
         api.close()
-        discard failure(ClientClosedError): await pending
+        if what in ["head", "body", "sink body", "sink"]:      # the server has it (#616)
+          discard await hits("")
+          token.cancel()
+          discard failure(RequestCancelledError): await pending
+        else: discard failure(ClientClosedError): await pending
         discard failure(ClientClosedError): discard await api.get(Base & "/ok")
       doAssert nowMs() - started < 1500, what & " by " & $ending
   doAssert (await hits("/busy")) == 3        # one request each, none after the end
@@ -257,6 +284,12 @@ proc endings() {.async.} =                   # #580, #581
       api.close()
       discard failure(ClientClosedError): discard await pending
     else: discard failure(TimeoutError): discard await pending
+  block:                                     # `attempt` bounds that as well (#633)
+    let api = newNavi()
+    api.config.timeouts.attempt = 40
+    api.config.timeouts.total = 20_000
+    let why = failure(TimeoutError): discard await api.websocket("ws://" & Host & "/silent")
+    doAssert " 40 ms" in why, why
   await closed("waiting")
   let sr = await newNavi().stream.get(Base & "/endless?connection:%20close")
   await sr.close()
@@ -268,9 +301,139 @@ proc endings() {.async.} =                   # #580, #581
   parent.close()
   doAssert (await child.get(Base & "/ok?x")).body == "x"
 
+proc closing() {.async.} =                   # #616
+  # What the server has goes on to its end when the client is closed. Nothing is sent after.
+  for answer in ["200", "302 /after", "503", "401", "sink", "middleware"]:
+    doing = "close, " & answer
+    let api = newNavi()
+    api.config.auth = digestAuth("user", "pass")
+    var got = ""
+    let sink = proc (c: seq[byte]): Future[void] {.async.} = got.add c.toText
+    if answer == "middleware":
+      api.config.middleware = @[NaviMiddleware(proc (ctx: NaviContext): Future[void] {.async.} =
+        await ctx.next()
+        discard await hits("")               # (the close was before this)
+        ctx.res.body.add "!")]
+    let before = await hits("/held")
+    let status = if answer in ["sink", "middleware"]: "200" else: answer.replace(" ", "%20")
+    let pending = if answer == "sink": api.get(Base & "/held?" & status, sink = sink)
+                  else: api.get(Base & "/held?" & status)
+    {.emit: "`pending`.catch(() => {});".}
+    while (await hits("/held")) == before: await after(5)
+    api.close()
+    discard await newNavi().get(Base & "/release")
+    case answer
+    of "200": doAssert (await pending).body == "held"
+    of "sink":
+      discard await pending
+      doAssert got == "held", got
+    of "middleware": doAssert (await pending).body == "held!"
+    else: discard failure(ClientClosedError): discard await pending
+    doAssert (await hits("/held")) == before + 1 and (await hits("/after")) == 0
+
+proc onceOnly() {.async.} =                  # #613
+  # A request with a producer is sent once, as on the native clients, though js holds its
+  # body in memory. The answer that would lead to a second one is the caller's.
+  type How = enum bySync, byAsync, byStream
+  proc send(api: Navi, how: How, target: string): Future[(int, string)] {.async.} =
+    var pulls = 0
+    let pull: BodyProducer = proc (): string =
+      inc pulls
+      if pulls == 1: "abc" else: ""
+    let pullLater = proc (): Future[string] {.async, closure.} = return pull()
+    if how == byStream:
+      let sr = await api.stream.put(Base & target, body = pull)
+      return (sr.status, (await sr.readChunk()).toText)
+    let res = if how == bySync: await api.put(Base & target, body = pull)
+              else: await api.put(Base & target, body = pullLater)
+    return (res.status, res.body)
+  for how in How:
+    let api = newNavi()
+    api.config.throwHttpErrors = false
+    api.config.auth = digestAuth("user", "pass")
+    api.config.retry.maxDelay = 1
+    for (target, status) in {"/status?503": 503, "/to?307%20/echo": 307, "/to?308%20/echo": 308,
+                             "/digest?MD5": 401}:
+      let path = target.split('?')[0]
+      let sent = await hits(path)
+      let (got, _) = await api.send(how, target)
+      doAssert got == status, $how & ", " & target & ": " & $got
+      doAssert (await hits(path)) == sent + 1, $how & ", " & target
+    # This one leaves the body behind.
+    let followed = parseJson((await api.send(how, "/to?303%20/echo"))[1])
+    doAssert followed["method"].getStr == "GET" and followed["body"].getStr == ""
+    doAssert parseJson((await api.send(how, "/echo"))[1])["body"].getStr == "abc"
+    let sent = await hits("/hangup")
+    discard failure(KeepAliveRaceError): discard await api.send(how, "/hangup")
+    doAssert (await hits("/hangup")) == sent + 1, $how
+  # A body in memory can be sent again.
+  let api = newNavi()
+  api.config.throwHttpErrors = false
+  api.config.retry.maxDelay = 1
+  let sent = await hits("/status")
+  discard await api.put(Base & "/status?503", body = "abc")
+  doAssert (await hits("/status")) == sent + 3
+
+proc uploads() {.async.} =
+  # The length of a body is the runtime's to tell, whatever the caller says (#608).
+  let api = newNavi()
+  api.config.timeouts.total = 5000
+  for length in ["0", "2", "3", "99", "abc", "-1", "3, 3"]:
+    for (verb, body) in {POST: "abc", DELETE: "", GET: ""}:
+      doing = "content-length " & length & " of a " & $verb
+      let seen = (await api.request(verb, Base & "/echo", body = body,
+                                    headers = initHeaders({"Content-Length": length}))).data
+      doAssert seen["body"].getStr == body
+      doAssert seen{"length"}.getStr("0") == $body.len, $seen
+  # A form outranks a raw body, also one that encodes to nothing.
+  doAssert (await api.post(Base & "/echo", body = "raw", form = @{"": ""})).data["body"].getStr == ""
+  # A body in a Nim string takes eight times its size, so navi copies it once at most: when
+  # it takes it from the caller, who may go on to change it (#609).
+  const size = 300_000
+  {.emit: """const slice = Array.prototype.slice; let copies = 0;
+Array.prototype.slice = function (...args) {
+  if (this.length >= `size`) copies++;
+  return slice.apply(this, args);
+};""".}
+  proc copies(): int {.importjs: "((n) => { copies = 0; return n; })(copies)@".}
+  var big = repeat('a', size)
+  let json = %*{"a": big}
+  let parts = @[filePart("f", "a.txt", big)]
+  let api2 = newNavi()
+  api2.config.middleware = @[NaviMiddleware(proc (ctx: NaviContext): Future[void] = ctx.next())]
+  for client in [api, api2]:
+    for (kind, most) in {"string": 1, "form": 2, "json": 0, "multipart": 0, "producer": 0,
+                         "stream": 1}:
+      doing = "copies of a " & kind
+      var pulls = 0
+      let pull: BodyProducer = proc (): string =
+        inc pulls
+        if pulls <= 4: return repeat('a', size div 4)
+      let form = @{"a": big}
+      let url = Base & "/size"
+      discard copies()
+      let pending = case kind
+        of "string": client.post(url, body = big)
+        of "form": client.post(url, form = form)
+        of "json": client.post(url, body = json)
+        of "multipart": client.post(url, body = parts)
+        of "producer": client.post(url, body = pull)
+        else: nil
+      if kind == "stream": discard await client.stream.post(url, body = big)
+      else:
+        let got = parseInt((await pending).body)
+        doAssert got >= size, $got
+      let n = copies()
+      doAssert n <= most, doing & ": " & $n
+  # What the caller does to it after the call is not sent.
+  let pending = api.post(Base & "/echo", body = big)
+  big[0] = 'z'
+  doAssert (await pending).data["body"].getStr[0] == 'a'
+  {.emit: "Array.prototype.slice = slice;".}
+
 proc eventStreams() {.async.} =              # #585
   let api = newNavi()
-  let why = failure(IOError):
+  let why = failure(TimeoutError):
     discard await api.sse(Base & "/silent", idleTimeoutMs = 50)
   doAssert "timed out" in why, why
   block:                                     # silence: raise, or connect again
@@ -310,6 +473,36 @@ globalThis.setTimeout = (cb, ms) => { asked.push(ms); return realTimeout(cb, ms)
       let data = (await events.next()).get.data
       doAssert data == "after " & seen, data
     events.close()
+  block:                                     # many at once leave the event loop its turns (#614)
+    {.emit: """globalThis.turns = 0;
+const turn = () => { turns++; globalThis.turning = setImmediate(turn); };
+turn();""".}
+    proc turns(): int {.importjs: "turns@".}
+    let events = await api.sse(Base & "/events-many?20", reconnect = false)
+    let ws = await api.websocket("ws://" & Host & "/ws-many?20")
+    let body = await api.stream.get(Base & "/chunks-many?20")
+    await after(100)                         # all have arrived, of each
+    for what in ["event", "message", "chunk"]:
+      var before, got = 0
+      while got < 20:
+        case what
+        of "event": doAssert (await events.next()).isSome
+        of "message": doAssert (await ws.receive()).data == "x"
+        else:
+          if (await body.readChunk()).len == 0: break      # Node before 26 joins them
+        inc got
+        if got == 1: before = turns()
+        let since = nowMs()
+        while nowMs() - since < 3: discard   # a caller that is busy
+      doAssert turns() - before >= got - 5, $(turns() - before) & " turns, " & what
+    await ws.close()
+    {.emit: "clearImmediate(turning);".}
+  for missing in ["setImmediate", "MessageChannel"]:       # as in a browser, and in Workers
+    {.emit: "(globalThis.kept ??= {})[toJSStr(`missing`)] = globalThis[toJSStr(`missing`)];".}
+    {.emit: "globalThis[toJSStr(`missing`)] = undefined;".}
+    await after(5)                           # (more than a slice)
+    doAssert (await api.get(Base & "/ok?x")).body == "x", missing
+  {.emit: "Object.assign(globalThis, kept);".}
   for path in ["/events", "/events-once"]:   # wake a read, and the wait for a reconnect
     for ending in Ending:
       let api = newNavi()
@@ -543,6 +736,19 @@ proc digest() {.async.} =                    # #586
   let sent = await hits("/digest")
   doAssert (await api.get(Base & "/digest?MD5")).status == 401
   doAssert (await hits("/digest")) == sent + 2
+  block:                                     # what a browser is told about its cookies (#610)
+    {.emit: """globalThis.realFetch = globalThis.fetch; globalThis.modes = [];
+globalThis.fetch = (url, init) => { modes.push(init.credentials); return realFetch(url, init); };""".}
+    proc modes(): cstring {.importjs: "modes.splice(0).join(' ')@".}
+    let api = newNavi()
+    discard await api.get(Base & "/ok")
+    doAssert modes() == "include"
+    api.config.auth = digestAuth("user", "pass")
+    discard await api.get(Base & "/digest?MD5")
+    doAssert modes() == "omit omit"          # with cookies, Chrome keeps the 401 to itself
+    discard await api.get(Base & "/ok", headers = initHeaders({"authorization": "Bearer x"}))
+    doAssert modes() == "include"
+    {.emit: "globalThis.fetch = realFetch;".}
 
 proc misuse() {.async.} =
   # What the caller gets wrong is an error of the documented type as well.
@@ -670,6 +876,9 @@ proc main() {.async.} =
   check("bytes", byteExact())
   check("size cap", bodyCap())
   check("timeout, cancel, close", endings())
+  check("closed client", closing())
+  check("sent once", onceOnly())
+  check("uploads", uploads())
   check("event streams", eventStreams())
   check("redirects", redirects())
   check("forms of a URL", urlForms())
@@ -684,6 +893,9 @@ proc run() {.async.} =
   setTimeout(proc () =
     echo "failed: a call hangs: ", doing
     {.emit: "process.exit(1);".}, 60_000)
+  # Node 26 can leave a request on an idle connection for seconds while nothing else wakes
+  # its event loop, a bare `fetch` too.
+  {.emit: "setInterval(() => {}, 5).unref();".}
   check("errors awaited later", raisedLater())             # with no `try` around it
   try: await main()
   except Defect as e: echo "failed: ", e.msg               # node shows no Nim message

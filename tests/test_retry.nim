@@ -53,12 +53,23 @@ suite "retry backoff (Retry-After)":
                 "Sun Nov  6 08:49:37 2094"]:
       check backoffMs(1, respWith(raw), policy) == 5000
 
-  test "without a maxDelay the wait is still one that a timer can take (#530)":
+  test "the longest maxDelay still gives a wait that a timer can take (#530)":
     # The timers add it to the clock, and that sum overflowed.
-    for delay in [0, high(int)]:
-      let unbounded = RetryPolicy(limit: 3, maxDelay: delay)
-      check backoffMs(1, respWith("9999999999999"), unbounded) == maxBudgetMs
-      check backoffMs(1, respWith("Sun, 06 Nov 2094 08:49:37 GMT"), unbounded) == maxBudgetMs
+    let longest = RetryPolicy(limit: 3, maxDelay: high(int))
+    check backoffMs(1, respWith("9999999999999"), longest) == maxBudgetMs
+    check backoffMs(1, respWith("Sun, 06 Nov 2094 08:49:37 GMT"), longest) == maxBudgetMs
+
+  test "a maxDelay of 0 or less means no wait, not one without a limit (#630)":
+    for delay in [0, -1, low(int)]:
+      let atOnce = RetryPolicy(limit: 3, maxDelay: delay)
+      for raw in ["5", "9999999999999", "Sun, 06 Nov 2094 08:49:37 GMT", ""]:
+        check backoffMs(1, respWith(raw), atOnce) == 0
+      check backoffMs(3, respWith(""), atOnce) == 0
+
+  test "a policy built by hand has the default maxDelay (#630)":
+    let byHand = RetryPolicy(limit: 3)
+    check byHand.maxDelay == defaultRetryPolicy().maxDelay
+    check backoffMs(1, respWith(""), byHand) == 100
 
   test "a negative Retry-After falls back to exponential backoff":
     check backoffMs(1, respWith("-5"), policy) == 100        # attempt 1: 100 * 2^0
@@ -69,13 +80,12 @@ suite "retry backoff (Retry-After)":
 
 suite "retry.noReplay (#538)":
   test "it rules out a retry after an error, whatever the limit and the method":
-    for anyMethod in [false, true]:
-      for verb in [GET, POST]:
-        var p = defaultRetryPolicy()
-        p.limit = 5
-        check shouldRetryAfterError(0, true, anyMethod, verb, p) == (verb == GET or anyMethod)
-        p.noReplay = true
-        check not shouldRetryAfterError(0, true, anyMethod, verb, p)
+    for verb in [GET, POST]:
+      var p = defaultRetryPolicy()
+      p.limit = 5
+      check shouldRetryAfterError(0, true, verb, p) == (verb == GET)
+      p.noReplay = true
+      check not shouldRetryAfterError(0, true, verb, p)
 
   test "a status is an answer and still retried":
     var p = defaultRetryPolicy()
@@ -113,6 +123,13 @@ suite "idempotency key (keep-alive-race replay opt-in)":
   test "the X-Idempotency-Key variant is also accepted (matches Go)":
     check hasIdempotencyKey(reqWith("X-Idempotency-Key"))
 
+let reset = newException(IOError, "")           # the ways in which a submitted request ends
+let race = newException(KeepAliveRaceError, "")
+let refused = newException(UnprocessedError, "")
+
+proc fallsBack(req: Request, submitted: bool, e: ref CatchableError = reset): bool =
+  mayFallBackFromH3(req, submitted, e, isReplayable(req))
+
 suite "HTTP/3 fall-back discipline (#378)":
   proc plain(verb: HttpVerb): Request =
     Request(verb: verb, headers: initHeaders())
@@ -120,16 +137,16 @@ suite "HTTP/3 fall-back discipline (#378)":
   test "a pre-submit QUIC failure falls back for any method":
     # Nothing reached the server (never connected / stream never opened), so even a
     # POST may be sent again over h2/h1.
-    check mayFallBackFromH3(plain(POST), submitted = false)
-    check mayFallBackFromH3(plain(PATCH), submitted = false)
-    check mayFallBackFromH3(plain(GET), submitted = false)
+    check fallsBack(plain(POST), submitted = false)
+    check fallsBack(plain(PATCH), submitted = false)
+    check fallsBack(plain(GET), submitted = false)
 
   test "a submitted-then-failed request only falls back when idempotent":
-    check mayFallBackFromH3(plain(GET), submitted = true)
-    check mayFallBackFromH3(plain(PUT), submitted = true)
-    check mayFallBackFromH3(plain(DELETE), submitted = true)
-    check not mayFallBackFromH3(plain(POST), submitted = true)
-    check not mayFallBackFromH3(plain(PATCH), submitted = true)
+    check fallsBack(plain(GET), submitted = true)
+    check fallsBack(plain(PUT), submitted = true)
+    check fallsBack(plain(DELETE), submitted = true)
+    check not fallsBack(plain(POST), submitted = true)
+    check not fallsBack(plain(PATCH), submitted = true)
 
   test "the streaming-response leg is gated by the verb, not by a request body":
     # `stream`/SSE over h3 submits without a request body, so `isReplayable` is
@@ -137,19 +154,31 @@ suite "HTTP/3 fall-back discipline (#378)":
     # was reset after `awaitHeaders` must NOT be re-sent over h2/h1, while a GET may.
     var bodyless = plain(POST)
     bodyless.body = ""
-    check not mayFallBackFromH3(bodyless, submitted = true)
-    check mayFallBackFromH3(bodyless, submitted = false)
-    check mayFallBackFromH3(plain(GET), submitted = true)
+    check not fallsBack(bodyless, submitted = true)
+    check fallsBack(bodyless, submitted = false)
+    check fallsBack(plain(GET), submitted = true)
 
   test "a request that the server did not process may be sent again whatever its method":
-    check mayFallBackFromH3(plain(POST), submitted = false, unprocessed = true)
-    check mayFallBackFromH3(plain(GET), submitted = false, unprocessed = true)
+    check fallsBack(plain(POST), submitted = true, refused)
+    check fallsBack(plain(GET), submitted = true, refused)
     var once = plain(GET)
     once.noReplay = true
-    check not mayFallBackFromH3(once, submitted = false, unprocessed = true)
+    check not fallsBack(once, submitted = true, refused)
     var pulled = plain(POST)
     pulled.bodyStream = proc(): string = ""
-    check not mayFallBackFromH3(pulled, submitted = false, unprocessed = true)
+    check not fallsBack(pulled, submitted = true, refused)
+
+  test "an Idempotency-Key lets any method go again after a lost connection (#658)":
+    var keyed = plain(POST)
+    keyed.headers["Idempotency-Key"] = "1"
+    check fallsBack(keyed, submitted = true, race)
+    check not fallsBack(plain(POST), submitted = true, race)
+    check not fallsBack(keyed, submitted = true, reset)      # as over h2
+    var pulled = keyed
+    pulled.bodyStream = proc(): string = ""
+    check not fallsBack(pulled, submitted = true, race)
+    keyed.noReplay = true
+    check not fallsBack(keyed, submitted = true, race)
 
 suite "HTTP/3 fall-back with a streamed upload (#293)":
   proc streamed(verb: HttpVerb): Request =
@@ -159,18 +188,18 @@ suite "HTTP/3 fall-back with a streamed upload (#293)":
     r
 
   test "a pre-submit failure may still fall back: the producer was never pulled":
-    check mayFallBackFromH3(streamed(PUT), submitted = false)
-    check mayFallBackFromH3(streamed(POST), submitted = false)
+    check fallsBack(streamed(PUT), submitted = false)
+    check fallsBack(streamed(POST), submitted = false)
 
   test "a submitted streamed upload never falls back, even when idempotent":
     # The h3 data reader pulls `bodyStream` as soon as the stream is submitted, so
     # the producer may be spent; replaying it over h2/h1 would upload a truncated
     # body. Matches the retry loop / digest / redirect guards.
-    check not mayFallBackFromH3(streamed(PUT), submitted = true)
-    check not mayFallBackFromH3(streamed(GET), submitted = true)
+    check not fallsBack(streamed(PUT), submitted = true)
+    check not fallsBack(streamed(GET), submitted = true)
 
   test "an async producer (hasStreamedBody, no bodyStream) is guarded too":
     var r = Request(verb: PUT, headers: initHeaders())
     r.hasStreamedBody = true
-    check not mayFallBackFromH3(r, submitted = true)
-    check mayFallBackFromH3(r, submitted = false)
+    check not fallsBack(r, submitted = true)
+    check fallsBack(r, submitted = false)

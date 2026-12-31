@@ -33,7 +33,10 @@ type
                                ## trailers are absent. On h1 the connection is closed
                                ## (not pooled); on h2 the stream is reset while the
                                ## connection is kept; on js the fetch body is aborted.
-                               ## Always false on a full drain or a buffered request.
+                               ## Always false on a full drain or a buffered request,
+                               ## except that a `parallel` which runs out of time before
+                               ## it can retry a response may have dropped its body: one
+                               ## that is long or slow to end.
     dataCache: ref JsonNode    ## lazily-parsed, cached JSON (see `data`)
 
   HttpError* = object of CatchableError
@@ -58,7 +61,8 @@ type
     ## Raised when a peer's header section exceeds `maxHeaderListBytes` (the shared
     ## 128 KiB cap in `navi/core/headers`) before it is terminated: an HTTP/1 status
     ## line, header field, chunk-size or trailer line that never arrives with its
-    ## CRLF, or a WebSocket `101` head with no terminating blank line. `maxResponseBytes`
+    ## CRLF, or a WebSocket `101` head with no terminating blank line. Over HTTP/2 and
+    ## HTTP/3 it is a header or trailer section that is larger. `maxResponseBytes`
     ## bounds only the body, so without this cap such a peer would grow the parse
     ## buffer until the process ran out of memory.
 
@@ -106,12 +110,13 @@ proc initResponse*(status: int; reason, httpVersion: string; headers: Headers;
     # `data` reparse each call instead of caching (see the nil branch there).
     new(result.dataCache)
 
-proc enforceMaxResponse*(size, limit: int) =
-  ## Raise `ResponseTooLargeError` if a body of `size` bytes exceeds `limit` (0 = off).
+proc enforceMaxResponse*(size, limit: int, configured = -1) =
+  ## Raise `ResponseTooLargeError` if a body of `size` bytes exceeds `limit` (0 = off),
+  ## which may stand for a `configured` one.
   if limit > 0 and size > limit:
     raise newException(ResponseTooLargeError,
       "navi: response body of " & $size & " bytes exceeds " &
-      "maxResponseBytes (" & $limit & ")")
+      "maxResponseBytes (" & $(if configured >= 0: configured else: limit) & ")")
 
 proc enforceMaxResponse*(r: Response, limit: int) =
   ## Raise `ResponseTooLargeError` if a buffered body exceeds `limit` (0 = off).

@@ -6,10 +6,14 @@ import navi/asyncdispatch
 import navi/core/pool      # for pool.idleCount in the streaming lifecycle tests
 import navi/core/response as naviresp  # navi's TimeoutError (std/net also defines one)
 import std/[monotimes, times]
+from std/os import sleep
 import ./support
 from navi/proto/h1 import h1CoalesceSize  # the streamed-upload write-buffer cap
 
 suite "asyncdispatch entry end to end":
+  test "the names that navi exports should leave std/os usable (#676)":
+    check compiles(sleep(1))
+
   test "the async client should return a parsed response for a GET to localhost":
     var port = 0
     var th: Thread[ServerCtx]
@@ -89,9 +93,9 @@ suite "asyncdispatch entry end to end":
     joinThread(th)
     check accepts == 2
 
-  test "a non-idempotent request with an Idempotency-Key is replayed on a dropped fresh connection":
-    # A pre-response drop is ambiguous, so a non-idempotent POST is replayed only when
-    # the caller vouches safety with an Idempotency-Key (Go net/http's escape hatch).
+  test "a POST with an Idempotency-Key on a dropped fresh connection is retried if retry.methods has POST":
+    # This is no idle connection that the server closed, so it is a matter for the policy
+    # (#645); hops_spec.nim has the case without POST in `methods`.
     var port = 0
     var accepts = 0
     var closed1 = false
@@ -99,6 +103,7 @@ suite "asyncdispatch entry end to end":
     startFreshDrop(th, port, addr closed1, addr accepts)
 
     let api = newNavi()
+    api.config.retry.methods.incl POST
     let key = "http://127.0.0.1:" & $port
     var h = initHeaders()
     h["idempotency-key"] = "req-1"

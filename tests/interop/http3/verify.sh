@@ -231,13 +231,13 @@ done
 
 [ "$FAILED" -eq 0 ] || die "FAILED, see the FAIL lines above"
 # A probe that quietly ran less than it should must not pass. Each backend: 11 cases with
-# verification off and on, 6 other refusals, 4 with a client certificate, 4 trust-store
+# verification off and on, 7 other refusals, 4 with a client certificate, 4 trust-store
 # steps, 29 steps with several addresses or a failing socket, 6 fallback steps and 3 with
 # a closed client. Sync also: the cap on addresses, 6 timeouts, 3 WebSockets. The others:
 # giving up early twice, and 5 connects under way when the client closes.
 EXPECTED=0
 for PROBE in $PROBES; do
-  EXPECTED=$((EXPECTED + 11 * 2 + 6 + 4 + 4 + 29 + 6 + 3))
+  EXPECTED=$((EXPECTED + 11 * 2 + 7 + 4 + 4 + 29 + 6 + 3))
   if [ "$PROBE" = sync ]; then more=$((1 + 6 + 3)); else more=$((2 + 5)); fi
   EXPECTED=$((EXPECTED + more))
 done

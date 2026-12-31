@@ -119,17 +119,95 @@ proc firstFrameOfType(s: string, typ: FrameType): bool =
     if f.typ == uint8(typ): return true
 
 suite "h2 client DoS limits":
-  test "the h2 client should RST a CONTINUATION flood instead of buffering unbounded headers":
+  test "the h2 client should fail the connection on a CONTINUATION flood":
     let c = newServerConn()
     let id = c.openStream()
     # A HEADERS frame that never sets END_HEADERS, then a flood of CONTINUATION
     # frames on the same stream -- the shape of the HTTP/2 CONTINUATION flood. The
     # HEADERS opens the block first (RFC 9113 6.10), so the flood is what trips the cap.
     var toSend = c.feed(encodeHeaders(id, repeat("A", 16000), endStream = false, endHeaders = false))
-    for _ in 0 ..< 16:                     # 16 x 16000 = 256000 > 128 KiB cap
+    for _ in 0 ..< 80:                     # 80 x 16000 = 1.28 MB > the 1 MiB cap
       toSend.add c.feed(encodeContinuation(id, repeat("B", 16000), endHeaders = false))
     check c.connError.len > 0              # bounded, and fails the connection (GOAWAY) --
-    check firstFrameOfType(toSend, ftGoAway)   # an undecoded block can't be skipped safely
+    check firstFrameOfType(toSend, ftGoAway)   # nothing else can arrive before the block ends
+
+  test "header blocks that are over do not count towards that cap":
+    let c = newServerConn()
+    for _ in 1 .. 120:                     # 1.8 MB in all
+      let id = c.openStream()
+      discard c.feed(encodeHeaders(id, HpackEncoder().encode(
+        [(":status", "200"), ("x", repeat("&", 15000))]), endStream = true, endHeaders = true))
+      check c.takeResponse(id).status == 200
+    check c.connError == ""
+
+  test "so should a flood of empty CONTINUATION frames, also behind a stream that is gone":
+    for gone in [false, true]:
+      let c = newServerConn()
+      let id = c.openStream()
+      discard c.feed(encodeHeaders(id, "", endStream = false, endHeaders = false))
+      if gone: discard c.resetStream(id)
+      let empty = encodeContinuation(id, "", endHeaders = false).repeat(1000)
+      var fed = 0
+      while c.connError.len == 0 and fed < 200:
+        discard c.feed(empty)
+        inc fed
+      check c.connError.len > 0
+
+  test "a section over a limit should cost its own stream only, and leave HPACK in step (#620)":
+    # The first field goes into the dynamic table, where a later response refers to it.
+    proc block1(head, rest: string): string = head & "\x40\x01k\x01v" & rest
+    proc literal(size: int): string =          # a field of about `size` octets
+      result = "\x00\x01x\x7f"
+      var left = size - 127
+      while left >= 128:
+        result.add char((left and 0x7f) or 0x80)
+        left = left shr 7
+      result.add char(left)
+      result.add 'a'.repeat(size)
+    proc send(id: uint32, fields: string): string =
+      let step = 16000
+      result = encodeHeaders(id, fields[0 ..< min(step, fields.len)], endStream = false,
+                             endHeaders = fields.len <= step)
+      for at in countup(step, fields.high, step):
+        result.add encodeContinuation(id, fields[at ..< min(at + step, fields.len)],
+                                      endHeaders = at + step >= fields.len)
+    let table = "\x40\x01y\x7f\xa1\x1e" & 'b'.repeat(4000)   # an entry of 4 KB, index 62
+    for (what, fields) in {"wire": literal(140_000), "many": literal(1000).repeat(200),
+                           "bomb": table & "\xbe".repeat(100_000)}:
+      for part in ["head", "interim", "trailers", "gone"]:
+        checkpoint what & " " & part
+        let c = newServerConn()
+        let id = c.openStream()
+        let other = c.openStream()
+        var before = ""
+        case part
+        of "head": before = "\x88"                          # :status 200
+        of "interim": before = "\x08\x03103"
+        of "trailers": discard c.feed(encodeHeaders(id, "\x88", endStream = false, endHeaders = true))
+        else: discard c.resetStream(id)
+        let last = if what == "bomb": "\x40\x01k\x01v" else: ""   # it emptied the table
+        let sent = c.feed(send(id, block1(before, fields & last)))
+        check c.connError == ""
+        if part != "gone":
+          check c.streamFieldsTooLarge(id)
+          check c.streamReset(id)
+          check firstFrameOfType(sent, ftRstStream)
+        discard c.feed(encodeHeaders(other, "\x88\xbe", endStream = true, endHeaders = true))
+        check c.connError == ""
+        check c.takeResponse(other).headers == @[("k", "v")]
+
+  test "copies out of the dynamic table should be bounded in a section that is refused":
+    # Two octets each: a field with a name of 4 KB from the table, which goes there again.
+    let c = newServerConn()
+    let id = c.openStream()
+    var fields = "\x88\x40\x7f\xa1\x1e" & 'n'.repeat(4000) & "\x00"
+    fields.add "\x7e\x00".repeat(8000)
+    let t0 = cpuTime()
+    var wire = encodeHeaders(id, fields[0 ..< 16000], endStream = false, endHeaders = false)
+    wire.add encodeContinuation(id, fields[16000 .. ^1], endHeaders = true)
+    discard c.feed(wire)
+    check c.connError.len > 0
+    check cpuTime() - t0 < 5
 
   test "the h2 client should RST a response body when it exceeds maxResponseBytes":
     let c = newServerConn(maxBody = 10)       # 10-byte cap
@@ -1473,11 +1551,58 @@ suite "h2 frame validation (RFC 9113)":
     check c.feed(encodeSettings({settingsMaxFrameSize: 16383'u32})).len > 0
     check c.connError.len > 0
 
-  test "a SETTINGS_ENABLE_PUSH other than 0 or 1 is a connection error":
+  test "a SETTINGS_ENABLE_PUSH other than 0 from a server is a connection error (#625)":
+    for value in [1'u32, 2]:
+      let c = newServerConn()
+      let toSend = c.feed(encodeSettings({settingsEnablePush: value}))
+      check c.connError.len > 0
+      check firstFrameOfType(toSend, ftGoAway)
     let c = newServerConn()
-    let toSend = c.feed(encodeSettings({settingsEnablePush: 2'u32}))
-    check c.connError.len > 0
-    check firstFrameOfType(toSend, ftGoAway)
+    discard c.feed(encodeSettings({settingsEnablePush: 0'u32}))
+    check c.connError == ""
+
+  test "SETTINGS_ENABLE_CONNECT_PROTOCOL is 0 or 1, and does not go back to 0 (#625)":
+    for (values, good) in {@[0'u32]: true, @[0'u32, 1]: true, @[1'u32, 1]: true,
+                           @[2'u32]: false, @[1'u32, 0]: false, @[1'u32, 2]: false}:
+      let c = newServerConn()
+      for value in values:
+        discard c.feed(encodeSettings({settingsEnableConnectProtocol: value}))
+      check (c.connError == "") == good
+
+  test "PRIORITY is ignored on any stream but 0, where it is a connection error (#625)":
+    for id in [0'u32, 1, 2, 7]:
+      let c = newServerConn()
+      discard c.openStream()
+      let toSend = c.feed(encodeFrame(ftPriority, 0, id, "\0\0\0\0\x10"))
+      check (c.connError.len > 0) == (id == 0)
+      check firstFrameOfType(toSend, ftGoAway) == (id == 0)
+
+  test "a frame on a stream that was never opened is a connection error (#625)":
+    for id in [2'u32, 5]:                       # the server's, and one of ours to come
+      for frame in [encodeData(id, "x", endStream = false), encodeData(id, "", endStream = true),
+                    encodeRstStream(id, errCancel), encodeWindowUpdate(id, 1),
+                    encodeWindowUpdate(id, 0)]:
+        let c = newServerConn()
+        discard c.openStream()                  # id 1
+        discard c.takeResponse(c.openStream())  # id 3, which is over
+        let late = frame[0 ..< 5] & "\0\0\0\x03" & frame[9 .. ^1]
+        discard c.feed(late)                    # there it may still arrive
+        check c.connError == ""
+        check firstFrameOfType(c.feed(frame), ftGoAway)
+        check c.connError.len > 0
+
+  test "a bad WINDOW_UPDATE does not take back a response that is complete (#623)":
+    for bad in [@[0'u32], @[0x7fffffff'u32, 0x7fffffff]]:
+      for answeredEarly in [false, true]:
+        let c = newServerConn()
+        let id = c.openStream()
+        discard c.encodeRequest(id, @[(":method", "POST")], 'x'.repeat(if answeredEarly: 100_000 else: 1))
+        var wire = serverResponse(id, "200", @[], "all")
+        for inc in bad: wire.add encodeWindowUpdate(id, inc)
+        discard c.feed(wire)
+        check c.connError == ""
+        check not c.streamReset(id)
+        check c.takeResponse(id).body == "all"
 
   test "HEADERS on a server-initiated (even) stream is a connection error":
     let c = newServerConn()

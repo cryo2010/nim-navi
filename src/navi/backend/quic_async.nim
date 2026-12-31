@@ -17,6 +17,7 @@ import ../core/response   # ResponseTooLargeError, used by the shared quic_commo
 import ../core/cancel     # Request.abort
 import ../core/altsvc     # the endpoint's standing, reported by quic_common
 from ../core/headers import wireCap
+from ../core/sinkgate import discardMs
 import ./quic, ./lifetime, ./timing, ./resolve_async
 from ./asyncdispatch import withinMs
 export quic

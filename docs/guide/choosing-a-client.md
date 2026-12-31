@@ -53,6 +53,10 @@ The sync client blocks the calling thread. One client belongs to one thread at a
 several requests in flight, but [`parallel()`](/guide/http2-and-http3#parallel-on-the-sync-client) sends
 a batch over one HTTP/2 connection.
 
+If your program has threads that use https, let them finish (`joinThread`) before the program ends. When it exits,
+by `quit()` or by the end of the main thread, OpenSSL frees its global state, and a thread that is still in a TLS
+call can then crash. That goes for a client of any kind, in any thread but the one that exits.
+
 ## asyncdispatch and chronos
 
 Requests that run concurrently to the same origin share one HTTP/2 connection without any extra code.
@@ -92,3 +96,20 @@ consequences:
 - A WebSocket wraps the native one, so custom handshake headers are ignored and the runtime handles
   ping/pong.
 - `config.proxy` and `config.unixSocket` raise a `ValueError`. Configure a proxy in the runtime.
+
+### What the runtime decides
+
+`fetch` and `WebSocket` keep some things to themselves. navi cannot change these, and a server that you do not trust may
+make use of them:
+
+- `fetch` ignores a `Host` header of yours.
+- A compressed body that is cut off can look complete: with Node, one in gzip or deflate ends early without an error,
+  and one in brotli is empty.
+- `ws.close()` returns at once, but the connection stays until the peer has answered. One that never does keeps a Node
+  program running, and there is no `ws.abort()`. End such a program with `process.exit`.
+- The runtime reads a WebSocket as fast as the peer sends, whether or not you `receive`. A peer that floods you fills
+  the memory, and `maxMessageBytes` does not prevent it.
+- What a peer does against the WebSocket protocol, such as text that is not UTF-8 or a reserved opcode, is reported as a
+  close with code 1006 and not as an error.
+- Node's `WebSocket` ends the whole program if the server selects a subprotocol, since none was offered. navi prevents
+  that, and `websocket()` raises an `IOError`, unless your program has put another class in the place of `WebSocket`.

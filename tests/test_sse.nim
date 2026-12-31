@@ -286,11 +286,25 @@ suite "sse parser":
     p.feed("retry: 250\ndata: z\n\n")
     check p.retryMs() == 250
 
+  test "an id with blanks at its ends goes to the server without them (#664)":
+    var p = initSseParser()
+    for (id, sent) in {"7": "7", " 7": "7", "7 \t": "7", " a b ": "a b", " \t": "", "": ""}:
+      p.feed("id: " & id & "\ndata: x\n\n")
+      check p.lastEventId() == id
+      check p.resumeId() == sent
+
+  test "only an event stream has the type of one, with or without parameters":
+    for (value, fine) in {"text/event-stream": true, "Text/Event-Stream; charset=utf-8": true,
+                          "text/event-stream ;x": true, "text/event-streamx": false,
+                          "text/event-stream-x; a": false, "text/html": false, "": false}:
+      checkpoint value
+      check value.isEventStream == fine
+
 suite "sse parser DoS hardening":
-  test "an out-of-range retry value is ignored, not a crash":
+  test "an out-of-range retry value counts as the largest, and does not crash":
     var p = initSseParser()
     p.feed("retry: 999999999999999999999\ndata: x\n\n")   # digits but overflows int
-    check p.retryMs() == -1                                # ignored, no exception
+    check p.retryMs() == int.high       # the delay has a ceiling: no reason to ignore it
     check p.drain()[0].data == "x"
 
   test "an oversized single event fails instead of buffering unbounded":

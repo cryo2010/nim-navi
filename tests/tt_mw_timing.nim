@@ -1,5 +1,5 @@
 ## Deterministic timing validation of the rateLimit and concurrency middleware,
-## using checkmate's time travel: inside a `controlTime` block the async `sleep`
+## using checkmate's time travel: inside a `controlTime` block the async `sleepAsync`
 ## is instant but the virtual clock advances, so we can assert real pacing and
 ## in-flight caps in milliseconds without wall-clock flakiness or slow tests.
 ##
@@ -25,7 +25,7 @@ proc workSim(peak, cur: ref int, workMs: int): NaviMiddleware =
   result = proc(ctx: NaviContext): Future[void] {.async.} =
     inc cur[]
     if cur[] > peak[]: peak[] = cur[]
-    await sleep(workMs)              # virtual inside a controlTime block
+    await sleepAsync(workMs)              # virtual inside a controlTime block
     dec cur[]
     await ctx.next()
 

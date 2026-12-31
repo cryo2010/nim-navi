@@ -5,7 +5,17 @@ when defined(windows):
   from std/winlean import shutdown
   const SO_RCVBUF = 0x1002      # not in std/winlean
 else:
-  from std/posix import SO_RCVBUF, shutdown
+  from std/posix import SO_RCVBUF, SHUT_WR, shutdown
+
+  proc cutWrites*(port: int) =
+    ## Have every further write fail on the connection that this process has made from
+    ## `port`, as once the peer has closed it. What has arrived can still be read.
+    for fd in 0 ..< 1024:
+      let at = try: getLocalAddr(SocketHandle(fd), AF_INET)[1].int
+               except OSError: 0
+      if at == port: discard shutdown(SocketHandle(fd), SHUT_WR)
+
+export shutdown
 
 var published: Atomic[int]     # peers are started one at a time, from the test's thread
 

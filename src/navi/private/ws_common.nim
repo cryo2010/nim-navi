@@ -12,6 +12,7 @@ type
     ## A message being received incrementally. `kind` is the message type (or
     ## `wmClose` if a close arrived instead). Consume with `each`/`readChunk`.
     ws: WebSocket
+    id: int                  ## see `WebSocket.streamed`
     kind*: WsMessageKind
     closeCode*: uint16       ## set when `kind` is wmClose, or when a close ends the
                              ## stream early: the peer's code, 1005 when it sent none,
@@ -35,11 +36,59 @@ proc protocol*(ws: WebSocket): string =
   ## `Sec-WebSocket-Protocol` header; "" when it selected none.
   ws.headers.get("sec-websocket-protocol")
 
+proc handshakeHeaders(client: Navi, u: Url, own: Headers): Headers =
+  ## What to send along with the handshake: like any request to `u` it gets
+  ## `config.headers`, `config.auth` and the cookies of the jar, unless the caller's `own`
+  ## has the field. (No digest: that needs a challenge first, and none is answered here.)
+  var req = Request(url: u, headers: merge(client.config.headers, own))
+  req.headers.addAuth(client.config.auth)
+  applyCookies(client.jar, req)
+  checkHandshake(u, req.headers)
+  req.headers
+
+proc keepCookies(client: Navi, u: Url, answer: Headers) =
+  ## Those that the answer to the handshake sets, whether it accepts the WebSocket or not.
+  storeCookies(client.jar, u, Response(headers: answer))
+
 proc checkReceivable(ws: WebSocket) =
   ## Raise if there is nothing more to receive. For every frame, also one that has been
   ## read already: after a `close` it must be neither delivered nor answered.
   if ws.failure != nil: raise ws.failure.again
   if ws.over: raise newException(IOError, "navi: receive on a closed WebSocket")
+
+proc begin(ws: WebSocket, r: WsReader, kind: WsMessageKind, first: sink string, done: bool) =
+  ## Have `r` read the message that starts with `first`.
+  inc ws.streamed
+  ws.partial = not done
+  r.id = ws.streamed
+  r.kind = kind
+  r.first = first
+  r.hasFirst = true
+  r.done = done
+
+proc checkCurrent(r: WsReader) =
+  ## Raise if a part of the message was skipped, or it would look like a whole one.
+  if r.id != r.ws.streamed:
+    r.done = true
+    r.failed = newException(IOError, "navi: the rest of this WebSocket message was " &
+      "skipped, because another one was asked for")
+    raise r.failed
+
+proc nextFrame(ws: WebSocket, f: var Frame): bool =
+  ## The next frame for `receive`, if it is there. A message that is skipped comes in pieces,
+  ## so that it takes no memory whatever its size.
+  if ws.partial: ws.dec.nextPiece(f)
+  else: ws.dec.next(f, ws.maxMessageBytes, ws.asmb.held, rejectMasked = true)
+
+proc skipped(ws: WebSocket, f: Frame): bool =
+  ## Whether `f`, read for somebody who asked for another message, is of one whose reader was
+  ## left before its end. That reader cannot go on then.
+  if not ws.partial or f.opcode in {opClose, opPing, opPong}: return false
+  if f.opcode != opContinuation:
+    raise newException(ValueError, "navi: new WebSocket data frame during a fragmented message")
+  inc ws.streamed
+  ws.partial = not f.fin
+  true
 
 proc checkNoWriter(ws: WebSocket) =
   ## A message must not start inside another one: the fragments of two would mix, and the

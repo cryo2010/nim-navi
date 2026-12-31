@@ -22,9 +22,9 @@ let api = newNavi(config)
 ```
 
 ::: warning Set connection options first
-`tls`, `http` and the pool sizes are bound when the client is created or a connection opens.
+`tls` and the pool sizes are bound when the client is created or a connection opens.
 Changing them on a live client has no reliable effect, so pass them to `newNavi`. The other fields apply from the next
-request on.
+request on: a call keeps the settings it began with, through its retries, redirects and middleware.
 :::
 
 ## Requests
@@ -55,7 +55,7 @@ See [Retries](/guide/retries).
 | `retry.limit` | `int` | `2` | Attempts after the first. `0` disables retries. |
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs that may be retried. |
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Statuses that trigger a retry. |
-| `retry.maxDelay` | `int` | `10000` | Longest wait between attempts, in ms. |
+| `retry.maxDelay` | `int` | `10000` | Longest wait between attempts, in ms. `0` retries at once. |
 | `retry.noReplay` | `bool` | `false` | Never re-send a request that [failed without an answer](/guide/retries#at-most-once), whatever `retry.limit` is. Raise the error instead. |
 
 ## Timeouts
@@ -65,7 +65,7 @@ In milliseconds; `0` disables one. See [Timeouts](/guide/timeouts).
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `timeouts.connect` | `int` | `0` | Name lookup, TCP connect and TLS handshake. |
-| `timeouts.read` | `int` | `0` | Waiting for data, or for the peer to take some. On HTTP/2 it bounds the whole connection. |
+| `timeouts.read` | `int` | `0` | Waiting for data, or for the peer to take some. On HTTP/2 the expiry ends the whole connection. |
 | `timeouts.attempt` | `int` | `0` | One attempt. Retryable. |
 | `timeouts.total` | `int` | `0` | The whole request, with retries and redirects. |
 | `timeouts.h2KeepAlive` | `int` | `20000` | [PING interval](/guide/connection-pool#http-2-keepalive) of an HTTP/2 connection with running requests. asyncdispatch and chronos only. |

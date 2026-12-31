@@ -46,6 +46,145 @@ suite "h2 answers (" & answerBackend & ")":
           check api.outcome("/ok", streamed) == "200 fine"    # only the stream is gone
           await api.close()
 
+  test "a header section over a limit costs its own stream only (#620)":
+    scenario:
+      for path in ["/big-head", "/bomb", "/big-trailers", "/big-103"]:
+        for streamed in [false, true]:
+          checkpoint path & ", streamed: " & $streamed
+          let api = newApi()
+          connections.store(0)
+          check api.outcome("/ok", streamed) == "200 fine"
+          when answerBackend != "sync":
+            let other = await api.stream(GET, answers & "/begun")
+          requests.store(0)
+          check api.outcome(path, streamed) ==
+            (if path == "/big-trailers" and streamed: "body: " else: "") & "HeaderTooLargeError"
+          check requests.load == 1
+          when answerBackend != "sync":          # the other one is not touched
+            let gone = await api.stream(GET, answers & "/open")
+            await gone.close()                   # brings the rest of it
+            var rest = ""
+            while (let c = await other.readChunk(); c.len > 0): rest.add c
+            check rest == "fine"
+            check connections.load == 1
+          check api.outcome("/ok", streamed) == "200 fine"
+          await api.close()
+
+  test "a server that stays silent for timeouts.read is a TimeoutError, and not asked again (#619)":
+    scenario:
+      let api = newApi()
+      api.config.retry.limit = 0
+      api.config.timeouts.read = 300
+      for path in ["/silent", "/open"]:          # before the answer, and in the middle of it
+        for streamed in [false, true]:
+          for verb in [GET, POST]:
+            checkpoint path & ", streamed: " & $streamed & " " & $verb
+            check api.outcome("/ok", streamed) == "200 fine"     # a connection in use
+            requests.store(0)
+            var got = ""
+            try:
+              if streamed:
+                let sr = await api.stream(verb, answers & path)
+                try:
+                  while (await sr.readChunk()).len > 0: discard
+                finally: await sr.close()
+              else: discard await api.request(verb, answers & path)
+            except TimeoutError as e: got = e.msg
+            check "read timed out" in got
+            check requests.load == 1
+      requests.store(0)
+      api.config.retry.limit = 1
+      api.config.retry.maxDelay = 1
+      expect TimeoutError: discard await api.get(answers & "/silent")
+      check requests.load == 2                   # `limit` is what allows another attempt
+      await api.close()
+
+  test "a WebSocket send that the peer stalls for timeouts.read is a TimeoutError (#619)":
+    scenario:
+      let api = newApi()
+      api.config.timeouts.read = 300
+      let ws = await api.websocket(answers.replace("https", "wss") & "/deaf-ws")
+      expect TimeoutError: await ws.send('x'.repeat(200_000))
+      await ws.close()
+      await api.close()
+
+  when answerBackend != "sync":           # which closes a connection that it gives up on
+    test "a request that joined a silent connection late goes on over a new one (#619)":
+      scenario:
+        let api = newApi()
+        api.config.retry.limit = 0
+        api.config.timeouts.read = 1500
+        connections.store(0)
+        let first = api.post(answers & "/silent", "x")
+        await napMs(900)
+        let late = api.get(answers & "/stuck")               # it has not waited for 1500 ms
+        expect TimeoutError: discard await first
+        check (await late).body == "fine"
+        check connections.load == 2
+        await api.close()
+
+    test "a silent connection gets no more requests, even if each gives up before timeouts.read":
+      scenario:
+        for cancels in [false, true]:
+          checkpoint "cancels: " & $cancels
+          let api = newApi()
+          api.config.retry.limit = 0
+          api.config.timeouts.read = 400
+          check api.outcome("/ok", streamed = false) == "200 fine"
+          if not cancels: api.config.timeouts.total = 150
+          connections.store(0)
+          for _ in 1 .. 40:
+            let token = newCancelToken()
+            let asked = api.post(answers & "/silent", "x", cancel = token)
+            if cancels:
+              await napMs(150)
+              token.cancel()
+            try: discard await asked
+            except TimeoutError, RequestCancelledError: discard
+            if connections.load > 0: break
+          check connections.load == 1
+          await api.close()
+
+  test "timeouts.read does not run while nobody waits for the server":
+    scenario:
+      let api = newApi()
+      api.config.timeouts.read = 500
+      let ws = await api.websocket(answers.replace("https", "wss") & "/echo-ws")
+      connections.store(0)
+      let sr = await api.stream(GET, answers & "/begun")
+      await napMs(1200)
+      when answerBackend != "sync":              # the same connection, and all its time
+        check (await api.get(answers & "/ok")).body == "fine"
+        check connections.load == 1
+        check (await sr.readChunk()) == "fi"
+      await sr.close()
+      await ws.send("still here")
+      check (await ws.receive()).data == "still here"
+      await ws.close()
+      await api.close()
+
+  test "a WebSocket waits while the server allows no stream (#621)":
+    scenario:
+      noSlots.store(true)
+      early.store(0)
+      let ws = newApi()
+      let tunnel = await ws.websocket(answers.replace("https", "wss") & "/echo-ws")
+      await tunnel.send("now")
+      check (await tunnel.receive()).data == "now"
+      await tunnel.close()
+      await ws.close()
+      noSlots.store(false)
+      check early.load == 0
+
+  test "a WebSocket that the server refuses is an UnprocessedError (#622)":
+    scenario:
+      for path in ["/refused", "/dropped-first"]:
+        connections.store(0)
+        let api = newApi()
+        expect UnprocessedError:
+          discard await api.websocket(answers.replace("https", "wss") & path)
+        await api.close()
+
   test "content where there can be none is ignored, and the connection stays (#529)":
     scenario:
       for path in ["/204", "/304", "/204-on"]:             # the last one does not end it
@@ -82,6 +221,60 @@ suite "h2 answers (" & answerBackend & ")":
         requests.store(0)
         check api.outcome("/refused-once", streamed) == "200 fine"
         check requests.load == 2
+        await api.close()
+
+  test "so is one that was refused on the connection it opened, twice at most (#624)":
+    scenario:
+      for streamed in [false, true]:
+        for (path, noReplay, want, sent) in [
+            ("/refused-once", false, "200 fine", 2), ("/dropped-first", false, "200 fine", 2),
+            ("/refused", false, "UnprocessedError", 3),
+            ("/refused", true, "UnprocessedError", 1),
+            ("/dropped-first", true, "UnprocessedError", 1)]:
+          checkpoint path & ", streamed: " & $streamed & ", noReplay: " & $noReplay
+          let api = newApi()
+          api.config.retry.limit = 0
+          api.config.retry.noReplay = noReplay
+          connections.store(0)
+          requests.store(0)
+          check api.outcome(path, streamed) == want
+          check requests.load == sent
+          await api.close()
+
+  when answerBackend == "sync":
+    test "parallel() goes on after a connection that took nothing, twice at most (#624)":
+      let api = newApi()
+      api.config.retry.limit = 0
+      connections.store(0)
+      let all = api.parallel([answers & "/dropped-first", answers & "/ok", answers & "/dropped-first"])
+      for r in all: check r.body == "fine"
+      requests.store(0)
+      expect UnprocessedError: discard api.parallel([answers & "/refused"])
+      check requests.load == 3
+      api.config.retry.noReplay = true
+      requests.store(0)
+      expect UnprocessedError: discard api.parallel([answers & "/refused"])
+      check requests.load == 1
+      api.close()
+
+  when answerBackend != "sync":
+    test "those who share a connect that fails each get an error of their own (#618)":
+      # With one for all every `raise` adds to its trace, through which the next has to go.
+      scenario:
+        let api = newApi()
+        api.config.retry.limit = 0
+        api.config.timeouts.connect = 100
+        var asked: seq[Future[Response]]
+        for _ in 1 .. 40: asked.add api.get(away)
+        var errors: seq[ref TimeoutError]
+        for r in asked:
+          try: discard await r
+          except TimeoutError as e:
+            let own = e notin errors
+            check own
+            errors.add e
+        check errors.len == 40
+        check errors[^1].getStackTraceEntries.len <= errors[0].getStackTraceEntries.len + 20
         await api.close()
 
   when answerBackend != "sync":           # which has one request on a connection
@@ -140,7 +333,8 @@ suite "h2 answers (" & answerBackend & ")":
 
   test "a complete response is returned, whatever comes after it in the same read":
     scenario:
-      for path in ["/then-error", "/then-goaway", "/late-headers"]:
+      for path in ["/then-error", "/then-goaway", "/late-headers", "/then-window",
+                   "/then-overflow"]:
         for streamed in [false, true]:
           checkpoint path & ", streamed: " & $streamed
           requests.store(0)

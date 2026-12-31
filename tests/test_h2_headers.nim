@@ -3,6 +3,7 @@
 import unittest
 import navi/core/[h2glue, headers, request, url]
 import navi/proto/h2/hpack
+from navi/proto/ws import wsExtraFields
 
 proc value(list: seq[HeaderPair], name: string): string =
   for (k, v) in list:
@@ -39,6 +40,18 @@ suite "h2 request header mapping":
       check h2HeaderList(req).value(":authority") == want
       check h2ConnectHeaderList(req.url, "websocket", initHeaders())
         .value(":authority") == want
+
+  test "a value should lose the blanks at its ends, in every list for h2 and h3 (#643)":
+    # RFC 9113 8.2.1 and RFC 9114 4.2: with them the whole message is malformed.
+    let fields = {"X-A": "a ", "X-B": " \ta b\t", "X-C": " ", "Authorization": "Bearer "}
+    var req = post()
+    req.headers = fields.initHeaders
+    for list in [h2HeaderList(req), h3HeaderList(req), wsExtraFields(req.headers),
+                 h2ConnectHeaderList(req.url, "websocket", req.headers),
+                 h2TrailerList(fields[0 .. 2].initHeaders)]:
+      check list.value("x-a") == "a" and list.value("x-b") == "a b"
+      check list.has("x-c") and list.value("x-c") == ""
+    check h2HeaderList(req).value("authorization") == "Bearer"
 
   test "a caller-supplied Content-Length should be dropped on a streamed upload (#294)":
     # The DATA frames are produced chunk by chunk, so the caller's length cannot be

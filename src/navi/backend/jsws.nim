@@ -40,7 +40,28 @@ type
                                     ## backends rather than a memory guard
 
 # --- native WebSocket bindings ---
-proc jsNewSocket(url: cstring): JsObject {.importjs: "new WebSocket(#)".}
+proc jsNewSocket(url: cstring): JsObject {.importjs: """((url) => {
+  const native = WebSocket.prototype instanceof EventTarget;    // no `ws` or the like
+  const undici = parseInt(globalThis.process?.versions?.undici);
+  const real = globalThis[Symbol.for('undici.globalDispatcher.' + (undici < 8 ? 1 : 2))];
+  if (!native || !undici || !real?.dispatch) return new WebSocket(url);
+  const field = 'sec-websocket-protocol';
+  const dispatch = (options, handler) => {
+    const {[field]: _, ...headers} = options.headers;
+    return real.dispatch({...options, headers}, handler);
+  };
+  return new WebSocket(url, {headers: {[field]: crypto.randomUUID()}, dispatcher:
+    new Proxy(real, {get: (_, key) => key === 'dispatch' ? dispatch : real[key]})});
+})(#)""".}
+  ## Node's WebSocket (undici) looks a subprotocol that the server has selected up among
+  ## those that were offered, and if none were, it throws where nothing can catch it: the
+  ## server ends the program (#617). So it is told of an offer, one that no server can
+  ## guess, which is taken out again before the request is sent, and the opening fails as it
+  ## does in a browser.
+  ##
+  ## Everything else is the dispatcher that Node would have used: that of its own undici,
+  ## since a program can have loaded another version as well, whose handlers differ. Node 26
+  ## also reads from it how large a message may get.
 proc jsSetBinary(s: JsObject) {.importjs: "#.binaryType = 'arraybuffer'".}
 proc jsAddOpen(s: JsObject, cb: proc()) {.importjs: "#.addEventListener('open', #)".}
 proc jsAddError(s: JsObject, cb: proc()) {.importjs: "#.addEventListener('error', #)".}
@@ -65,6 +86,7 @@ proc jsReadyState(s: JsObject): int {.importjs: "#.readyState".}
 proc dataIsString(ev: JsObject): bool {.importjs: "(typeof #.data === 'string')".}
 proc dataAsString(ev: JsObject): cstring {.importjs: "#.data".}
 proc evCode(ev: JsObject): int {.importjs: "#.code".}
+proc evReason(ev: JsObject): cstring {.importjs: "#.reason".}
 
 proc bytesOf(ev: JsObject): string
   {.importjs: "Array.prototype.slice.call(new Uint8Array(#.data))".}
@@ -90,6 +112,14 @@ proc finish(ws: WebSocket) =
   ws.over = true
   ws.queue.clear()
 
+proc drop(ws: WebSocket) =
+  ## Give the connection up. The runtime has no way to do so without a close frame, and
+  ## none to send 1009 or the like either.
+  if ws.open:
+    ws.open = false
+    ws.raw.jsCloseCodeless()
+  ws.finish()
+
 proc checkReceivable(ws: WebSocket) =
   ## Raise if there is nothing more to receive.
   if ws.failure != nil: rethrow ws.failure
@@ -111,9 +141,9 @@ proc openWebSocket*(url: string, maxMessageBytes: int, scope: Scope): Future[Web
       ws.deliver(WsMessage(kind: wmBinary, data: bytesOf(ev))))
   jsAddClose(raw, proc(ev: JsObject) =
     ws.open = false
-    ws.deliver(WsMessage(kind: wmClose, closeCode: uint16(evCode(ev)))))
+    ws.deliver(WsMessage(kind: wmClose, closeCode: uint16(evCode(ev)), data: $evReason(ev))))
   try:
-    await scope.run(proc(): Future[void] = newPromise(proc(resolve: proc()) =
+    await scope.run(newPromise(proc(resolve: proc()) =
       jsAddOpen(raw, proc() = resolve())
       jsAddError(raw, proc() = resolve())))    # error resolves too; readyState check below
   except CatchableError as e:
@@ -141,6 +171,7 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
   ## raises `WsMessageTooLarge`, as every later call does then. After a close, by the
   ## peer (once `wmClose` was returned) or your own, it raises `IOError`. Call it again only
   ## when it has returned: a `receive` while another one is waiting raises `ValueError`.
+  yieldSlice()                      # thousands can be in the queue
   ws.checkReceivable()
   var m: WsMessage
   if ws.queue.len > 0:
@@ -154,12 +185,9 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
   if m.kind == wmClose: ws.over = true
   if ws.maxMessageBytes > 0 and m.kind != wmClose and
      m.data.len > ws.maxMessageBytes:
-    if ws.open:
-      ws.open = false
-      ws.raw.jsCloseCodeless()      # (the runtime does not let a script send 1009)
     ws.failure = newError(WsMessageTooLarge,
       "navi: WebSocket message exceeds maxMessageBytes (" & $ws.maxMessageBytes & ")")
-    ws.finish()
+    ws.drop()
     rethrow ws.failure
   return m
 
@@ -228,8 +256,16 @@ proc readChunk*(r: WsReader): Future[string] {.async.} =
   return r.msg
 
 proc drain*(r: WsReader, sink: WsSink): Future[void] {.async.} =
+  ## Give the message to `sink`. An exception of its own closes the connection.
   let c = await r.readChunk()
-  if c.len > 0: await sink(c)
+  if c.len == 0: return
+  var taken = false
+  try:
+    await sink(c)
+    taken = true
+  except: rethrow caught("navi: sink failed: ")     # noqa: bare - the caller's code
+  finally:
+    if not taken: r.ws.drop()
 
 template each*(r: WsReader; chunk, body: untyped): untyped =
   await r.drain(proc(chunk: string): Future[void] {.async.} = body)
@@ -248,17 +284,26 @@ proc write*(w: WsWriter, data: string): Future[void] {.async.} =
   if w.done: fail(IOError, "navi: write after the end of the message")
   w.buf.add data
 
-proc abandon(w: WsWriter) = w.done = true
+proc abandon(w: WsWriter) =
+  ## The block has failed, which closes the connection.
+  w.done = true
+  w.ws.drop()
 
 proc finishWrite(w: WsWriter): Future[void] {.async.} =
   if w.done: return
   w.done = true
-  await w.ws.send(w.buf, binary = w.binary)
+  try: await w.ws.send(w.buf, binary = w.binary)
+  except CatchableError as e:
+    w.ws.drop()
+    rethrow e
 
 template streamOut(ws: WebSocket; writer: untyped; isBinary: bool; body: untyped) =
   block:
     let writer {.inject.} = openWriter(ws, isBinary)
     try: body
+    except Defect as e:                      # which the next branch lets pass
+      writer.abandon()
+      rethrow e
     except:  # noqa: bare - the body is the caller's code
       writer.abandon()
       rethrow caught("navi: stream block failed: ")

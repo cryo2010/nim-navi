@@ -172,6 +172,83 @@ suite "streamed responses (" & streamedBackend & ")":
             check api.outcome(origin & path, how) == want
             await api.close()
 
+  test "decompress should apply from the next request on, on a connection that is up too (#646)":
+    scenario:
+      for origin in origins:
+        let api = newApi()
+        for decode in [true, false, true]:
+          checkpoint origin & " " & $decode
+          api.config.decompress = decode
+          for how in How:
+            check (api.outcome(origin & "/stacked", how) == "200 {\"ok\":true}") == decode
+        await api.close()
+
+  test "the headers should be those of the body that is handed out (#661)":
+    # One that passes on both would else call plain bytes gzip, and cut them.
+    proc shown(h: Headers): string =
+      h.get("content-encoding", "none") & " " & h.get("content-length", "none")
+    proc shown(h: Headers, body: string): string =
+      h.shown & (if body == "{\"ok\":true}": " plain" elif body.len > 0: " encoded" else: "")
+    template sent(api: Navi, verb: HttpVerb, url: string, how: How): string =
+      block:
+        var headers: Headers
+        var body = ""
+        try:
+          case how
+          of buffered:
+            let res = await api.request(verb, url)
+            headers = res.headers
+            body = res.body
+          of sunk:
+            headers = (await api.request(verb, url, sink = sinkOf(proc(data: string): bool =
+              body.add data
+              true))).headers
+          of streamed:
+            let sr = await api.stream(verb, url)
+            headers = sr.headers
+            while true:
+              let piece = await sr.readChunk()
+              if piece.len == 0: break
+              body.add piece
+            check sr.headers.shown == headers.shown
+            await sr.close()
+        except HttpError as e:
+          headers = e.response.headers
+          body = e.response.body
+        headers.shown(body)
+    scenario:
+      for origin in origins:
+        let api = newApi()
+        let raw = newApi()           # another client, as an h2 connection keeps to one way
+        raw.config.decompress = false
+        let coded = "gzip, br " & $stackedSize
+        for how in How:
+          checkpoint origin & " " & $how
+          let size = if how == buffered: "11" else: "none"     # of what is yet to come
+          for path in ["/sized", "/stacked", "/stacked-lines"]:
+            check api.sent(GET, origin & path, how) == "none " & size & " plain"
+          check api.sent(GET, origin & "/unknown", how) in
+            ["gzip, compress none encoded", "gzip, compress 8 encoded"]
+          check api.sent(HEAD, origin & "/sized", how) == coded
+          # An error has the whole body, however it was asked for.
+          if how != streamed:
+            check api.sent(GET, origin & "/refused", how) == "none 11 plain"
+          check raw.sent(GET, origin & "/sized", how) == coded & " encoded"
+          if how != streamed:
+            check raw.sent(GET, origin & "/refused", how) == coded & " encoded"
+        await api.close()
+        await raw.close()
+
+  test "the body of a redirect should not be decoded (#662)":
+    # It would take the memory of a bomb, or fail the request. passed_spec.nim has more.
+    scenario:
+      for origin in origins:
+        let api = newApi(cap = 1000)
+        for how in How:
+          checkpoint origin & " " & $how
+          check api.outcome(origin & "/moved", how) == "200 ok"
+        await api.close()
+
   test "maxResponseBytes should count decoded bytes only (#564)":
     scenario:
       for origin in origins:
@@ -404,6 +481,46 @@ suite "streamed responses (" & streamedBackend & ")":
             await s.close()
             await api.close()
 
+    test "closing the client should end an event stream that waits for its next event (#663)":
+      scenario:
+        for origin in origins:
+          for reconnect in [true, false]:
+            for limited in [true, false]:
+              checkpoint origin & " " & $reconnect & " " & $limited
+              let api = newApi()
+              let s = await api.sse(origin & "/events-held", reconnect = reconnect,
+                                    idleTimeoutMs = (if limited: 20_000 else: 0),
+                                    retryMs = 1, minRetryMs = 1)
+              check (await s.next()).get.data == "one"
+              let pending = s.next()
+              await sleepAsync(ms(5))
+              check not pending.finished
+              await api.close()
+              var got = "nothing"
+              try:
+                if await pending.withTimeout(ms(5_000)):
+                  got = if (await pending).isNone: "none" else: "an event"
+              except CatchableError as e: got = $e.name
+              check got == "none"
+              check (await s.next()).isNone
+              await s.close()
+
+    test "closing the client should end the open of an event stream (#663)":
+      scenario:
+        for origin in origins:
+          checkpoint origin
+          let api = newApi()
+          discard ask(origin, "/reset")
+          let opening = api.sse(origin & "/silent", idleTimeoutMs = 0)
+          while ask(origin, "/count") != "1": await sleepAsync(ms(1))
+          check not opening.finished
+          await api.close()
+          var got = "nothing"
+          try:
+            if await opening.withTimeout(ms(5_000)): discard await opening
+          except CatchableError as e: got = $e.name
+          check got == "ClientClosedError"
+
     test "an exception of the body producer should arrive as it is (#562)":
       type OwnError = object of CatchableError
       proc producer(chunks: int): AsyncBodyProducer =
@@ -472,6 +589,126 @@ suite "streamed responses (" & streamedBackend & ")":
               discard await p                    # an event or none
             check (await s.next()).isNone
           await api.close()
+
+  test "an event stream should end with its client (#663)":
+    scenario:
+      for origin in origins:
+        for (path, reconnect) in {"/events": true, "/events-held": true,
+                                  "/events-held": false}:
+          checkpoint origin & path & " " & $reconnect
+          let api = newApi()
+          let s = await api.sse(origin & path, reconnect = reconnect, retryMs = 1,
+                                minRetryMs = 1, idleTimeoutMs = 5_000)
+          check (await s.next()).get.data == "one"
+          await api.close()
+          check (await s.next()).isNone
+          await s.close()
+
+  test "a Last-Event-ID should have no blanks at its ends (#664)":
+    # h2 and h3 refuse a request with them, so that no reconnect would ever succeed.
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        let api = newApi()
+        for (path, id, sent) in [("/events-padded", " 7 \t", "[7]"),
+                                 ("/events-blank", " \t", "[none]")]:
+          let s = await api.sse(origin & path, retryMs = 1, minRetryMs = 1)
+          let first = (await s.next()).get
+          check first.data == "[none]"
+          check first.id == id                         # the caller sees it as it came
+          check (await s.next()).get.data == sent
+          await s.close()
+        await api.close()
+
+  test "an event stream whose open gets no answer should be a timeout (#666)":
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        let api = newApi()
+        expect TimeoutError:         # (time enough for the handshake of h3)
+          discard await api.sse(origin & "/silent", idleTimeoutMs = 4 * shortMs)
+        await api.close()
+
+  test "only an event stream should be taken for one":
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        let api = newApi()
+        expect IOError: discard await api.sse(origin & "/events-not")
+        await api.close()
+
+  when streamedBackend != "chronos" and not compileOption("panics"):
+    # (chronos lets a Defect end the program)
+    test "a Defect of a callback should reach the caller and end the exchange (#672, #677)":
+      for origin in origins:
+        for place in ["sink", "mw", "body", "stream", "read", "trailers", "each"]:
+          checkpoint origin & " " & place
+          scenario:
+            let api = newApi(total = 5_000)
+            var got, seen = ""
+            var sr: StreamResponse
+            let before = getCurrentException()
+            var pulls = 0
+            proc bug(): string = raise newException(FieldDefect, "a bug")
+            proc chunk(): string =
+              inc pulls
+              if place == "trailers": return (if pulls == 1: "x" else: "")
+              if place != "read" and pulls == 2 or got.len > 0: bug() else: "x"
+            # (With a pause, or it fills the window before the answer.)
+            when streamedBackend == "sync":
+              let producer = producerOf(proc(): string = (os.sleep(1); chunk()))
+            else:
+              let producer: AsyncBodyProducer = proc(): Future[string] {.async.} =
+                await sleepAsync(1)
+                return chunk()
+            let trailers: TrailerProducer = proc(): Headers {.raises: [].} =
+              if place == "trailers": discard bug()
+            let failing = sinkOf(proc(data: string): bool = bug().len == 0)
+            var rounds = 0
+            when streamedBackend == "sync":
+              proc stubborn(ctx: NaviContext) =
+                while rounds < 3:
+                  inc rounds
+                  try: ctx.next()
+                  except CatchableError: discard
+            else:
+              proc stubborn(ctx: NaviContext) {.async.} =
+                while rounds < 3:
+                  inc rounds
+                  try: await ctx.next()
+                  except CatchableError: discard
+            try:
+              case place
+              of "sink": discard await api.get(origin & "/", sink = failing)
+              of "mw":                      # which is given no chance to try again
+                api.config.middleware = @[NaviMiddleware(stubborn)]
+                discard await api.get(origin & "/", sink = failing)
+              of "body": discard await api.post(origin & "/silent", body = producer)
+              of "each":
+                let sr = await api.stream(GET, origin & "/")
+                sr.each(piece): discard bug()
+              else:
+                let path = if place == "read": "/slow" else: "/silent"
+                sr = await api.stream(POST, origin & path, body = producer,
+                                      trailersAtEnd = trailers)
+                for i in 1 .. 2: got.add await sr.readChunk()
+            except FieldDefect as e: seen = e.msg
+            except CatchableError as e: seen = $e.name
+            check getCurrentException() == before      # (a cycle would never go away)
+            check seen.startsWith("a bug")       # asyncdispatch adds a trace
+            check rounds == (if place == "mw": 1 else: 0)
+            if place == "read":                  # the handle remembers, but not as a Defect
+              try: got.add await sr.readChunk()
+              except IOError as e: check "a bug" in e.msg
+            check got == (if place == "read": "one" else: "")
+            discard ask(origin, "/go")           # for a "/slow" that nobody reads
+            check api.outcome(origin & "/", buffered) == "200 ok"
+            await api.close()
+      if h3Origin.len == 0:                      # that one is another process
+        for _ in 1 .. 500:
+          if connected.load == 0: break
+          os.sleep(10)
+        check connected.load == 0
 
   test "a 204 should end an event stream for good (#564)":
     scenario:

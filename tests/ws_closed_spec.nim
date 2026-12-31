@@ -22,6 +22,46 @@ proc config(ca: string, read = 0): NaviConfig =
   result.tls.caFile = ca
   result.timeouts.read = read
 
+when defined(posix):
+  import std/atomics
+  from std/posix import nil
+
+  var sigPipes: Atomic[int]                    # those that the client's thread got
+  var watched {.threadvar.}: bool
+
+  proc onSigPipe(sig: cint) {.noconv.} =
+    if watched: sigPipes.atomicInc
+
+  suite "SIGPIPE, " & backendName:
+    for tls in [false, true]:
+      test "writing to a peer that has gone should not raise it, tls: " & $tls & " (#674)":
+        # A program that does not ignore the signal would end. Nim's runtime ignores it,
+        # but for `-d:noSignalHandler`, and a program may undo that.
+        let (cert, key) = if tls: (testPki().path("valid"), testPki().dir / "leaf.key")
+                          else: ("", "")
+        var th: Thread[WsSrv]
+        var port: int
+        startWsLastWords(th, port, cert, key)
+        scenario:
+          var cfg = config(testPki().path("ca"))
+          let ws = await newNavi(cfg).websocket(
+            (if tls: "wss" else: "ws") & "://127.0.0.1:" & $port & "/")
+          joinThread(th)                       # it has hung up
+          let before = posix.signal(posix.SIGPIPE, onSigPipe)
+          watched = true
+          sigPipes.store(0)
+          var why = ""
+          # The answer to the first write is a reset, and the next one fails.
+          for i in 1 .. 200:
+            why = failureOf(await ws.send("x"))
+            if why.len > 0: break
+            os.sleep(1)
+          check why.len > 0
+          await ws.abort()
+          posix.signal(posix.SIGPIPE, before)
+          watched = false
+          check sigPipes.load == 0
+
 suite "a WebSocket that the caller has closed, " & backendName:
   for tls in [false, true]:
     let ca = testPki().path("ca")

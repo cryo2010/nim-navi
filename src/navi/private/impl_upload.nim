@@ -20,7 +20,6 @@ type
     cancel: CancelToken
     deadline: MonoTime
     bounded: bool
-    coalesce: bool
 
   StreamUpload = ref object
     producer: AsyncBodyProducer      ## awaited source, or
@@ -34,9 +33,6 @@ type
     cancel: CancelToken
     deadline: MonoTime               ## the whole-exchange deadline; see `bounded`
     bounded: bool
-    coalesce: bool      ## collect small chunks of a sync producer into one write (#299).
-                        ## Not for `stream()`, whose server may answer each before the
-                        ## next is made.
     pulled: bool        ## the source has been asked for a chunk: a producer cannot be
                         ## replayed from here on
     writing: bool       ## a write is under way (h1). It has its own limit, which ends the
@@ -66,8 +62,7 @@ proc newUpload(req: Request, source: StreamSource, onMux = false): StreamUpload 
   StreamUpload(producer: source.producer, bodyStream: req.bodyStream,
                body: if onMux: "" else: req.body, onMux: onMux,
                trailers: req.trailers, trailersAtEnd: source.trailersAtEnd,
-               cancel: source.cancel, deadline: source.deadline, bounded: source.bounded,
-               coalesce: source.coalesce)
+               cancel: source.cancel, deadline: source.deadline, bounded: source.bounded)
 
 proc release(up: StreamUpload) {.gcsafe, raises: [].} =
   ## The upload is over: let go of the caller's closures. One written next to the handle
@@ -159,11 +154,13 @@ proc nextChunk(up: StreamUpload): Future[string] {.async.} =
       # is that it raises at most CatchableError.
       {.cast(gcsafe).}:
         {.cast(raises: [CatchableError]).}:
-          up.pulling = up.producer()
-          result = await up.pulling
+          holdingDefects:
+            up.pulling = up.producer()
+            result = await up.pulling
       up.pulling = nil
     elif up.bodyStream != nil:
-      {.cast(gcsafe).}: result = up.bodyStream()
+      {.cast(gcsafe).}:
+        holdingDefects: result = up.bodyStream()
     elif up.off < up.body.len:
       # (`substr` copies in bulk, a slice byte by byte)
       result = up.body.substr(up.off, up.off + uploadSliceSize - 1)
@@ -193,7 +190,13 @@ proc recvBounded(h: H1Side): Future[string] {.async.} =
   ## `recvSome` while the request body is still going out. `timeouts.read` is there to
   ## notice a silent server, so a wait counts only if the server was the one waited for:
   ## not while the producer has yet to come up with a chunk, nor while the server was
-  ## taking the body. One that stops taking it is noticed by the write.
+  ## taking the body. One that stops taking it is noticed by the write, whose end of the
+  ## connection can be seen here before the upload has said why.
+  template checked(data: string): string =
+    let chunk = data
+    if chunk.len == 0 and h.conn.peerStalled:
+      raise newException(TimeoutError, writeTimeoutMsg(h.readMs))
+    chunk
   var since = getMonoTime()
   while not (h.up.sent or h.up.stopped):
     if h.up.pulling != nil or h.up.writing: since = getMonoTime()
@@ -202,11 +205,11 @@ proc recvBounded(h: H1Side): Future[string] {.async.} =
     if left <= 0:
       raise newException(TimeoutError, "navi: read timed out after " & $h.readMs & " ms")
     let got = await recvWithin(h.conn, left)
-    if not got.timedOut: return got.data
-  return await recvSome(h.conn)
+    if not got.timedOut: return checked(got.data)
+  return checked(await recvSome(h.conn))
 
 proc recvSome(h: H1Side): Future[string] =
-  if h.up == nil or h.up.sent or h.up.stopped or h.readMs <= 0: recvSome(h.conn)
+  if h.up == nil or h.up.sent or h.readMs <= 0: recvSome(h.conn)
   else: recvBounded(h)
 
 proc decodePause(h: H1Side): Future[void] = fairYield()
@@ -221,7 +224,8 @@ proc lastTrailers(up: StreamUpload): Headers {.gcsafe, raises: [CatchableError].
   if up.trailersAtEnd == nil: return
   try:
     var late: Headers
-    {.cast(gcsafe).}: late = up.trailersAtEnd()
+    {.cast(gcsafe).}:
+      holdingDefects: late = up.trailersAtEnd()
     validateTrailers(late)             # CR/LF injection: `validateRequest` ran long ago
     up.checkGivenUp()                  # the body must not be ended after that
     for (k, v) in late.pairs: result.add(k, v)
@@ -233,7 +237,7 @@ proc h1Send(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
   ## Send the body on an http/1.1 connection, coalescing small chunks (#299) but never
   ## holding one back while the producer makes the next: the peer may be waiting for it.
   ## A sync producer cannot say whether its next chunk is ready, so each goes out alone
-  ## unless the caller says that nobody waits for it (`coalesce`).
+  ## (#627).
   var pending = ""
   template write(data: string) =
     up.writing = true
@@ -266,7 +270,7 @@ proc h1Send(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
     if pending.len + chunk.len > h1CoalesceSize: flush()
     pending.add chunk
     if not chunked and up.off == up.body.len: up.ending = true
-    if pending.len >= h1CoalesceSize or (up.bodyStream != nil and not up.coalesce): flush()
+    if pending.len >= h1CoalesceSize or up.bodyStream != nil: flush()
 
 proc h1Upload(conn: Conn, up: StreamUpload, chunked: bool) {.async.} =
   ## The task that sends the body on an http/1.1 connection.
@@ -308,7 +312,7 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: StreamUpload, readMs: int,
   # Not in the `try`: reading on after an answer that the parser refused never ends.
   if sendErr == nil and expectMs > 0: hungUp = h1AwaitExpect(conn, parser, expectMs)
   if hungUp: raiseUnanswered(parser)   # (the producer is untouched, for a replay)
-  if sendErr != nil or parser.headersReady or parser.finished:
+  if sendErr != nil or parser.refusesBody:
     # A FINAL status instead of the 100 (413, 401, 417, ...): the server does not want the
     # body, so it never gets it. It may still wait for it, and would take the next request
     # on this connection for it, so the connection is retired (`markBodySkipped`). A 417
@@ -379,6 +383,7 @@ proc h2OpenDuplex(mux: H2Mux, req: Request, up: StreamUpload,
   let stream =
     if up == nil or up.onMux: mux.openRequest(h2HeaderList(req), req.body, h2TrailerList(req), cap = cap)
     else: mux.openRequest(h2HeaderList(req), "", produced = true, cap = cap)
+  stream.decode(req.settings.wantsDecompress)
   if up != nil:
     up.stream = stream
     up.launch(h2Upload(mux, up))

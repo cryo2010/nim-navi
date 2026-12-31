@@ -20,6 +20,9 @@ discard api.post("https://example.com/upload", body = proc(): string =
   result.setLen(file.readChars(result)))
 ```
 
+Each chunk is on its way before navi asks for the next, so a producer may take its time. On HTTP/1.1 each is a
+write of its own, so return chunks of 16 KiB or more when throughput matters.
+
 ## Iterators
 
 A closure iterator ends when it finishes rather than with an empty chunk. An empty chunk in the middle is
@@ -50,12 +53,16 @@ The sync client has no event loop and rejects an async producer at compile time.
 ::: info Where the body is buffered
 `navi/js` collects the whole body before it sends it, because `fetch` cannot stream one. So does a
 `request()` with an async producer over HTTP/3; [`stream()`](/guide/full-duplex) has no such limit.
+
+A Nim `string` takes eight bytes for each byte on `navi/js`, and navi needs one of the whole body beside yours. So count
+on ten to twenty times the size of a large upload.
 :::
 
 ## Replays
 
 A producer cannot rewind. navi sends such a request once: it does not retry it, follow a 307 or 308 with it,
-or answer a digest challenge with it. A body that is held in memory can be sent again.
+or answer a digest challenge with it, and `navi/js`, which collects the body first, does not either. A body that you
+pass as a whole can be sent again.
 
 ## Ask before sending
 
@@ -71,7 +78,8 @@ let res = api.post("https://example.com/upload", body = producer)
 
 | The server | What happens |
 | --- | --- |
-| sends `100 Continue` | navi sends the body. |
+| sends `100 Continue` | navi sends the body, also if a final status comes right behind it. |
+| sends another interim response, such as `103 Early Hints` | navi goes on waiting, within the same timeout. |
 | sends a final status, such as 413 or 401 | navi never sends the body or calls the producer. You get that response, and the connection is not reused. |
 | stays silent | navi sends the body after the timeout (RFC 9110, 10.1.1). A late `100` is ignored. |
 | sends `417 Expectation Failed` | You get that response. navi does not retry without the header, as a streamed body cannot be replayed. Set `expectContinueMs = 0` for such a server. |

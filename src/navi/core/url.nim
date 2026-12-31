@@ -27,14 +27,11 @@ proc portOf(s: string): int =
   if result == 0: badPort(s)
 
 proc isIpv6Address(s: string): bool =
-  ## Whether `s` is an IPv6 address, with or without a zone (`fe80::1%en0`). Not std/net's
-  ## parser, which navi/js cannot use.
-  let zone = s.find('%')
-  let address = if zone < 0: s else: s[0 ..< zone]
-  if zone >= 0 and (zone == s.high or
-      not s[zone + 1 .. ^1].allCharsInSet(Letters + Digits + {'.', '_', '~', '-', '%'})):
-    return false
-  let halves = address.split("::")
+  ## Whether `s` is an IPv6 address. Not std/net's parser, which navi/js cannot use. One
+  ## with a zone (`fe80::1%en0`) is not: that has no form in a URL that others agree on
+  ## (RFC 9844 withdrew the one of RFC 6874), and it means nothing to the server, which
+  ## would get it in the Host header.
+  let halves = s.split("::")
   if halves.len > 2: return false
   var groups = 0
   for h, half in halves:
@@ -52,6 +49,14 @@ proc isIpv6Address(s: string): bool =
       else: return false
   if halves.len == 2: groups <= 7 else: groups == 8
 
+proc requireUserInfo(text, host: string) =
+  ## `http://evil.test\@good.test/`: `fetch` would go to evil.test, and it drops a CR or LF
+  ## wherever it is.
+  for c in text:
+    if c in {'\\', '\r', '\n', '\0'}:
+      raise newException(UrlError, "navi: " & escape($c, "'", "'") &
+        " in the user name or password of the URL for " & host.escape)
+
 proc parseChecked(s: string): Uri =
   ## `parseUri`, which never fails: it strings the pieces of `h:73:00` together to the port
   ## 7300, and drops brackets wherever they are. What it would read into a malformed
@@ -68,10 +73,14 @@ proc parseChecked(s: string): Uri =
   let read = if result.port.len > 0: host & ":" & result.port else: host
   if hostPort != read and (result.port.len > 0 or hostPort != read & ":") or
       result.isIpv6 and not result.hostname.isIpv6Address:
-    raise newException(UrlError, "navi: malformed URL host or port '" & hostPort & "'")
-  if authority[0 ..< authority.len - hostPort.len].contains({'[', ']'}):
+    raise newException(UrlError, "navi: malformed URL host or port '" & hostPort & "'" &
+      (if result.isIpv6 and '%' in result.hostname: " (an IPv6 zone is not supported)"
+       else: ""))
+  let userInfo = authority[0 ..< authority.len - hostPort.len]
+  if userInfo.contains({'[', ']'}):
     raise newException(UrlError, "navi: '[' or ']' in the user name or password of the " &
       "URL for " & hostPort & "; write %5B or %5D")
+  requireUserInfo(userInfo, hostPort)      # `parseUri` drops what is before another '@'
   if result.port.len > 0: discard portOf(result.port)
 
 proc parseUrl*(s: string): Url =
@@ -95,7 +104,9 @@ proc `$`*(u: Url): string =
   var raw = u.raw
   raw.path = encoded(raw.path)
   raw.query = encoded(raw.query)
-  $raw
+  result = $raw
+  # `std/uri` leaves these out, and the host would then read as the start of a path.
+  if raw.scheme.len == 0 and raw.hostname.len > 0: result.insert("//", 0)
 
 proc scheme*(u: Url): string = u.raw.scheme
 proc host*(u: Url): string = u.raw.hostname
@@ -128,10 +139,7 @@ proc requireHost(u: Url) =
   let bare = if h.len > 2 and h[0] == '[' and h[^1] == ']': h[1 .. ^2] else: h
   if h.contains(notInHost) and not bare.isIpv6Address:
     raise newException(UrlError, "navi: invalid character in URL host " & u.host.escape)
-  # `http://evil.test\@good.test/`: `fetch` would go to evil.test.
-  if '\\' in u.raw.username or '\\' in u.raw.password:
-    raise newException(UrlError, "navi: '\\' in the user name or password of the URL for " &
-      u.host.escape)
+  requireUserInfo(u.raw.username & u.raw.password, h)
 
 proc requireHttp*(u: Url, relativeOk = false) =
   ## Raise `UrlError` unless `u` is an `http` or `https` URL with a host. Everything that
@@ -162,11 +170,12 @@ proc requireHttp*(u: Url, relativeOk = false) =
   if u.host.len == 0:
     raise newException(UrlError, "navi: URL has no host: '" & $u & "'")
 
-proc parseWsUrl*(url: string): Url =
+proc parseWsUrl*(url: string, relativeOk = false): Url =
   ## Parse a WebSocket target into the URL its transport dials: `ws://` becomes
   ## `http://` and `wss://` becomes `https://`, so one scheme pair drives the pool
   ## key, `isTls`, the default port and the TLS identity. `http` and `https` stay as
   ## they are, and anything else raises `UrlError`, as does a URL without a host.
+  ## `relativeOk` lets a target without a scheme pass, as `requireHttp` does.
   ##
   ## The scheme is case-insensitive (RFC 3986 3.1), so the prefix is matched on a
   ## lowercased copy. Matching it case-sensitively was a silent TLS downgrade:
@@ -178,7 +187,7 @@ proc parseWsUrl*(url: string): Url =
   if lowered.startsWith("ws://"): s = "http://" & s["ws://".len .. ^1]
   elif lowered.startsWith("wss://"): s = "https://" & s["wss://".len .. ^1]
   result = parseUrl(s)
-  result.requireHttp()
+  result.requireHttp(relativeOk)
 
 proc originKey*(scheme, host: string, port: int): string =
   ## Canonical origin key `scheme://host:port`. Scheme and host are lowercased

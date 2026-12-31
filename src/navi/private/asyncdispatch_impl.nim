@@ -9,17 +9,17 @@ import navi/core/public
 export sse.SseEvent, sse.defaultSseMinRetryMs
 from navi/core/request import armExpiry, setOnExpiry, expireAttempt
 import navi/core/[engine, pool, session, proxy, h2glue, sinkgate, exchange]
-import navi/core/[redirect, cookies, digest, cancel, retry, response, url]
+import navi/core/[redirect, cookies, digest, cancel, retry, response, url, helddefect]
 import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 from navi/core/headers import contentEncoding
-from navi/core/request import attach
+from navi/core/request import attach, addAuth, settings, callSettings, CallSettings, freeze
 from navi/core/response import oneReadErr
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[asyncdispatch, h2mux]
-from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
+from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg, writeTimeoutMsg,
   budgetMs, naviTimerSliceMs
-from navi/backend/lifetime import isClosed, onClose, forget
+from navi/backend/lifetime import isClosed, onClose, forget, closedError
 from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
 from std/monotimes import getMonoTime, MonoTime, ticks, `+`, `-`, `<`  # stream whole-exchange
@@ -27,10 +27,10 @@ from std/times import Duration, initDuration, inMilliseconds  # deadline (sync p
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic_async
-  from navi/backend/timing import readTimeoutMsg, writeTimeoutMsg
 
 claimEntry("navi/asyncdispatch")
-export public, asyncdispatch
+export public
+export asyncdispatch except sleep     # which would clash with that of std/os (#676)
 
 # --- per-backend prelude (provides what the shared body below relies on) ---
 
@@ -146,6 +146,28 @@ proc guard[T](totalMs: int; fut: Future[T]; cancel: CancelToken;
     # on it when the request won, which is what releases the race's closure env.
     cancel.disarmHook(hook)
     if not cancelFut.finished: cancelFut.complete()
+
+type Step = ref object
+  ## A middleware that is running, and what its `next` has told it.
+  asking: bool          ## it waits for a `next`
+  asked: bool           ## it has called one before
+  told: bool            ## one has failed because the call is over
+  pauseMs: int          ## the last wait of `refuse`
+
+proc newStep(): Step = Step()
+proc leaveSoon(step: Step) = discard      ## the guard waits for nobody
+
+template pass(step: Step, abort: CancelToken, work: Future[void]) =
+  ## Wait for a middleware.
+  try: await work
+  except CallEnded: raise newException(RequestCancelledError, "navi: request cancelled")
+
+template refuse(step: Step) =
+  ## The middleware was told that the call is over, and asks again: end it. One that
+  ## catches even this gets it later and later, so that it takes next to no time.
+  if step.pauseMs > 0: await sleepAsync(step.pauseMs)
+  step.pauseMs = max(10, min(2 * step.pauseMs, high(int32).int))
+  raise newException(CallEnded, "navi: the call is over")
 
 proc sharedWait[T](task: Future[T]; abort: CancelToken = nil) {.async.} =
   ## Wait for a task that others wait for too, without reading its outcome. Raises

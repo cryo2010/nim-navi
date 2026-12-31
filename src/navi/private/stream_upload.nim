@@ -21,9 +21,6 @@ type
     ended: bool      ## the whole body and its end marker are queued
     staged: bool     ## (h2) the H2Conn has all of it, and may still wait for the window
     stopped: bool    ## nobody wants the rest
-    coalesce: bool   ## collect small chunks of a producer into one write (#299). Not for
-                     ## `stream()`, whose server may answer each before the next is made.
-    ahead: string    ## a chunk that did not fit into the write before it
 
   Duplex = ref object
     ## An h1/h2 connection used in both directions at once. Stands in for the `Conn` in
@@ -45,9 +42,8 @@ const maxQueuedControl = 1024 * 1024
   ## come nowhere near it; the answers to a flood of PING or SETTINGS would, without end.
 
 proc newUpload(req: Request, trailersAtEnd: TrailerProducer = nil,
-               cancel: CancelToken = nil, coalesce = false): UploadBody =
-  UploadBody(coalesce: coalesce,
-             bodyStream: req.bodyStream, body: req.body, trailers: req.trailers,
+               cancel: CancelToken = nil): UploadBody =
+  UploadBody(bodyStream: req.bodyStream, body: req.body, trailers: req.trailers,
              trailersAtEnd: trailersAtEnd, cancel: cancel)
 
 proc checkStopped(up: UploadBody) =
@@ -59,7 +55,8 @@ proc nextChunk(up: UploadBody): string =
   throwIfCancelled(up.cancel)
   up.pulled = true
   if up.bodyStream != nil:
-    {.cast(gcsafe).}: result = up.bodyStream()
+    {.cast(gcsafe).}:
+      holdingDefects: result = up.bodyStream()
   elif up.off < up.body.len:
     result = up.body.substr(up.off, up.off + uploadSliceSize - 1)   # (a slice copies
                                                                      # byte by byte)
@@ -71,7 +68,8 @@ proc lastTrailers(up: UploadBody): Headers =
   ## The trailers to send, now that the body has ended.
   result = up.trailers
   if up.trailersAtEnd == nil: return
-  let late = up.trailersAtEnd()
+  var late: Headers
+  holdingDefects: late = up.trailersAtEnd()
   up.checkStopped()
   validateTrailers(late)               # CR/LF injection: `validateRequest` ran long ago
   throwIfCancelled(up.cancel)
@@ -108,17 +106,11 @@ proc noteReleased(d: Duplex) =
   if d.up.staged and d.h2.sendComplete(d.sid): d.up.ended = true
 
 proc queueNext(d: Duplex) =
-  ## Ask the source for its next chunk and queue it, or the end of the body.
-  var chunk = if d.up.ahead.len > 0: move d.up.ahead else: d.up.nextChunk()
-  var last = chunk.len == 0
-  if d.up.coalesce and d.up.bodyStream != nil:
-    while not last and chunk.len < h1CoalesceSize:
-      var more = d.up.nextChunk()
-      last = more.len == 0
-      if chunk.len + more.len > h1CoalesceSize:    # keep to one TLS record
-        d.up.ahead = move more
-        break
-      chunk.add more
+  ## Ask the source for its next chunk and queue it, or the end of the body. One chunk at a
+  ## time: there is no telling how long the producer takes for the next, and meanwhile the
+  ## server would get nothing, nor be heard (#627).
+  let chunk = d.up.nextChunk()
+  let last = chunk.len == 0
   let trailers = if last: d.up.lastTrailers() else: Headers()
   if last:
     d.conn.checkDeadline()             # the producer may have run past it
@@ -241,7 +233,7 @@ proc h1OpenDuplex(conn: Conn, req: Request, up: UploadBody, streaming: bool,
     # on this connection for it: `finish` is false then, which retires the connection. A
     # 417 is an ordinary response, not a reason to send the request again without the
     # field: `expectContinueMs = 0` is for a server that rejects it.
-    up.stopped = parser.headersReady or parser.finished
+    up.stopped = parser.refusesBody
     if up.stopped: up.release()
     # Otherwise the 100 came, or nothing did in time, and then a client SHOULD send the
     # body all the same (RFC 9110 10.1.1). A late 100 is just an interim to the parser.
@@ -267,6 +259,28 @@ proc h2OpenDuplex(conn: Conn, h2: H2Conn, req: Request, up: UploadBody,
     result.noteReleased()
   else: result.wire = h2.encodeRequestHead(sid, h2HeaderList(req))
   h2AwaitHeaders(result, h2, sid)
+
+proc h1Discard(d: Duplex, parser: var H1Parser): bool =
+  ## Drop the body of a response that is `superseded`. Whether the connection is fit for
+  ## another request.
+  if d.sent: h1DiscardBody(d.conn, parser) else: false
+
+proc h2Discard(d: Duplex) =
+  ## Drop the body of a response that is `superseded`, and end its stream: with its last
+  ## frames if they come soon, else with a reset.
+  if d.sent and not d.h2.streamDone(d.sid) and d.h2.skim(d.sid, maxDiscardBytes):
+    let ends = deadlineAfter(discardMs)
+    try:
+      while not d.h2.streamDone(d.sid):
+        let got = d.conn.recvWithin(remainingMs(ends))
+        if got.timedOut: break
+        if got.data.len == 0: raise newException(IOError, h2TruncatedErr)
+        d.sendAll(d.h2.feed(got.data))
+        discard d.flushSome()
+    except TimeoutError: raise         # it was the time of the request that ran out
+    except CatchableError as e: d.sendErr = e        # `finish` retires the connection
+  if d.h2.streamDone(d.sid): discard d.h2.takeResponse(d.sid)
+  else: d.sendAll(d.h2.resetStream(d.sid))
 
 when defined(naviHttp3):
   proc h3Turn(qc: QuicConn, sid: int64, up: UploadBody, cancel: CancelToken,

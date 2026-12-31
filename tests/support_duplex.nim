@@ -15,6 +15,8 @@
 ##   /auth/ID     (h1) like /sink, answering with the Proxy-Authorization field. The server
 ##                stands in for a proxy then, which is asked for an absolute URL.
 ##   /early/ID    a complete 200 ("early") at once. The body is read but not needed.
+##   /burst/ID    the numbers from 0 to 99 at once, each in a write of its own (h2: with a
+##                PING before it, which wants an answer). The body is not read.
 ##   /trailed/ID  a complete 200 ("body") at once, with the trailer `x-sum: 7`.
 ##   /slam/ID     (h1) a complete 413 at once, then the connection is closed unread.
 ##   /stall/ID    200 and "hi" at once; the body is not read (h2: gets no window) until
@@ -22,6 +24,7 @@
 ##   /slow/ID     (h1) like /sink, reading 5 MB/s for two seconds, then all the rest.
 ##                Its receive buffer is small: one that took the whole body at once
 ##                would leave the client waiting for a server that shows no progress.
+##   /chatty/ID   one 103 after another, and the body is not read.
 ##   /cut/ID      (h1) a complete 413 at once, then the connection is closed for good:
 ##                more of the body is answered with a reset.
 ##   /refuse/ID   a 103, then a complete 413 ("no") at once. The body is not read (h2: gets
@@ -59,6 +62,7 @@ import ./support_exit
 type
   Upload = object
     attempts, bytes: int
+    burst: int             ## the client's port, once /burst has sent everything
     state, trailers: string
     released: bool
   Origin* = object
@@ -97,6 +101,10 @@ proc finish(a: Attempt, state: string, trailers = "") =
   if a.n == 0: return
   upload(a.id):
     if u.attempts == a.n and u.state == "pending": (u.state = state; u.trailers = trailers)
+proc burst(a: Attempt, c: Socket) =
+  upload(a.id): u.burst = c.getPeerAddr()[1].int
+proc burstPort*(id: string): int =
+  upload(id): result = u.burst
 proc isReleased(id: string): bool =
   upload(id): result = u.released
 proc control(route, id: string): string =
@@ -213,9 +221,21 @@ proc serveH1(c: Socket, first: string) =
     of "raw": c.put("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
     of "early": c.respond("200 OK", "early")
     of "lazy": c.respond("200 OK", "early")
+    of "burst":
+      c.put("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+      for i in 0 ..< 100: c.put(toHex(($i).len + 1) & "\r\n" & $i & ",\r\n")
+      c.put("0\r\n\r\n")
+      current.burst(c)
+      while c.more(20_000).data.len > 0: discard
+      return
     of "cut":
       c.respond("413 Content Too Large", "cut", "connection: close\r\n")
       raise newException(IOError, "cut")
+    of "chatty":
+      setSockOptInt(c.getFd, SOL_SOCKET.int, int(SO_RCVBUF), 128 * 1024)
+      while true:                                 # until the client is gone, which raises
+        c.put("HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n")
+        sleep(1)
     of "refuse":
       c.put("HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n")
       c.respond("413 Content Too Large", "no")
@@ -398,6 +418,20 @@ proc serveH2(c: Socket, first: string) =
                 answer(sid, "413")
                 s.reply = "no"
                 s.finishing = true
+              of "burst":
+                answer(sid, "200")
+                for i in 0 ..< 100:
+                  c.put(encodePing("12345678"))
+                  c.put(encodeData(sid, $i & ",", endStream = i == 99))
+                s.attempt.burst(c)
+                while c.more(20_000).data.len > 0: discard
+                return
+              of "chatty":
+                setSockOptInt(c.getFd, SOL_SOCKET.int, int(SO_RCVBUF), 128 * 1024)
+                c.put(encodeWindowUpdate(0, 1 shl 30) & encodeWindowUpdate(sid, 1 shl 30))
+                while true:                      # until the client is gone, which raises
+                  answer(sid, "103", @[("link", "</x>")])
+                  sleep(1)
               of "half":
                 answer(sid, "413", @[("content-length", "4")])
                 c.put(encodeData(sid, "no", false))

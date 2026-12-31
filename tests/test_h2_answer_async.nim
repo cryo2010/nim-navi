@@ -6,6 +6,7 @@ import ./support_h2answer
 
 const answerBackend = "asyncdispatch"
 
+template napMs(ms: int): untyped = sleepAsync(ms)
 template scenario(body: untyped) =
   proc run() {.async.} = body
   waitFor run()

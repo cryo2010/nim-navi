@@ -21,7 +21,7 @@ when defined(ssl):
   import ./ossl_rpath   # where std/openssl's by-name load finds OpenSSL 3 (macOS)
   import checksums/sha2
   when defined(posix):
-    from std/posix import errno, EAGAIN, EWOULDBLOCK
+    from std/posix import errno, EAGAIN, EWOULDBLOCK, MSG_NOSIGNAL
   # Re-export the context type + destructor so backends can own the socket and
   # handshake while still building the (verified) context through newContext.
   export net.SslContext, net.destroyContext
@@ -140,6 +140,17 @@ when defined(ssl):
     try: lib.symAddr(name)
     except Exception: nil
 
+  proc tlsFn[T](field: var T, names: varargs[string]) {.raises: [].} =
+    ## Set `field` to the first of `names` that the library exports, or leave it nil.
+    # libssl's handle first: dlsym searches what it depends on too, so this is the
+    # libcrypto that made the objects. macOS ships several, and the one std/openssl
+    # loads by name need not be the same.
+    let ssl = tlsLib(DLLSSLName)
+    let crypto = tlsLib(DLLUtilName)
+    for name in names:
+      for lib in [ssl, crypto]:
+        if field.isNil: field = cast[T](lib.tlsSym(name.cstring))
+
   type HasPendingProc = proc(ssl: SslPtr): cint {.cdecl, gcsafe, raises: [].}
   var
     sslHasPending {.threadvar.}: HasPendingProc
@@ -236,11 +247,65 @@ when defined(ssl):
     ## Transfers ownership of `x` to `ctx` on success.
     SSL_CTX_ctrl(ctx, SSL_CTRL_EXTRA_CHAIN_CERT.cint, 0, cast[pointer](x)) > 0
 
-  proc useCertChainPem(ctx: SslCtx, pem: string) =
-    ## Install the leaf certificate, then any following certs as the chain.
+  proc osslVersionNumber(): uint {.raises: [].} =
+    ## `getOpenSSLVersion()` with its inferred `Exception` contained -- std/openssl
+    ## forward-declares it without a raises annotation, which the strict paths here
+    ## reject (the same reason `tlsLib` is wrapped). When the number cannot be read
+    ## at all we answer 0x10100000 (OpenSSL 1.1.0), the era whose entry points this
+    ## module hand-resolves; both callers then take their conservative branch on
+    ## the symbol lookup instead.
+    try: uint(getOpenSSLVersion())
+    except Exception: 0x10100000'u
+
+  const pemBoundary = "-----BEGIN"
+
+  proc isPemEnd*(err: culong, version: uint): bool {.raises: [].} =
+    ## Whether `err`, the last error of a PEM reader, says that there is no further block,
+    ## rather than that one is damaged. `version` as for `isSslFailure`, which has more on
+    ## the two packings. Exported for the unit tests.
+    const
+      ERR_LIB_PEM = 9
+      PEM_R_NO_START_LINE = 108
+    let e = uint(err)
+    if version >= 0x30000000'u:
+      (e and 0x80000000'u) == 0 and ((e shr 23) and 0xFF) == ERR_LIB_PEM and
+        (e and 0x7FFFFF) == PEM_R_NO_START_LINE
+    else: ((e shr 24) and 0xFF) == ERR_LIB_PEM and (e and 0xFFF) == PEM_R_NO_START_LINE
+
+  proc nextCert(bio: BIO, what: string): PX509 =
+    ## The next certificate of the PEM text in `bio`, for the caller to free; nil after the
+    ## last one. Raises for a damaged block, which must not pass for the end: the chain or
+    ## the trust store would silently lack a certificate.
+    ErrClearError()
+    result = PEM_read_bio_X509(bio, nil, nil, nil)
+    if not result.isNil: return
+    let ended = isPemEnd(ERR_peek_last_error(), osslVersionNumber())
+    ErrClearError()
+    if not ended: fail("damaged certificate in " & what)
+
+  proc checkPemBlocks(pem, what: string) =
+    ## Raise unless every block in `pem` has its first and its last line. OpenSSL takes a
+    ## block without the former for text between the blocks, and one without the latter
+    ## swallows the next.
+    var open = ""                        # the last line that the current block has to have
+    for text in pem.splitLines:
+      let line = text.strip(leading = false)
+      if line.startsWith(pemBoundary):
+        if open.len > 0 or line.len < pemBoundary.len + 6 or not line.endsWith("-----"):
+          fail("damaged PEM block in " & what)
+        open = "-----END" & line[pemBoundary.len .. ^1]
+      elif line.startsWith("-----END"):
+        if line != open: fail("damaged PEM block in " & what)
+        open = ""
+    if open.len > 0: fail("damaged PEM block in " & what)
+
+  proc useCertChainPem(ctx: SslCtx, pem: string, what: string) =
+    ## Install the leaf certificate, then any following certs as the chain. `what` is where
+    ## `pem` comes from, for the error text.
+    checkPemBlocks(pem, what)
     let bio = memBio(pem)
     defer: discard BIO_free(bio)
-    let leaf = PEM_read_bio_X509(bio, nil, nil, nil)
+    let leaf = bio.nextCert(what)
     if leaf.isNil: fail("no certificate found in the PEM data")
     # SSL_CTX_use_certificate bumps the object's refcount, so we free our
     # reference on every exit path (success or failure) once the leaf exists.
@@ -248,7 +313,7 @@ when defined(ssl):
     if SSL_CTX_use_certificate(ctx, leaf) != 1:
       fail("could not use the client certificate")
     while true:
-      var extra = PEM_read_bio_X509(bio, nil, nil, nil)
+      var extra = bio.nextCert(what)
       if extra.isNil: break                      # end of certs (or the key block)
       # addChainCert transfers ownership of `extra` to `ctx` on success, so we do
       # NOT free it then; on failure ownership stays with us, so we free it. The
@@ -329,8 +394,6 @@ when defined(ssl):
         fail("could not install the PKCS#12 certificate chain")
       caOwned = false
 
-  const pemBoundary = "-----BEGIN"
-
   proc isPem(data: string): bool =
     ## Whether `data` is armoured PEM: a `-----BEGIN` encapsulation boundary
     ## starts one of its lines. RFC 7468 section 5.2 allows explanatory text
@@ -360,7 +423,7 @@ when defined(ssl):
       if SSL_CTX_use_certificate_file(ctx, path.cstring, SSL_FILETYPE_ASN1) != 1:
         fail("could not load the DER certificate: " & path)
     else:
-      useCertChainPem(ctx, data)              # PEM leaf + any following chain
+      useCertChainPem(ctx, data, path)        # PEM leaf + any following chain
 
   proc useKeyDer(ctx: SslCtx, der, password, path: string) =
     ## Install a DER private key. Three shapes reach here: a traditional RSA/EC
@@ -426,7 +489,7 @@ when defined(ssl):
       defer: cleanse(p12)
       usePkcs12(ctx, p12, tls.password)
     elif tls.certPem.len > 0:
-      useCertChainPem(ctx, tls.certPem)
+      useCertChainPem(ctx, tls.certPem, "TlsConfig.certPem")
       # Two calls rather than `useKeyPem(ctx, (if ...: tls.keyPem else: ...))`:
       # the `if` expression materialises a COPY of the key in a temporary, and a
       # temporary is precisely what cannot be cleansed. Passing the field itself
@@ -447,28 +510,20 @@ when defined(ssl):
     ## trust an extra CA while public roots keep working.
     let store = SSL_CTX_get_cert_store(ctx)
     if store.isNil: fail("could not access the TLS trust store")
+    const what = "TlsConfig.caBundle"
+    checkPemBlocks(pem, what)
     let bio = memBio(pem)
     defer: discard BIO_free(bio)
     var added = 0
     while true:
-      let cert = PEM_read_bio_X509(bio, nil, nil, nil)
+      let cert = bio.nextCert(what)
       if cert.isNil: break
       # X509_STORE_add_cert bumps the object's refcount, so we free our reference
       # after handing it over; the defer covers this iteration's exit either way.
       defer: X509_free(cert)
       discard X509_STORE_add_cert(store, cert)
       inc added
-    if added == 0: fail("no certificate found in TlsConfig.caBundle")
-
-  proc osslVersionNumber(): uint {.raises: [].} =
-    ## `getOpenSSLVersion()` with its inferred `Exception` contained -- std/openssl
-    ## forward-declares it without a raises annotation, which the strict paths here
-    ## reject (the same reason `tlsLib` is wrapped). When the number cannot be read
-    ## at all we answer 0x10100000 (OpenSSL 1.1.0), the era whose entry points this
-    ## module hand-resolves; both callers then take their conservative branch on
-    ## the symbol lookup instead.
-    try: uint(getOpenSSLVersion())
-    except Exception: 0x10100000'u
+    if added == 0: fail("no certificate found in " & what)
 
   # --- allocating the ex_data index in the SSL class ----------------------
 
@@ -543,6 +598,54 @@ when defined(ssl):
     CRYPTO_get_ex_new_index(sslExIndexClass(osslVersionNumber()),
                             0, nil, nil, nil, freef)
 
+  type
+    TlsSessionCache* = ref object of RootObj
+      ## Per-client store of resumable TLS sessions, keyed by "host:port". Held by
+      ## the client through `TlsConfig.sessionCache`; freed with `close`.
+      sessions: Table[string, pointer]   # origin -> SSL_SESSION*
+      closed: bool
+        ## Set by `close` and never cleared: the client is gone, so the cache
+        ## takes no further session (see `offerSession`). It cannot simply be
+        ## dropped instead, because a connection that was checked out rather than
+        ## pooled (a live WebSocket or SSE stream, an in-flight h1 request) still
+        ## holds its `SessionSlot` and can still be handed a TLS 1.3
+        ## NewSessionTicket after the client was closed (issue #441).
+    PeerChecks* = object
+      ## What the caller asks of the server's certificate beyond the standard checks.
+      pins*: seq[string]
+      callback*: CertVerifyProc
+    SessionSlot* = ref object
+      ## What the callbacks of OpenSSL need to know of the connection an SSL belongs to.
+      ## Kept alive by the connection (its address lives in the SSL's ex_data), so they
+      ## can reach it while the connection is open.
+      cache: TlsSessionCache       ## nil when sessions are not resumed
+      origin: string
+      rejected: bool
+        ## Set by `rejectSession` when this connection's peer failed a
+        ## post-handshake check (hostname/IP, SPKI pin, verify callback), cleared by
+        ## `applySession` when a fresh SSL is bound to the slot. While set, no
+        ## session from this connection is cached -- which is how a TLS 1.3 ticket
+        ## that arrives AFTER the rejection is kept out of the cache (issue #440).
+      checks: PeerChecks
+      host: string                 ## whom the peer has to be, for the error text
+      vetted: bool                 ## the handshake has run `checks` (`checkChain`)
+      refusal: ref CatchableError  ## why they refused the peer
+
+  # Per-thread (threadvar): each thread registers its own ex-data index and uses it
+  # for the SSL objects it owns, so the lazy init never races across threads (works
+  # under plain orc with one navi client per thread). threadvars can't carry an
+  # initializer, so a companion flag stands in for the old `-1` "unset" sentinel.
+  var slotExIdx {.threadvar.}: cint
+  var slotExIdxReady {.threadvar.}: bool
+  proc ensureExIdx() =
+    if not slotExIdxReady:
+      slotExIdx = newSslExIndex()
+      slotExIdxReady = true
+
+  proc slotOf(ssl: SslPtr): SessionSlot {.raises: [].} =
+    ## The slot that `applySession` has linked `ssl` to, or nil.
+    if slotExIdxReady: cast[SessionSlot](SSL_get_ex_data(ssl, slotExIdx)) else: nil
+
   proc certDer(cert: PX509): string =
     ## DER encoding of `cert`, via the pointer-form i2d_X509 (std/openssl's string
     ## wrapper is inferred to raise `Exception`, which the strict async paths reject).
@@ -560,9 +663,13 @@ when defined(ssl):
   # name at all, and it accepts MD5 signatures. Checking the name after the handshake
   # is too late, because a client certificate has been presented by then.
   #
-  # So on such a library `installChainCheck` takes over the verification step through
+  # The caller's pins and callback have the same problem on every library: they have to
+  # refuse a server inside the handshake as well, or it learns who the client is.
+  #
+  # So `installChainCheck` takes over the verification step through
   # SSL_CTX_set_cert_verify_callback, which every libssl since 0.9.x has: the
-  # library's X509_verify_cert decides first, and navi then checks what it left out.
+  # library's X509_verify_cert decides first, navi then checks what such a library left
+  # out, and the pins and the callback come last.
   # A refusal is an ordinary verification failure: the handshake ends with an alert
   # before the client's Certificate, and the X509 code is reported like any other.
   # The thresholds are those of OpenSSL's security level 2: 112 bits.
@@ -687,27 +794,18 @@ when defined(ssl):
     ## Look the entry points up once per thread; false when any is missing.
     if chainCheckReady: return chainCheckUsable
     chainCheckReady = true
-    let ssl = tlsLib(DLLSSLName)
-    let crypto = tlsLib(DLLUtilName)
-    template find(field: untyped, name: string, older = "") =
-      # libssl's handle first: dlsym searches what it depends on too, so this is the
-      # libcrypto that made the objects. macOS ships several, and the one std/openssl
-      # loads by name need not be the same.
-      for (lib, symbol) in [(ssl, name), (crypto, name), (ssl, older), (crypto, older)]:
-        if field.isNil and symbol.len > 0:
-          field = cast[typeof(field)](lib.tlsSym(symbol.cstring))
-    find(chainCheck.setCallback, "SSL_CTX_set_cert_verify_callback")
-    find(chainCheck.sslIndex, "SSL_get_ex_data_X509_STORE_CTX_idx")
-    find(chainCheck.getExData, "X509_STORE_CTX_get_ex_data")
-    find(chainCheck.verifyCert, "X509_verify_cert")
-    find(chainCheck.chain, "X509_STORE_CTX_get0_chain", "X509_STORE_CTX_get_chain")
-    find(chainCheck.setError, "X509_STORE_CTX_set_error")
-    find(chainCheck.skNum, "OPENSSL_sk_num", "sk_num")
-    find(chainCheck.skValue, "OPENSSL_sk_value", "sk_value")
-    find(chainCheck.keyId, "EVP_PKEY_id", "EVP_PKEY_get_id")
-    find(chainCheck.keyBits, "EVP_PKEY_bits", "EVP_PKEY_get_bits")
-    find(chainCheck.certStore, "SSL_CTX_get_cert_store")
-    find(chainCheck.storeFlags, "X509_STORE_set_flags")
+    tlsFn(chainCheck.setCallback, "SSL_CTX_set_cert_verify_callback")
+    tlsFn(chainCheck.sslIndex, "SSL_get_ex_data_X509_STORE_CTX_idx")
+    tlsFn(chainCheck.getExData, "X509_STORE_CTX_get_ex_data")
+    tlsFn(chainCheck.verifyCert, "X509_verify_cert")
+    tlsFn(chainCheck.chain, "X509_STORE_CTX_get0_chain", "X509_STORE_CTX_get_chain")
+    tlsFn(chainCheck.setError, "X509_STORE_CTX_set_error")
+    tlsFn(chainCheck.skNum, "OPENSSL_sk_num", "sk_num")
+    tlsFn(chainCheck.skValue, "OPENSSL_sk_value", "sk_value")
+    tlsFn(chainCheck.keyId, "EVP_PKEY_id", "EVP_PKEY_get_id")
+    tlsFn(chainCheck.keyBits, "EVP_PKEY_bits", "EVP_PKEY_get_bits")
+    tlsFn(chainCheck.certStore, "SSL_CTX_get_cert_store")
+    tlsFn(chainCheck.storeFlags, "X509_STORE_set_flags")
     for field in fields(chainCheck):
       if field.isNil: return
     expectedIdx = newSslExIndex(cast[pointer](freeExpected))
@@ -739,27 +837,73 @@ when defined(ssl):
       return X509_V_ERR_HOSTNAME_MISMATCH
     X509_V_OK.cint
 
+  proc spkiPin(cert: PX509): string =
+    ## Base64 SHA-256 of the certificate's SubjectPublicKeyInfo -- the HPKP pin form
+    ## (`openssl ... | openssl dgst -sha256 -binary | base64`). "" when its key could
+    ## not be encoded.
+    let pkey = X509_get_pubkey(cert)
+    if pkey.isNil: return ""
+    defer: EVP_PKEY_free(pkey)
+    let n = i2d_PUBKEY(pkey, nil)
+    if n <= 0: return ""
+    var der = newString(n)
+    var p = cast[ptr uint8](addr der[0])
+    if i2d_PUBKEY(pkey, addr p) <= 0: return ""
+    var h = initSha_256()
+    h.update(der)
+    base64.encode(h.digest())
+
+  proc isEmpty*(c: PeerChecks): bool = c.pins.len == 0 and c.callback.isNil
+
+  proc run(c: PeerChecks, leaf: PX509, host: string) {.raises: [CatchableError].} =
+    ## Raise unless the certificate `leaf` has one of the pinned keys and the caller's
+    ## callback accepts it.
+    if c.pins.len > 0:
+      let pin = spkiPin(leaf)
+      if pin.len == 0 or pin notin c.pins:
+        fail("certificate public key does not match any pin for " & host)
+    if not c.callback.isNil and not c.callback.accepts(certDer(leaf)):
+      fail("the verify callback rejected the certificate for " & host)
+
   proc checkChain(store, arg: pointer): cint {.cdecl, raises: [].} =
-    ## The SSL_CTX_set_cert_verify_callback callback: 1 accepts the peer.
-    result = chainCheck.verifyCert(store)
-    if result != 1: return
+    ## The SSL_CTX_set_cert_verify_callback callback: 1 accepts the peer. `arg` is nil in
+    ## a context that does not verify. What is wrong with the chain is still recorded
+    ## there, for `verifyPeer` to see should a session made now be used later.
+    if not resolveChainCheck(): return 0       # (this may be another thread)
     let ssl = cast[SslPtr](chainCheck.getExData(store, chainCheck.sslIndex()))
-    # An SSL nobody bound an identity to is refused, not waved through.
-    let expected = if ssl.isNil: nil
-                   else: cast[cstring](SSL_get_ex_data(ssl, expectedIdx))
-    let problem = chainProblem(chainCheck.chain(store), expected)
-    if problem != X509_V_OK.cint:
-      chainCheck.setError(store, problem)
+    result = chainCheck.verifyCert(store)
+    if arg.isNil: result = 1
+    elif result != 1: return
+    elif needsChainCheck():
+      # An SSL nobody bound an identity to is refused, not waved through.
+      let expected = if ssl.isNil: nil
+                     else: cast[cstring](SSL_get_ex_data(ssl, expectedIdx))
+      let problem = chainProblem(chainCheck.chain(store), expected)
+      if problem != X509_V_OK.cint:
+        chainCheck.setError(store, problem)
+        return 0
+    let slot = if ssl.isNil: nil else: slotOf(ssl)
+    if slot.isNil or slot.checks.isEmpty: return
+    try:
+      let certs = chainCheck.chain(store)
+      if certs.isNil or chainCheck.skNum(certs) < 1: fail("server presented no certificate")
+      slot.checks.run(chainCheck.skValue(certs, 0), slot.host)
+      slot.vetted = true
+    except CatchableError as e:
+      slot.refusal = e
+      chainCheck.setError(store, X509_V_ERR_APPLICATION_VERIFICATION)
       result = 0
 
-  proc installChainCheck(ctx: SslCtx) =
-    ## Take over the parts of verification the loaded library lacks, or refuse to build
-    ## a context that would verify less than navi promises.
-    if not needsChainCheck(): return
+  proc installChainCheck(ctx: SslCtx, verify: bool) =
+    ## Take over the verification step of the handshake, or refuse to build a context that
+    ## would verify less than navi promises.
     if not resolveChainCheck():
-      fail("the loaded TLS library cannot check the server's name during the " &
+      fail("the loaded TLS library cannot check the server's certificate during the " &
            "handshake; install OpenSSL 3")
-    chainCheck.setCallback(ctx, cast[pointer](checkChain), nil)
+    # In every context, since the pins and the callback can be set after it was built.
+    chainCheck.setCallback(ctx, cast[pointer](checkChain),
+                           cast[pointer](ord(verify)))
+    if not verify or not needsChainCheck(): return
     # End the chain at the first certificate the trust store holds, as OpenSSL does by
     # default since 1.1.0. Without it LibreSSL prefers what the server sent, so a new root
     # that also comes cross-signed by an old, weak one would be refused with both trusted.
@@ -909,6 +1053,7 @@ when defined(ssl):
     ## cert is present it is installed by `loadClientCert`, so `newContext` is
     ## handed an empty cert/key and every credential form (plain PEM included)
     ## takes one path. Raises `ValueError` on malformed or mismatched TLS material.
+    refuseNul(cfg)
     let custom = hasClientCert(cfg)
     # A key with no certificate cannot be used, and handing it to `newContext`
     # would run it through std/net's SSL_CTX_use_PrivateKey_file, whose default
@@ -940,7 +1085,7 @@ when defined(ssl):
     var ok = false
     defer:
       if not ok: destroyContext(result)
-    if cfg.wantsVerify: installChainCheck(result.context)
+    installChainCheck(result.context, cfg.wantsVerify)
     if custom: loadClientCert(result.context, cfg)
     if cfg.caBundle.len > 0: addCaBundle(result.context, cfg.caBundle)
     setAlpn(result.context, alpn)
@@ -957,31 +1102,6 @@ when defined(ssl):
   # through the new-session callback (in TLS 1.3 the ticket arrives after the
   # handshake, during the first reads), and we present it on the next connection.
 
-  type
-    TlsSessionCache* = ref object of RootObj
-      ## Per-client store of resumable TLS sessions, keyed by "host:port". Held by
-      ## the client through `TlsConfig.sessionCache`; freed with `close`.
-      sessions: Table[string, pointer]   # origin -> SSL_SESSION*
-      closed: bool
-        ## Set by `close` and never cleared: the client is gone, so the cache
-        ## takes no further session (see `offerSession`). It cannot simply be
-        ## dropped instead, because a connection that was checked out rather than
-        ## pooled (a live WebSocket or SSE stream, an in-flight h1 request) still
-        ## holds its `SessionSlot` and can still be handed a TLS 1.3
-        ## NewSessionTicket after the client was closed (issue #441).
-    SessionSlot* = ref object
-      ## Per-connection link from an SSL back to its cache and origin. Kept alive
-      ## by the connection (its address lives in the SSL's ex_data), so the
-      ## new-session callback can reach the cache while the connection is open.
-      cache: TlsSessionCache
-      origin: string
-      rejected: bool
-        ## Set by `rejectSession` when this connection's peer failed a
-        ## post-handshake check (hostname/IP, SPKI pin, verify callback), cleared by
-        ## `applySession` when a fresh SSL is bound to the slot. While set, no
-        ## session from this connection is cached -- which is how a TLS 1.3 ticket
-        ## that arrives AFTER the rejection is kept out of the cache (issue #440).
-
   proc SSL_set_session(ssl: SslPtr, session: pointer): cint
     {.cdecl, dynlib: DLLSSLName, importc.}
   proc SSL_SESSION_free(session: pointer) {.cdecl, dynlib: DLLSSLName, importc.}
@@ -994,17 +1114,6 @@ when defined(ssl):
     SSL_CTRL_SET_SESS_CACHE_MODE = 44
     SSL_SESS_CACHE_CLIENT = 0x0001
     SSL_SESS_CACHE_NO_INTERNAL_STORE = 0x0200
-
-  # Per-thread (threadvar): each thread registers its own ex-data index and uses it
-  # for the SSL objects it owns, so the lazy init never races across threads (works
-  # under plain orc with one navi client per thread). threadvars can't carry an
-  # initializer, so a companion flag stands in for the old `-1` "unset" sentinel.
-  var slotExIdx {.threadvar.}: cint
-  var slotExIdxReady {.threadvar.}: bool
-  proc ensureExIdx() =
-    if not slotExIdxReady:
-      slotExIdx = newSslExIndex()
-      slotExIdxReady = true
 
   proc offerSession*(slot: SessionSlot, session: pointer): bool =
     ## Offer `session` (an SSL_SESSION OpenSSL is handing over) to `slot`'s cache,
@@ -1112,8 +1221,12 @@ when defined(ssl):
       (SSL_SESS_CACHE_CLIENT or SSL_SESS_CACHE_NO_INTERNAL_STORE).clong, nil)
     SSL_CTX_sess_set_new_cb(ctx.context, onNewSession)
 
-  proc newSlot*(cache: TlsSessionCache, origin: string): SessionSlot =
-    SessionSlot(cache: cache, origin: origin)
+  proc newSlot*(cache: TlsSessionCache, origin: string,
+                checks = PeerChecks()): SessionSlot =
+    SessionSlot(cache: cache, origin: origin, checks: checks)
+
+  proc peerChecks*(cfg: TlsConfig): PeerChecks =
+    PeerChecks(pins: cfg.pinnedKeys, callback: cfg.verifyCallback)
 
   proc applySession*(ssl: SslPtr, slot: SessionSlot) =
     ## Link `ssl` to its cache/origin and, if a session is cached for that origin,
@@ -1127,6 +1240,8 @@ when defined(ssl):
     if slot.isNil: return
     ensureExIdx()
     slot.rejected = false
+    slot.vetted = false
+    slot.refusal = nil
     discard SSL_set_ex_data(ssl, slotExIdx, cast[pointer](slot))
     if slot.cache.isNil or slot.cache.closed: return
     let s = slot.cache.sessions.getOrDefault(slot.origin, nil)
@@ -1170,7 +1285,8 @@ when defined(ssl):
   proc buildContext(cfg: TlsConfig, alpn: openArray[string]): SslContext =
     ## A verified context with resumption armed (when enabled). Arming happens once
     ## here, not per connection, since the context is shared.
-    result = newTlsContext(cfg, alpn)
+    {.cast(raises: [CatchableError]).}:       # std/net and std/openssl declare `Exception`
+      result = newTlsContext(cfg, alpn)
     if cfg.wantsResume and not cfg.sessionCache.isNil:
       enableResumption(result, cast[TlsSessionCache](cfg.sessionCache))
 
@@ -1227,6 +1343,107 @@ when defined(ssl):
     if store.isNil: return
     for alpn in naviAlpnShapes:
       discard obtainContext(store, cfg, alpn)
+
+  # --- bounding one OpenSSL call -----------------------------------------
+  #
+  # A call into OpenSSL that wants a handshake message or application data goes on for as
+  # long as there are records without any: a HelloRequest, a session ticket, a KeyUpdate.
+  # A server that sends those faster than they are processed would hold the thread, or the
+  # event loop, for ever, and no timeout would get to run. The HelloRequests need not even
+  # be encrypted, so anyone on the path could do it. OpenSSL has no limit for this
+  # (without SSL_MODE_AUTO_RETRY it still skips HelloRequests in a loop), so navi sets one
+  # where all of them have to pass: each BIO an SSL reads from says "would block" once in
+  # `readsPerTurn` reads. OpenSSL then stops as it does when the socket is empty, and
+  # whoever drives it asks `takeCut` whether that is what happened. If so there may be
+  # input left, which no wait for the socket would report: look at the time, let the event
+  # loop have a turn, and call again.
+
+  const
+    readsPerTurn* = 256
+      ## A record takes two reads: 2 MB of full records, or well under a millisecond of
+      ## empty ones.
+    wasCut = high(int)
+    BIO_CB_READ = 2.cint
+    BIO_FLAGS_READ = 1.cint
+    BIO_FLAGS_SHOULD_RETRY = 8.cint
+    BIO_FLAGS_RETRY_MASK = 15.cint       # those two, and the ones for write and special
+
+  type
+    BioLimitApi = object
+      ## Looked up by hand (see `resolveIdentityApi`). A BIO's callback argument holds how
+      ## many reads it has allowed since the last cut, or `wasCut`.
+      setCallbackEx: proc(b: BIO, cb: pointer) {.cdecl, gcsafe, raises: [].}
+      setCallback: proc(b: BIO, cb: pointer) {.cdecl, gcsafe, raises: [].}
+      setArg: proc(b: BIO, arg: pointer) {.cdecl, gcsafe, raises: [].}
+      getArg: proc(b: BIO): pointer {.cdecl, gcsafe, raises: [].}
+      setFlags: proc(b: BIO, flags: cint) {.cdecl, gcsafe, raises: [].}
+      clearFlags: proc(b: BIO, flags: cint) {.cdecl, gcsafe, raises: [].}
+  var
+    bioLimit {.threadvar.}: BioLimitApi
+    bioLimitReady, bioLimitUsable {.threadvar.}: bool
+
+  proc SSL_get_rbio(ssl: SslPtr): BIO {.cdecl, dynlib: DLLSSLName, importc.}
+
+  proc resolveBioLimit(): bool {.raises: [].} =
+    if bioLimitReady: return bioLimitUsable
+    bioLimitReady = true
+    tlsFn(bioLimit.setCallbackEx, "BIO_set_callback_ex")     # OpenSSL 1.1.1, LibreSSL 3.5
+    tlsFn(bioLimit.setCallback, "BIO_set_callback")
+    tlsFn(bioLimit.setArg, "BIO_set_callback_arg")
+    tlsFn(bioLimit.getArg, "BIO_get_callback_arg")
+    tlsFn(bioLimit.setFlags, "BIO_set_flags")
+    tlsFn(bioLimit.clearFlags, "BIO_clear_flags")
+    bioLimitUsable = not (bioLimit.setArg.isNil or bioLimit.getArg.isNil or
+      bioLimit.setFlags.isNil or bioLimit.clearFlags.isNil or
+      (bioLimit.setCallbackEx.isNil and bioLimit.setCallback.isNil))
+    bioLimitUsable
+
+  {.push stackTrace: off.}
+  proc mayRead(b: BIO): bool {.raises: [].} =
+    if not resolveBioLimit(): return true      # (this may be another thread)
+    let reads = cast[int](bioLimit.getArg(b))
+    result = reads == wasCut or reads < readsPerTurn
+    bioLimit.setArg(b, cast[pointer](
+      if not result: wasCut elif reads == wasCut: 1 else: reads + 1))
+    if not result:
+      bioLimit.clearFlags(b, BIO_FLAGS_RETRY_MASK)
+      bioLimit.setFlags(b, BIO_FLAGS_READ or BIO_FLAGS_SHOULD_RETRY)
+
+  # BIO_callback_fn_ex and BIO_callback_fn. The return value stands in for that of the
+  # operation, which is not carried out if it is not positive. `BIO_CB_READ` alone means
+  # "before a read".
+  proc onBioEx(b: BIO, oper: cint, data: pointer, len: csize_t, argi: cint, argl: clong,
+               ret: cint, processed: pointer): clong {.cdecl, raises: [].} =
+    if oper == BIO_CB_READ and not mayRead(b): -1.clong else: clong(ret)
+
+  proc onBio(b: BIO, oper: cint, data: pointer, argi: cint, argl: clong,
+             ret: clong): clong {.cdecl, raises: [].} =
+    if oper == BIO_CB_READ and not mayRead(b): -1.clong else: ret
+  {.pop.}
+
+  proc limitReads(ssl: SslPtr) =
+    ## Bound what one call may take from the BIO that `ssl` reads from.
+    if not resolveBioLimit():
+      fail("the loaded TLS library cannot be kept from reading without end; " &
+           "install OpenSSL 3")
+    let bio = SSL_get_rbio(ssl)
+    if bio.isNil: fail("the TLS session has nothing to read from")
+    bioLimit.setArg(bio, nil)
+    if not bioLimit.setCallbackEx.isNil:
+      bioLimit.setCallbackEx(bio, cast[pointer](onBioEx))
+    else: bioLimit.setCallback(bio, cast[pointer](onBio))
+
+  proc takeCut*(ssl, hop: SslPtr): bool {.raises: [].} =
+    ## Whether the call that has just come back with WANT_READ was stopped by the limit, so
+    ## that input may be left in `ssl` or in `hop`, the session with an https:// proxy that
+    ## it runs inside (or nil). Says so once.
+    if not resolveBioLimit(): return false
+    for s in [ssl, hop]:
+      if s.isNil: continue
+      let bio = SSL_get_rbio(s)
+      if bio.isNil: continue
+      if cast[int](bioLimit.getArg(bio)) == wasCut: result = true
+      bioLimit.setArg(bio, nil)
 
   # --- per-connection handshake ------------------------------------------
 
@@ -1349,6 +1566,90 @@ when defined(ssl):
     sslSetHostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS)
     sslSet1Host(ssl, name.cstring) == 1
 
+  proc SSL_set_verify(ssl: SslPtr, mode: cint, callback: pointer)
+    {.cdecl, dynlib: DLLSSLName, importc.}
+
+  proc prepare(ssl: SslPtr, slot: SessionSlot, host: string) =
+    ## What every new SSL needs once it has its BIOs, before the handshake.
+    limitReads(ssl)
+    applySession(ssl, slot)      # present a cached session before the handshake
+    if slot.isNil: return
+    slot.host = host
+    # Without this, a refusal would be ignored in a context that does not verify.
+    # `checkChain` still lets the chain pass there.
+    if not slot.checks.isEmpty: SSL_set_verify(ssl, SSL_VERIFY_PEER, nil)
+
+  # OpenSSL writes to a socket with write(2), which raises SIGPIPE once the peer has gone.
+  # `noSigPipe` (unsent.nim) turns that off for the socket on macOS. Where only a flag of
+  # each send does, the SSL gets a socket BIO of navi's own, which writes with that flag.
+  when defined(posix) and not defined(macosx):
+    type
+      BioMethodNew = proc(typ: cint, name: cstring): PBIO_METHOD {.cdecl, gcsafe, raises: [].}
+      BioMethodGet = proc(m: PBIO_METHOD): pointer {.cdecl, gcsafe, raises: [].}
+      BioMethodSet = proc(m: PBIO_METHOD, f: pointer): cint {.cdecl, gcsafe, raises: [].}
+      BioMethodOf = proc(): PBIO_METHOD {.cdecl, gcsafe, raises: [].}
+      BioFlags = proc(b: BIO, flags: cint) {.cdecl, gcsafe, raises: [].}
+      BioRetry = proc(res: cint): cint {.cdecl, gcsafe, raises: [].}
+
+    const
+      BIO_TYPE_SOCKET = 5 or 0x0400 or 0x0100
+      BIO_C_SET_FD = 104.cint
+      BIO_C_GET_FD = 105.cint
+      BIO_NOCLOSE = 0
+      BIO_RETRY_FLAGS = 0x0f.cint            # which BIO_clear_retry_flags clears
+      BIO_RETRY_WRITE = 0x0a.cint            # which BIO_set_retry_write sets
+
+    var
+      bioClearFlags, bioSetFlags: BioFlags
+      bioShouldRetry: BioRetry
+
+    {.push stackTrace: off, checks: off.}
+    proc writeQuietly(b: BIO, data: cstring, n: cint): cint {.cdecl, gcsafe, raises: [].} =
+      ## BIO_s_socket's write, but for the flag.
+      var fd: cint
+      discard BIO_ctrl(b, BIO_C_GET_FD, 0, cast[cstring](addr fd))
+      errno = 0
+      result = posix.send(SocketHandle(fd), data, n.int, MSG_NOSIGNAL).cint
+      {.cast(gcsafe).}:
+        bioClearFlags(b, BIO_RETRY_FLAGS)
+        if result <= 0 and bioShouldRetry(result) != 0: bioSetFlags(b, BIO_RETRY_WRITE)
+    {.pop.}
+
+    proc quietSocketMethod(): PBIO_METHOD {.raises: [].} =
+      ## BIO_s_socket with `writeQuietly`, or nil with an OpenSSL before 1.1, which has none
+      ## of what it takes: there the program has to ignore SIGPIPE itself.
+      let lib = tlsLib(DLLUtilName)
+      let base = cast[BioMethodOf](lib.tlsSym("BIO_s_socket"))
+      let make = cast[BioMethodNew](lib.tlsSym("BIO_meth_new"))
+      bioClearFlags = cast[BioFlags](lib.tlsSym("BIO_clear_flags"))
+      bioSetFlags = cast[BioFlags](lib.tlsSym("BIO_set_flags"))
+      bioShouldRetry = cast[BioRetry](lib.tlsSym("BIO_sock_should_retry"))
+      if base.isNil or make.isNil or bioClearFlags.isNil or bioSetFlags.isNil or
+         bioShouldRetry.isNil: return nil
+      let fresh = make(BIO_TYPE_SOCKET, "navi socket")
+      if fresh.isNil: return nil
+      proc set(what: string, f: pointer): bool =
+        let setter = cast[BioMethodSet](lib.tlsSym(cstring("BIO_meth_set_" & what)))
+        not setter.isNil and setter(fresh, f) != 0
+      if not set("write", cast[pointer](writeQuietly)): return nil
+      for what in ["read", "puts", "ctrl", "create", "destroy"]:
+        let getter = cast[BioMethodGet](lib.tlsSym(cstring("BIO_meth_get_" & what)))
+        if getter.isNil or not set(what, getter(base())): return nil
+      fresh
+
+    let quietSocket = quietSocketMethod()    # one for the process, and never freed
+
+  proc attachSocket(ssl: SslPtr, fd: SocketHandle) =
+    when defined(posix) and not defined(macosx):
+      if not quietSocket.isNil:
+        let bio = bioNew(quietSocket)
+        if bio.isNil: fail("could not allocate the TLS socket BIO")
+        var handle = fd.cint
+        discard BIO_ctrl(bio, BIO_C_SET_FD, BIO_NOCLOSE, cast[cstring](addr handle))
+        sslSetBio(ssl, bio, bio)             # which owns it now
+        return
+    discard SSL_set_fd(ssl, fd)
+
   proc newClientSsl*(ctx: SslContext, fd: SocketHandle, host: string,
                      verify: bool, slot: SessionSlot = nil): SslPtr =
     ## Create a client SSL bound to `fd`, set SNI (DNS-name hosts only, as
@@ -1364,8 +1665,12 @@ when defined(ssl):
     requireVerifiableHost(host, verify)
     result = SSL_new(ctx.context)
     if result.isNil: fail("SSL_new failed")
-    discard SSL_set_fd(result, fd)
-    applySession(result, slot)   # present a cached session before the handshake
+    try:
+      attachSocket(result, fd)
+      prepare(result, slot, host)
+    except CatchableError:
+      SSL_free(result)
+      raise
     if not nameTo(result, host, verify):
       SSL_free(result)
       fail("could not require the certificate to match " & host)
@@ -1392,7 +1697,7 @@ when defined(ssl):
     if rbio.isNil or wbio.isNil:
       SSL_free(ssl); fail("could not allocate TLS memory BIOs")
     sslSetBio(ssl, rbio, wbio)   # SSL now owns both BIOs (freed by SSL_free)
-    applySession(ssl, slot)      # present a cached session before the handshake
+    prepare(ssl, slot, host)
     if not nameTo(ssl, host, verify):
       SSL_free(ssl)
       fail("could not require the certificate to match " & host)
@@ -1437,7 +1742,7 @@ when defined(ssl):
     discard BIO_ctrl(bio, BIO_C_SET_SSL, BIO_CLOSE, cast[cstring](hop))
     SSL_set_bio(inner, bio, bio)
     owned = inner
-    applySession(inner, slot)
+    prepare(inner, slot, host)
     if not nameTo(inner, host, verify):
       fail("could not require the certificate to match " & host)
     sslSetConnectState(inner)
@@ -1461,10 +1766,11 @@ when defined(ssl):
     ## `ssl` has not asked for yet, and nothing on the socket tells of those. `waiting` is
     ## whether the socket has something to read. It must be non-blocking (or the BIO a
     ## memory one). What this reads is lost, so the caller must not use the connection
-    ## after a false.
+    ## after a false. A peer that has sent more than one call may take is not quiet.
     template holding(): bool = ssl.tlsHolding() or (not hop.isNil and hop.tlsHolding())
     if not waiting and not holding(): return true
     var b: char
+    discard takeCut(ssl, hop)                 # a full turn, whatever was read before
     ErrClearError()
     let n = SSL_read(ssl, addr b, 1)
     if n > 0: return false
@@ -1476,7 +1782,7 @@ when defined(ssl):
         else: false
       else: false
     ErrClearError()
-    blocked and not hopEnded(hop) and not holding()
+    blocked and not takeCut(ssl, hop) and not hopEnded(hop) and not holding()
 
   proc freeFailedSsl*(ssl, hop: SslPtr) {.raises: [].} =
     ## `SSL_free` for a connection attempt that failed, with `hop` the proxy layer
@@ -1529,7 +1835,8 @@ when defined(ssl):
       raise
 
   proc tlsHandshakeError*[E: CatchableError](kind: typedesc[E], ssl: SslPtr,
-                                             host: string, verify: bool): ref E
+                                             host: string, verify: bool,
+                                             slot: SessionSlot = nil): ref CatchableError
       {.raises: [].} =
     ## The error for a handshake `ssl` just failed, in the exception type the calling
     ## backend raises. When verification is on and the handshake failed because the
@@ -1541,6 +1848,13 @@ when defined(ssl):
     ## stored with a cached session, so a reset during a resumption can carry the verdict
     ## of an earlier connection. Hence `failedBecause`, which reads this handshake's
     ## error queue: call this right after the failed SSL call, and before `SSL_free`.
+    ##
+    ## A server that the pins or the callback refused is reported with their own error.
+    if not slot.isNil and not slot.refusal.isNil:
+      result = move slot.refusal
+      rejectSession(slot)
+      result.markCertRejection()
+      return
     result = newException(E, "navi: TLS handshake failed for " & host)
     if verify and failedBecause(SSL_R_CERTIFICATE_VERIFY_FAILED):
       let code = verifyResult(ssl)
@@ -1548,67 +1862,48 @@ when defined(ssl):
         result.msg.add certFailureReason(code)
         result.markCertRejection()
 
-  proc peerSpkiPin(ssl: SslPtr): string =
-    ## Base64 SHA-256 of the peer certificate's SubjectPublicKeyInfo -- the HPKP
-    ## pin form (`openssl ... | openssl dgst -sha256 -binary | base64`). "" when the
-    ## peer presented no certificate or its key could not be encoded.
-    let cert = SSL_get_peer_certificate(ssl)
-    if cert.isNil: return ""
-    defer: X509_free(cert)
-    let pkey = X509_get_pubkey(cert)
-    if pkey.isNil: return ""
-    defer: EVP_PKEY_free(pkey)
-    let n = i2d_PUBKEY(pkey, nil)
-    if n <= 0: return ""
-    var der = newString(n)
-    var p = cast[ptr uint8](addr der[0])
-    if i2d_PUBKEY(pkey, addr p) <= 0: return ""
-    var h = initSha_256()
-    h.update(der)
-    base64.encode(h.digest())
-
   proc postHandshakeVerify*(ssl: SslPtr, host: string, cfg: TlsConfig,
                             slot: SessionSlot = nil)
       {.raises: [CatchableError].} =
     ## Extra peer checks after `verifyPeer`'s chain + hostname verification: SPKI
     ## pinning and the user's verify callback. Both run even when `verify` is off,
     ## so an app that disables chain checking can still pin or inspect the leaf. A
-    ## no-op when neither is configured. Raises `ValueError` on rejection.
+    ## no-op when neither is configured, or when the handshake has run them already
+    ## (`checkChain`). That leaves the resumed sessions, whose handshake carries neither
+    ## the server's certificate nor the client's. Raises `ValueError` on rejection.
     ##
     ## Pass the connection's `slot` so a rejection also drops whatever session this
     ## peer got cached for the origin, and keeps a late TLS 1.3 ticket out of it
     ## (`rejectSession`, issue #440). Optional only so the interop tests can call it
     ## without a cache.
+    let checks = cfg.peerChecks
+    if checks.isEmpty or (not slot.isNil and slot.vetted): return
     try:
-      if cfg.pinnedKeys.len > 0:
-        let pin = peerSpkiPin(ssl)
-        if pin.len == 0 or pin notin cfg.pinnedKeys:
-          fail("certificate public key does not match any pin for " & host)
-      if cfg.verifyCallback != nil:
-        let cert = SSL_get_peer_certificate(ssl)
-        if cert.isNil: fail("server presented no certificate")
-        let der = certDer(cert)
-        X509_free(cert)
-        if not cfg.verifyCallback.accepts(der):
-          fail("the verify callback rejected the certificate for " & host)
+      let cert = SSL_get_peer_certificate(ssl)
+      if cert.isNil: fail("server presented no certificate")
+      defer: X509_free(cert)
+      checks.run(cert, host)
     except CatchableError as e:
       rejectSession(slot)
       e.markCertRejection()
       raise
 
-  type TlsWait* = proc(fd: SocketHandle, forWrite: bool): bool {.closure, gcsafe,
+  type
+    TlsWaitFor* = enum twRead, twWrite, twNothing
+      ## `twNothing`: only look whether there is time left (see `takeCut`).
+    TlsWait* = proc(fd: SocketHandle, what: TlsWaitFor): bool {.closure, gcsafe,
                                                                 raises: [CatchableError].}
     ## Readiness wait that lets `startClientTls` bound a handshake by WALL CLOCK.
-    ## Returns true once `fd` is readable (or writable, when `forWrite`), false when
+    ## Returns true once `fd` is readable (or writable, for `twWrite`), false when
     ## the caller's budget lapsed; it may also raise the caller's own timeout
     ## instead. A blocking socket cannot express this on its own: SO_RCVTIMEO bounds
     ## each recv, and a peer trickling one byte just inside every window restarts it
     ## indefinitely, so the handshake outlives the connect budget (issue #452).
 
   proc driveClientTls*(ssl: SslPtr, fd: SocketHandle, host: string, verify: bool,
-                       wait: TlsWait = nil) =
+                       wait: TlsWait = nil, slot: SessionSlot = nil, hop: SslPtr = nil) =
     ## The handshake loop of the sync backend, for a connection straight to the peer
-    ## and for one inside an https:// proxy's session alike. See `startClientTls` for
+    ## and for one inside an https:// proxy's session (`hop`) alike. See `startClientTls` for
     ## `wait`. The caller runs `verifyPeer` and frees `ssl` on failure.
     if not wait.isNil: fd.setBlocking(false)
     defer:
@@ -1625,10 +1920,13 @@ when defined(ssl):
         # `wait` normally raises the caller's TimeoutError when the budget is
         # spent; a plain `false` (a bare readiness wait that just expired) is the
         # same verdict, so report it rather than spinning.
-        if not wait.isNil and not wait(fd, err == SSL_ERROR_WANT_WRITE):
+        let what = if err == SSL_ERROR_WANT_WRITE: twWrite
+                   elif takeCut(ssl, hop): twNothing
+                   else: twRead
+        if not wait.isNil and not wait(fd, what):
           fail("TLS handshake timed out for " & host)
       else:
-        raise tlsHandshakeError(ValueError, ssl, host, verify)
+        raise tlsHandshakeError(ValueError, ssl, host, verify, slot)
 
   proc startClientTls*(ctx: SslContext, fd: SocketHandle, host: string,
                        verify: bool, slot: SessionSlot = nil,
@@ -1648,6 +1946,6 @@ when defined(ssl):
     var ok = false
     defer:
       if not ok: SSL_free(result)
-    driveClientTls(result, fd, host, verify, wait)
+    driveClientTls(result, fd, host, verify, wait, slot)
     verifyPeer(result, host, verify, slot)   # a rejection also evicts the session
     ok = true

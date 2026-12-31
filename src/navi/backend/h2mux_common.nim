@@ -2,8 +2,8 @@
 ## and `h2mux_chronos.nim` (chronos). The includer imports its own async runtime and its
 ## backend `Conn` (aliased `be`) first, so `Future`, `newFuture`, `await`, `{.async.}` and
 ## the transport ops resolve per backend, and defines before this fragment what the two runtimes do
-## not have in common: `yieldTurn`, `detach`, `settles`, `outlasting`, `firstOf`,
-## `readInGrace`, `hangUp`, `onPulled` and `dropPull`.
+## not have in common: `yieldTurn`, `detach`, `settles`, `outlasting`, `firstOf`, `lands`,
+## `dropRead`, `hangUp`, `onPulled` and `dropPull`.
 ##
 ## Not a standalone module: it references symbols the includer imports, so do not
 ## `nim check` it directly.
@@ -60,7 +60,10 @@ type
     streamed: bool           ## the body is staged piece by piece once the stream is open
     sink: bool               ## the response body is read with `readChunk`, which paces the
                              ## peer: the receive window opens as the chunks are taken
-    headersIn: bool          ## `sink` only: `resp` has the status and headers
+    headersIn: bool          ## `sink`, or `unwanted`: `resp` has the status and headers
+    superseded: Superseded   ## asked once the headers are in, if there is one
+    unwanted: bool           ## what it said: the headers are all of the response that
+                             ## counts, so `error` does not either once they are in
     chunks: Deque[string]    ## `sink` only: body that `readChunk` has yet to take, one
                              ## entry per read off the socket, so that it is handed on in
                              ## the steps it came in
@@ -68,13 +71,18 @@ type
                              ## request (`maxResponseBytes` is live configuration, and
                              ## clients configured differently share a connection, #466);
                              ## -1 for the connection's default
+    decompress: bool         ## decode content-encoding in `readChunk`; as for `cap`
     decoder: CappedDecoder   ## `sink` only, from the first chunk on (`decoding`)
     decoding: bool
     unacked: int             ## `sink` only: bytes in the decoder, which are given back to
                              ## the peer's window once all they decode to was taken
+    begun: MonoTime          ## when the request was put in line
     changed: Future[void]    ## whoever waits for the response is parked here
+    since: MonoTime          ## ... since then
     pulled: Future[void]     ## and here the upload that waits for its producer
     framed: int              ## `over` only: what `H2Conn.bodySent` had come to by then
+  Superseded* = proc(head: H2Response): bool {.closure, gcsafe, raises: [].}
+    ## Whether nobody will want the body of the response with these headers.
   LateTrailers* = proc(): seq[(string, string)] {.closure, gcsafe,
                                                  raises: [CatchableError].}
     ## The request trailers, asked for once the body producer has ended.
@@ -82,6 +90,7 @@ type
     ## Someone who waits for request DATA to be written (see `written`).
     stream: H2Stream
     goal: int                ## in terms of `H2Conn.bodySent`, or `wholeRequest`
+    since: MonoTime
     done: Future[bool]       ## false if the stream ended first
   H2Mux* = ref object
     transport: be.Conn
@@ -93,7 +102,7 @@ type
     pumping: bool            ## the pump runs, or has failed and will not run again
     sends: seq[SendWait]
     wrote: Future[void]      ## the reader, waiting for the pump to get on
-    decompress: bool         ## decode content-encoding in `readChunk`
+    decompress: bool         ## default for `H2Stream.decompress`
     cap: int                 ## default for `H2Stream.cap`: `maxResponseBytes` of whoever
                              ## opened the connection
     alive: bool
@@ -123,10 +132,13 @@ type
                                 ## keepalive tick (any frame proves liveness)
     pingOutstanding: bool       ## a keepalive PING is awaiting any inbound frame
     idleSince: MonoTime         ## since when nobody has used it (see `idleMs`)
+    inVain: MonoTime            ## if not 0: since when the peer has not answered somebody
+                                ## who has given up since (see `arrives`)
     drainSpent: int             ## body bytes `readChunk` has handed out (across every
                                 ## stream on this mux) since a body puller last parked
                                 ## or yielded; see the turn budget above (#461)
     readTimedOut: bool          ## `readerError` is that of `timeouts.read`
+    pingLost: bool              ## ... or of a peer that answered no PING
     readerError: string         ## why the reader stopped, unless the peer just closed:
                                 ## a transport read error, a runtime fault. Appended to
                                 ## the connection-closed failure, so that the two can be
@@ -192,6 +204,7 @@ proc parked(st: H2Stream): Future[void] =
   ## which runs only while they wait, cannot get in between.
   result = newFuture[void]("h2mux.stream")
   st.changed = result
+  st.since = getMonoTime()
 
 const wholeRequest = high(int)
   ## The goal of someone who waits for the end of the request.
@@ -239,10 +252,21 @@ proc settle(mux: H2Mux, st: H2Stream, error: ref CatchableError = nil,
 
 # --- the pump -----------------------------------------------------------
 
-proc notSent(mux: H2Mux): ref CatchableError {.gcsafe, raises: [].} =
+proc waitedMs(since: MonoTime): int = int((getMonoTime() - since).inMilliseconds)
+
+proc timedOut(mux: H2Mux, st: H2Stream): bool =
+  ## Whether `st` waited for `timeouts.read` in vain. It may also have come a moment before
+  ## others had, and then the connection is just gone.
+  mux.readTimedOut and (mux.h2.responseBegan(st.id) or
+                        st.begun.waitedMs >= mux.transport.readMs)
+
+proc notSent(mux: H2Mux, st: H2Stream = nil): ref CatchableError {.gcsafe, raises: [].} =
   ## A request that cannot start on this connection. Nothing of it was sent, so it may be
-  ## replayed on another, unless the client is closed.
+  ## replayed on another, unless the client is closed. One that stood in line until the read
+  ## limit was up has timed out all the same.
   if mux.clientClosed: closedError()
+  elif st != nil and mux.timedOut(st):
+    newException(response.TimeoutError, mux.readerError)
   else:
     newException(UnprocessedError, "navi: http/2 request not processed: " &
       "the connection was closing before it could be sent")
@@ -256,7 +280,7 @@ proc refuseWaiting(mux: H2Mux) =
   let refused = move mux.waiting
   mux.waiting = initDeque[H2Stream]()
   mux.givenUp = 0
-  for st in refused: mux.settle(st, mux.notSent())
+  for st in refused: mux.settle(st, mux.notSent(st))
 
 proc open(mux: H2Mux, st: H2Stream, outbuf: var string) =
   ## Frame the start of `st`. From here on it counts as sent.
@@ -326,6 +350,9 @@ proc kick(mux: H2Mux) {.gcsafe, raises: [].} =
   mux.pumping = true
   detach mux.pump()
 
+proc waitedInVain(mux: H2Mux, since: MonoTime) =
+  if mux.inVain == MonoTime() or since < mux.inVain: mux.inVain = since
+
 proc written(mux: H2Mux, st: H2Stream, goal: int): Future[bool] {.async.} =
   ## Wait until the first `goal` bytes of the request body (0: its header block) are
   ## written. False if the stream ended before they were framed, or the write failed.
@@ -333,9 +360,11 @@ proc written(mux: H2Mux, st: H2Stream, goal: int): Future[bool] {.async.} =
   if st.over and (mux.writeFailed or not mux.framed(st, goal)): return false
   if not mux.pumping and mux.framed(st, goal): return true
   let done = newFuture[bool]("h2mux.written")
-  mux.sends.add SendWait(stream: st, goal: goal, done: done)
+  let since = getMonoTime()
+  mux.sends.add SendWait(stream: st, goal: goal, since: since, done: done)
   try: return await done
   except CatchableError as e:            # cancelled
+    mux.waitedInVain(since)
     mux.sends.keepItIf(it.done != done)
     raise e
 
@@ -350,6 +379,8 @@ proc resetError(mux: H2Mux, st: H2Stream): ref CatchableError {.gcsafe, raises: 
   ## The exception a RST_STREAM maps to. Read before `takeResponse` clears the flags.
   if mux.h2.streamTooLarge(st.id):
     newException(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
+  elif mux.h2.streamFieldsTooLarge(st.id):
+    newException(HeaderTooLargeError, h2FieldsTooLargeErr)
   elif mux.h2.streamUnprocessed(st.id): mux.unprocessed(st)
   else: newException(IOError, "navi: http/2 stream reset")
 
@@ -357,11 +388,14 @@ proc connDeathError(mux: H2Mux, st: H2Stream): ref CatchableError {.gcsafe, rais
   ## What the end of the connection means for `st`. The first of these that applies:
   ##   * `close` was called: a plain `IOError`, or `ClientClosedError`. The client tore
   ##     the connection down, nothing is retryable.
-  ##   * nothing of the request was sent: `UnprocessedError`, retryable for any method.
+  ##   * nothing of the request was sent: `UnprocessedError`, retryable for any method,
+  ##     unless it waited in line for `timeouts.read` (below).
   ##   * the peer broke the protocol (`connError`): an `IOError` that says how.
   ##   * the peer said that it did not process it: `UnprocessedError`.
   ##   * the peer STOPPED TAKING DATA (`stalled`): a `TimeoutError`, as on h1. Which
   ##     stream's bytes were stuck does not matter, one connection carries them all.
+  ##   * it was SILENT for `timeouts.read`: a `TimeoutError` as well, and as on h1 only
+  ##     `retry.limit` allows another attempt. A slow server is not a closed connection.
   ##   * a response BEGAN, if only with a 1xx: a plain `IOError`. The peer demonstrably
   ##     started responding, so a replay could double-apply.
   ##   * else the ambiguous keep-alive race: something was sent, no response began.
@@ -371,11 +405,12 @@ proc connDeathError(mux: H2Mux, st: H2Stream): ref CatchableError {.gcsafe, rais
   if mux.deliberateClose:
     if mux.clientClosed: return closedError()
     return newException(IOError, "navi: connection closed")
-  if st.id == 0: return mux.notSent()
+  if st.id == 0: return mux.notSent(st)
   if mux.h2.connError.len > 0:
     return newException(IOError, "navi: http/2 " & mux.h2.connError)
   if mux.h2.streamUnprocessed(st.id): return mux.unprocessed(st)
   if mux.stalled.len > 0: return newException(response.TimeoutError, mux.stalled)
+  if mux.timedOut(st): return newException(response.TimeoutError, mux.readerError)
   let why = if mux.readerError.len > 0: msg & " (reader: " & mux.readerError & ")" else: msg
   if mux.h2.responseBegan(st.id): newException(IOError, why)
   else: newException(KeepAliveRaceError, why)
@@ -385,6 +420,10 @@ proc giveUp(mux: H2Mux, st: H2Stream, error: ref CatchableError) {.gcsafe, raise
   ## for a stream that was never opened is a connection error (RFC 9113 6.4), which takes
   ## every other stream down.
   try:
+    if not st.over:
+      if st.changed != nil: mux.waitedInVain(st.since)
+      for w in mux.sends:
+        if w.stream == st: mux.waitedInVain(w.since)
     if not st.over and st.id != 0 and mux.alive:
       mux.noteFramed(st)
       mux.control.add mux.h2.resetStream(st.id)
@@ -416,6 +455,16 @@ proc advance(mux: H2Mux, st: H2Stream) =
   ## is still handed out, and then the error. Not if the reset is navi's own, unless `st`
   ## is a tunnel: the messages that came before the peer's mistake are whole.
   let h2 = mux.h2
+  if st.superseded != nil and not st.headersIn and h2.headersReady(st.id):
+    if st.superseded(h2.peekResponse(st.id)):
+      st.unwanted = true
+      st.headersIn = true
+      st.resp = h2.respSnapshot(st.id)
+      st.wake()
+      if not mux.framed(st, wholeRequest):     # nor the rest of the request
+        mux.giveUp(st, nil)
+        return
+    st.superseded = nil
   if h2.streamReset(st.id) and not (st.tunnel or h2.streamResetByPeer(st.id)):
     let error = mux.resetError(st)
     mux.noteFramed(st)
@@ -447,6 +496,7 @@ proc advance(mux: H2Mux, st: H2Stream) =
 
 proc received(mux: H2Mux, chunk: string) =
   mux.sawFrameSinceTick = true             # inbound bytes: liveness for the keepalive
+  mux.inVain = MonoTime()
   let answers = mux.h2.receive(chunk)
   if not mux.writeFailed: mux.control.add answers
   if mux.h2.sawPeerSettings: finish mux.settingsSeen   # for a waiting Extended CONNECT
@@ -493,14 +543,53 @@ proc close*(mux: H2Mux, clientClosed = false) {.async.} =
     # that this appends (issue #468).
     await outlasting(mux.readerDone)
 
+proc anyoneFor(mux: H2Mux, ms: int): int =
+  ## For how much of `ms` nobody has yet waited for the peer: 0 if somebody has all that
+  ## time, for the response, more of it, or room to send.
+  result = ms
+  for st in mux.streams.values:
+    if st.changed != nil: result = min(result, ms - st.since.waitedMs)
+  for w in mux.sends: result = min(result, ms - w.since.waitedMs)
+  for st in mux.waiting:
+    if st.changed != nil: result = min(result, ms - st.since.waitedMs)
+  result = max(result, 0)
+
+proc arrives(mux: H2Mux, read: Future[string]): Future[bool] {.async.} =
+  ## Wait for `read` within `timeouts.read`, which raises. That counts only while somebody
+  ## waits for the peer: a request that comes after a long silence has all of it, and a
+  ## WebSocket or a download that nobody reads just now does not end. A connection with no
+  ## stream on it does. False if the grace after a GOAWAY is over.
+  ##
+  ## If each gives up before its time is up (`timeouts.total`, a cancel), none sees the
+  ## limit through. The connection then takes no new requests, or a peer that has gone dark
+  ## would get every one of them, for ever.
+  let ms = mux.transport.readMs
+  let inGrace = mux.h2.goneAway and mux.activeStreams > 0
+  let graceEnds = deadlineAfter(goAwayGraceMs)
+  if ms <= 0 and not inGrace: return true
+  var limit = mux.transport.readLimit
+  while true:
+    var wait = if ms > 0: limit.waitMs else: goAwayGraceMs
+    if inGrace: wait = min(wait, max(remainingMs(graceEnds), 1))
+    if await lands(read, wait): return true
+    if ms > 0 and mux.transport.readExpired(limit):
+      let left = if mux.activeStreams == 0: 0 else: mux.anyoneFor(ms)
+      if left == 0:
+        await dropRead(mux.transport, read)
+        raise newException(response.TimeoutError, readTimeoutMsg(ms))
+      limit.renew(left)
+      if mux.inVain != MonoTime() and mux.inVain.waitedMs >= ms: mux.retired = true
+    if inGrace and remainingMs(graceEnds) <= 0:
+      await dropRead(mux.transport, read)
+      return false
+
 proc reader(mux: H2Mux) {.async.} =
   var spent = 0      # bytes read without the read parking since the last turn (#461)
   try:
     while mux.alive:
-      let read = be.recvSome(mux.transport)
+      let read = be.recvKept(mux.transport)
       if not read.finished: spent = 0      # the read parks: the loop turns anyway
-      if mux.h2.goneAway and mux.activeStreams > 0:
-        if not await readInGrace(mux.transport, read, goAwayGraceMs): break
+      if not read.finished and not await mux.arrives(read): break
       let chunk = await read
       if chunk.len == 0 or not mux.alive: break
       mux.received(chunk)
@@ -521,8 +610,14 @@ proc reader(mux: H2Mux) {.async.} =
         await yieldTurn()
         sliceRestart()                            # the loop just turned
   except CatchableError as e:
-    mux.readerError = e.msg
-    mux.readTimedOut = e of response.TimeoutError
+    if not mux.pingLost:
+      # (Without the trace that asyncdispatch appends to the message of a debug build.)
+      mux.readerError = e.msg
+      let trace = mux.readerError.find("\nAsync traceback:")
+      if trace >= 0: mux.readerError.setLen(trace)
+      mux.readTimedOut = e of response.TimeoutError
+  if mux.stalled.len == 0 and mux.transport.peerStalled:     # (the pump is yet to say so)
+    mux.stalled = writeTimeoutMsg(mux.transport.readMs)
   mux.failAll()
   mux.control.setLen(0)
   try: await mux.closeTransport()
@@ -561,6 +656,8 @@ proc keepAlive(mux: H2Mux) {.async.} =
         of qsWait: continue                   # its answer is due only behind that upload
         of qsDead:                            # pinged last interval, still silent
           mux.alive = false
+          mux.readerError = "navi: http/2 keepalive timed out"
+          mux.pingLost = true
           be.shutdownConn(mux.transport)      # wake the reader; it fails streams + closes
           break
         of qsPing: discard
@@ -656,13 +753,18 @@ proc start(mux: H2Mux, headers: seq[(string, string)], body: string,
   ## MAX_CONCURRENT_STREAMS allows, so a burst of requests is queued, not refused.
   throwIfCancelled(abort)
   if not mux.takesRequests: raise mux.notSent()
-  result = H2Stream(head: headers, streamed: streamed, sink: sink, cap: cap)
+  result = H2Stream(head: headers, streamed: streamed, sink: sink, cap: cap,
+                    decompress: mux.decompress, begun: getMonoTime())
   if not streamed:
     result.body = body
     result.trailers = trailers
   mux.waiting.addLast result
   mux.idleSince = getMonoTime()
   mux.kick()
+
+proc decode*(st: H2Stream, on: bool) = st.decompress = on
+  ## Whether `readChunk` decodes, if that is not to be up to who opened the connection.
+  ## Before the first chunk.
 
 proc armAbort(mux: H2Mux, st: H2Stream, abort: CancelToken): int =
   if not abort.isNil:
@@ -699,11 +801,12 @@ proc upload(mux: H2Mux, st: H2Stream, bodyStream: BodyProducer,
     try:
       {.cast(gcsafe).}:
         {.cast(raises: [CatchableError]).}:
-          if asyncStream != nil:
-            let pull = asyncStream()
-            if not pull.finished and not await st.pulledInTime(pull): return
-            chunk = await pull
-          else: chunk = bodyStream()
+          holdingDefects:
+            if asyncStream != nil:
+              let pull = asyncStream()
+              if not pull.finished and not await st.pulledInTime(pull): return
+              chunk = await pull
+            else: chunk = bodyStream()
     except CatchableError as e:
       raiseCancellation(e)
       if st.over: return                       # it is the outcome that counts by now
@@ -740,20 +843,42 @@ template carryOut(mux: H2Mux, st: H2Stream, bodyStream, asyncStream, requestTrai
         proc(): seq[(string, string)] {.gcsafe, raises: [].} = fields)
     awaitHead(st)
 
+proc discardBody*(mux: H2Mux, st: H2Stream) {.async.} =
+  ## End a stream whose headers are in, but whose body nobody wants: with its last frames
+  ## if they come soon, else with a reset.
+  if not st.over and mux.framed(st, wholeRequest) and mux.h2.skim(st.id, maxDiscardBytes):
+    let ends = deadlineAfter(discardMs)
+    try:
+      while not st.over:
+        let leftMs = remainingMs(ends)
+        if leftMs <= 0 or not await settles(st.parked(), leftMs): break
+    except CatchableError as e:
+      mux.giveUp(st, e)
+      raise e
+  mux.dropStream(st)
+
 proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
               bodyStream: BodyProducer = nil,
               trailers: seq[(string, string)] = @[],
               asyncStream: be.AsyncBodyProducer = nil,
-              cap = -1, abort: CancelToken = nil): Future[ref H2Response] {.async.} =
+              cap = -1, abort: CancelToken = nil,
+              superseded: Superseded = nil): Future[ref H2Response] {.async.} =
   ## Send a request and wait for the whole response, which is a `ref` because a future
   ## would copy the body. When `bodyStream` is set the body is
   ## streamed chunk by chunk instead of `body`; `asyncStream` (awaited per chunk) outranks
   ## both. `cap` is the requesting client's `maxResponseBytes` (see `H2Stream.cap`).
   ## `abort` (`Request.abort`) gives the request up.
+  ##
+  ## If `superseded` holds for the headers, they are all there is to the response, and it
+  ## does not matter how it goes on.
   let st = mux.start(headers, body, trailers, bodyStream != nil or asyncStream != nil,
                      sink = false, cap, abort)
+  st.superseded = superseded
   mux.carryOut(st, bodyStream, asyncStream, trailers, abort)
-  if st.error != nil: raise st.error
+  if st.unwanted:
+    mux.whileWanted(st, abort): await mux.discardBody(st)
+    throwIfCancelled(abort)
+  elif st.error != nil: raise st.error
   new result
   result[] = move st.resp
 
@@ -860,7 +985,7 @@ proc readChunk*(mux: H2Mux, st: H2Stream): Future[string] {.async.} =
         mux.drainSpent += raw.len
         if not st.decoding:
           st.decoding = true
-          st.decoder = initCappedDecoder(mux.decompress,
+          st.decoder = initCappedDecoder(st.decompress,
                                          if st.cap >= 0: st.cap else: mux.cap)
         st.unacked += raw.len
         st.decoder.feed(raw, st.resp.headers.contentEncoding)
@@ -899,10 +1024,10 @@ proc drainDownload*(mux: H2Mux, st: H2Stream, sink: BodySink): Future[void] {.as
 
 proc tunnelEnd*(mux: H2Mux, e: ref CatchableError): ref CatchableError =
   ## What the failure `e` of a tunnel means: a `TimeoutError` if the peer was silent for
-  ## `timeouts.read` or has stopped taking data, nil if the tunnel or its connection is
-  ## simply gone (reset, GOAWAY, hung up), else `e`.
+  ## `timeouts.read`, answered no PING or has stopped taking data, nil if the tunnel or its
+  ## connection is simply gone (reset, GOAWAY, hung up), else `e`.
   if e of response.TimeoutError: e
-  elif mux.readTimedOut: newException(response.TimeoutError, mux.readerError)
+  elif mux.pingLost: newException(response.TimeoutError, mux.readerError)
   elif mux.readerError.len > 0: e                  # say, a TLS record that is corrupt
   elif e of IOError: nil
   else: e
@@ -915,14 +1040,15 @@ proc openConnect*(mux: H2Mux, headers: seq[(string, string)]): Future[H2Stream] 
   ## (RFC 8441), so an origin that does not support it fails fast and clearly.
   await mux.settingsSeen
   if not mux.alive:
-    let e = newException(IOError, "navi: http/2 connection closed")
-    raise (if mux.readTimedOut: mux.tunnelEnd(e) else: e)
+    if mux.readTimedOut or mux.pingLost:
+      raise newException(response.TimeoutError, mux.readerError)
+    raise newException(IOError, "navi: http/2 connection closed")
   if not mux.h2.peerAllowsConnect:
     raise newException(ProtocolError,
       "navi: server does not support WebSocket over HTTP/2 " &
       "(no SETTINGS_ENABLE_CONNECT_PROTOCOL); use an h1 WebSocket")
   try: return await mux.sendAndReadHeaders(headers, "", connectTunnel = true)
-  except IOError as e: raise (if mux.readTimedOut: mux.tunnelEnd(e) else: e)
+  except IOError as e: raise (if mux.pingLost: mux.tunnelEnd(e) else: e)
 
 proc tunnelSend*(mux: H2Mux, st: H2Stream, data: string) {.async.} =
   ## Send `data` as DATA frames on a tunnel stream (never END_STREAM) and wait until it is

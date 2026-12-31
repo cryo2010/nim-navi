@@ -14,12 +14,16 @@ Only idempotent verbs are retried by default: `GET`, `HEAD`, `PUT`, `DELETE` and
 
 ```nim
 api.config.retry.limit = 5                 # attempts after the first; 0 disables retries
-api.config.retry.methods = {GET, HEAD}     # verbs that may be retried
+api.config.retry.methods = {GET, HEAD}     # the only verbs that are retried
 api.config.retry.statuses = @[429, 503]    # statuses that trigger a retry
 api.config.retry.maxDelay = 30_000         # longest wait between attempts, in ms
 ```
 
-`maxDelay` also clamps `Retry-After`, so a server cannot park the client for hours.
+An `Idempotency-Key` header does not make `limit` apply to another verb. To have such a `POST` retried, add
+`POST` to `methods`.
+
+`maxDelay` also clamps `Retry-After`, so a server cannot park the client for hours. With 0 there is no wait at
+all.
 
 To give up on a slow attempt and try again, set [`timeouts.attempt`](/guide/timeouts#per-attempt).
 
@@ -32,7 +36,8 @@ and without telling you, if that is safe:
 - the method is idempotent, or
 - the request carries an `Idempotency-Key`, or
 - the server proved that it did not process the request: an HTTP/2 or HTTP/3 stream it refused, or one that
-  its GOAWAY leaves out. That allows it for any method, up to twice per attempt.
+  its GOAWAY leaves out. That allows it for any method, up to twice per attempt, and also for a request
+  on a connection that is new.
 
 If that does not help either, the request fails with the error of the last try, such as
 `UnprocessedError`, whose message says why. This holds for `request()` and `stream()` on every protocol.

@@ -59,6 +59,11 @@ const defaultMaxHeaderList* = 256 * 1024
   ## small header block of indexed references cannot amplify into a huge
   ## allocation (HPACK bomb).
 
+const maxCopied = 4 * 1024 * 1024
+  ## What the literals of one header block may decode to. Two octets can put a copy of a
+  ## name of 4 KB in the dynamic table, and that work has to be done even for a list that is
+  ## over the limit. No block that the connection takes gets here in any other way.
+
 proc initHpackDecoder*(maxSize = defaultTableSize, maxList = defaultMaxHeaderList): HpackDecoder =
   result.dyn.maxSize = maxSize
   result.dyn.hardMax = maxSize
@@ -178,16 +183,35 @@ proc decodeLiteral(dec: var HpackDecoder, data: string, i: var int,
   let name = if nameIndex == 0: decodeString(data, i) else: dec.lookup(nameIndex)[0]
   result = (name, decodeString(data, i))
 
-proc decode*(dec: var HpackDecoder, headerBlock: string): seq[HeaderPair] =
+proc size(pair: HeaderPair): int = pair[0].len + pair[1].len + entryOverhead
+
+proc sizeAt(dec: HpackDecoder, index: int): int =
+  ## What an indexed field adds to the list.
+  if index in 1 .. 61: staticTable[index].size
+  elif index >= 62 and index - 62 < dec.dyn.entries.len: dec.dyn.entries[index - 62].size
+  else: raise newException(ValueError, "hpack: invalid table index " & $index)
+
+proc decode*(dec: var HpackDecoder, headerBlock: string, fields: var seq[HeaderPair],
+             keep = true): bool =
+  ## Decode a whole header block into `fields`. False if the list is over the limit, and
+  ## then there are none: the block is still decoded to its end, since the ones that follow
+  ## on the connection need the dynamic table that it leaves. Without `keep` that is all
+  ## that happens. Raises `ValueError` for a block that is malformed.
   var i = 0
   var listSize = 0
+  var copied = 0
+  result = keep
   var seenField = false
   while i < headerBlock.len:
     let b = uint8(headerBlock[i])
     var pair: HeaderPair
-    var emit = true
     if (b and 0x80) != 0:                      # indexed header field
-      pair = dec.lookup(decodeInteger(headerBlock, i, 7))
+      let index = decodeInteger(headerBlock, i, 7)
+      # Looked at before it is copied, so an indexed-reference bomb costs next to nothing.
+      let size = dec.sizeAt(index)
+      if result:                       # (or it could overflow where an int has 32 bits)
+        listSize += size
+        if listSize <= dec.maxList: pair = dec.lookup(index)
     elif (b and 0x40) != 0:                    # literal, incremental indexing
       pair = dec.decodeLiteral(headerBlock, i, 6)
       dec.dyn.add(pair[0], pair[1])
@@ -199,18 +223,27 @@ proc decode*(dec: var HpackDecoder, headerBlock: string): seq[HeaderPair] =
         raise newException(ValueError,
           "hpack: dynamic table size update after a header field")
       dec.dyn.resize(decodeInteger(headerBlock, i, 5))
-      emit = false
+      continue
     else:                                       # literal, without/never indexed
       pair = dec.decodeLiteral(headerBlock, i, 4)
-    if emit:
-      seenField = true
-      # Bound the decoded list before appending, so an indexed-reference bomb
-      # raises at ~maxList octets instead of expanding without limit.
-      listSize += pair[0].len + pair[1].len + entryOverhead
-      if listSize > dec.maxList:
-        raise newException(ValueError, "hpack: decoded header list exceeds " &
-          $dec.maxList & " octets")
-      result.add pair
+    seenField = true
+    if (b and 0x80) == 0:
+      listSize += pair.size
+      copied += pair[0].len + pair[1].len
+      if copied > maxCopied:
+        raise newException(ValueError, "hpack: the header block decodes to more than " &
+          $maxCopied & " octets")
+    if not result: continue
+    if listSize > dec.maxList:
+      result = false
+      fields.reset()
+    else: fields.add pair
+
+proc decode*(dec: var HpackDecoder, headerBlock: string): seq[HeaderPair] =
+  ## The fields of a header block. A list over the limit is a `ValueError` too.
+  if not dec.decode(headerBlock, result):
+    raise newException(ValueError, "hpack: decoded header list exceeds " &
+      $dec.maxList & " octets")
 
 # --- Encoder (RFC 7541 section 6, static-indexed + literals) ---
 

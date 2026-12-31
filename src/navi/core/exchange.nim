@@ -13,7 +13,7 @@ type
   Exchange* = ref object
     toSink*: bool               ## the response body goes to the caller's sink
     cancel*: CancelToken        ## trips when nobody waits for the request any more; may
-                                ## be nil. On chronos the code is cancelled instead, and
+                                ## be nil. On chronos the code is cancelled as well, and
                                 ## on js the call has a scope
     answered*: bool             ## a response came from the network, and not from a
                                 ## middleware

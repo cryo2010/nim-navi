@@ -132,14 +132,15 @@ proc pathMatches(reqPath, cookiePath: string): bool =
            (reqPath.len > cookiePath.len and reqPath[cookiePath.len] == '/')
   false
 
-proc prefixAllows(c: Cookie, secureContext: bool): bool =
+proc prefixAllows(c: Cookie, secureContext, asksForRoot: bool): bool =
   ## RFC 6265bis 5.5 cookie name prefixes (case-insensitive). `__Secure-` demands
   ## the Secure attribute over a secure origin; `__Host-` additionally demands a
-  ## host-only cookie (no Domain) scoped to Path=/. A cookie that claims a prefix
+  ## host-only cookie (no Domain) scoped to Path=/, which it must say itself
+  ## (`asksForRoot`): the default path may be "/" too. A cookie that claims a prefix
   ## it doesn't satisfy is rejected rather than silently downgraded.
   let name = c.name.toLowerAscii
   if name.startsWith("__host-"):
-    return secureContext and c.secure and c.hostOnly and c.path == "/"
+    return secureContext and c.secure and c.hostOnly and asksForRoot
   if name.startsWith("__secure-"):
     return secureContext and c.secure
   true
@@ -155,6 +156,7 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
                  path: defaultPath(reqPath))
   var maxAge = none(int)
   var expiresAt = none(Time)
+  var asksForRoot = false
   var i = 0
   for part in line.split(';'):
     let p = part.strip
@@ -180,6 +182,7 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
           c.domain = d
           c.hostOnly = alone
       of "path":
+        asksForRoot = val == "/"
         if val.startsWith("/") and val.len <= maxCookiePathBytes: c.path = val
       of "secure": c.secure = true
       of "max-age":
@@ -199,7 +202,7 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
     else: c.expires = expiresAt
   # A prefix violation is a rejection (ignore entirely), which takes precedence
   # over a delete: such a Set-Cookie must never touch the store.
-  if not prefixAllows(c, secureContext): verdict = scReject
+  if not prefixAllows(c, secureContext, asksForRoot): verdict = scReject
   # RFC 6265bis 5.7: nothing that came in the clear may claim to be Secure.
   if c.secure and not secureContext: verdict = scReject
   if c.name.len + c.value.len > maxCookieBytes: verdict = scReject

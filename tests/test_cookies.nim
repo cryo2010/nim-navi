@@ -210,6 +210,11 @@ suite "cookie name prefixes (RFC 6265bis 5.5)":
     let jar = stored("__Host-a=1; Secure; Path=/foo", "https://x.test/foo")
     check jar.replayed("https://x.test/foo") == ""
 
+  test "a __Host- cookie should be rejected when it does not say Path=/ itself (#644)":
+    for path in ["", "; Path", "; Path=", "; Path=x", "; Path=/; Path="]:
+      checkpoint path
+      check stored("__Host-a=1; Secure" & path, "https://x.test/x").replayed("https://x.test/") == ""
+
   test "a __Host- cookie should be rejected without the Secure attribute":
     let jar = stored("__Host-a=1; Path=/", "https://x.test/")
     check jar.replayed("https://x.test/") == ""

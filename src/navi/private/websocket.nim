@@ -5,6 +5,7 @@
 # --- WebSocket (RFC 6455) ---
 
 type
+  WebSocket* = WebSocketRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   WsKind = enum wkH1, wkH2, wkH3
   WsH2 = ref object
     ## Blocking driver for a WebSocket-over-h2 tunnel (RFC 8441 Extended CONNECT).
@@ -20,6 +21,8 @@ type
                     ## bounded by the stream receive window, which `h2Recv` acks only
                     ## as the application consumes (the stream is in sink mode)
     eof: bool       ## the peer half-closed the tunnel (its stream ended or was reset)
+    deaf: bool      ## a write failed. What the peer sent before it closed is still to be
+                    ## read, so that ends only the writing
     heard: int      ## how often the socket has brought something, tunnel bytes or not
     stalled: ref CatchableError   ## a write that timed out, which ends the connection
   WsTransport = object
@@ -54,9 +57,12 @@ type
     over: bool                ## nothing more may be received: the caller has closed the
                               ## WebSocket, or its end has been reported
     streaming: bool           ## a `stream(writer)` block is open, its message unfinished
+    partial: bool             ## the message that `stream()` began has not ended yet
+    streamed: int             ## changes when `stream()` begins another and when a part of one
+                              ## is skipped: a `WsReader` with an older number is over
     failure: ref CatchableError  ## what ended the WebSocket, if it was an error: raised
                               ## by every later receive
-  WebSocket* = ref WebSocketObj
+  WebSocketRef = ref WebSocketObj
 
 include navi/private/ws_common
 
@@ -67,6 +73,15 @@ proc takeTunnel(w: WsH2) =
   if w.h2.connError.len > 0 or w.h2.streamEnded(w.sid) or w.h2.streamReset(w.sid):
     w.eof = true
 
+proc answer(w: WsH2, frames: string) =
+  ## Send what the peer is owed: answers, room in a window, DATA it has made room for.
+  if frames.len == 0 or w.deaf or w.stalled != nil: return
+  try: w.sock.sendAll(frames)
+  except TimeoutError as e:               # part of a frame may be out
+    w.stalled = e
+    raise
+  except CatchableError: w.deaf = true
+
 proc advance(w: WsH2, chunk: string) =
   ## Take in what the socket brought ("" at its end): `feed` answers PING /
   ## SETTINGS, replenishes flow-control windows, and releases any window-blocked
@@ -76,13 +91,8 @@ proc advance(w: WsH2, chunk: string) =
     w.eof = true
     return
   let toSend = w.h2.feed(chunk)
-  if toSend.len > 0:
-    try: w.sock.sendAll(toSend)
-    except TimeoutError as e:             # part of a frame may be out
-      w.stalled = e
-      raise
-    except CatchableError: w.eof = true   # what was just read still counts
-  w.takeTunnel()
+  w.takeTunnel()                          # which counts even if the peer takes no more
+  w.answer(toSend)
 
 proc pumpH2(w: WsH2) = w.advance(w.sock.recvSome())
   ## One blocking read, so callers stay in control.
@@ -93,14 +103,16 @@ proc h2Send(w: WsH2, data: string) =
   ## deadlock. Inbound bytes read while waiting are buffered for the next `recv`. Raises
   ## if the tunnel ends before all of `data` is out: `conn` drops the rest then.
   template checkOpen =
-    if w.eof: raise newException(IOError, "navi: websocket h2 tunnel closed by peer")
+    if w.eof or w.deaf or w.stalled != nil:
+      raise newException(IOError, "navi: websocket h2 tunnel closed by peer")
   checkOpen()
   let goal = w.h2.bodySent(w.sid) + data.len       # (nothing is left of an earlier send)
   let first = w.h2.queueSend(w.sid, data)
-  if first.len > 0: w.sock.sendAll(first)
+  w.answer(first)
   while w.h2.bodySent(w.sid) < goal:
     checkOpen()
     w.pumpH2()
+  if w.deaf: checkOpen()
 
 proc takeInbuf(w: WsH2): string =
   ## What has arrived in the tunnel, "" for its end (the transport-EOF signal the frame
@@ -111,16 +123,17 @@ proc takeInbuf(w: WsH2): string =
   result = move(w.inbuf)
   w.inbuf = ""
   if consumed > 0 and not w.eof:
-    let upd = w.h2.ackRecv(w.sid, consumed)   # batched: a WINDOW_UPDATE now and then
-    if upd.len > 0:
-      # The bytes are already out of the buffer, so a failed write must not lose
-      # them: note the dead transport instead and let the next recv report EOF.
-      try: w.sock.sendAll(upd)
-      except CatchableError: w.eof = true
+    # The bytes are out of the buffer already, so a timeout is for the next recv to raise.
+    try: w.answer(w.h2.ackRecv(w.sid, consumed))   # a WINDOW_UPDATE now and then
+    except TimeoutError: discard
+
+proc checkStalled(w: WsH2) =
+  if w.stalled != nil: raise w.stalled.again
 
 proc h2Recv(w: WsH2): string =
   ## The next inbound tunnel chunk, or "" once the peer half-closes.
   while w.inbuf.len == 0 and not w.eof:
+    w.checkStalled()
     w.pumpH2()
   w.takeInbuf()
 
@@ -129,6 +142,7 @@ proc h2RecvWithin(w: WsH2, ms: int): tuple[timedOut: bool, data: string] =
   ## way (a PING, a SETTINGS): they tell nothing of the WebSocket.
   let ends = deadlineAfter(ms)
   while w.inbuf.len == 0 and not w.eof:
+    w.checkStalled()
     let (timedOut, chunk) = w.sock.recvWithin(remainingMs(ends))
     if timedOut: return (true, "")
     w.advance(chunk)
@@ -138,7 +152,7 @@ proc h2Close(w: WsH2) =
   ## Half-close the tunnel (END_STREAM) best-effort, then close the socket. A
   ## WebSocket owns its dedicated h2 connection, so tearing down the socket ends it.
   try:
-    if not w.eof and not w.h2.streamDone(w.sid):
+    if not (w.eof or w.deaf or w.stalled != nil) and not w.h2.streamDone(w.sid):
       let fin = w.h2.finishSend(w.sid)
       if fin.len > 0: w.sock.sendAll(fin)
   except CatchableError: discard
@@ -270,7 +284,7 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
   ## WebSocket over an HTTP/1.1 Upgrade (RFC 6455): the universal transport.
   var conn = connect(u.host, u.port, u.isTls, client.config.tls,
                      tunnelProxy(client.config, u), @[],
-                     client.config.connectMs, client.config.readMs, client.config.totalMs)
+                     client.config.connectMs, client.config.readMs, client.config.streamMs)
   # Close the connection unless the handshake completes -- a send/recv error mid
   # handshake would otherwise leak the socket (and its SSL_CTX for wss).
   var handshakeOk = false
@@ -298,6 +312,7 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
   headEnd += 4
   let head = buf[start ..< headEnd]
   let answer = parseHandshake(head)
+  client.keepCookies(u, answer.headers)
   if not validate101(answer, key):
     raise rejected(answer.status, answer.headers, "websocket upgrade rejected: " &
       head.splitLines[0])
@@ -323,7 +338,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   client.config.checkH2Windows()
   var conn = connect(u.host, u.port, u.isTls, client.config.tls,
                      tunnelProxy(client.config, u), @["h2", "http/1.1"],
-                     client.config.connectMs, client.config.readMs, client.config.totalMs)
+                     client.config.connectMs, client.config.readMs, client.config.streamMs)
   var handshakeOk = false
   defer:
     if not handshakeOk:
@@ -362,6 +377,15 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   # the h1-only handshake fields and the hop-by-hop ones, and adds
   # sec-websocket-version. h2ConnectHeaderList then applies the h2 rules.
   let extra = initHeaders(wsExtraFields(headers))
+  # No stream is opened beyond what the server allows, which may be none for now.
+  while h2.maxConcurrentStreams < 1:
+    let chunk = conn.recvSome()
+    if chunk.len > 0:
+      let toSend = h2.feed(chunk)
+      if toSend.len > 0: conn.sendAll(toSend)
+    if chunk.len == 0 or not h2.canReuse:
+      raise newException(UnprocessedError, "navi: http/2 request not processed: " &
+        "the connection was closing before it could be sent")
   # openTunnelStream gates the receive window (sink mode): without it `feed`
   # replenishes per DATA frame, so a peer flooding the tunnel while a send is blocked
   # on the send window grows `inbuf` without bound (#407). h2Recv acks what the
@@ -371,18 +395,18 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   while not h2.headersReady(sid):        # await the CONNECT response headers
     let chunk = conn.recvSome()
     if chunk.len == 0:
-      raise newException(IOError, "navi: websocket h2 handshake closed by peer")
+      raiseH2Terminal(h2Terminal(h2, sid))     # (as for any other request)
+      break
     let toSend = h2.feed(chunk)
-    if toSend.len > 0:
+    if toSend.len > 0:                   # a refusal may be on its way all the same
       try: conn.sendAll(toSend)
-      except CatchableError:
+      except TimeoutError:
         if not h2.headersReady(sid): raise
+      except CatchableError: discard
     if h2.headersReady(sid): break       # a refusal may end the stream along with it
-    if h2.streamReset(sid):
-      raise newException(IOError, "navi: websocket h2 tunnel reset before it opened")
-    if h2.streamDone(sid):               # fatal conn error or GOAWAY before the 2xx
-      raise newException(IOError, "navi: websocket h2 tunnel closed before it opened")
+    if h2.streamDone(sid): raiseH2Terminal(h2Terminal(h2, sid))
   let answer = h2.respSnapshot(sid)
+  client.keepCookies(u, initHeaders(answer.headers))
   if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
     raise rejected(answer.status, initHeaders(answer.headers),
       "WebSocket over h2 rejected with :status " & $answer.status)
@@ -418,8 +442,9 @@ when defined(naviHttp3):
       let (pump, status, fields) = openWsH3(u.host, u.port, u.host, client.config.tls,
                                     u.requestTarget,
                                     wsExtraFields(headers), client.config.connectMs,
-                                    client.config.readMs, client.config.totalMs,
+                                    client.config.readMs, client.config.streamMs,
                                     u.authority)
+      client.keepCookies(u, initHeaders(fields))
       try:
         if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
           raise rejected(status, initHeaders(fields),
@@ -443,14 +468,19 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## for h3 (RFC 9220, needs `-d:naviHttp3`); both require `wss`. Use `send`,
   ## `receive`, and `close`.
   ##
+  ## The handshake carries `config.headers`, `config.auth` and the client's cookies, as a
+  ## request to the same URL would, and `headers`, which win over those. The cookies that
+  ## the answer sets are kept. Middleware does not apply.
+  ##
   ## `maxMessageBytes` caps a reassembled message: as soon as a frame's header goes past it
   ## `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted
   ## servers, since a peer can otherwise grow one message without bound via continuation
   ## frames: with 0 only a single frame is limited, to 64 MiB. `stream()` has no limit.
   ##
-  ## `config.timeouts.total` bounds the open, then each send; `timeouts.read` bounds a
-  ## `receive` with nothing arriving and a send the peer takes nothing of. A send that
-  ## times out raises `TimeoutError` and ends the WebSocket.
+  ## `config.timeouts.total` and `timeouts.attempt` bound the open, whichever is shorter,
+  ## and `total` then each send; `timeouts.read` bounds a `receive` with nothing arriving
+  ## and a send the peer takes nothing of. A send that times out raises `TimeoutError` and
+  ## ends the WebSocket.
   ##
   ## `keepAlive` (ms, 0 = off) sends a ping after that long with no data *while a
   ## `receive` is in progress*, and raises `TimeoutError` (closing the connection) if
@@ -460,7 +490,7 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   let httpset = client.config.http
   # ws:// -> http://, wss:// -> https:// (#435)
   let u = parseWsUrl($join(client.config.prefixUrl, url))
-  checkHandshake(u, headers)
+  let headers = client.handshakeHeaders(u, headers)
   if httpset.card == 0 or H1 in httpset:             # h1 is the universal ws transport
     return client.websocketH1(u, headers, maxMessageBytes, keepAlive)
   elif H2 in httpset and u.isTls:                    # opt-in h2 (RFC 8441): config.http = {H2}
@@ -597,7 +627,8 @@ proc receive*(ws: WebSocket): WsMessage =
       # frame, bad length, a mask) is a protocol error like any other: fail the connection
       # instead of leaving the transport open with a desynced decoder.
       try:
-        got = ws.dec.next(f, ws.maxMessageBytes, ws.asmb.held, rejectMasked = true)
+        got = ws.nextFrame(f)
+        while got and ws.skipped(f): got = ws.nextFrame(f)
       except CatchableError as e:                # (or one that is too large)
         ws.failClose(e)
         raise
@@ -653,9 +684,10 @@ proc close*(ws: WebSocket, code = closeNormal, reason = "") =
 
 # --- WebSocket streaming (a large message, one frame at a time) ---
 
-proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
+proc readDataFrame(ws: WebSocket, r: WsReader = nil): tuple[f: Frame, eof: bool] =
   ## The next non-control frame (data / continuation / close), or a piece of a large one,
-  ## answering pings along the way; keepalive applies (via `nextData`). A transport EOF
+  ## answering pings along the way; keepalive applies (via `nextData`). It is for `r`, or
+  ## the first of a new message. A transport EOF
   ## yields a synthetic close frame with `eof` set, which the close paths report as 1006
   ## without validating or echoing it (it never came from the peer).
   while true:
@@ -665,6 +697,7 @@ proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
       ws.checkReceivable()
       try:                                     # a malformed frame fails the
         got = ws.dec.nextPiece(f)              # connection (see receive)
+        while got and r == nil and ws.skipped(f): got = ws.dec.nextPiece(f)
       except CatchableError as e:
         ws.failClose(e)
         raise
@@ -707,13 +740,14 @@ proc openStreamReader(ws: WebSocket): WsReader =
   ## template (a proc + template overload would force early symbol resolution of the
   ## `stream(writer)` block's injected identifier).
   result = WsReader(ws: ws)
+  var held: (WsMessageKind, string)
+  if ws.asmb.handOver(held[0], held[1]):   # a `receive` that timed out has begun with it
+    ws.begin(result, held[0], move(held[1]), done = false)
+    return
   var (f, eof) = ws.readDataFrame()
   case f.opcode
   of opText, opBinary:
-    result.kind = if f.opcode == opText: wmText else: wmBinary
-    result.first = move(f.payload)
-    result.hasFirst = true
-    result.done = f.fin
+    ws.begin(result, (if f.opcode == opText: wmText else: wmBinary), move(f.payload), f.fin)
   of opClose:
     result.kind = wmClose
     result.done = true
@@ -744,7 +778,8 @@ proc readChunk*(r: WsReader): string =
   ## frame larger than that, as it arrives), or "" at its end. A message that a close cuts
   ## off raises an `IOError`, and `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
-  ## on.
+  ## on. A reader can be left before the end: the next `receive` or `stream()` skips the rest
+  ## of the message, and this raises an `IOError` then.
   ##
   ## Frames without a payload are skipped, since "" would tell of the end. The server may
   ## send nothing else for `timeouts.read` at most, or it could keep this going for good.
@@ -752,6 +787,7 @@ proc readChunk*(r: WsReader): string =
   if r.done and not r.hasFirst: return ""
   try:
     r.ws.checkReceivable()
+    if not r.done: r.checkCurrent()
     let ends = deadlineAfter(r.ws.readMs)
     while true:
       var chunk: string
@@ -761,10 +797,11 @@ proc readChunk*(r: WsReader): string =
         # copy of the first frame for its whole lifetime otherwise (#411).
         chunk = move(r.first)
       else:
-        var (f, eof) = r.ws.readDataFrame()
+        var (f, eof) = r.ws.readDataFrame(r)
         case f.opcode
         of opContinuation:
           r.done = f.fin
+          r.ws.partial = not f.fin
           chunk = move(f.payload)
         of opClose:
           r.cutOff(r.ws.peerCloseCode(f, eof))
@@ -796,14 +833,15 @@ proc drain*(r: WsReader, sink: BodySink) =
   ## Deliver the message's chunks to `sink`, leaving the WebSocket ready for the next
   ## message. On a sink error the connection is closed (a half-read message cannot be
   ## resumed) and the error re-raised. Prefer the `each` template.
-  try:
-    while true:
-      let chunk = r.readChunk()
-      if chunk.len == 0: break
-      sink(chunk)
-  except CatchableError:
-    r.ws.leaveMessage()
-    raise
+  releasingDefects:
+    try:
+      while true:
+        let chunk = r.readChunk()
+        if chunk.len == 0: break
+        holdingDefects: sink(chunk)
+    except CatchableError:
+      if r.id == r.ws.streamed: r.ws.leaveMessage()   # (else another message is under way)
+      raise
 
 template each*(r: WsReader; chunk, body: untyped): untyped =
   ## Run `body` for each chunk of the streamed message, with `chunk` bound to it.

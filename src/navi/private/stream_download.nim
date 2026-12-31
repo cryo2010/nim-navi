@@ -5,6 +5,7 @@
 # --- Streaming downloads (pull-based handle) ---
 
 type
+  StreamResponse* = StreamResponseRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   StreamKind = enum skH1, skH2, skH3
   StreamResponseObj = object
     ## The response of a streaming request: status/headers are available
@@ -42,9 +43,10 @@ type
       when defined(naviHttp3):
         qc: QuicConn           ## the per-stream h3 connection (no sync h3 pooling)
         h3sid: int64           ## its h3 stream id
+        encoding: string       ## the Content-Encoding, which `resp` may no longer have
         turn: H3Turn           ## one step before each wait: the upload and the bounds
       else: discard
-  StreamResponse* = ref StreamResponseObj
+  StreamResponseRef = ref StreamResponseObj
 
 proc noteSent(sr: StreamResponse) =
   ## Record whether the whole request body is out, while the transport can still tell.
@@ -105,12 +107,12 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
     up = newUpload(req0, trailersAtEnd, cancel)
     up
   proc replayable(): bool = up == nil or isReplayable(req0) or not up.pulled
-  let proxy = resolveProxy(client.config, rq.url)
+  let proxy = resolveProxy(rq.settings, rq.url)
   rq.applyProxy(proxy)
-  let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
+  rq.settings.enforceCleartext(rq.url)
   let key = connKey(rq.url, proxy)
-  let decompress = client.config.wantsDecompress
-  let cap = client.config.maxResponseBytes
+  let decompress = rq.settings.wantsDecompress
+  let cap = rq.settings.maxResponseBytes
   # What the hops before this one, and then a failed h3 attempt, have left of the budget.
   var totalMs = if bounded: max(1, remainingMs(deadline)) else: 0
 
@@ -121,11 +123,11 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
     # per-stream (no sync h3 pooling, matching the buffered path) and closed at EOF /
     # by the guard. A QUIC failure falls through to the h2/h1 pool below under the
     # same discipline as the buffered leg (#378): a bare `QuicError` is provably
-    # pre-submit and may fall back for any method, while a `QuicSubmittedError`
-    # (raised by `awaitHeaders` once the stream is on the wire) only falls back when
-    # the request is replayable and idempotent; otherwise a submitted-then-reset POST
-    # would be silently re-sent.
-    if client.config.wantsH3 and rq.url.isTls and client.altSvc != nil and
+    # pre-submit and may fall back for any method, while one that `awaitHeaders`
+    # raises, once the stream is on the wire, only allows it when the request is
+    # replayable, and idempotent or keyed (`mayLeaveH3`); otherwise a
+    # submitted-then-reset POST would be silently re-sent.
+    if rq.settings.wantsH3 and rq.url.isTls and client.altSvc != nil and
        client.config.tls.h3TlsUsable and not proxy.isSet:   # see `allowsH3`
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
       if ep.isSome:
@@ -136,10 +138,10 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
           let conn = client.altSvc.openH3Tracked(rq.url.host, rq.url.port, ep.get,
             h3Open(ep.get.host, ep.get.port, sni = rq.url.host,
                    tls = client.config.tls,
-                   connectMs = h3ConnectMs(client.config.connectMs, totalMs),
+                   connectMs = h3ConnectMs(rq.settings.connectMs, totalMs),
                    authority = rq.url.authority))
           conn.endpoint = ep.get
-          conn.limitReads(client.config.readMs,
+          conn.limitReads(rq.settings.readMs,
                           if totalMs > 0: max(1, remainingMs(deadline)) else: 0)
           let fwd = h3HeaderList(rq)
           let hasBody = req0.bodyStream != nil or trailersAtEnd != nil or
@@ -156,20 +158,19 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
             let turn = conn.h3Turn(sid, up, cancel, deadline, bounded)
             let (status, hdrs) = conn.awaitHeaders(sid, turn)
             client.reportH3(conn, rq.url)
+            let headers = initHeaders(hdrs)
             return StreamResponse(kind: skH3, qc: conn, h3sid: sid, turn: turn, up: up,
-              resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
+              encoding: headers.contentEncoding,
+              resp: initResponse(status, "", "HTTP/3", headers, ""),
               client: client, key: key, decompress: decompress, cap: cap,
               capped: initCappedDecoder(decompress, cap))
           except CatchableError as e:
             client.reportH3(conn, rq.url, e)
             conn.freeStream(sid); conn.close(); raise
-        except QuicError, UnprocessedError:
-          let e = getCurrentException()
+        except CatchableError as e:
           # The inner handler above already freed the stream and closed the
           # connection; all that is left is whether this request may be replayed.
-          if not replayable(): raise
-          if not (if e of UnprocessedError: replayableAfterError(rq, e)
-                  else: mayFallBackFromH3(rq, e of QuicSubmittedError)): raise
+          if not (replayable() and mayLeaveH3(rq, e, true)): raise
           # otherwise fall back to the h2/h1 transport below
           if totalMs > 0: totalMs = max(1, remainingMs(deadline))
 
@@ -197,7 +198,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       except CatchableError: discard
       raise
 
-  var (found, pc) = client.takeIdle(key)
+  var (found, pc) = client.takeIdle(key, rq.settings.http)
   if found:
     # A pooled connection adopts the CURRENT config's read timeout and per-attempt
     # deadline, not the ones it was opened with (issue #360, which fixed only the
@@ -206,7 +207,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
     # the caller opened would inherit the caller's read timeout where the stream wants
     # its own idle bound, and the caller's next streamed request on a connection the
     # SSE stream pooled would inherit the stream's (45 s by default, total off).
-    rearm(pc.transport, client.config.readMs, totalMs)
+    rearm(pc.transport, rq.settings.readMs, totalMs)
     let deadline = initRetryDeadline(totalMs)
     try: return openOn(pc)
     except CatchableError as e:            # pooled connection was stale
@@ -221,19 +222,24 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       if not (replayable() and replayableAfterError(req0, e)): raise
       totalMs = deadline.nextHopMs
 
-  let transport = connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls,
-                          proxy, alpn, client.config.connectMs, client.config.readMs,
-                          totalMs)
-  var npc = PooledConn[Conn](transport: transport)
-  if transport.protocol == "h2":
-    npc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
-                        client.config.h2ConnWindow)
-    try: transport.sendAll(npc.h2.preamble())
-    except CatchableError:
-      try: transport.close()
-      except CatchableError: discard
-      raise
-  return openOn(npc)
+  var replays = ord(found)
+  let ends = initRetryDeadline(totalMs)
+  while true:
+    let transport = client.dial(rq, proxy, totalMs)
+    var npc = PooledConn[Conn](transport: transport)
+    if transport.protocol == "h2":
+      npc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,
+                          client.config.h2ConnWindow)
+      try: transport.sendAll(npc.h2.preamble())
+      except CatchableError:
+        try: transport.close()
+        except CatchableError: discard
+        raise
+    try: return openOn(npc)
+    except UnprocessedError as e:
+      if replays >= maxReplays or not (replayable() and replayableOnFresh(req0, e)): raise
+      inc replays
+      totalMs = ends.nextHopMs
 
 proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Headers,
                     params: seq[(string, string)], cancel: CancelToken,
@@ -255,7 +261,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   let digestOrigin = originKey(rreq.url)   # digest creds only for this origin
   var answered = false          # this hop's Authorization answers a digest challenge
   var hops = 0
-  let limit = client.config.redirectLimit
+  let limit = rreq.settings.redirectLimit
   while true:
     throwIfCancelled(cancel)
     validateRequest(rreq)             # reject CR/LF in the host, target or any field
@@ -301,7 +307,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
     # digest would bypass that protection.
     let mayResend = handle.up == nil or isReplayable(rreq) or not handle.up.pulled
     if mayResend and originKey(rreq.url) == digestOrigin:
-      let auth = digestAnswer(client.config.auth, rreq, handle.resp)
+      let auth = digestAnswer(rreq.settings.auth, rreq, handle.resp)
       if auth.len > 0:
         handle.close()
         rreq.headers["authorization"] = auth
@@ -318,6 +324,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
       answered = false
       inc hops
     else:
+      if handle.decompress: handle.resp.headers.markStreamed(handle.status, rreq.verb)
       return handle
 
 proc stream*[B](client: Navi, verb: HttpVerb, target: string,
@@ -359,8 +366,9 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   ## The verb-named sugar `api.stream.get(target)` (and the six other verbs) forwards
   ## here; this verb-as-argument form is the full-control layer, as `request` is to
   ## the buffered verb helpers.
-  streamResolved(client, verb, target, headers, params, cancel, toBody(body), trailers,
-                 trailersAtEnd)
+  releasingDefects:
+    result = streamResolved(client, verb, target, headers, params, cancel, toBody(body),
+                            trailers, trailersAtEnd)
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
@@ -373,7 +381,7 @@ proc fail(sr: StreamResponse, e: ref CatchableError) =
   if sr.phase == spOpen:
     sr.noteSent()
     sr.phase = spDrained
-  if sr.phase != spClosed: sr.failed = e
+  if sr.phase != spClosed: sr.failed = afterwards(e)
   sr.endExchange()
 
 proc readChunk*(sr: StreamResponse): string =
@@ -395,6 +403,7 @@ proc readChunk*(sr: StreamResponse): string =
   defer:
     sr.reading = false
     GC_unref(sr)
+  var bug: ref Defect
   try:
     throwIfCancelled(sr.cancel)
     case sr.kind
@@ -432,28 +441,22 @@ proc readChunk*(sr: StreamResponse): string =
             continue
           let raw = sr.qc.readStreamBody(sr.h3sid, sr.turn)
           if raw.len == 0:                       # EOF
-            sr.noteSent()
-            sr.phase = spDrained
-            let wasReset = sr.qc.streamWasReset(sr.h3sid)
-            let tooLarge = sr.qc.streamTooLarge(sr.h3sid)         # before the guard frees it
-            let lengthBad = sr.qc.streamLengthMismatch(sr.h3sid)  # before the guard frees it
-            let trailers = sr.qc.streamTrailers(sr.h3sid)         # before the guard frees it
-            closeNow(sr.guard)
-            if tooLarge:
-              raise newException(ResponseTooLargeError,
-                "navi: response exceeded maxResponseBytes")
-            if wasReset: raise newException(IOError, "navi: http/3 stream reset")
-            if lengthBad: raise newException(IOError, h3BodyLengthErr)
             if not sr.capped.streamComplete:       # compressed stream cut short mid-decode
               raise newException(IOError, truncatedBodyErr)
-            sr.resp.trailers = initHeaders(trailers)
+            sr.noteSent()
+            sr.phase = spDrained
+            sr.resp.trailers = initHeaders(sr.qc.streamTrailers(sr.h3sid))
+            closeNow(sr.guard)
             return ""
-          sr.capped.feed(raw, sr.resp.headers.contentEncoding)
+          sr.capped.feed(raw, sr.encoding)
       else: discard
   except CatchableError as e:
     sr.fail(e)
-    if sr.phase == spClosed: return ""         # by the body producer
-    raise
+    bug = takeDefect(e)
+    if bug == nil:
+      if sr.phase == spClosed: return ""       # by the body producer
+      raise
+  if bug != nil: raise bug
 
 proc drain*(sr: StreamResponse, sink: BodySink) =
   ## Deliver the response body to `sink` as it arrives (decoded and size-capped),
@@ -472,10 +475,12 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
     if c.len == 0:
       if sr.phase == spClosed: raise sr.unreadable      # by the sink
       break
-    try: sink(c)
-    except CatchableError as e:
-      sr.fail(e)
-      raise
+    releasingDefects:
+      try:
+        holdingDefects: sink(c)
+      except CatchableError as e:
+        sr.fail(e)
+        raise
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each decoded chunk with `chunk`

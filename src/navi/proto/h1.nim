@@ -218,12 +218,17 @@ type
     streaming: bool         ## when set, body bytes accumulate in `pending` for
                             ## the engine to drain and hand to a sink, not `body`
     maxBody: int            ## most bytes `body` may take, 0 for no limit: see `limitBody`
+    maxDecoded: int         ## the `maxResponseBytes` that this comes from
     pending: string         ## streaming body received since the last `takeBody`
     headRequest: bool       ## response is to a HEAD request -> never has a body
     sawInterim: bool        ## a 1xx interim response (100 Continue / 103 Early Hints)
                             ## has arrived, so the peer demonstrably began responding even
                             ## before the final headers -- mirrors h2's `responseBegan`,
                             ## so a later drop is a truncation, not a keep-alive race
+    continued: bool         ## one of them was a 100 Continue
+    lengthInDoubt: bool     ## there is a Content-Length next to a Transfer-Encoding that
+                            ## names no coding. Another recipient may take the response to
+                            ## run until the close, so nothing may follow it
     bodySkipped: bool       ## the request body was never put on the wire: an
                             ## `Expect: 100-continue` upload the server answered with a
                             ## final status instead of a 100. The peer may still be
@@ -262,7 +267,7 @@ proc emitBody(p: var H1Parser, first, n: int) =
   if p.streaming:
     p.pending.addRange(p.buf, first, n)
   else:
-    enforceMaxResponse(p.body.len + n, p.maxBody)
+    enforceMaxResponse(p.body.len + n, p.maxBody, p.maxDecoded)
     p.body.addRange(p.buf, first, n)
 
 proc setStreaming*(p: var H1Parser, streaming: bool) =
@@ -304,9 +309,10 @@ proc limitBody*(p: var H1Parser, maxBody: int) =
   ## not end the body, so its size cannot be left to be checked at the end. For after the
   ## headers. The limit is for the decoded body, which is checked once there is one: an
   ## encoded body may take a bit more (`wireCap`).
+  p.maxDecoded = maxBody
   p.maxBody = if maxBody <= 0 or p.contentEncoding.len == 0: maxBody else: wireCap(maxBody)
   let expected = if p.state == stBody and p.bodyMode == bmLength: p.remaining else: 0
-  enforceMaxResponse(p.body.len + expected, p.maxBody)
+  enforceMaxResponse(p.body.len + expected, p.maxBody, p.maxDecoded)
 
 proc headersReady*(p: H1Parser): bool {.inline.} =
   ## True once the status line and all headers are parsed (the body may still be
@@ -318,6 +324,13 @@ proc answered*(p: H1Parser): bool {.inline.} =
   ## Whether a response head has arrived in full: a 1xx interim (which the parser
   ## discards) or the final one.
   p.sawInterim or p.headersReady
+
+proc continued*(p: H1Parser): bool {.inline.} = p.continued
+  ## Whether the server has sent a `100 Continue`. Another interim response, a 103 for one,
+  ## says nothing about the request body (RFC 9110 15.2).
+
+proc status*(p: H1Parser): int {.inline.} = p.status
+  ## Of the final response, once `headersReady`.
 
 proc responseBegan*(p: H1Parser): bool {.inline.} =
   ## True once the peer has sent ANY byte of a response. Used to classify a connection
@@ -432,6 +445,7 @@ proc finishHeaders(p: var H1Parser) =
     # began responding (`responseBegan`): a subsequent close before the FINAL headers is
     # then a truncation, not a keep-alive race -- the peer demonstrably started replying.
     p.sawInterim = true
+    if p.status == 100: p.continued = true
     p.status = 0
     p.reason = ""
     p.headers = initHeaders()
@@ -446,13 +460,14 @@ proc finishHeaders(p: var H1Parser) =
     p.state = stDone
     return
   let hasCl = p.headers.contains("content-length")
+  let hasTe = p.headers.contains("transfer-encoding")
   # All fields of the name make one list (RFC 9110 5.3). `identity` is from RFC 2616 and
-  # stands for no coding.
+  # stands for no coding, but behind `chunked` it makes that not the last one.
   var codings: seq[string]
   for v in p.headers.getAll("transfer-encoding"):
     for coding in v.split(','):
       let name = coding.strip(chars = {' ', '\t'}).toLowerAscii    # not VT or FF
-      if name.len > 0 and name != "identity": codings.add name
+      if name.len > 0 and (name != "identity" or codings.len > 0): codings.add name
   if codings.len > 0:
     # navi sends no TE, so chunked, once, is all a server may use (RFC 9112 6.1, 7.4). A
     # body under any other coding is not the one that the headers describe.
@@ -481,6 +496,10 @@ proc finishHeaders(p: var H1Parser) =
       raise newException(ValueError, "h1: invalid Content-Length")
     p.remaining = parseInt(clVal)
     p.bodyMode = bmLength
+    # The length ought not to count next to a Transfer-Encoding, whatever that says (RFC
+    # 9112 6.3). Some old servers send `identity` with a length all the same, so it is read,
+    # but it does not decide where the next response begins.
+    p.lengthInDoubt = hasTe
     p.state = if p.remaining == 0: stDone else: stBody
   else:
     p.bodyMode = bmUntilClose
@@ -634,6 +653,22 @@ proc eof*(p: var H1Parser) =
   if p.state == stBody and p.bodyMode == bmUntilClose:
     p.state = stDone
 
+proc mayBeReused*(p: H1Parser): bool =
+  ## Whether the connection can be reused if the response ends as its headers say.
+  if p.bodyMode == bmUntilClose or p.lengthInDoubt: return false
+  # An expect-gated request whose body we never sent: see `markBodySkipped`.
+  if p.bodySkipped or p.closing: return false
+  # Only pool an HTTP/1.1 peer. HTTP/1.0 keep-alive (via `Connection: keep-alive`) is
+  # spec-permitted (RFC 9112 6.3) but notoriously ambiguous through proxies, so we
+  # deliberately decline to reuse a 1.0 connection rather than risk a desync (#274).
+  if p.version != "HTTP/1.1": return false
+  not p.headers.asksToClose()
+
+proc worthDraining*(p: H1Parser, most: int): bool =
+  ## Whether the connection can be reused once the rest of the body was read, and that is,
+  ## as far as one can tell, no more than `most` bytes.
+  p.mayBeReused() and (p.bodyMode != bmLength or p.remaining <= most)
+
 proc keepAliveAfter*(p: H1Parser): bool =
   ## Whether the connection can be reused once this response is fully read.
   ## Requires the response to be fully consumed (`stDone`) -- reusing a connection
@@ -644,14 +679,7 @@ proc keepAliveAfter*(p: H1Parser): bool =
   ## to close, and an HTTP/1.1 peer.
   if p.state != stDone: return false
   if p.pos < p.buf.len: return false   # more than the response: nobody asked for it
-  if p.bodyMode == bmUntilClose: return false
-  # An expect-gated request whose body we never sent: see `markBodySkipped`.
-  if p.bodySkipped or p.closing: return false
-  # Only pool an HTTP/1.1 peer. HTTP/1.0 keep-alive (via `Connection: keep-alive`) is
-  # spec-permitted (RFC 9112 6.3) but notoriously ambiguous through proxies, so we
-  # deliberately decline to reuse a 1.0 connection rather than risk a desync (#274).
-  if p.version != "HTTP/1.1": return false
-  not p.headers.asksToClose()
+  p.mayBeReused()
 
 proc trailers*(p: H1Parser): Headers =
   ## Trailing header fields received after a chunked body (empty if none).

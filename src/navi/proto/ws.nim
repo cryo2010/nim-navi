@@ -146,7 +146,7 @@ proc wsExtraFields*(headers: Headers): seq[(string, string)] =
        lk in ["host", "proxy-authorization", "content-length", "http2-settings",
               "sec-websocket-key", "sec-websocket-accept",
               "sec-websocket-version"]: continue
-    result.add((lk, v))
+    result.add((lk, v.strip(chars = blanks)))       # as for a request
   result.add(("sec-websocket-version", wsVersion))
 
 proc checkHandshake*(u: Url, headers: Headers) =
@@ -553,6 +553,15 @@ proc invalidText*(): ref WsInvalidUtf8 =
 
 proc held*(a: WsAssembler): int = a.buf.len
   ## The size so far of the fragmented message that is under way.
+
+proc handOver*(a: var WsAssembler, kind: var WsMessageKind, data: var string): bool =
+  ## Give up the fragmented message that is under way, if there is one: its kind and what
+  ## there is of it, for a caller that reads the rest in pieces.
+  result = a.fragmented
+  if result:
+    kind = a.kind
+    data = move(a.buf)
+    a = WsAssembler()
 
 proc offer*(a: var WsAssembler, f: sink Frame): WsOutcome =
   ## Feed one decoded frame. Handles fragmentation (text/binary + continuation)

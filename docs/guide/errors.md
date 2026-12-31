@@ -37,11 +37,11 @@ raise for a status, whatever this setting says. Check `ok` or `status` on what t
 | `TimeoutError` | A [timeout](/guide/timeouts) expired. |
 | `RequestCancelledError` | The request's [`CancelToken`](/guide/cancellation) was cancelled. |
 | `ResponseTooLargeError` | The body is over [`maxResponseBytes`](/guide/responses#size-limits). |
-| `HeaderTooLargeError` | The response's header section is over 128 KiB. |
+| `HeaderTooLargeError` | A header or trailer section of the response is over 128 KiB, or over 256 KiB decoded on HTTP/2, or on HTTP/3 a field name is over 256 bytes or a value over 64 KiB. |
 | `ProtocolError` | The server does not speak a protocol that [`config.http`](/guide/http2-and-http3#choosing-protocols) allows. |
 | `UnprocessedError` | The server did not process the request, and trying again did not help. It is safe to send again. |
 | `KeepAliveRaceError` | The connection closed after the request was sent and before a response began. The server may have acted on it. An `IOError`. |
-| `ClientClosedError` | The request needs a new connection and the client is closed. An `IOError`. |
+| `ClientClosedError` | The request needs a new connection, or on `navi/js` has yet to be sent, and the client is closed. An `IOError`. |
 | `WsHandshakeError` | The server refused a [WebSocket](/guide/websockets) handshake, or selected what was not offered. An `IOError`, with `status` and `headers`. |
 | `WsBusyError` | Nothing was sent, since a `ws.stream(writer)` block has a message under way. An `IOError`, but the WebSocket is fine. |
 | `WsMessageTooLarge` | A WebSocket message is over `maxMessageBytes`. |
@@ -52,6 +52,13 @@ raise for a status, whatever this setting says. Check `ok` or `status` on what t
 Other network failures surface as the error of the socket layer, such as `OSError` or `IOError`. One of them is
 an HTTP/1.1 answer without a `Content-Length` or chunked framing from a server that closes before it has read all
 of the request: that resets the connection, so nothing says that the answer is complete.
+
+A server that hangs up while navi sends is always such an error, never the signal `SIGPIPE`. So a program that
+does not ignore the signal, as with `-d:noSignalHandler`, is safe too. (On Linux that takes OpenSSL 1.1 or later.
+chronos ignores the signal for the whole program itself, and relies on that: leave it so with that client.)
+
+An exception that your own sink, body producer or `trailersAtEnd` raises reaches you from the call, and the
+request ends there. That goes for a `Defect` too, except on chronos, where a `Defect` always ends the program.
 
 ## TLS failures
 
@@ -70,4 +77,22 @@ HTTP/3, where silence is how a dead address looks.
 A handshake that TLS refuses raises `QuicTlsError`, a `QuicError`, and navi falls back to HTTP/2 or
 HTTP/1.1 as usual. The message names the cause, and nothing is written to stderr. The entry modules do not
 re-export the type, so import `navi/backend/quic` to catch it by name.
+:::
+
+## Broken connections and responses
+
+These are the same on every protocol, for requests, `stream()`, `sse()` and WebSockets:
+
+- The connection ends before a response has begun: `KeepAliveRaceError`.
+- The connection ends later, the server resets the stream, or what it sent is no HTTP response:
+  `IOError`. On HTTP/2 and HTTP/3 a stream like that fails by itself, and the other requests on
+  the connection go on.
+
+::: details HTTP/3
+All errors of the QUIC transport are `IOError`s: `QuicError` if the request could not be sent, and its
+subtype `QuicSubmittedError` if the server reset the stream before it began to answer. You only see them
+when navi may not [send the request again](/guide/retries) over HTTP/2 or HTTP/1.1.
+
+The limits for a single field are those of nghttp3, which estimates the size of a compressed string: a
+value that is sent with Huffman coding can reach its limit from about 47 KB on, and a name from about 190 bytes.
 :::

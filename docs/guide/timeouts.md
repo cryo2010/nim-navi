@@ -50,7 +50,8 @@ redirect hop, or the answer to a digest challenge, gets what the ones before it 
 
 A `stream()` is a single attempt, from the connect to the end of its body, and it is not retried. So `attempt` ends it
 just as `total` does: leave both off, or set them on a client of their own, for downloads that may take long. An
-[SSE stream](/guide/server-sent-events#limits-and-timeouts) ignores both.
+[SSE stream](/guide/server-sent-events#limits-and-timeouts) ignores both. Opening a
+[WebSocket](/guide/websockets) is a single attempt too, bounded by the smaller of the two.
 
 ## Name lookups
 
@@ -77,13 +78,17 @@ are doing:
   wait for an answer starts once the peer's system has taken all of the upload. navi can see that on Linux
   and macOS; elsewhere the wait starts with the last write.
 - **HTTP/2.** It is one bound per *connection*, taken from the config that opened it. A whole `read`
-  without an inbound byte means the peer has gone dark, so navi retires the connection and replays its
-  requests on a fresh one. The sync client, which has one request at a time on a connection, raises
-  `TimeoutError`. A peer that answers PINGs but never the request is caught by `total` or `attempt`.
+  without an inbound byte means the peer has gone dark, so navi retires the connection, and the requests
+  that waited on it raise `TimeoutError`. As with any other timeout, only
+  [`retry.limit`](/guide/retries) allows another attempt. It runs while somebody waits for the server:
+  a download that you do not read from for a while does not end. If requests give up sooner, by `total` or a
+  cancel, a connection that has been silent for that long gets no new ones. A peer that answers PINGs but never
+  the request is caught by `total` or `attempt`.
 - **HTTP/3.** It bounds each request by itself.
 - **WebSockets.** It ends a `receive` when nothing has arrived for that long, however much you send in the
   meantime. Nothing is lost and the socket stays open: the next `receive` goes on where this one stopped.
-  Over HTTP/2 the bound is the connection's, which ends.
+  Over HTTP/2 on the async clients the bound is the connection's, which ends. A WebSocket that nobody
+  receives from, or waits to send on, stays open on every protocol.
 - **Handshakes.** It does not bound one, on TCP or QUIC. Use `connect`.
 
 ::: tip Leave room for slow peers

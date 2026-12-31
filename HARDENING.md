@@ -390,9 +390,10 @@ the cap counts decoded bytes, so the two together bound a compression bomb.
 connection, not a per-stream one: it is the transport's socket read timeout, bound
 once from the config that opened the connection and carried for its whole life. A
 whole `read` with no inbound byte on the connection means the peer has gone dark, so
-the reader exits, every in-flight stream on that connection fails with a replayable
-error class, and the connection is retired and replaced. It is therefore navi's
-dead-connection detector, and it cannot be two values at once -- which is why an
+the reader exits, every stream that waited on that connection fails with a
+`TimeoutError`, and the connection is retired and replaced. It runs while somebody waits
+for the peer, or no stream is open at all. It is therefore navi's dead-connection
+detector, and it cannot be two values at once -- which is why an
 `sse()` stream, which must run with no read bound, rides a **separate SSE-only** h2
 connection per origin instead of yours (all of one client's streams share that one;
 see [Server-Sent Events](README.md#server-sent-events)).
@@ -426,7 +427,7 @@ is no runtime setting: it is one slice per thread, shared by every client on it.
 
 ### HTTP/2 limits
 
-The HTTP/2 bounds (HPACK decoded-list cap, 128 KiB CONTINUATION accumulation cap,
+The HTTP/2 bounds (128 KiB per header section, 256 KiB decoded, 1 MiB for one passed over,
 bounded flow-control window, server push disabled) are always on and not
 configurable, because their safe values are not a tuning decision. They need no
 hardening; they are described in [THREAT_MODEL.md](THREAT_MODEL.md#denial-of-service-can-a-hostile-server-exhaust-the-client).
@@ -487,7 +488,14 @@ Build a long-running service that uses an async client with Nim 2.2.12 or later.
 ([nim-lang/Nim#23615](https://github.com/nim-lang/Nim/issues/23615)), whatever library
 the proc is from. On the asyncdispatch and chronos clients every failed attempt then
 leaks 1 to 3 KB: a refused connection, a timeout, a cut response, a failed h3 connect.
-Requests that succeed leak nothing, and neither does the sync client.
+An `HttpError` holds the response, so each answer with an error status leaks its whole body
+too: a server that sends 100 KB error pages costs 100 KB a request. If you cannot move to
+2.2.12, set `throwHttpErrors = false` and look at `response.status`, which leaks nothing, and
+`maxResponseBytes`, which bounds what one answer can cost.
+
+A sink that stops early leaks some 300 bytes in the same way. All other requests that succeed
+leak nothing, and neither does the sync client. (On asyncdispatch an SSE stream or an HTTP/2
+WebSocket that was closed still has a timer, of some 250 bytes, for up to 45 seconds.)
 
 ### Proxy
 

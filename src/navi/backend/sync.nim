@@ -72,7 +72,7 @@ else:
   proc sysConnect(fd: SocketHandle, sa: ptr SockAddr, sl: SockLen): cint =
     posix.connect(fd, sa, sl)
   proc sysSend(fd: SocketHandle, buf: pointer, n: int): int =
-    posix.send(fd, buf, n, 0'i32)
+    posix.send(fd, buf, n, MSG_NOSIGNAL)
   proc sysRecv(fd: SocketHandle, buf: pointer, n: int): int =
     posix.recv(fd, buf, n, 0'i32)
   proc setNoDelay(fd: SocketHandle) =
@@ -115,6 +115,14 @@ proc waitWritable(fd: SocketHandle, ms: int): bool =
     if getSockOptInt(fd, SOL_SOCKET.int, SO_ERROR.int) != 0: return true
 
 type
+  ConnEnd = object
+    ## How each direction ended, for all the value copies of a Conn: the reader that sees
+    ## an unclean close and the engine that has to reject a read-until-close body hold
+    ## different ones.
+    unclean: bool       ## the transport ended without a TLS close_notify (a RST, a bare
+                        ## FIN, a dead peer), or in cleartext with an error
+    unwritable: bool    ## (TLS) a write failed; see `sslWriteFailed`
+
   Conn* = object
     fd: SocketHandle
     protocol*: string   ## ALPN-negotiated protocol ("h2" or "", meaning http/1.1)
@@ -123,13 +131,7 @@ type
     readMs: int         ## per-read stall timeout in ms; 0 blocks indefinitely
     deadline: MonoTime  ## absolute overall deadline; enforced when `bounded`
     bounded: bool       ## whether `deadline` is active (total timeout set)
-    uncleanEof: ref bool
-                        ## set when the transport ended without a TLS close_notify (a
-                        ## RST, a bare FIN, a dead peer), or in cleartext with an error.
-                        ## A `ref` so every value copy
-                        ## of the Conn observes it, like the async backends' `state`:
-                        ## the reader that sees the unclean close and the engine that
-                        ## has to reject a read-until-close body are different copies
+    ended: ref ConnEnd
     when defined(ssl):
       ssl: SslPtr       ## the TLS connection; nil for plain http
       ctx: SslContext   ## the (usually shared) SSL_CTX this connection used
@@ -182,7 +184,7 @@ type
     when defined(ssl):
       ssl: SslPtr       ## the session with an https:// proxy; nil for a cleartext one
 
-proc startBudget(ms: int): EstablishBudget =
+proc startBudget*(ms: int): EstablishBudget =
   ## Open an establishment budget of `ms` ms (<= 0 means unbounded).
   result.ms = ms
   if ms > 0: result.deadline = deadlineAfter(ms)
@@ -207,7 +209,7 @@ proc arm(s: TunnelSock): int {.discardable.} =
   if result > 0: setIoTimeout(s.fd, result)
 
 when defined(ssl):
-  proc handshakeWait(budget: EstablishBudget): TlsWait
+  proc handshakeWait(budget: EstablishBudget): TlsWait {.raises: [].}
   proc tlsTransfer(s: TunnelSock, buf: pointer, n: int, write: bool): int =
     ## One SSL_write (all of `n`) or SSL_read (up to `n`; 0 is the end of the stream)
     ## on the session with an https:// proxy. Bounded like the handshake: non-blocking,
@@ -225,7 +227,11 @@ when defined(ssl):
       let err = SSL_get_error(s.ssl, r.cint)
       case err
       of SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE:
-        if not wait.isNil: discard wait(s.fd, err == SSL_ERROR_WANT_WRITE)
+        # (No proxy in front of a proxy, so this session runs inside none.)
+        let what = if err == SSL_ERROR_WANT_WRITE: twWrite
+                   elif takeCut(s.ssl, nil): twNothing
+                   else: twRead
+        if not wait.isNil: discard wait(s.fd, what)
       else:
         if write: raise newException(IOError, "navi: write to the proxy failed")
         return 0        # closed or broken: the CONNECT reply never arrived either way
@@ -296,9 +302,12 @@ when defined(ssl):
     ## TimeoutError, and which `connectAcross` would answer by dropping the address
     ## and re-racing the rest of the pool (issue #442).
     if budget.ms <= 0: return nil
-    result = proc(fd: SocketHandle, forWrite: bool): bool =
+    result = proc(fd: SocketHandle, what: TlsWaitFor): bool =
       let ms = budget.leftMs()      # raises once the budget is spent
-      result = if forWrite: waitWritable(fd, ms) else: waitReadable(fd, ms)
+      result = case what
+               of twRead: waitReadable(fd, ms)
+               of twWrite: waitWritable(fd, ms)
+               of twNothing: true
       if not result:
         raise newException(response.TimeoutError, connectTimeoutMsg(budget.ms))
 
@@ -317,8 +326,8 @@ proc connectFailure(fd: SocketHandle): string =
   let err = getSockOptInt(fd, SOL_SOCKET.int, SO_ERROR.int)
   if err != 0: result = osErrorMsg(OSErrorCode(err))
 
-proc unixConnect(path: string, connectMs = 0): SocketHandle =
-  ## Connect a blocking AF_UNIX/SOCK_STREAM socket to `path`, honoring `connectMs`
+proc unixConnect(path: string, budget: EstablishBudget): SocketHandle =
+  ## Connect a blocking AF_UNIX/SOCK_STREAM socket to `path` within `budget`
   ## (non-blocking connect + poll) exactly as `tcpConnect` does for TCP.
   when not defined(posix): checkUnixPath(path)      # raises
   else:
@@ -327,9 +336,10 @@ proc unixConnect(path: string, connectMs = 0): SocketHandle =
                                 nativesockets.IPPROTO_IP)  # protocol 0
     if fd == osInvalidSocket:
       raise newException(IOError, "navi: could not create a Unix socket")
+    noSigPipe(fd)
     let sap = cast[ptr SockAddr](addr sa)
     let sl = SockLen(sizeof(sa))
-    if connectMs <= 0:
+    if budget.ms <= 0:
       if sysConnect(fd, sap, sl) == 0'i32: return fd
       let e = osErrorMsg(osLastError()); close(fd)
       raise newException(IOError,
@@ -341,10 +351,10 @@ proc unixConnect(path: string, connectMs = 0): SocketHandle =
       let e = osErrorMsg(osLastError()); close(fd)
       raise newException(IOError,
         "navi: could not connect to Unix socket " & path & ": " & e)
-    elif not waitWritable(fd, connectMs):
+    elif not waitWritable(fd, max(1, remainingMs(budget.deadline))):
       close(fd)
       raise newException(response.TimeoutError,
-        "navi: Unix socket connect timed out after " & $connectMs & " ms")
+        "navi: Unix socket connect timed out after " & $budget.ms & " ms")
     let failure = connectFailure(fd)
     if failure.len > 0:
       close(fd)
@@ -354,11 +364,11 @@ proc unixConnect(path: string, connectMs = 0): SocketHandle =
     return fd
 
 proc happyConnect(ips: seq[string], port: int,
-                  connectMs = 0): (SocketHandle, int) =
+                  budget: EstablishBudget): (SocketHandle, int) =
   ## Happy Eyeballs: start non-blocking TCP connects to `ips` in order, staggered
   ## by ~250ms, and return the (fd, index) of the first to complete -- so a slow or
   ## blackholed address does not stall the others. Losing attempts are closed.
-  ## `connectMs` > 0 bounds the whole race. Raises `TimeoutError` / `IOError`.
+  ## `budget` bounds the whole race. Raises `TimeoutError` / `IOError`.
   var
     inflight: seq[tuple[fd: SocketHandle, idx: int]]
     pfds: seq[PollFd]
@@ -367,7 +377,6 @@ proc happyConnect(ips: seq[string], port: int,
     began = false
     lastErr = "no address"
     timedOut = false
-  let deadline = deadlineAfter(connectMs)
 
   proc begin() =
     let ip = ips[nextIdx]
@@ -375,7 +384,7 @@ proc happyConnect(ips: seq[string], port: int,
     defer: freeAddrInfo(ai)   # freed even if setNoDelay/setBlocking raises
     let fd = createNativeSocket(ai.ai_family, ai.ai_socktype, ai.ai_protocol)
     if fd != osInvalidSocket:
-      setNoDelay(fd); fd.setBlocking(false)
+      setNoDelay(fd); noSigPipe(fd); fd.setBlocking(false)
       if sysConnect(fd, ai.ai_addr, SockLen(ai.ai_addrlen)) == 0'i32 or connectInProgress():
         inflight.add (fd, nextIdx)       # completes now or is in progress
       else:
@@ -394,8 +403,8 @@ proc happyConnect(ips: seq[string], port: int,
       continue
     if inflight.len == 0: break          # nothing pending and nothing left to start
     var waitMs = heAttemptDelayMs
-    if connectMs > 0:
-      let remaining = remainingMs(deadline)
+    if budget.ms > 0:
+      let remaining = remainingMs(budget.deadline)
       if remaining <= 0: timedOut = true; break
       waitMs = min(waitMs, remaining)
     pfds.setLen(inflight.len)            # reused across rounds: no per-round alloc
@@ -422,18 +431,18 @@ proc happyConnect(ips: seq[string], port: int,
         pfds.delete(i)                    # keep the two in step
   for e in inflight: close(e.fd)
   if timedOut:
-    raise newException(response.TimeoutError, connectTimeoutMsg(connectMs))
+    raise newException(response.TimeoutError, connectTimeoutMsg(budget.ms))
   raise newException(IOError, "navi: could not connect: " & lastErr)
 
 when defined(ssl):
   proc connectAcross*(ctx: SslContext, ips: openArray[string], sni: string,
                       port: int, verify: bool, slot: SessionSlot = nil,
-                      connectMs = 0): Conn =
+                      budget = EstablishBudget()): Conn =
     ## Happy-Eyeballs TCP connect across `ips` (raced, staggered), then a TLS
     ## handshake on the winner; the connection uses each IP while SNI and
     ## verification use `sni`. On a *handshake* failure the winning address is
     ## dropped and the remaining addresses are re-raced, so a partially-broken CDN
-    ## pool still connects. `connectMs` > 0 is ONE wall-clock budget over the whole
+    ## pool still connects. `budget` is ONE wall-clock budget over the whole
     ## thing -- every race and handshake takes what is left of it, so re-racing a
     ## broken pool cannot multiply the bound (issue #452).
     ## `ctx`/`slot` are set on the returned Conn by the caller. Exported for the
@@ -441,14 +450,13 @@ when defined(ssl):
     result.fd = osInvalidSocket
     if ips.len == 0:
       raise newException(IOError, "navi: could not resolve " & sni)
-    let budget = startBudget(connectMs)
     var pool = @ips
     var lastErr: ref CatchableError
     while pool.len > 0:
       var fd: SocketHandle
       var idx: int
       try:
-        (fd, idx) = happyConnect(pool, port, budget.leftMs())
+        (fd, idx) = happyConnect(pool, port, budget)
       except response.TimeoutError:
         raise                       # the budget is spent, whatever failed before
       except CatchableError:
@@ -535,7 +543,8 @@ proc establishVia(c: var Conn, host: string, port: int, tls: bool, cfg: TlsConfi
         c.ssl = nil
         c.ssl = newClientSslOver(c.ctx, hop, host, cfg.wantsVerify, c.slot)
         c.hop = hop
-        driveClientTls(c.ssl, c.fd, host, cfg.wantsVerify, handshakeWait(budget))
+        driveClientTls(c.ssl, c.fd, host, cfg.wantsVerify, handshakeWait(budget),
+                       c.slot, hop)
         verifyPeer(c.ssl, host, cfg.wantsVerify, c.slot)
       c.protocol = negotiatedProtocol(c.ssl)
     else:
@@ -570,7 +579,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   defer:
     if not established: result.dropAttempt()
   if proxy.kind == pkUnix:
-    result.fd = unixConnect(proxy.host, budget.leftMs())
+    result.fd = unixConnect(proxy.host, budget)
     if tls:
       when defined(ssl):
         (result.ctx, result.ownsCtx) = obtainContext(cfg.contextStore, cfg, alpn)
@@ -589,7 +598,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       if pool.len == 0: raise lastErr
       var idx: int
       try:
-        (result.fd, idx) = happyConnect(pool, proxy.port, budget.leftMs())
+        (result.fd, idx) = happyConnect(pool, proxy.port, budget)
       except response.TimeoutError:
         raise                       # the budget is spent, whatever failed before
       except CatchableError:
@@ -616,7 +625,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # assigned (the connect-cleanup defer cannot see it yet).
       try:
         result = connectAcross(ctx, resolve(host, budget), host, port,
-                               cfg.wantsVerify, slot, budget.leftMs())
+                               cfg.wantsVerify, slot, budget)
       except CatchableError:
         if owned: ctx.destroyContext()
         raise
@@ -628,7 +637,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
     else:
       raise newException(ValueError, "navi: https requires compiling with -d:ssl")
   else:
-    result.fd = happyConnect(resolve(host, budget), port, budget.leftMs())[0]
+    result.fd = happyConnect(resolve(host, budget), port, budget)[0]
   when defined(ssl):
     # SPKI pinning + the user's verify callback (no-op unless configured). Runs
     # before `established`, so a rejection cleans up the fd/SSL via the defer.
@@ -636,8 +645,8 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # `result.slot` is set by every TLS branch above, so a rejection here also
       # evicts this peer's cached session and blocks a late ticket (issue #440).
       postHandshakeVerify(result.ssl, host, cfg, result.slot)
-  # One cell per connection, allocated here (never on a read path), for `closedCleanly`.
-  result.uncleanEof = new(bool)
+  # One cell per connection, allocated here, never on a read path.
+  result.ended = new(ConnEnd)
   # From here on the socket never blocks: every read and write waits in a poll, which
   # is what lets a deadline cover it.
   result.fd.setBlocking(false)
@@ -680,7 +689,7 @@ proc closedCleanly*(c: Conn): bool =
   ## transport die without a close_notify (issue #426), or one in cleartext fails, on a
   ## reset for example (issue #522): a bare FIN is all that plain http has. The engine
   ## consults it before accepting a body that is delimited by the close itself.
-  c.uncleanEof.isNil or not c.uncleanEof[]
+  c.ended.isNil or not c.ended.unclean
 
 proc readBudgetMs(c: Conn): int =
   ## The wait budget for one read: the per-read stall limit capped by the time left
@@ -724,6 +733,8 @@ proc awaitData(c: Conn, limit: var ReadLimit, forWrite = false) =
       if limit.due and limit.expired(nil, c.fd): c.readTimedOut()
       ms = limit.waitMs
     ms = c.withinDeadline(ms)
+    when defined(ssl):
+      if not forWrite and takeCut(c.ssl, c.hop): return   # there is more to read already
     if (if forWrite: waitWritable(c.fd, ms) else: waitReadable(c.fd, ms)): return
 
 proc awaitSend(c: Conn, forRead = false) =
@@ -738,6 +749,8 @@ proc awaitSend(c: Conn, forRead = false) =
   var limit = startSend(nil, c.fd, c.readMs)
   while true:
     let ms = c.withinDeadline(limit.waitMs)
+    when defined(ssl):
+      if forRead and takeCut(c.ssl, c.hop): break
     if (if forRead: waitReadable(c.fd, ms) else: waitWritable(c.fd, ms)): break
     if limit.stalled(nil, c.fd):
       raise newException(response.TimeoutError, writeTimeoutMsg(c.readMs))
@@ -747,11 +760,24 @@ proc awaitSend(c: Conn, forRead = false) =
 proc markUncleanEof(c: Conn) {.inline.} =
   ## Remember for `closedCleanly` how the stream ended. Writes through the shared cell,
   ## so the flag survives the Conn being passed by value.
-  if not c.uncleanEof.isNil: c.uncleanEof[] = true
+  if not c.ended.isNil: c.ended.unclean = true
 
 proc raiseWriteFailed(c: Conn) {.noreturn.} =
   if wasReset(): c.markUncleanEof()       # a write takes the error: reads see a plain end
   raise newException(IOError, "navi: socket write failed")
+
+when defined(ssl):
+  const sslWriteErr = "navi: SSL_write failed"
+
+  proc checkWritable(c: Conn) =
+    ## Raise if a write has failed before. OpenSSL still holds the record of that one, takes
+    ## any other data for a "bad write retry", and gives up the whole session over it, with
+    ## everything that the peer sent before it closed and nobody has read yet (#667).
+    if not c.ended.isNil and c.ended.unwritable: raise newException(IOError, sslWriteErr)
+
+  proc sslWriteFailed(c: Conn) {.noreturn.} =
+    if not c.ended.isNil: c.ended.unwritable = true
+    raise newException(IOError, sslWriteErr)
 
 proc sendAll*(c: Conn, data: string) =
   ## Write all of `data`, bounded by the read limit and the overall deadline (see
@@ -762,6 +788,7 @@ proc sendAll*(c: Conn, data: string) =
   var off = 0
   when defined(ssl):
     if not c.ssl.isNil:
+      c.checkWritable()
       while off < data.len:
         ErrClearError()   # see `sslReadSome`: SSL_get_error needs an empty error queue
         # A retry has to repeat the same buffer and length, which it does: `off` only
@@ -774,7 +801,7 @@ proc sendAll*(c: Conn, data: string) =
         case SSL_get_error(c.ssl, n.cint)
         of SSL_ERROR_WANT_WRITE: c.awaitSend()
         of SSL_ERROR_WANT_READ: c.awaitSend(forRead = true)
-        else: raise newException(IOError, "navi: SSL_write failed")
+        else: c.sslWriteFailed()
       return
   while off < data.len:
     let n = sysSend(c.fd, unsafeAddr data[off], sendLen(data.len - off))
@@ -880,6 +907,7 @@ proc trySend*(c: Conn, data: string, off: int): int =
   if left <= 0: return 0
   when defined(ssl):
     if not c.ssl.isNil:
+      c.checkWritable()
       discard SSL_ctrl(c.ssl, SSL_CTRL_MODE.cint, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, nil)
       ErrClearError()
       let n = SSL_write(c.ssl, cast[cstring](unsafeAddr data[off]), min(left, 16 * 1024)).int
@@ -889,7 +917,7 @@ proc trySend*(c: Conn, data: string, off: int): int =
       if n > 0: return n
       case SSL_get_error(c.ssl, n.cint)
       of SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_READ: return 0
-      else: raise newException(IOError, "navi: SSL_write failed")
+      else: c.sslWriteFailed()
   # In slices: Windows takes a write of any size into its buffers whole, and then there is
   # no telling a server that is busy with it from one that has gone silent.
   result = sysSend(c.fd, unsafeAddr data[off], min(left, 64 * 1024))
@@ -901,7 +929,8 @@ proc tryRecv*(c: Conn): tuple[blocked: bool, data: string] =
   ## chunk, "" meaning that the peer closed. A TLS record that has arrived only in part
   ## (or carries no application data) reads as `blocked`, where `recvSome` would wait
   ## for the rest and hold up the write side.
-  if not c.waitReadable(0): return (true, "")
+  # (No `poll` first: it takes macOS far longer than the read, and an upload of small
+  # chunks looks for an answer twice for each.)
   var buf = newStringUninit(naviReadBufSize)     # not `result`, see `recvSome`
   var n: int
   when defined(ssl):
@@ -940,6 +969,10 @@ proc waitEither*(c: Conn, limit: var SendLimit, write: bool) =
     if limit.stalled(nil, c.fd):             # (after a last try at what was ready)
       if write: raise newException(response.TimeoutError, writeTimeoutMsg(c.readMs))
       c.readTimedOut()
+    when defined(ssl):
+      if takeCut(c.ssl, c.hop):              # there may be more to read already
+        discard c.withinDeadline(-1)
+        return
     var pfd = initPollFd(c.fd, if write: pollRead or pollWrite else: pollRead)
     if pollWait(addr pfd, 1, c.withinDeadline(limit.waitMs)) > 0: return
 

@@ -5,6 +5,7 @@
 # --- Server-Sent Events (text/event-stream) ---
 
 type
+  SseStream* = SseStreamRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   SseStreamObj = object
     ## A first-class SSE stream. Pulls parsed events via `next`/`each`, reconnecting
     ## transparently (Last-Event-ID + the server's retry:) unless `reconnect` is off.
@@ -31,13 +32,13 @@ type
     parser: SseParser
     started: bool
     closed: bool
-  SseStream* = ref SseStreamObj
+  SseStreamRef = ref SseStreamObj
 
 proc openConn(s: SseStream) =
   ## (Re)open the underlying stream and require a 200 text/event-stream response.
   s.parser.reset()
   var h = s.headers
-  let lid = s.parser.lastEventId()
+  let lid = s.parser.resumeId()
   if lid.len > 0: h["last-event-id"] = lid
   let handle = s.client.stream(s.verb, s.target, h, s.params, s.cancel, s.body)
   if s.started and handle.status == 204:   # how a server says not to come back
@@ -48,7 +49,7 @@ proc openConn(s: SseStream) =
     handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
       " (expected 200)")
-  if not handle.headers.get("content-type").toLowerAscii.startsWith("text/event-stream"):
+  if not handle.headers.get("content-type").isEventStream:
     let ct = handle.headers.get("content-type")
     handle.close()
     raise newException(IOError,
@@ -90,8 +91,7 @@ proc sse*(client: Navi, target: string, verb = GET,
   ##
   ## Everything else is the client's live configuration, with these exceptions:
   ##
-  ## * `tls`, `http` and `proxy` are bound when a connection is opened, as they are for
-  ##   any navi request -- so a stream that REUSES one of the caller's pooled
+  ## * `tls` is bound when a connection is opened, as it is for any navi request -- so a stream that REUSES one of the caller's pooled
   ##   connections gets what that connection was opened with.
   ## * an h2 connection IS shared with the caller's own requests here, unlike on the
   ##   async backends: a sync h2 connection is checked out of the pool exclusively for
@@ -244,7 +244,8 @@ proc next*(s: SseStream): Option[SseEvent] =
   ## drop when enabled, resending Last-Event-ID.
   ##
   ## An error ends the stream, and every later `next` raises it again: a drop or an idle
-  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, and
+  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, a reconnect that can
+  ## never succeed (`ProtocolError`, `UrlError`), and
   ## `RequestCancelledError` once the stream's `cancel` token is tripped (which is noticed
   ## before each read).
   if s.failed != nil: raise s.failed.again
@@ -256,6 +257,9 @@ proc next*(s: SseStream): Option[SseEvent] =
         s.baseRetryMs = sseRetryDelay(s.parser.retryMs(), s.minRetryMs, s.maxRetryMs)
       s.sawEvent = true                      # this connect earned a base-delay reset
       return ev
+    if s.client.config.tls.contextStore.isClosed:      # it ends with its client
+      s.close()
+      return none(SseEvent)
     if s.handle == nil:                      # need a (re)connection
       if not s.reconnect: return none(SseEvent)
       sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
@@ -268,6 +272,9 @@ proc next*(s: SseStream): Option[SseEvent] =
       except CatchableError as e:
         if e of ClientClosedError: s.closed = true   # it can never connect again
         if s.closed: return none(SseEvent)
+        if e.isFinal:
+          s.giveUp(e)
+          raise
         s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
         continue
     var chunk = ""

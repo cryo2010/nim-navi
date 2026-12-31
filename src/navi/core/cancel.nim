@@ -10,16 +10,29 @@ type
   RequestCancelledError* = object of CatchableError
     ## Raised by a request whose `CancelToken` was cancelled.
 
+  CallEnded* {.warning[InheritFromException]: off.} = object of Exception
+    ## Backend-internal: raised by `next` when a middleware asks again although it has been
+    ## told that the call is over. Not a `CatchableError`, or a loop that tries again after
+    ## every error would never end. The `next` that runs this middleware takes it for the
+    ## error that ended the call.
+
   CancelHook* = proc() {.closure, gcsafe, raises: [].}
 
   CancelToken* = ref object
     fired: bool
+    hookless: bool        ## see `newCancelMark`
     lastId: int
     hooks: seq[tuple[id: int, run: CancelHook]]
       ## What to wake or tear down, one entry for every request and every step of one
       ## that is under way. Always empty on the sync backend.
 
 proc newCancelToken*(): CancelToken = CancelToken()
+
+proc newCancelMark*(): CancelToken = CancelToken(hookless: true)
+  ## Backend-internal: a token that is only looked at, and runs no hooks. chronos cancels
+  ## the code itself, and a hook that took down its connection as well would get in the way.
+  ## But that cancellation is an ordinary exception which is delivered once, so a handler can
+  ## swallow it; the mark still says that the request is over.
 
 proc cancel*(t: CancelToken) =
   ## Trip the token. Idempotent; safe to call from a middleware, a timer, or
@@ -41,8 +54,8 @@ proc throwIfCancelled*(t: CancelToken) =
 proc armHook*(t: CancelToken, h: CancelHook): int {.discardable.} =
   ## Backend-internal: register what aborts an in-flight request, and return the id to
   ## `disarmHook` it with. If the token is already tripped, runs it at once so that no
-  ## cancellation is missed. A nil token or hook does nothing.
-  if t == nil or h == nil: return
+  ## cancellation is missed. A nil token or hook does nothing, nor does a `newCancelMark`.
+  if t == nil or h == nil or t.hookless: return
   if t.fired:
     h()
     return

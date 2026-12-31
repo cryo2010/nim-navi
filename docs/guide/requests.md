@@ -33,7 +33,8 @@ discard api.get("users/42")   # https://api.example.com/users/42
 `request`, `stream`, `sse` and `parallel` take `http` and `https`; `websocket` takes `ws` and `wss` as well.
 The URL must name a host, which `https:///path` does not, and a port must be a number from 1 to 65535.
 A host must not contain a blank, a control character or any of `\ % " < > @ ^ { | }` or a backtick.
-Only an IPv6 address may stand in brackets, and a user name or password needs `%5B` and `%5D` instead.
+Only an IPv6 address may stand in brackets, without a zone such as `%en0`. A user name or password needs `%5B` and
+`%5D` instead, and cannot contain CR, LF, NUL or `\`.
 Anything else raises `UrlError`, a `ValueError`, before anything is dialled, and is not retried. The same goes
 for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is not followed.
 :::
@@ -133,7 +134,9 @@ Pairs keep their order and allow duplicate keys: `@{"tag": "a", "tag": "b"}` giv
 
 navi follows up to 20 redirects, rewriting the method where HTTP asks for it. When a hop leaves the
 origin, `Authorization` and `Proxy-Authorization` are dropped, and a `Host` header you set stays behind when the
-host or port changes. Change the limit, or turn redirects off to handle them yourself:
+host or port changes. Nobody gets to see the body of a response that navi follows, retries or answers, so navi
+does not wait for it to end: beyond a moment and 32 KiB it drops the connection, or on HTTP/2 and HTTP/3 the
+stream. Change the limit, or turn redirects off to handle them yourself:
 
 ::: warning Other credential headers follow a redirect
 navi cannot tell which of your headers are secret. A credential in a header of its own, such as `X-Api-Key`, goes
@@ -147,4 +150,4 @@ api.config.throwHttpErrors = false  # and do not raise for it
 ```
 
 A request whose body is [streamed](/guide/uploads#replays) is not re-sent for a 307 or 308, because its
-producer cannot rewind.
+producer cannot rewind. Only a browser, which follows redirects itself, does send it again.

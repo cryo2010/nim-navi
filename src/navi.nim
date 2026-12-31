@@ -13,9 +13,9 @@ import navi/private/[entryguard, streamguard, remembered]
 import navi/proto/sse
 import navi/core/public
 import navi/core/[engine, pool, session, decompress, redirect, retry, proxy, h2glue]
-import navi/core/[cookies, digest, cancel, url, sinkgate, exchange]
+import navi/core/[cookies, digest, cancel, url, sinkgate, exchange, helddefect]
 from navi/core/headers import contentEncoding
-from navi/core/request import attach
+from navi/core/request import attach, addAuth, settings, callSettings, CallSettings
 from navi/core/response import oneReadErr
 import navi/proto/h1
 import navi/proto/h2/conn
@@ -37,6 +37,7 @@ claimEntry("navi")
 export public
 
 type
+  Navi* = NaviRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   NaviContext* = ref object
     ## Carried through the middleware chain. A middleware reads and mutates it,
     ## then calls `next` to run the rest of the chain (which fills `res`).
@@ -49,7 +50,12 @@ type
                              ## forwarded to the request core once the chain is spent
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
     exchange: Exchange       ## for navi's own middleware
+    chain: seq[NaviMiddleware]  ## `config.middleware` as it was when the call began, and
+    settings: CallSettings   ## the other settings; `req` is the middleware's to replace
     deadline: RetryDeadline  ## `timeouts.total`, for all that the chain does together
+    told: bool               ## a `next` of the middleware that is running has failed
+                             ## because the call is over
+    ended: ref CatchableError   ## what the call ends with then
   NaviMiddleware* = proc(ctx: NaviContext) {.closure.}
     ## A middleware step: read/modify `ctx.req`, call `ctx.next()` to proceed --
     ## or skip it to short-circuit -- then read/modify `ctx.res`. Run in order;
@@ -67,9 +73,9 @@ type
     config*: NaviConfig
       ## The client's live configuration. Mutate it to reconfigure between
       ## requests, e.g. `client.config.headers["authorization"] = "Bearer " & tok`;
-      ## the change applies from the next request on (the request path reads these
-      ## fields live). Exceptions: `tls`, `http`, and `proxy` are bound when
-      ## connections are opened, so change those by building a new client (or
+      ## the change applies from the next request on (one that is under way goes
+      ## on as it began). Exceptions: a connection keeps the `tls` that it was opened
+      ## with, and the pool its sizes, so change those by building a new client (or
       ## `extend`), not in place.
     pool*: Pool[PooledConn[Conn]]
     jar*: CookieJar      ## nil: cookies are neither kept nor sent
@@ -88,7 +94,7 @@ type
         ## dead connection to time out -- per request. Unsynchronised, like `pool`:
         ## one sync client is used by one thread at a time. A `TableRef`, so a
         ## `sharedView` reaches the very same connections (#466).
-  Navi* = ref NaviObj
+  NaviRef = ref NaviObj
 
 proc closeIdle(pool: Pool[PooledConn[Conn]]) =
   ## Close every idle pooled connection, freeing each one's OpenSSL context.
@@ -322,10 +328,27 @@ proc reapIdle(client: Navi) =
         try: conn.close()
         except CatchableError: discard
 
-proc takeIdle(client: Navi, key: string): (bool, PooledConn[Conn]) =
-  ## A pooled connection for `key`, if there is one that can be used.
-  result = popIdle(client.pool, key)
+proc takeIdle(client: Navi, key: string, http: set[HttpVersion]): (bool, PooledConn[Conn]) =
+  ## A pooled connection for `key`, if there is one that can be used. One that speaks what
+  ## `http` does not allow is closed.
+  while true:
+    result = popIdle(client.pool, key)
+    if not result[0] or protocolAllowed(http,
+        alpnVersion(result[1].transport.protocol)): break
+    result[1].transport.close()
   client.reapIdle()
+
+proc dial(client: Navi, req: Request, proxy: ProxyTarget, totalMs: int): Conn =
+  ## A new connection for `req`, which speaks a version that `config.http` allows: a server
+  ## must not get a request over another one.
+  template url: Url = req.url
+  let alpn = if req.settings.wantsH2 and url.isTls: @["h2", "http/1.1"] else: @[]
+  result = connect(url.host, url.port, url.isTls, client.config.tls, proxy, alpn,
+                   req.settings.connectMs, req.settings.readMs, totalMs)
+  try: enforceProtocol(req.settings, alpnVersion(result.protocol))
+  except ProtocolError:
+    result.close()
+    raise
 
 when defined(naviHttp3):
   proc evictH3(client: Navi, origin: string, conn: QuicConn) =
@@ -369,28 +392,24 @@ when defined(naviHttp3):
     if e == nil or e.blames:
       conn.report(client.altSvc, url.host, url.port, failed = e != nil)
 
-  proc h3Transport(client: Navi, req: Request, ep: AltSvcEndpoint): Response =
+  proc h3Transport(client: Navi, req: Request, ep: AltSvcEndpoint,
+                   gate: SinkGate): Response =
     ## Send `req` (any verb with a buffered body) over HTTP/3 to a discovered
     ## endpoint and build a navi Response, so the caller's policy layer (cookies,
-    ## redirects, retries, throw-on-non-2xx) is reused unchanged. Raises
-    ## `QuicError` on transport failure, which `transport` catches to fall back to
-    ## h2/h1 -- or `TimeoutError` when the client's own budget (attempt/read/total)
-    ## expires mid-request, which propagates like any other navi timeout (no
-    ## fallback: a timed-out request must not silently burn a second budget
-    ## re-running over TCP).
+    ## redirects, retries, throw-on-non-2xx) is reused unchanged. After a transport
+    ## failure `transport` may fall back to h2/h1 (`mayLeaveH3`), but not after the
+    ## `TimeoutError` when the client's own budget (attempt/read/total) expires
+    ## mid-request, which propagates like any other navi timeout: a timed-out request must
+    ## not silently burn a second budget re-running over TCP.
     let fwd = h3HeaderList(req)
-    var fwdTrl: seq[(string, string)]
-    for k, v in req.trailers:
-      let lk = k.toLowerAscii
-      if not isForbiddenTrailer(lk):     # the shared h1/h2/h3 trailer filter (#296)
-        fwdTrl.add((lk, v))
+    let fwdTrl = h2TrailerList(req)
     # Bound the blocking drive loop with the client's own budget: what is left of the
     # attempt (which `timeouts.total` caps too), and `timeouts.read`.
     # Without a cap the sync h3 leg has NO timeout at all -- pump waits on the ngtcp2
     # timer/socket, so a stalling or drip-feeding h3 server wedges the calling thread forever, beyond the reach of every configured timeout
     # (the h1/h2 sync path at least has socket-level read timeouts). 0 (no timeouts
     # configured) preserves the historical unbounded behavior.
-    let budgetMs = totalMsFor(client.config, req)
+    let budgetMs = totalMsFor(req.settings, req)
     let deadline = deadlineAfter(budgetMs)
     proc leftMs(): int =
       if budgetMs > 0: max(1, remainingMs(deadline)) else: 0
@@ -412,7 +431,7 @@ when defined(naviHttp3):
         conn = client.altSvc.openH3Tracked(req.url.host, req.url.port, ep,
           h3Open(ep.host, ep.port, sni = req.url.host,
                  tls = client.config.tls,
-                 connectMs = h3ConnectMs(client.config.connectMs, leftMs()),
+                 connectMs = h3ConnectMs(req.settings.connectMs, leftMs()),
                  authority = req.url.authority))
         conn.endpoint = ep
         spare = origin in client.h3conns    # (that one is busy)
@@ -420,38 +439,38 @@ when defined(naviHttp3):
           client.h3conns[origin] = conn
       defer:
         if spare: conn.close()
+      var dropped = false
       try:
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,
                              req.bodyStream, fwdTrl, deadlineMs = leftMs(),
-                             readMs = client.config.readMs,
-                             maxBody = max(0, client.config.maxResponseBytes))
+                             readMs = req.settings.readMs,
+                             maxBody = max(0, req.settings.maxResponseBytes),
+                             superseded = proc(status: int,
+                                 fields: seq[(string, string)]): bool {.gcsafe, raises: [].} =
+          dropped = gate.superseded(status,
+            initResponse(status, "", "HTTP/3", initHeaders(fields), ""))
+          dropped)
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
         result.trailers = initHeaders(r.trailers)
+        if dropped: result = passed(result)
         client.reportH3(conn, req.url)
         return
-      except QuicError, UnprocessedError:
-        let e = getCurrentException()
+      except CatchableError as e:
         # The connection state is unknown after any transport failure (a half-read
         # stream, a peer that is still sending), so drop it rather than hand it to the
         # next request. A pooled connection the peer had already reclaimed fails here
         # exactly like a live one that broke, so retry once on a fresh connection when
         # the request may be re-sent -- otherwise this pool would turn a recoverable
         # stale-connection race into a hard failure (the same discipline the h1/h2
-        # pool applies to a stale keep-alive socket).
-        client.reportH3(conn, req.url, (ref CatchableError)(e))
-        client.evictH3(origin, conn)
-        if reused and not retried and
-           mayFallBackFromH3(req, e of QuicSubmittedError, e of UnprocessedError):
-          retried = true
-          continue
-        raise
-      except CatchableError as e:
-        # TimeoutError / ResponseTooLargeError / a body-length mismatch: the stream is
-        # gone but the peer may still be transmitting on it, so the connection is not
-        # safe to reuse either. No retry -- these are the caller's own limits, not a
-        # transport race.
+        # pool applies to a stale keep-alive socket). No retry after a TimeoutError, a
+        # ResponseTooLargeError or a body-length mismatch, though the peer may still be
+        # transmitting on the stream then too: these are the caller's own limits, or a
+        # response, not a transport race.
         client.reportH3(conn, req.url, e)
         client.evictH3(origin, conn)
+        if reused and not retried and mayLeaveH3(req, e, isReplayable(req)):
+          retried = true
+          continue
         raise
 
 include navi/private/stream_upload
@@ -464,7 +483,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   ## `-d:naviHttp3` build, a GET to an origin that has advertised h3 (Alt-Svc) is
   ## sent over HTTP/3; a pre-submit QUIC failure falls back to h2/h1, while one
   ## raised after the request was submitted only falls back when it is safe to
-  ## re-send (see `mayFallBackFromH3`). The h3 endpoint is
+  ## re-send (see `mayLeaveH3`). The h3 endpoint is
   ## learned from the `alt-svc` header captured on prior h2/h1 responses.
   ##
   ## `asyncStream` is accepted for signature parity with the async backends' wider
@@ -477,35 +496,33 @@ proc transport(client: Navi, req: Request, sink: BodySink,
     # Any verb may use h3, whether its body is buffered or streamed (bodyStream is
     # pulled over the h3 request stream, just like h2). The h3 body is buffered here,
     # and then handed to the gated sink.
-    if client.config.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
-       client.config.allowsH3(req.url):
+    if req.settings.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
+       req.settings.allowsH3(req.url):
       let ep = client.altSvc.h3Endpoint("https", req.url.host, req.url.port)
       if ep.isSome:
-        let budgetMs = totalMsFor(client.config, req)
+        let budgetMs = totalMsFor(req.settings, req)
         let deadline = deadlineAfter(budgetMs)
         client.reapIdle()
         let limits = initGiveUp(budgetMs, req.abort)
         var answered = false
         try:
-          result = h3Transport(client, req, ep.get)
+          result = h3Transport(client, req, ep.get, gate)
           client.recordAltSvc(req, result)
           answered = true
-        except QuicError, UnprocessedError:
-          let e = getCurrentException()
+        except CatchableError as e:
           # Same fall-back discipline as the h1/h2 fall-through (#378): a bare
           # `QuicError` is provably pre-submit (nothing reached the server) and may
-          # fall back for any method, while a `QuicSubmittedError` (the request was
-          # already on the wire) may only be re-sent when the method is idempotent.
+          # fall back for any method, while a request that was already on the wire may
+          # only be re-sent when the method is idempotent or the error allows it.
           # A streamed body (`bodyStream`) narrows the submitted case further (#293):
           # its producer may already have been pulled, so only a replayable (buffered)
           # body may be handed to h2/h1.
-          if not mayFallBackFromH3(req, e of QuicSubmittedError,
-                                   e of UnprocessedError): raise
+          if not mayLeaveH3(req, e, isReplayable(req)): raise
           # fall through to the h2/h1 transport below, with what is left of the budget
           if budgetMs > 0: fallbackMs = max(1, remainingMs(deadline))
         if answered:
-          drainBuffered(result, userSink, gate, client.config.wantsDecompress,
-                        client.config.maxResponseBytes, limits.check())
+          drainBuffered(result, userSink, gate, req.settings.wantsDecompress,
+                        req.settings.maxResponseBytes, limits.check())
           return
   result =
     if fallbackMs > 0:
@@ -525,7 +542,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   req.abort = cancel
   # It may be a middleware's own by now.
   req.bodyStream = req.bodyStream.within(initGiveUp(deadline.attemptBudgetMs, cancel))
-  performRequest(client, req, cancel, nil, userSink, gate, deadline)
+  releasingDefects: result = performRequest(client, req, cancel, nil, userSink, gate, deadline)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -538,20 +555,62 @@ proc cookies*(client: Navi): seq[StoredCookie] =
   ## on `client.jar`.
   for c in client.jar: result.add c
 
-proc next*(ctx: NaviContext) =
-  ## Run the rest of the chain: the next middleware, or -- once they are
-  ## exhausted -- the request itself. The outcome lands in `ctx.res`.
-  ## A middleware may call it again, to retry for one: the same rest runs once more.
-  let mws = ctx.clientv.config.middleware
-  if ctx.idx >= mws.len:
+proc runRest(ctx: NaviContext) =
+  ## The rest of the chain, or the request.
+  if ctx.idx >= ctx.chain.len:
     ctx.req.attach ctx.exchange
+    ctx.req.attach ctx.settings
     ctx.res = runCore(ctx.clientv, ctx.req, ctx.cancel, ctx.userSink, ctx.gate,
                       ctx.deadline)
   else:
     let at = ctx.idx
     inc ctx.idx
-    try: mws[at](ctx)
+    ctx.told = false
+    try:
+      # A middleware is free to have any effect, but what it raises is no `Exception`: with
+      # that, no sink or body producer could make a request (they raise `CatchableError`).
+      {.cast(raises: [CatchableError, CallEnded]).}: ctx.chain[at](ctx)
+    except CallEnded: raise ctx.ended.again
     finally: ctx.idx = at
+
+proc next*(ctx: NaviContext) =
+  ## Run the rest of the chain: the next middleware, or -- once they are
+  ## exhausted -- the request itself. The outcome lands in `ctx.res`.
+  ## A middleware may call it again, to retry for one: the same rest runs once more.
+  ##
+  ## Once `timeouts.total` is up or the call was cancelled it only raises, and the call ends
+  ## with that error whatever the middleware does. One that asks yet again is ended.
+  template over(): bool =
+    ctx.ended != nil or ctx.cancel.cancelled or ctx.deadline.isSpent
+  let told = ctx.told
+  try:
+    if not over:
+      try:
+        ctx.runRest()
+        return
+      except CatchableError as e:
+        if not (e of TimeoutError or e of RequestCancelledError): raise
+        # (the timer of a socket can go off a little early)
+        if not over and not (e of TimeoutError and ctx.deadline.remainingMs < 20): raise
+        if ctx.ended == nil: ctx.ended = e
+        raise
+    if ctx.ended == nil:
+      ctx.ended =
+        if ctx.cancel.cancelled:
+          newException(RequestCancelledError, "navi: request cancelled")
+        else: newException(TimeoutError, "navi: request timed out after " &
+                                         $ctx.settings[].totalMs & " ms")
+    if told:             # (which gets no further than `runRest`)
+      {.cast(raises: [CatchableError]).}: raise newException(CallEnded, "navi: the call is over")
+    raise ctx.ended.again          # the middleware may be handling it
+  finally: ctx.told = ctx.ended != nil
+
+proc run(ctx: NaviContext) =
+  ## The whole chain. A middleware may have caught the error that ended the call.
+  try: ctx.next()
+  except CatchableError:
+    if ctx.ended == nil: raise
+  if ctx.ended != nil: raise ctx.ended.again
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   ## Adapt a caller's gated sink into the internal `BodySink` the engine drains into:
@@ -561,7 +620,9 @@ proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   if s.isNil: return nil
   result = proc(data: string) {.closure, raises: [CatchableError].} =
     gate.fed = true
-    if not s(data):
+    var more = false
+    holdingDefects: more = s(data)
+    if not more:
       raise newException(SinkStopSignal, "navi: sink requested early stop")
 
 proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
@@ -570,7 +631,7 @@ proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
   if s.isNil: return nil
   result = proc(data: string) {.closure, raises: [CatchableError].} =
     gate.fed = true
-    s(data)
+    holdingDefects: s(data)
 
 proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      headers: Headers, body: ResolvedBody,
@@ -587,10 +648,11 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
   # Here, and not only in `runCore`: a middleware may read the body itself.
   req.bodyStream = req.bodyStream.within(initGiveUp(client.config.totalMs, cancel))
   let ctx = NaviContext(req: req, clientv: client, cancel: cancel,
+                        chain: client.config.middleware, settings: req.callSettings,
                         userSink: userSink, gate: gate, deadline: deadline,
                         exchange: newExchange(cancel, not userSink.isNil))
-  ctx.next()
-  deliverRest(ctx)
+  ctx.run()
+  releasingDefects: deliverRest(ctx)
   ctx.res
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
@@ -611,7 +673,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
                   cancel, trailers)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
-                 headers: Headers, body: B, sink: GatedBodySink,
+                 headers = initHeaders(), body: B = "", sink: GatedBodySink,
                  form: seq[(string, string)] = @[],
                  params: seq[(string, string)] = @[],
                  cancel: CancelToken = nil,
@@ -629,7 +691,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
                   cancel, trailers, wrapSink(sink, gate), gate)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
-                 headers: Headers, body: B, sink: BodySink,
+                 headers = initHeaders(), body: B = "", sink: BodySink,
                  form: seq[(string, string)] = @[],
                  params: seq[(string, string)] = @[],
                  cancel: CancelToken = nil,

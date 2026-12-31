@@ -105,6 +105,12 @@ the h3 endpoint for a while and use h2/h1, where the same checks apply. An origi
 names a host with many addresses gets connection attempts to 16 of them at most, and
 forged ICMP errors are ignored once the server has sent an authentic packet. Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
+The pins and the callback run inside the handshake on every leg, after the standard checks and
+before the client's certificate goes out, so a server that they refuse does not learn who the
+client is (#637). A resumed TLS session carries neither side's certificate; there they check
+the remembered one, right after the handshake. A damaged certificate among good ones, and a NUL
+in a file name, password or cipher list, are errors, not something to skip (#638, #639).
+
 An `https://` proxy gets the same verification, against the proxy's own name, before
 navi sends it a `CONNECT`, credentials or a request, and `insecureSkipVerify` does not
 switch that off. The target is then verified separately inside the tunnel, pins and
@@ -123,7 +129,8 @@ check after the handshake (`verifyPeer`) can refuse, on each of those paths;
 `tls_sabotage.sh`, nightly, which removes parts of the verification, each of the two
 layers alone included, and requires that suite to fail; `tests/interop/http3/verify.sh` for the QUIC path;
 `ca_verify.sh` with `host_verify.nim` and `host_wildcard.nim` (SAN, CN and wildcard
-rules); `tls_pin.sh` (SPKI pins and the verify callback); `mtls.sh`
+rules); `tls_pin.sh` (SPKI pins and the verify callback), `test_tls_reject*.nim` (that a refused server
+does not get the client certificate); `mtls.sh`
 (client-certificate handshake). TESTING.md lists what these cannot catch.
 
 On a Mac without OpenSSL 3, navi falls back to Apple's LibreSSL. The copy `std/openssl`
@@ -225,13 +232,21 @@ indefinitely, or spin.
   the overflowing chunk is never delivered (`src/navi/core/decompress.nim`,
   `response.nim`). For HTTP/2 the stream is RST. This is **opt-in** (default `0`,
   unbounded), so set it for untrusted servers.
-- **HPACK bomb.** The decoder accumulates the decoded field-list size and raises
-  *during* decode once it passes its cap, rather than expanding first, and rejects
-  a dynamic-table size update above the advertised maximum
+- **HPACK bomb.** The decoder adds up the decoded field-list size and drops the list
+  *during* decode once it passes its cap, rather than expanding first. That costs the
+  stream (`HeaderTooLargeError`); the rest of the block is only followed for the dynamic
+  table, up to 4 MiB of copies, or the connection ends. So it does for a dynamic-table
+  size update above the advertised maximum
   (`src/navi/proto/h2/hpack.nim`).
 - **CONTINUATION flood.** A peer streaming endless CONTINUATION frames to grow one
-  header list is bounded by a per-stream 128 KiB accumulation cap; the stream is
-  RST past it (`src/navi/proto/h2/conn.nim`).
+  header list is cut off with the connection once the frames of one section come to 1 MiB,
+  empty ones included. A section over 128 KiB that does end costs only its stream
+  (`src/navi/proto/h2/conn.nim`).
+- **TLS records without data.** HelloRequests, session tickets and KeyUpdates give the caller
+  nothing, and OpenSSL processes as many as there are in one call. After 256 reads from the
+  connection navi makes it stop, looks at the timeouts and lets the event loop have a turn. That
+  goes for the handshake too, where anyone on the path can send them (#632)
+  (`src/navi/backend/openssl_ctx.nim`, `limitReads`).
 - **Endless HTTP/3 header sections and datagrams.** Each header or trailer section of an h3
   response is capped at 128 KiB, those of interim (1xx) responses are dropped, and at most
   256 datagrams are read before the timeouts are looked at again
@@ -259,6 +274,9 @@ indefinitely, or spin.
 - **`Retry-After` tarpit.** A `Retry-After` value is honored but clamped to
   `retry.maxDelay` (10 s default), so a server cannot park the client for hours
   (`src/navi/core/retry.nim`).
+- **A redirect without an end.** The body of a response that another request follows (a
+  redirect, a digest challenge, a status that is retried) is read for 250 ms and 32 KiB at
+  most, then its connection or stream is dropped (`src/navi/core/sinkgate.nim`).
 - **Stalls.** Per-phase `connect` / `read` / `total` timeouts bound
   establishment, a stall in either direction (no response bytes, or a peer that stops
   taking what is sent), and the whole request. These are
@@ -330,4 +348,5 @@ These are documented boundaries, not open holes:
   error rather than silently falling back.
 - **navi/js** dials through the runtime's `fetch`, so the TLS handshake,
   certificate verification, and redirect mechanics are the browser's or Node's;
-  navi's body cap there counts wire bytes, since the runtime owns decoding.
+  navi's body cap there counts decoded bytes, as elsewhere. A WebSocket has no bound on
+  what the runtime buffers: a peer that floods one can use up the memory.

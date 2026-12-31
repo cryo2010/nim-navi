@@ -203,6 +203,23 @@ proc accepts*(verify: CertVerifyProc, leafDer: string): bool
   except Defect as e:
     raise newException(ValueError, "navi: the verify callback failed: " & e.msg)
 
+proc refuseNul*(cfg: TlsConfig) {.raises: [ValueError].} =
+  ## Raise for a field that OpenSSL would only read up to a NUL: another file, a shorter
+  ## password or fewer ciphers than was asked for.
+  template check(field: untyped) =
+    if '\0' in cfg.field:
+      raise newException(ValueError, "navi: NUL in TlsConfig." & astToStr(field))
+  check caFile
+  check caBundle          # (this one and the PEMs: only the h3 driver)
+  check pkcs12File
+  check certPem
+  check keyPem
+  check certFile
+  check keyFile
+  check password
+  check ciphers
+  check cipherSuites
+
 proc tlsName*(host: string): string =
   ## The name of `host` in TLS. A trailing dot makes a DNS name absolute and is not part
   ## of it: SNI has none (RFC 6066 3), and neither has a name in a certificate, so with

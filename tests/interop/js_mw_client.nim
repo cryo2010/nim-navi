@@ -147,6 +147,7 @@ proc outcome(f: Future[Response]): Future[string] {.async.} =
   except TimeoutError: return "timeout"
   except RequestCancelledError: return "cancelled"
   except ClientClosedError: return "closed"
+  except ResponseTooLargeError: return "too large"
 
 proc nowMs(): float {.importjs: "performance.now()".}
 proc sleep(ms: int): Future[void] {.importjs: "(new Promise(r => setTimeout(r, #)))".}
@@ -251,6 +252,49 @@ proc rateLimitWorks() {.async.} =
   doAssert took >= 900 and took < 1500, "took " & $took      # and not 1700
   echo "OK: mw.rateLimit"
 
+proc configChanges() {.async.} =
+  ## A change of the config applies from the next request on (#646).
+  proc spoil(api: Navi) =
+    api.config.auth = digestAuth("eve", "pass")
+    api.config.maxResponseBytes = 1
+    api.config.maxRedirects = 0
+    api.config.retry = RetryPolicy()
+    api.config.middleware.setLen 0
+  proc live(): Navi =
+    let spoils: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
+      spoil(ctx.client)
+      await ctx.next()
+      ctx.res.body.add "!"
+    result = withMw(spoils)
+    result.config.auth = digestAuth("alice", "pass")
+  let mine = await live().get("/digest?live")
+  doAssert mine.startsWith("alice ") and mine.endsWith("!"), mine
+  let api = live()
+  doAssert (await api.get("/redirect")).startsWith("/one ")
+  doAssert (await outcome(api.request(GET, base & "/one"))) == "too large"
+  # While a producer is drained, before anything is sent.
+  let slow = live()
+  let producer = proc(): Future[string] {.async.} =
+    spoil(slow)
+    return ""
+  let posted = await slow.request(POST, base & "/one", body = producer)
+  doAssert posted.body.startsWith("/one ") and posted.body.endsWith("!"), posted.body
+  echo "OK: a config that changes while a request is under way"
+
+proc ownRequest() {.async.} =
+  ## A middleware puts a request that it has built in the place of the one it was given.
+  let puts: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
+    ctx.req = Request(verb: ctx.req.verb, url: ctx.req.url, headers: initHeaders())
+    await ctx.next()
+    ctx.req = Request()
+  let api = withMw(cache(), puts)
+  api.config.auth = digestAuth("alice", "pass")
+  let answered = await api.get("/digest?own")
+  doAssert answered.startsWith("alice "), answered
+  let redirected = await api.get("/redirect")
+  doAssert redirected.startsWith("/one "), redirected
+  echo "OK: a request that a middleware has built"
+
 proc failed() {.importjs: "(process.exitCode = 1)".}
 
 proc main() {.async.} =
@@ -260,6 +304,8 @@ proc main() {.async.} =
     await cacheWithDigest()
     await rateLimitWorks()
     await nextWorks()
+    await configChanges()
+    await ownRequest()
     echo "all checks passed"
   except CatchableError, AssertionDefect:     # node prints a Nim exception as "#<Object>"
     echo getCurrentExceptionMsg()

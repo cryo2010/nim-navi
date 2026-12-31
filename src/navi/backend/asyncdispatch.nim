@@ -211,12 +211,15 @@ type
     tsFailed        ## a decrypt or protocol error
 
   ReadEnd = object
-    ## How the stream ended, for all the value copies of a Conn.
+    ## How the stream ended, for all the value copies of a Conn, and what the writes have
+    ## to do with it.
     unclean: bool       ## a read has reported `tsUncleanEnd`, or a read or write in
                         ## cleartext has met a reset
     met: TlsReadStep    ## over TLS: the end, once `sslRead` has met it, which can be behind data that
                         ## it returns first; `tsData` until then. Every later read reports
                         ## it from here: OpenSSL tells a fatal error only once
+    unwritable: bool    ## (TLS) a write failed; see `sslWrite`
+    stalled: bool       ## navi has shut the connection down, as the peer took nothing
 
   SendGate = object
     ## Whose turn it is to write (see `Conn.gate`).
@@ -564,6 +567,7 @@ proc boundedSend(c: Conn, fut: Future[void], size = high(int)) {.async.} =
     while not await withinMs(fut, limit.waitMs):
       if limit.stalled(waits, c.fd.SocketHandle):
         retireFailure(fut)
+        c.readEnd.stalled = true         # a read may learn of the end before our caller
         c.shutdownConn()
         raise newException(response.TimeoutError, writeTimeoutMsg(c.readMs))
   await fut
@@ -571,17 +575,25 @@ proc boundedSend(c: Conn, fut: Future[void], size = high(int)) {.async.} =
 # --- TLS over the owned fd (ssl only) ----------------------------------
 
 when defined(ssl):
-  proc driveHandshake(ssl: SslPtr, fd: AsyncFD, host: string,
-                      verify: bool) {.async.} =
-    ## Non-blocking SSL_connect, awaiting readiness only when OpenSSL asks.
+  proc waitInput(ssl, hop: SslPtr, fd: AsyncFD): Future[void] =
+    ## Wait until an SSL call that wants to read can go on. After a cut (`takeCut`) that
+    ## is as soon as the event loop has had a turn.
+    if takeCut(ssl, hop): sleepAsync(0) else: waitRead(fd)
+
+  proc driveHandshake(ssl, hop: SslPtr, fd: AsyncFD, host: string, verify: bool,
+                      slot: SessionSlot, state: ref ConnectionState) {.async.} =
+    ## Non-blocking SSL_connect, awaiting readiness only when OpenSSL asks. Ends when
+    ## `state` says that nobody wants the connection any more: a peer that keeps sending
+    ## can still be read from after the socket was shut down.
     while true:
+      if state[] != csOpen: raise newException(IOError, "navi: connection closed")
       ErrClearError()   # see `sslRead`: SSL_get_error is only reliable on an empty queue
       let r = SSL_connect(ssl)
       if r == 1: return
       case SSL_get_error(ssl, r)
-      of SSL_ERROR_WANT_READ: await waitRead(fd)
+      of SSL_ERROR_WANT_READ: await waitInput(ssl, hop, fd)
       of SSL_ERROR_WANT_WRITE: await waitWrite(fd)
-      else: raise tlsHandshakeError(ValueError, ssl, host, verify)
+      else: raise tlsHandshakeError(ValueError, ssl, host, verify, slot)
 
   proc sslWrite(c: Conn, data: string) {.async.} =
     var off = 0
@@ -596,6 +608,10 @@ when defined(ssl):
       # well as on entry. The stream layer treats the raise as a drop.
       if not c.state.isNil and c.state[] == csClosed:
         raise newException(IOError, "navi: connection closed")
+      # Once a write has failed OpenSSL still holds its record, takes any other data for a
+      # "bad write retry", and gives up the whole session over it, with everything that the
+      # peer sent before it closed and nobody has read yet (#667).
+      if c.readEnd.unwritable: raise newException(IOError, "navi: SSL_write failed")
       # OpenSSL requires the same buffer+len when retrying after WANT_WRITE; `data`
       # is captured by this async proc, so the pointer stays valid across awaits.
       ErrClearError()   # see `sslRead`: SSL_get_error is only reliable on an empty queue
@@ -606,12 +622,14 @@ when defined(ssl):
         c.gate.waits.accepted += n
       else:
         case SSL_get_error(c.ssl, n.cint)
-        of SSL_ERROR_WANT_READ: await waitRead(c.fd)
+        of SSL_ERROR_WANT_READ: await waitInput(c.ssl, c.hop, c.fd)
         of SSL_ERROR_WANT_WRITE:
           let parked = waitWrite(c.fd)
           if c.readMs > 0: await c.boundedSend(parked)
           else: await parked        # nothing to bound: spare the extra future
-        else: raise newException(IOError, "navi: SSL_write failed")
+        else:
+          c.readEnd.unwritable = true
+          raise newException(IOError, "navi: SSL_write failed")
 
   proc readRecord(c: Conn, buf: pointer, len: int, n: var int): TlsReadStep =
     ## One SSL_read, without waiting: at most one TLS record.
@@ -692,7 +710,12 @@ when defined(ssl):
       case step
       of tsData: discard               # not without data
       of tsWantRead:
-        await waitRead(c.fd)
+        if not c.state.isNil and c.state[] == csShutdown:
+          # Shut down, so there is nothing to wait for. Not left to the socket: a peer
+          # that keeps sending can still be read from on Linux.
+          c.readEnd.unclean = true
+          result.setLen(0); return
+        await waitInput(c.ssl, c.hop, c.fd)
         sliceRestart()                 # the loop just ran
       of tsWantWrite:
         await waitWrite(c.fd)
@@ -884,6 +907,7 @@ else:
     if sock == osInvalidSocket: raiseOSError(osLastError())
     try:
       sock.setBlocking(false)
+      noSigPipe(sock)
       if domain != Domain.AF_UNIX: setNoDelay(sock)
       register(sock.AsyncFD)              # fails when there are too many descriptors
     except CatchableError:
@@ -1072,7 +1096,8 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             conn.slot = resumeSlot(cfg, host & ":" & $port)
             conn.ssl = newClientSsl(conn.ctx, conn.fd.SocketHandle, host,
                                     cfg.wantsVerify, conn.slot)
-            await driveHandshake(conn.ssl, conn.fd, host, cfg.wantsVerify)
+            await driveHandshake(conn.ssl, nil, conn.fd, host, cfg.wantsVerify,
+                                 conn.slot, conn.state)
             verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)
             postHandshakeVerify(conn.ssl, host, cfg, conn.slot)
             conn.protocol = negotiatedProtocol(conn.ssl)
@@ -1130,7 +1155,8 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               finally:
                 # The SSL holds its own reference, so an unshared context can go.
                 if hopOwned: hopCtx.destroyContext()
-              await driveHandshake(conn.ssl, fd, proxy.host, true)
+              await driveHandshake(conn.ssl, nil, fd, proxy.host, true, conn.hopSlot,
+                                   conn.state)
               verifyPeer(conn.ssl, proxy.host, true, conn.hopSlot)
             except CatchableError as e:
               blameProxy(e)
@@ -1164,10 +1190,11 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               conn.ssl = newClientSslOver(conn.ctx, hop, host, cfg.wantsVerify,
                                           conn.slot)
               conn.hop = hop
-            await driveHandshake(conn.ssl, fd, host, cfg.wantsVerify)
+            await driveHandshake(conn.ssl, conn.hop, fd, host, cfg.wantsVerify,
+                                 conn.slot, conn.state)
             # The slot makes a rejection evict this peer's cached session (#440).
             verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)
-            postHandshakeVerify(conn.ssl, host, cfg, conn.slot)  # SPKI pin + callback
+            postHandshakeVerify(conn.ssl, host, cfg, conn.slot)  # pin + callback
             conn.protocol = negotiatedProtocol(conn.ssl)
           else:
             raise newException(ValueError, "navi: https requires compiling with -d:ssl")
@@ -1372,6 +1399,10 @@ proc closedCleanly*(c: Conn): bool =
   ## consults it before accepting a body that is delimited by the close itself.
   c.readEnd.isNil or not c.readEnd.unclean
 
+proc peerStalled*(c: Conn): bool = not c.readEnd.isNil and c.readEnd.stalled
+  ## Whether navi ended the connection because the peer took nothing for `timeouts.read`.
+  ## That is why a read has come to the end of it then.
+
 proc startRead(c: Conn): Future[string] =
   ## Begin one read, resuming the one a previous `recvWithin` parked rather than
   ## starting a second read on the same socket (which would race it for the bytes).
@@ -1442,6 +1473,7 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
   ## parked on the socket and would swallow the bytes the real response read then
   ## needs. Parking it in `Conn.parked` hands those bytes to the next read instead.
   if ms <= 0: return (true, "")
+  yieldSlice()
   let readFut = c.startRead()
   if not await withinMs(readFut, ms):
     # A `close` that landed while we were waiting has already run `discardParked`,

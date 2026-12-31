@@ -21,8 +21,10 @@ nim js --hints:off --path:"$root/src" -o:"$work/jsws_client.js" \
 "$work/jsws_server" "$port" 2>"$work/srv.log" &
 srv=$!
 for _ in $(seq 1 50); do
-  grep -q ready "$work/srv.log" 2>/dev/null && break
+  grep -qx ready "$work/srv.log" 2>/dev/null && break     # ("already in use" is another)
   sleep 0.1
 done
+grep -qx ready "$work/srv.log" || { echo "the server did not start:"; cat "$work/srv.log"; exit 1; }
 
-node "$work/jsws_client.js"
+node "$work/jsws_client.js" | tee "$work/out.log"
+grep -q "navi/js websocket ok" "$work/out.log"          # (node exits 0 with a promise pending)

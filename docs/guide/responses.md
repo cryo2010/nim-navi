@@ -61,13 +61,17 @@ Several codings on one response, as in `Content-Encoding: gzip, br`, are all und
 `stream()`, sinks and buffered calls. A response with a coding that navi does not know is left as it came,
 `Content-Encoding` header included. More than five are an error (`ValueError`).
 
+The headers are those of the body you get. Once it is decoded, `Content-Encoding` is gone, and `Content-Length` is
+the decoded size, or gone as well for `stream()` and sinks, where the size is not known yet. So you can
+[pass both on](/guide/full-duplex), but not `Transfer-Encoding`. The answer to a `HEAD` request keeps them.
+
 To get the encoded bytes instead:
 
 ```nim
 api.config.decompress = false
 ```
 
-On `navi/js` the runtime decodes bodies.
+On `navi/js` the runtime decodes bodies, and `decompress` has no effect.
 
 ## Size limits
 

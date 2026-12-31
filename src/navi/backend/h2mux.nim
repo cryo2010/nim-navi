@@ -3,17 +3,20 @@
 ## written per backend. See `h2mux_common.nim` for the design.
 
 import std/[asyncdispatch, deques, monotimes, sequtils, tables]
+from std/strutils import find
 from std/times import inMilliseconds
 import ../proto/h2/conn
+export conn.H2Response
 import ./fairness                # sliceRestart after a real park (#462)
 from ../proto/h2/frame import encodePing   # keepalive PING (a non-stream control frame)
 from ../core/headers import contentEncoding
 import ../core/response          # for ResponseTooLargeError
 import ../core/request           # for BodyProducer
 import ./lifetime                # closedError
-from ./timing import deadlineAfter, handoutMs
-from ./unsent import QuietStep, quietInterval
-import ../core/cancel            # for giving a request up
+from ./timing import deadlineAfter, handoutMs, readTimeoutMsg, remainingMs, writeTimeoutMsg
+from ../core/sinkgate import maxDiscardBytes, discardMs
+from ./unsent import QuietStep, quietInterval, renew, waitMs
+import ../core/[cancel, helddefect]   # for giving a request up
 import ../core/decompress        # for streaming response decompression
 import ./asyncdispatch as be     # for Conn / BodySink
 import ./api as beapi            # naviReadBufSize (the mux turn budget)
@@ -58,23 +61,19 @@ proc firstOf(ms: int, fut: Future[void]): Future[void] =
   ## re-arming the `or` and clearing the continuation `close` just appended.
   sleepAsync(ms) or fut
 
-proc readInGrace(conn: be.Conn, read: Future[string], ms: int): Future[bool] {.async.} =
-  ## Whether `read` finishes within `ms`. If not, the connection is over.
-  ##
-  ## `withinMs`, not `withTimeout` (issue #468): `withTimeout` does unlink the
-  ## loser (Nim 2.2.10 clears whichever side lost), but its single timer entry
-  ## would still sit in the dispatcher's timer heap for the whole 30 s grace
-  ## after the read won it, once per read on every GOAWAY'd connection.
-  ## `withinMs` arms the grace in one-second slices, so a spent one is reclaimed
-  ## within a second of the read landing.
+proc lands(read: Future[string], ms: int): Future[bool] {.async.} =
+  ## Whether `read`, for which only the reader waits, finishes within `ms`. It may be asked
+  ## again and again: a wait in vain leaves nothing behind on `read`.
   result = await be.withinMs(read, ms)
-  if not result:
-    # asyncdispatch cannot cancel `read`, so it is still parked on the fd. Closing the
-    # transport under it crashes. EOF it and drain it first, so the fd is closed with no
-    # read pending (issue #267).
-    be.shutdownConn(conn)
-    try: discard await read
-    except CatchableError: discard
+  if not result: read.clearCallbacks()
+
+proc dropRead(conn: be.Conn, read: Future[string]) {.async.} =
+  ## Give up a pending read; the connection is over. asyncdispatch cannot cancel it, so it
+  ## is still parked on the fd. Closing the transport under it crashes. EOF it and drain it
+  ## first, so the fd is closed with no read pending (issue #267).
+  be.shutdownConn(conn)
+  try: discard await read
+  except CatchableError: discard
 
 template hangUp(mux: untyped) =
   ## End the reader's parked read. It then closes the transport: closing it under the read

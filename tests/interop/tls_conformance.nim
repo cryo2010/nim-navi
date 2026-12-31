@@ -513,7 +513,7 @@ proc runCases(s: Suite): Future[void] {.async.} =
       cfg = s.config()
       cfg.unixSocket = s.server["unix." & name]
       await s.checkRejected(record, record, b, cfg, target)
-    # The pins are checked there by a call of its own too, after the handshake.
+    # The pins are checked there by a call of its own too, for a resumed session.
     cfg = s.config()
     cfg.unixSocket = s.server["unix.valid"]
     cfg.tls.pinnedKeys = @["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]

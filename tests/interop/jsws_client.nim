@@ -99,16 +99,15 @@ proc echoRound() {.async.} =
       raise newException(KeyError, "own")
   except KeyError as e: own = e.msg
   doAssert own == "own"
-  await sock.send("next")
-  doAssert (await sock.receive()).data == "next"
 
   # The reserved local-use codes may never be sent, as on the native clients.
+  let open = await prefixed.websocket("/chat")
   var raised = false
-  try: await sock.close(closeNoStatus)
+  try: await open.close(closeNoStatus)
   except ValueError: raised = true
   doAssert raised, "close(closeNoStatus) must raise while the socket is open"
 
-  await sock.close()
+  await open.close()
 
 proc closeCodeRound(api: Navi, path: string, want: uint16) {.async.} =
   ## Open `path`, poke the server so it runs its close scenario, and assert the
@@ -171,7 +170,9 @@ proc closedRound(api: Navi) {.async.} =
 
   let bye = await api.websocket(base & "/close-code")
   await bye.send("go")
-  doAssert (await bye.receive()).kind == wmClose
+  let last = await bye.receive()
+  doAssert last.kind == wmClose and last.closeCode == explicitCode
+  doAssert last.data == "so long \xE2\x80\xA6", "the reason: '" & last.data & "'"      # (#612)
   doAssert (await failureOf(bye)) == closedErr
 
   # Codes that the runtime refuses used to leave the connection open for good.
@@ -205,6 +206,57 @@ proc closedRound(api: Navi) {.async.} =
   doAssert "maxMessageBytes" in first
   doAssert (await failureOf(small)) == first
 
+proc lastClosed(): Future[void] {.importjs: """((s) => s.readyState === 3 ||
+  new Promise((done) => s.addEventListener('close', done)))(sockets[sockets.length - 1]@)""".}
+
+proc brokenRound(api: Navi) {.async.} =      # #611
+  ## An exception of the caller's in a block that streams a message closes the connection.
+  type Breaks = enum inWriter, inReader, badText, badTextOnReturn, byDefect, readerDefect
+  for how in Breaks:
+    let ws = await api.websocket(base & "/chat")
+    await ws.send("one")
+    await ws.send("two")
+    var why = ""
+    proc returnsEarly() {.async.} =
+      ws.stream(writer):
+        await writer.write("caf\xe9")
+        if ws != nil: return
+    try:
+      case how
+      of inWriter:
+        ws.stream(writer):
+          await writer.write("x")
+          raise newException(KeyError, "own")
+      of inReader:
+        let r = await ws.stream()
+        r.each(chunk):
+          if chunk.len > 0: raise newException(KeyError, "own")
+      of badText:
+        ws.stream(writer): await writer.write("caf\xe9")
+      of badTextOnReturn: await returnsEarly()
+      of byDefect:
+        ws.stream(writer):
+          await writer.write("x")
+          raise newException(IndexDefect, "own")
+      of readerDefect:
+        let r = await ws.stream()
+        r.each(chunk):
+          if chunk.len > 0: raise newException(IndexDefect, "own")
+    except KeyError: why = "KeyError"
+    except ValueError: why = "ValueError"
+    except IndexDefect: why = "IndexDefect"
+    doAssert why == (case how
+      of inWriter, inReader: "KeyError"
+      of byDefect, readerDefect: "IndexDefect"
+      else: "ValueError"), $how & " raised '" & why & "'"
+    doAssert (await failureOf(ws)) == "navi: receive on a closed WebSocket", $how
+    var refused = false
+    try: await ws.send("x")
+    except IOError: refused = true
+    doAssert refused, $how & ": it still sends"
+    await lastClosed()                       # hangs if the connection stays open
+    await ws.close()
+
 proc settled(work: Future[void]): Future[void] {.importjs: "#.then(() => {}, () => {})".}
 
 proc laterError(work: Future[void]): Future[string] {.async.} =
@@ -215,7 +267,7 @@ proc laterError(work: Future[void]): Future[string] {.async.} =
 
 proc untriedRound(api: Navi) {.async.} =
   ## An error raised while the program is in no `try` is still a Nim exception of its type.
-  let ws = await api.websocket(base & "/chat")
+  var ws = await api.websocket(base & "/chat")
   proc failsInBlock() {.async.} =
     ws.stream(writer):
       await writer.write("never sent")
@@ -226,6 +278,7 @@ proc untriedRound(api: Navi) {.async.} =
     await late.write("lost")
   let own = failsInBlock()
   doAssert (await laterError(own)) == "KeyError"
+  ws = await api.websocket(base & "/chat")       # (the exception has closed the first)
   let lost = writesLate()
   doAssert (await laterError(lost)) == "IOError"
   let text = ws.send("caf\xe9")
@@ -240,6 +293,7 @@ proc main() {.async.} =
   await echoRound()
   await api.binaryRound()
   await api.closedRound()
+  await api.brokenRound()
   await api.closeCodeRound("/close-code", explicitCode)
   await api.closeCodeRound("/close-nostatus", closeNoStatus)
   await api.closeCodeRound("/abrupt", closeAbnormal)

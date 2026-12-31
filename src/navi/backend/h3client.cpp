@@ -51,6 +51,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -185,6 +186,25 @@ struct BodyChunk {
   std::size_t acked = 0;
 };
 
+struct QpackDecoderDeleter {
+  void operator()(nghttp3_qpack_decoder *d) const { nghttp3_qpack_decoder_del(d); }
+};
+struct QpackContextDeleter {
+  void operator()(nghttp3_qpack_stream_context *s) const {
+    nghttp3_qpack_stream_context_del(s);
+  }
+};
+
+// Where in its frames a response is, for scan_fields().
+struct FieldScan {
+  std::array<std::uint8_t, 16> head{};   // the type and the length of a frame, so far
+  std::size_t head_len = 0;
+  std::uint64_t left = 0;                // what is to come of the frame
+  bool fields = false;                   // which is one of HEADERS
+  bool off = false;                      // no more scan: nothing that comes is accepted
+  std::unique_ptr<nghttp3_qpack_stream_context, QpackContextDeleter> section;
+};
+
 // One in-flight request/response on the connection. Many can be live at once
 // (multiplexing): each is keyed by its QUIC stream id.
 //
@@ -214,6 +234,8 @@ struct Stream {
   long long content_length = -1;  // declared Content-Length, or -1 if absent
   unsigned long long body_total = 0;  // total DATA bytes received
   bool length_mismatch = false;   // set at end_stream when body_total != content_length
+  bool malformed = false;         // not an HTTP response, in another way (fail_stream)
+  FieldScan scan;
   bool buffered = false;          // the response is taken as a whole. (A streaming read
                                   // drains it incrementally, and navi caps it.)
   unsigned long long max_body = 0;  // the most body to buffer for it (0 = unlimited)
@@ -268,7 +290,7 @@ struct Stream {
 struct PendingStreamData {
   std::int64_t id;
   std::string data;
-  bool fin;
+  bool fin;     // or a reset
 };
 
 // Cap on the pre-bind hold-back. The window is a single handshake round trip, so a
@@ -302,6 +324,7 @@ struct H3Conn {
                             // set when navi itself fails the connection over TLS
                             // (no_application_protocol, #445; a refused certificate,
                             // #484), or OpenSSL did during the handshake. -1 = none.
+  std::uint64_t close_code = NGHTTP3_H3_NO_ERROR;   // the reason in it otherwise
   // The peer's SETTINGS (RFC 9114 7.2.4), recorded by on_recv_settings.
   // `peer_settings` flips once the server's SETTINGS frame has been received, and
   // `peer_connect_protocol` carries its SETTINGS_ENABLE_CONNECT_PROTOCOL. The
@@ -314,6 +337,9 @@ struct H3Conn {
   std::size_t prebind_bytes = 0;
   std::unordered_map<int64_t, Stream> streams;   // by id; see Stream for how long
   std::size_t held = 0;     // memory that is kept for released streams only
+  std::uint64_t body_taken = 0;   // DATA payload that on_recv_data has seen
+  // Reads the fields a second time, see scan_fields().
+  std::unique_ptr<nghttp3_qpack_decoder, QpackDecoderDeleter> fields;
   std::uint64_t opened = 0;   // when the last stream was opened on it, 0 = none was
   std::uint64_t heard = 0;    // when a datagram last came
   std::uint64_t last_io = 0;  // when a datagram last went out or was taken in
@@ -395,10 +421,13 @@ Stream *find_stream(H3Conn *c, std::int64_t sid) {
 void end_stream(Stream &s, std::uint64_t app_error_code);
 
 // Reset our half of a stream, and ask the peer to stop the other. ngtcp2 sends nothing of
-// the body after this, and nghttp3 offers none.
+// the body after this, and nghttp3 offers none. (A failure to allocate shows elsewhere.)
 void shut_stream(H3Conn *c, std::int64_t sid, std::uint64_t app_error_code) {
   ngtcp2_conn_shutdown_stream(c->conn, 0, sid, app_error_code);
-  if (c->h3) nghttp3_conn_shutdown_stream_write(c->h3, sid);
+  if (c->h3) {
+    nghttp3_conn_shutdown_stream_write(c->h3, sid);
+    nghttp3_conn_shutdown_stream_read(c->h3, sid);   // nor does it look at what still comes
+  }
   c->reset_waiting = true;
 }
 
@@ -522,16 +551,204 @@ int on_decrypt(std::uint8_t *dest, const ngtcp2_crypto_aead *aead,
   return rv;
 }
 
+// A field of a response, which its consumer copies.
+struct Field {
+  std::string name, value;
+};
+
+// What scan_fields() came to.
+struct Scanned {
+  std::size_t used = 0;      // how much it has read
+  int why = 0;               // the error of nghttp3's that ends the stream there, if any
+  bool dropped = false;      // `field` ends there, which nghttp3 will not deliver
+  Field field;
+};
+
+// Look for the fields of a response that nghttp3 leaves out without telling: it takes what
+// is no token for a name, or has a control character or outer blanks in its value, for a
+// field that never was. Such a name, and a NUL, CR or LF, make the response malformed
+// (RFC 9114 4.2, 10.3). The others are the application's, as on http/1.1 and h2.
+//
+// This decoder may be another one than nghttp3's own, since the dynamic table that they
+// would have to share is empty (navi_h3_bind gives it no capacity). It is nghttp3
+// that judges everything else, so an error merely ends the scan. But for one: a field that
+// is too large for nghttp3 would leave its decoder unusable for all streams, so it must
+// not get to see it.
+Scanned scan_fields(H3Conn *c, std::int64_t sid, FieldScan &f, const std::uint8_t *data,
+                    std::size_t datalen) {
+  Scanned r;
+  while (r.used < datalen && !f.off) {
+    if (f.left == 0) {
+      f.head[f.head_len++] = data[r.used++];
+      const auto varint_len = [&](std::size_t at) {
+        return at < f.head_len ? std::size_t{1} << (f.head[at] >> 6) : 16;
+      };
+      const auto varint = [&](std::size_t at, std::size_t len) {
+        std::uint64_t v = f.head[at] & 0x3f;
+        for (std::size_t i = 1; i < len; ++i) v = v << 8 | f.head[at + i];
+        return v;
+      };
+      const std::size_t type_len = varint_len(0);
+      const std::size_t size_len = varint_len(type_len);
+      if (f.head_len < type_len + size_len) continue;
+      f.fields = varint(0, type_len) == 0x01;
+      f.left = varint(type_len, size_len);
+      f.head_len = 0;
+      if (f.fields && f.section) nghttp3_qpack_stream_context_reset(f.section.get());
+      continue;
+    }
+    const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(f.left, datalen - r.used));
+    if (!f.fields) {
+      f.left -= n;
+      r.used += n;
+      continue;
+    }
+    if (!c->fields) {
+      nghttp3_qpack_decoder *d = nullptr;
+      if (nghttp3_qpack_decoder_new(&d, 0, 0, nghttp3_mem_default()) != 0) throw std::bad_alloc();
+      c->fields.reset(d);
+    }
+    if (!f.section) {
+      nghttp3_qpack_stream_context *section = nullptr;
+      if (nghttp3_qpack_stream_context_new(&section, sid, nghttp3_mem_default()) != 0)
+        throw std::bad_alloc();
+      f.section.reset(section);
+    }
+    nghttp3_qpack_nv nv{};
+    std::uint8_t flags = 0;
+    const nghttp3_ssize took = nghttp3_qpack_decoder_read_request(
+      c->fields.get(), f.section.get(), &nv, &flags, data + r.used, n, n == f.left);
+    const bool emitted = took >= 0 && (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT);
+    if (took < 0 || (flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED) || (took == 0 && !emitted)) {
+      c->fields.reset();      // it is of no use to the other streams either after an error
+      f.off = true;
+      if (took == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE) r.why = NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE;
+      break;
+    }
+    f.left -= static_cast<std::uint64_t>(took);
+    r.used += static_cast<std::size_t>(took);
+    if (!emitted) continue;
+    const auto release = [](nghttp3_rcbuf *b) { nghttp3_rcbuf_decref(b); };
+    const std::unique_ptr<nghttp3_rcbuf, decltype(release)> own_name{nv.name, release},
+      own_value{nv.value, release};
+    const nghttp3_vec name = nghttp3_rcbuf_get_buf(nv.name);
+    const nghttp3_vec value = nghttp3_rcbuf_get_buf(nv.value);
+    if (name.len > 0 && name.base[0] == ':') continue;     // nghttp3 lets none pass
+    if (nghttp3_check_header_name(name.base, name.len) &&
+        nghttp3_check_header_value(value.base, value.len)) continue;
+    r.field.name.assign(reinterpret_cast<const char *>(name.base), name.len);
+    r.field.value.assign(reinterpret_cast<const char *>(value.base), value.len);
+    const auto wrong = [](unsigned char ch) {
+      return ch <= ' ' || ch == ':' || ch >= 0x7f || (ch >= 'A' && ch <= 'Z');
+    };
+    if (r.field.name.empty() || std::ranges::any_of(r.field.name, wrong) ||
+        r.field.value.find_first_of(std::string_view{"\r\n\0", 3}) != std::string::npos)
+      r.why = NGHTTP3_ERR_MALFORMED_HTTP_HEADER;
+    r.dropped = r.why == 0;
+    break;
+  }
+  if (f.off) r.used = datalen;
+  return r;
+}
+
+// End a stream because of what came on it, and only that one: a malformed response is the
+// error of its stream (RFC 9114 4.1.2). Nothing else of the connection depends on it, since
+// no field section can change the dynamic table (see scan_fields).
+void fail_stream(H3Conn *c, std::int64_t sid, int why) {
+  std::uint64_t code = NGHTTP3_H3_MESSAGE_ERROR;
+  if (Stream *s = find_stream(c, sid); s && !over(*s)) {
+    if (why == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE) {
+      s->too_large = 2;      // a field that nghttp3 has no room for
+      code = NGHTTP3_H3_REQUEST_CANCELLED;
+    } else if (why == NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING && !s->is_head &&
+               s->headers_done && s->content_length >= 0 && s->status != 204 &&
+               s->status != 304) {
+      s->length_mismatch = s->done = true;
+    } else {
+      s->malformed = s->done = true;
+    }
+    s->abort = s->abort_sent = true;
+  }
+  shut_stream(c, sid, code);
+}
+
+// Record that nghttp3 refused what the peer sent, and what to tell the peer.
+void refuse(H3Conn *c, const char *when, nghttp3_ssize why) {
+  set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 read_stream%s: %s", when,
+            nghttp3_strerror(static_cast<int>(why)));
+  c->close_code = nghttp3_err_infer_quic_app_error_code(static_cast<int>(why));
+}
+
+bool add_field(Stream &s, std::string_view name, std::string_view value);
+
+// Hand nghttp3 what came on the stream of a request, and take the fields that it drops.
+// As feed_h3; an error of the stream alone is dealt with here.
+nghttp3_ssize feed_response(H3Conn *c, std::int64_t sid, const std::uint8_t *data,
+                            std::size_t datalen, bool fin) {
+  const std::uint64_t body_before = c->body_taken;
+  std::size_t fed = 0;
+  nghttp3_ssize taken = 0;
+  const auto feed = [&](std::size_t until) {
+    if (until == fed) return nghttp3_ssize{0};
+    const nghttp3_ssize n =
+      nghttp3_conn_read_stream(c->h3, sid, data + fed, until - fed, 0);
+    fed = until;
+    if (n >= 0) taken += n;
+    return n;
+  };
+  nghttp3_ssize n = 0;
+  std::size_t seen = 0;
+  while (n >= 0 && seen < datalen) {
+    Stream *s = find_stream(c, sid);
+    if (!s) break;
+    const Scanned got = scan_fields(c, sid, s->scan, data + seen, datalen - seen);
+    seen += got.used;
+    if (!got.dropped && got.why == 0) break;
+    if ((n = got.why) == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE) break;
+    // Up to within this field: those before it have been delivered then, and the section
+    // is not over.
+    n = feed(std::max(seen - 1, fed));
+    if (n < 0) break;
+    if (got.why != 0) n = got.why;
+    else if (!over(*s)) add_field(*s, got.field.name, got.field.value);
+  }
+  if (n >= 0) n = feed(datalen);
+  if (n >= 0 && fin) {
+    n = nghttp3_conn_read_stream(c->h3, sid, nullptr, 0, 1);
+    // An end without a response is what nghttp3 calls so. Of a frame it would be true, and
+    // an error of the connection, hence the end by itself.
+    if (n == NGHTTP3_ERR_H3_FRAME_UNEXPECTED) n = NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING;
+  }
+  if (n >= 0) return taken;
+  if (n != NGHTTP3_ERR_MALFORMED_HTTP_HEADER && n != NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING &&
+      n != NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE)
+    return n;
+  fail_stream(c, sid, static_cast<int>(n));
+  // The room that it took on the connection is the others' too. on_recv_data has given
+  // back that of the body.
+  return static_cast<nghttp3_ssize>(datalen - (c->body_taken - body_before));
+}
+
 // Hand nghttp3 what came on a stream: how much of it counts as taken in, <0 = error.
 // nghttp3 overlooks the end of a unidirectional stream that comes with the stream's type,
-// and the end of the control stream or a QPACK stream is an error (RFC 9114 6.2.1).
+// and the end of the control stream or a QPACK stream is an error (RFC 9114 6.2.1). Any
+// other may end, even within its type (6.2), which nghttp3 does not allow.
 nghttp3_ssize feed_h3(H3Conn *c, std::int64_t stream_id, const std::uint8_t *data,
                       std::size_t datalen, bool fin) {
-  const bool apart = fin && datalen > 0 && !ngtcp2_is_bidi_stream(stream_id);
+  if (ngtcp2_is_bidi_stream(stream_id)) {
+    try {
+      return feed_response(c, stream_id, data, datalen, fin);
+    } catch (...) {
+      return NGHTTP3_ERR_NOMEM;
+    }
+  }
+  const bool apart = fin && datalen > 0;
   const nghttp3_ssize n =
     nghttp3_conn_read_stream(c->h3, stream_id, data, datalen, fin && !apart);
-  if (n < 0 || !apart) return n;
-  const nghttp3_ssize rv = nghttp3_conn_read_stream(c->h3, stream_id, nullptr, 0, 1);
+  const nghttp3_ssize rv =
+    n < 0 || !apart ? n : nghttp3_conn_read_stream(c->h3, stream_id, nullptr, 0, 1);
+  if (fin && rv == NGHTTP3_ERR_H3_GENERAL_PROTOCOL_ERROR)
+    return static_cast<nghttp3_ssize>(datalen);
   return rv < 0 ? rv : n;
 }
 
@@ -564,8 +781,7 @@ int on_recv_stream_data(ngtcp2_conn *conn, std::uint32_t flags,
     // Recorded here, where the reason exists: all ngtcp2 passes back out is
     // NGTCP2_ERR_CALLBACK_FAILURE, and navi_h3_recv now keeps whatever this callback
     // recorded instead of overwriting it with that.
-    set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 read_stream: %s",
-              nghttp3_strerror(static_cast<int>(n)));
+    refuse(c, "", n);
     return NGTCP2_ERR_CALLBACK_FAILURE;
   }
   ngtcp2_conn_extend_max_stream_offset(conn, stream_id, static_cast<std::uint64_t>(n));
@@ -632,9 +848,25 @@ int on_stream_close(ngtcp2_conn *, std::uint32_t, std::int64_t stream_id,
 
 // The server gave up on its half of a stream. on_stream_close comes only once our half
 // is over as well, which for a tunnel or an upload may be never, so end the stream here.
+// The control stream and the QPACK streams may no more be reset than ended (RFC 9114
+// 6.2.1), of which nghttp3 hears nothing.
 int on_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
                     std::uint64_t app_error_code, void *ud, void *) {
   auto *c = static_cast<H3Conn *>(ud);
+  if (!ngtcp2_is_bidi_stream(stream_id)) {
+    if (!c->h3) {
+      try {
+        c->prebind.push_back({stream_id, std::string(), true});
+      } catch (...) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+      }
+      return 0;
+    }
+    const nghttp3_ssize n = feed_h3(c, stream_id, nullptr, 0, true);
+    if (n >= 0) return 0;
+    refuse(c, "", n);
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  }
   auto it = c->streams.find(stream_id);
   if (it == c->streams.end()) return 0;
   if (c->h3 && nghttp3_conn_shutdown_stream_read(c->h3, stream_id) != 0)
@@ -654,40 +886,47 @@ int on_recv_stop_sending(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, v
 }
 #endif
 
+// Keep a field of a response (not a pseudo-header) or of its trailers, false if there is no
+// room for it.
+bool add_field(Stream &s, std::string_view name, std::string_view value) {
+  if (!admit_field(s, name, value)) return false;
+  // A final header section is followed by nothing but trailers (RFC 9114 4.1).
+  std::string &to = s.headers_done ? s.resp_trailers : s.resp_headers;
+  to.append(name).append("\n").append(value).append("\n");
+  return true;
+}
+
+std::string_view view(nghttp3_rcbuf *b) {
+  const nghttp3_vec v = nghttp3_rcbuf_get_buf(b);
+  return {reinterpret_cast<char *>(v.base), v.len};
+}
+
 int on_recv_header(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
                    nghttp3_rcbuf *name, nghttp3_rcbuf *value, std::uint8_t, void *cud,
                    void *) {
   auto *c = static_cast<H3Conn *>(cud);
   Stream *s = find_stream(c, stream_id);
   if (!s) return 0;
-  nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
-  nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
-  std::string_view nm{reinterpret_cast<char *>(n.base), n.len};
-  std::string_view val{reinterpret_cast<char *>(v.base), v.len};
-  if (!admit_field(*s, nm, val)) return 0;
+  const std::string_view nm = view(name), val = view(value);
   try {
-    if (nm == ":status") {
-      // RFC 9110: :status is exactly three digits. Parse strictly rather than with
-      // strtol, which silently accepts a leading sign or trailing garbage (#279).
-      if (val.size() != 3 || val[0] < '0' || val[0] > '9' || val[1] < '0' ||
-          val[1] > '9' || val[2] < '0' || val[2] > '9')
-        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (nm == ":status") {      // three digits, says nghttp3
+      if (!admit_field(*s, nm, val)) return 0;
       s->status = (val[0] - '0') * 100 + (val[1] - '0') * 10 + (val[2] - '0');
-    } else if (!nm.empty() && nm.front() != ':') {  // a regular response field
-      s->resp_headers.append(nm).append("\n").append(val).append("\n");
-      // Only trust a Content-Length from the final (>= 200) header section: recording
-      // one from a 1xx interim section could flag a false length mismatch on the final
-      // response (which may legitimately omit it) (#279).
-      if (nm == "content-length" && s->status >= 200) {
-        std::string vs(val);
-        char *end = nullptr;
-        long long cl = std::strtoll(vs.c_str(), &end, 10);
-        if (!vs.empty() && end && *end == '\0' && cl >= 0)
-          s->content_length = cl;   // ignore a malformed value (stays -1)
-      }
-      if (nm == "content-encoding" && s->status >= 200 && s->max_body > 0)
-        s->max_body = s->max_encoded;
+      return 0;
     }
+    if (!add_field(*s, nm, val)) return 0;
+    // Only trust a Content-Length from the final (>= 200) header section: recording
+    // one from a 1xx interim section could flag a false length mismatch on the final
+    // response (which may legitimately omit it) (#279).
+    if (nm == "content-length" && s->status >= 200) {
+      std::string vs(val);
+      char *end = nullptr;
+      long long cl = std::strtoll(vs.c_str(), &end, 10);
+      if (!vs.empty() && end && *end == '\0' && cl >= 0)
+        s->content_length = cl;   // ignore a malformed value (stays -1)
+    }
+    if (nm == "content-encoding" && s->status >= 200 && s->max_body > 0)
+      s->max_body = s->max_encoded;
   } catch (...) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
   }
@@ -695,22 +934,15 @@ int on_recv_header(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
 }
 
 // Response trailers (RFC 9114 4.1): a trailing HEADERS section after the body.
-// nghttp3 delivers them through this callback (distinct from recv_header). Keep the
-// non-pseudo fields so navi can surface them on `res.trailers`.
+// nghttp3 delivers them through this callback (distinct from recv_header), without
+// pseudo-headers, which are invalid there.
 int on_recv_trailer(nghttp3_conn *, std::int64_t stream_id, std::int32_t,
                     nghttp3_rcbuf *name, nghttp3_rcbuf *value, std::uint8_t, void *cud,
                     void *) {
-  auto *c = static_cast<H3Conn *>(cud);
-  Stream *s = find_stream(c, stream_id);
+  Stream *s = find_stream(static_cast<H3Conn *>(cud), stream_id);
   if (!s) return 0;
-  nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
-  nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
-  std::string_view nm{reinterpret_cast<char *>(n.base), n.len};
-  std::string_view val{reinterpret_cast<char *>(v.base), v.len};
-  if (!admit_field(*s, nm, val)) return 0;
   try {
-    if (!nm.empty() && nm.front() != ':')      // pseudo-headers are invalid in trailers
-      s->resp_trailers.append(nm).append("\n").append(val).append("\n");
+    add_field(*s, view(name), view(value));
   } catch (...) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
   }
@@ -742,6 +974,7 @@ int on_end_headers(nghttp3_conn *, std::int64_t stream_id, int, void *cud, void 
 int on_recv_data(nghttp3_conn *, std::int64_t stream_id, const std::uint8_t *data,
                  std::size_t datalen, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
+  c->body_taken += datalen;
   Stream *sp = find_stream(c, stream_id);
   if (!sp) {   // (the room it took on the connection is the others' too)
     ngtcp2_conn_extend_max_offset(c->conn, datalen);
@@ -1258,6 +1491,45 @@ bool read_whole_file(const char *path, std::string &out) {
   return true;
 }
 
+// The h3 twins of openssl_ctx.nextCert and openssl_ctx.checkPemBlocks: a damaged
+// certificate must not pass for the end of the text, or the trust store or the chain
+// silently lacks one. `next_cert` returns null at the end, and also, having recorded it,
+// for a damaged certificate (`damaged`). `what` is where the text comes from.
+X509Ptr next_cert(BIO *bio, const char *what, bool &damaged) {
+  ERR_clear_error();
+  X509Ptr cert{PEM_read_bio_X509(bio, nullptr, navi_pw_cb, nullptr)};
+  if (!cert) {
+    unsigned long e = ERR_peek_last_error();
+    damaged = ERR_GET_LIB(e) != ERR_LIB_PEM || ERR_GET_REASON(e) != PEM_R_NO_START_LINE;
+    if (damaged) set_error(NAVI_H3_ERR_TLS, "damaged certificate in %s", what);
+  }
+  ERR_clear_error();
+  return cert;
+}
+
+bool check_pem_blocks(std::string_view pem, const char *what) {
+  const std::string_view begin = "-----BEGIN", end = "-----END", dashes = "-----";
+  std::string open;   // the last line that the current block has to have
+  bool good = true;
+  for (std::size_t at = 0; good && at < pem.size();) {
+    const std::size_t stop = std::min(pem.find_first_of("\r\n", at), pem.size());
+    std::string_view line = pem.substr(at, stop - at);
+    line = line.substr(0, line.find_last_not_of(" \t\v\f") + 1);
+    if (line.starts_with(begin)) {
+      good = open.empty() && line.size() > begin.size() + dashes.size() &&
+             line.ends_with(dashes);
+      if (good) open = std::string(end) + std::string(line.substr(begin.size()));
+    } else if (line.starts_with(end)) {
+      good = line == open;
+      open.clear();
+    }
+    at = stop + 1;
+  }
+  if (good && open.empty()) return true;
+  set_error(NAVI_H3_ERR_TLS, "damaged PEM block in %s", what);
+  return false;
+}
+
 // Add every certificate in an in-memory PEM string to the context's trust store, so
 // a chain anchored at one of them verifies. Supplements caFile / the system roots
 // rather than replacing them (same contract as openssl_ctx.addCaBundle).
@@ -1274,15 +1546,19 @@ bool apply_ca_bundle(SSL_CTX *ctx, const char *pem) {
               ossl_error(eb, sizeof eb));
     return false;
   }
+  const char *what = "TlsConfig.caBundle";
+  if (!check_pem_blocks(pem, what)) return false;
   int added = 0;
   while (true) {
-    X509Ptr cert{PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)};
+    bool damaged = false;
+    X509Ptr cert = next_cert(bio.get(), what, damaged);
+    if (damaged) return false;
     if (!cert) break;
     // X509_STORE_add_cert bumps the refcount, so our reference is still ours to free.
     X509_STORE_add_cert(store, cert.get());
     ++added;
   }
-  ERR_clear_error();   // the loop always ends on a PEM "no start line" error
+  ERR_clear_error();   // what adding a certificate twice may have left
   if (added == 0) {
     set_error(NAVI_H3_ERR_TLS, "no certificate found in TlsConfig.caBundle");
     return false;
@@ -1292,15 +1568,18 @@ bool apply_ca_bundle(SSL_CTX *ctx, const char *pem) {
 
 // Install the leaf + any chain certificates from a PEM blob (the first certificate
 // is the leaf; the rest extend the chain, matching openssl_ctx.useCertChainPem).
-bool use_cert_chain_pem(SSL_CTX *ctx, const std::string &pem) {
+bool use_cert_chain_pem(SSL_CTX *ctx, const std::string &pem, const char *what) {
   BioPtr bio{BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()))};
   if (!bio) return false;
-  X509Ptr leaf{PEM_read_bio_X509(bio.get(), nullptr, navi_pw_cb, nullptr)};
+  if (!check_pem_blocks(pem, what)) return false;
+  bool damaged = false;
+  X509Ptr leaf = next_cert(bio.get(), what, damaged);
   if (!leaf) return false;
   if (SSL_CTX_use_certificate(ctx, leaf.get()) != 1) return false;
   SSL_CTX_clear_chain_certs(ctx);
   while (true) {
-    X509Ptr extra{PEM_read_bio_X509(bio.get(), nullptr, navi_pw_cb, nullptr)};
+    X509Ptr extra = next_cert(bio.get(), what, damaged);
+    if (damaged) return false;
     if (!extra) break;
     if (SSL_CTX_add1_chain_cert(ctx, extra.get()) != 1) return false;
   }
@@ -1413,12 +1692,16 @@ bool apply_client_cert(SSL_CTX *ctx, const NaviH3Tls *t) {
     std::string der;
     ok = read_whole_file(t->pkcs12_file, der) && use_pkcs12(ctx, der, t->password);
   } else if (is_set(t->cert_pem)) {
-    ok = use_cert_chain_pem(ctx, t->cert_pem) &&
+    ok = use_cert_chain_pem(ctx, t->cert_pem, "TlsConfig.certPem") &&
          use_key_pem(ctx, is_set(t->key_pem) ? t->key_pem : t->cert_pem, t->password);
   } else {
     const char *keyPath = is_set(t->key_file) ? t->key_file : t->cert_file;
-    ok = SSL_CTX_use_certificate_chain_file(ctx, t->cert_file) == 1 ||
-         SSL_CTX_use_certificate_file(ctx, t->cert_file, SSL_FILETYPE_ASN1) == 1;
+    // The PEM text goes through the same check as certPem, as it does in openssl_ctx.
+    std::string file;
+    ok = read_whole_file(t->cert_file, file) &&
+         (file.find("-----BEGIN") != std::string::npos
+              ? use_cert_chain_pem(ctx, file, t->cert_file)
+              : SSL_CTX_use_certificate_file(ctx, t->cert_file, SSL_FILETYPE_ASN1) == 1);
     if (ok)
       ok = SSL_CTX_use_PrivateKey_file(ctx, keyPath, SSL_FILETYPE_PEM) == 1 ||
            use_key_der_file(ctx, keyPath, t->password);
@@ -2100,6 +2383,7 @@ int navi_h3_bind(H3Conn *c) {
   nghttp3_settings settings;
   nghttp3_settings_default(&settings);
   settings.enable_connect_protocol = 1;   // allow WebSocket Extended CONNECT (RFC 9220)
+  settings.qpack_max_dtable_capacity = 0; // scan_fields() relies on it
   nghttp3_callbacks cb{};
   cb.recv_header = on_recv_header;
   cb.end_headers = on_end_headers;        // headers-ready even for a bodyless 200 (ws tunnel)
@@ -2141,8 +2425,7 @@ int navi_h3_bind(H3Conn *c) {
     nghttp3_ssize n = feed_h3(
       c, p.id, reinterpret_cast<const std::uint8_t *>(p.data.data()), p.data.size(), p.fin);
     if (n < 0) {
-      set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 read_stream while binding: %s",
-                nghttp3_strerror(static_cast<int>(n)));
+      refuse(c, " while binding", n);
       return -1;
     }
     ngtcp2_conn_extend_max_stream_offset(c->conn, p.id,
@@ -2363,7 +2646,7 @@ H3Conn *navi_h3_new(const char *ip, const char *port, const char *sni,
 void navi_h3_reject_cert(H3Conn *c) { c->close_tls_alert = SSL_AD_CERTIFICATE_UNKNOWN; }
 
 // Close the connection and free everything it owns. Before freeing, tell the peer we
-// are gone: write a CONNECTION_CLOSE (H3_NO_ERROR once h3 is up, transport NO_ERROR
+// are gone: write a CONNECTION_CLOSE (`close_code` once h3 is up, transport NO_ERROR
 // during the handshake) and send that one datagram. Without it the client just drops
 // the UDP socket, so the server has no way to learn the connection is dead and holds
 // its per-connection state until its own idle timer fires (~30 s in quic-go/Caddy).
@@ -2386,8 +2669,8 @@ void navi_h3_close(H3Conn *c) {
         &ccerr, static_cast<std::uint8_t>(c->close_tls_alert), nullptr, 0);
     else if (c->h3 && ngtcp2_conn_get_handshake_completed(c->conn))
       // An application CONNECTION_CLOSE is only legal once the handshake is done;
-      // H3_NO_ERROR is the graceful HTTP/3 shutdown code (RFC 9114 8.1).
-      ngtcp2_ccerr_set_application_error(&ccerr, NGHTTP3_H3_NO_ERROR, nullptr, 0);
+      // H3_NO_ERROR, the graceful shutdown code (RFC 9114 8.1), unless the server did wrong.
+      ngtcp2_ccerr_set_application_error(&ccerr, c->close_code, nullptr, 0);
     ngtcp2_pkt_info pi;
     ngtcp2_ssize n = ngtcp2_conn_write_connection_close(
         c->conn, &c->path, &pi, buf.data(), buf.size(), &ccerr, now_ns());
@@ -2721,6 +3004,24 @@ int navi_h3_in_flight(H3Conn *c) {
 int navi_h3_stream_length_mismatch(H3Conn *c, std::int64_t sid) {
   const Stream *s = find_stream(c, sid);
   return (s && s->length_mismatch) ? 1 : 0;
+}
+
+// Nobody wants the body of buffered stream `sid`'s response any more, only its end, if that
+// comes within `most` bytes: past them the stream counts as done. -1 if there is more.
+int navi_h3_stream_skim(H3Conn *c, std::int64_t sid, unsigned long long most) {
+  Stream *s = find_stream(c, sid);
+  if (!s || s->body_total > most ||
+      (s->content_length > 0 && static_cast<unsigned long long>(s->content_length) > most))
+    return -1;
+  s->max_body = most;
+  return 0;
+}
+
+// 1 if what came on stream `sid` is not an HTTP response in another way: a missing :status,
+// a NUL in a field, a body where none may be. Valid once done and before free.
+int navi_h3_stream_malformed(H3Conn *c, std::int64_t sid) {
+  const Stream *s = find_stream(c, sid);
+  return (s && s->malformed) ? 1 : 0;
 }
 
 // 1 if stream `sid`'s response body exceeded the max_body of its request (navi

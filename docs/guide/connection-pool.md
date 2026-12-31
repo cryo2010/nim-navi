@@ -9,8 +9,9 @@ a pool, and the next request to the same origin skips the TCP and TLS handshakes
 rather than one per request.
 
 On `navi/js` the runtime manages connections, and nothing on this page applies but
-[closing a client](#closing-a-client): it ends what is under way with `ClientClosedError`, and event streams without an
-error.
+[closing a client](#closing-a-client). A request that the server already has goes on to its end. Whatever still has to
+be sent raises `ClientClosedError`: a retry, the next hop of a redirect, a request that a middleware holds back. A
+`stream()` ends with that error at once, and an event stream without one.
 
 ## Pool size
 
@@ -45,6 +46,13 @@ await api.close()
 
 :::
 
+What is under way at that moment ends in different ways:
+
+- An open WebSocket carries on until you close it. An event stream ends.
+- On the async clients a request or a `stream()` over HTTP/1.1 carries on to its end. One over HTTP/2 or HTTP/3, whose
+  connection is shared, fails with `ClientClosedError`.
+- On the sync client an open `stream()` carries on, over any protocol.
+
 A client that is dropped without `close()` gives back its connections and TLS state too, but only when the garbage
 collector gets to it. An async client leaves the connections to its event loop, so they stay open if that never runs
 again, as in a thread that ends: `close()` the client there.
@@ -77,8 +85,8 @@ to, is replaced on every client.
 
 The async clients check that a quiet HTTP/2 connection is alive while requests are running on it. After
 `timeouts.h2KeepAlive` milliseconds without a frame they send a PING. If another interval passes in silence, they treat
-the connection as dead and close it, so that its requests fail over instead of hanging. The default is 20 seconds, and
-`0` turns it off.
+the connection as dead and close it, so that its requests fail over instead of hanging. A
+[WebSocket](/guide/websockets) over HTTP/2 raises `TimeoutError` then. The default is 20 seconds, and `0` turns it off.
 
 ## HTTP/2 windows
 

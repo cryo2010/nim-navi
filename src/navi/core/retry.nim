@@ -70,47 +70,55 @@ proc replayableAfterError*(req: Request, e: ref Exception): bool =
   not req.noReplay and isReplayClassError(e) and
     (isIdempotent(req.verb) or replayableAnyMethod(req, e))
 
-proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): bool =
-  ## Whether an HTTP/3 attempt that failed with a `QuicError` may be re-sent over
+const maxReplays* = 2
+  ## How often one attempt may send a request again by `replayableAfterError`.
+
+proc replayableOnFresh*(req: Request, e: ref Exception): bool =
+  ## `replayableAfterError` for a request that failed on the connection opened for it. That
+  ## one was not closed while idle, so a drop says nothing; a proof that the request was
+  ## not processed is as good here as on any other (#624).
+  e of UnprocessedError and replayableAfterError(req, e)
+
+proc mayFallBackFromH3*(req: Request, submitted: bool, e: ref Exception,
+                        replayable: bool): bool =
+  ## Whether an HTTP/3 attempt that failed with `e` may be re-sent over
   ## h2/h1. `submitted` is false when the failure is provably pre-submit (the QUIC
   ## connection was never established or was found closed, or the stream could not be
   ## opened): nothing reached the server, so any method may fall back. Once the stream
-  ## has been submitted (`QuicSubmittedError`) the outcome is indeterminate -- the
+  ## has been submitted the outcome is indeterminate -- the
   ## server may have processed the request before the stream or connection died -- so
-  ## only an idempotent method may be re-sent, the same discipline the h1/h2
-  ## fall-through applies via `replayableAfterError` (RFC 9110 9.2.2, issue #378).
+  ## only an idempotent method may be re-sent, or any if `replayableAnyMethod` says so:
+  ## the same discipline the h1/h2 fall-through applies via `replayableAfterError`
+  ## (RFC 9110 9.2.2, issue #378).
   ##
   ## A streamed body is bound to the same split (issue #293): the h3 leg pulls
   ## `bodyStream` from the C data reader as soon as the stream is submitted, so a
   ## submitted-then-failed attempt may have spent the producer and replaying it over
-  ## h2/h1 would upload a truncated body. `isReplayable` therefore gates the submitted
-  ## case, exactly as it does in the retry loop, `maybeDigest` and `followRedirects`;
+  ## h2/h1 would upload a truncated body. `replayable` (`isReplayable`, or that the
+  ## producer was not asked for anything yet) therefore gates the submitted case;
   ## a pre-submit failure never invoked the producer, so it still falls back freely.
   ## `retry.noReplay` rules out the submitted case only: before it nothing was sent.
-  ##
-  ## `unprocessed` is a submitted request that the server refused with the promise not to
-  ## have processed it (an `UnprocessedError`): the method does not matter then.
-  if unprocessed: return not req.noReplay and isReplayable(req)
   if not submitted: return true
-  not req.noReplay and isReplayable(req) and isIdempotent(req.verb)
+  not req.noReplay and replayable and
+    (isIdempotent(req.verb) or replayableAnyMethod(req, e))
 
 proc isFinal*(e: ref CatchableError): bool =
   ## Whether no later attempt can do better than the one that ended with `e`: the client
-  ## is closed, the response is over `maxResponseBytes`, and would be again, or the URL (or
-  ## `Location`) is not one.
-  e of ClientClosedError or e of ResponseTooLargeError or e of UrlError
+  ## is closed, the response is over `maxResponseBytes`, and would be again, the URL (or
+  ## `Location`) is not one, or the server does not speak what `config.http` allows.
+  e of ClientClosedError or e of ResponseTooLargeError or e of UrlError or
+    e of ProtocolError
 
-proc shouldRetryAfterError*(attempt: int; bodyReplayable, replayableAnyMethod: bool;
-                            verb: HttpVerb; policy: RetryPolicy): bool =
+proc shouldRetryAfterError*(attempt: int; bodyReplayable: bool; verb: HttpVerb;
+                            policy: RetryPolicy): bool =
   ## Whether a raised transport error should be retried by the policy loop: attempts
-  ## remain, the body can be replayed, and either the verb is in the retry policy or the
-  ## error is replayable regardless of method (`replayableAnyMethod` -- a proven-
-  ## unprocessed error, or an Idempotency-Key-vouched keep-alive race; see that proc).
+  ## remain, the body can be replayed, and the verb is in the retry policy. What the
+  ## transport sends again by itself, for any verb, is the matter of `replayableAfterError`.
   ##
   ## Never with `noReplay`: what is known of most errors is only that no answer came, and
   ## the request may have been sent and acted on by then.
   not policy.noReplay and attempt < policy.limit and bodyReplayable and
-    (isRetryableVerb(verb, policy) or replayableAnyMethod)
+    isRetryableVerb(verb, policy)
 
 proc shouldRetryAfterResponse*(attempt, status: int; bodyReplayable: bool;
                                verb: HttpVerb; policy: RetryPolicy): bool =
@@ -227,9 +235,10 @@ proc backoffWithinDeadline*(d: RetryDeadline, backoff: int): int =
 proc backoffMs*(attempt: int, resp: Response, policy: RetryPolicy): int =
   ## Wait before retry `attempt`: a `Retry-After` value takes precedence,
   ## otherwise capped exponential backoff. Either way it is bounded by
-  ## `policy.maxDelay` so a hostile `Retry-After` cannot stall the client, and by what
-  ## a timer can take: past that the clock arithmetic overflows, which is a Defect.
+  ## `policy.maxDelay` so a hostile `Retry-After` cannot stall the client (0 or less: no
+  ## wait at all), and by what a timer can take: past that the clock arithmetic overflows,
+  ## which is a Defect.
   let ra = retryAfterMs(resp)
-  let cap = if policy.maxDelay > 0: min(policy.maxDelay, maxBudgetMs) else: maxBudgetMs
+  let cap = clamp(policy.maxDelay, 0, maxBudgetMs)
   if ra >= 0: return min(cap, ra)
   min(cap, 100 * (1 shl min(attempt - 1, 6)))

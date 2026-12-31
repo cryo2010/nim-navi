@@ -1,6 +1,6 @@
 ## Streamed responses on the asyncdispatch client: streamed_spec.nim.
 import unittest
-import std/[asyncdispatch, importutils, options, os, strutils]
+import std/[atomics, asyncdispatch, importutils, options, os, strutils]
 import navi/asyncdispatch
 import ./support_streamed
 

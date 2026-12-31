@@ -7,9 +7,9 @@
 ## `private`), and honors the request directives; revalidates stale entries with
 ## `If-None-Match` / `If-Modified-Since` and refreshes them on a 304. `Vary` is honored by
 ## comparing the named request headers, as they are sent (a `Vary: *` response is never
-## stored). An entry is only used for the credentials it was fetched with (`identity`).
-## Unsafe methods invalidate (`invalidate`). Not a shared proxy cache: `s-maxage` is out
-## of scope.
+## stored); a URL can have several responses that differ in them. An entry is only used for
+## the credentials it was fetched with (`identity`). Unsafe methods invalidate
+## (`invalidate`). Not a shared proxy cache: `s-maxage` is out of scope.
 ##
 ## The server picks what is stored and for how long, so the store is bounded in bytes and
 ## entries, and drops what was not used for the longest time.
@@ -25,7 +25,8 @@ type
     body: string
     storedAt: Time          ## when we cached (for age)
     initialAge: int         ## seconds the response was old then (RFC 9111 4.2.3)
-    lifetime: int           ## freshness lifetime in seconds (0 = must revalidate)
+    lifetime: int           ## freshness lifetime in seconds (0 = must revalidate, less =
+                            ## it was that stale already)
     noCache: bool           ## response `Cache-Control: no-cache`: always revalidate
     mustRevalidate: bool    ## not even a `max-stale` request gets it stale
     etag: string            ## validator for If-None-Match
@@ -48,7 +49,9 @@ type
     maxBytes, maxEntries: int
     bytes: int
     recent: Recency
-    index: Table[string, DoublyLinkedNode[Slot]]
+    count: int
+    index: Table[string, seq[DoublyLinkedNode[Slot]]]
+      ## The variants (`Vary`) of what `entryKey` names, the last stored first.
     uris: Table[string, HashSet[string]]        ## URI -> its keys
     epochs: array[256, uint32]      ## counts invalidations, by hash of the URI
 
@@ -93,37 +96,48 @@ const
   conditionals = ["if-none-match", "if-modified-since", "if-match",
                   "if-unmodified-since", "if-range"]
   maxVary = 32              ## header names; more than that counts as `*`
+  maxVariants = 16          ## per `entryKey`; the server says what a response varies on
   forever = int(high(int32))
   slotOverhead = 512        ## estimate: the slot, the entry and the tables
   fieldOverhead = 64        ## estimate: per header field
 
 # --- the store ----------------------------------------------------------------
 
-proc drop*(s: CacheStore, key: string) =
-  var node: DoublyLinkedNode[Slot]
-  if not s.index.pop(key, node): return
+proc drop(s: CacheStore, node: DoublyLinkedNode[Slot]) =
   s.recent.list.remove node
   s.bytes -= node.value.size
-  s.uris.withValue(node.value.uri, keys):
+  dec s.count
+  let (key, uri) = (node.value.key, node.value.uri)
+  s.index.withValue(key, variants):
+    variants[].delete variants[].find(node)
+    if variants[].len > 0: return
+  s.index.del key
+  s.uris.withValue(uri, keys):
     keys[].excl key
-    if keys[].len == 0: s.uris.del node.value.uri
+    if keys[].len == 0: s.uris.del uri
+
+proc drop*(s: CacheStore, key: string) =
+  ## Drop all variants of `key`.
+  for node in s.index.getOrDefault(key): s.drop(node)
 
 proc insert(s: CacheStore, key, uri: string, e: CacheEntry) =
-  ## `key` must not be in the store.
   var size = slotOverhead + 3 * (key.len + uri.len) + e.body.len + e.varyKey.len +
              e.reason.len + e.httpVersion.len + e.etag.len + e.lastModified.len
   for (name, value) in e.headers.pairs: size += fieldOverhead + name.len + value.len
   for name in e.vary: size += fieldOverhead + name.len
   if size > s.maxBytes div 4: return
-  while s.index.len >= s.maxEntries or s.bytes > s.maxBytes - size:
-    s.drop(s.recent.list.tail.value.key)
+  let variants = s.index.getOrDefault(key)
+  if variants.len >= maxVariants: s.drop(variants[^1])
+  while s.count >= s.maxEntries or s.bytes > s.maxBytes - size:
+    s.drop(s.recent.list.tail)
   let node = newDoublyLinkedNode(Slot(key: key, uri: uri, entry: e, size: size))
   s.recent.list.prepend node
-  s.index[key] = node
+  s.index.mgetOrPut(key, @[]).insert(node, 0)
+  inc s.count
   s.uris.mgetOrPut(uri, initHashSet[string](2)).incl key
   s.bytes += size
 
-proc len*(s: CacheStore): int = s.index.len
+proc len*(s: CacheStore): int = s.count
   ## The number of stored responses.
 
 proc bytes*(s: CacheStore): int = s.bytes
@@ -218,12 +232,14 @@ proc seconds(d: Duration): int = int(clamp(d.inSeconds, 0, int64(forever)))
 
 proc freshnessLifetime(h: Headers, cc: CacheControl, now: Time): int =
   ## Seconds the response may be served without revalidation. `max-age` wins;
-  ## otherwise `Expires - Date` when both are present; otherwise 0 (revalidate).
+  ## otherwise `Expires - Date` when both are present; otherwise 0 (revalidate). Less than
+  ## that if it had expired before it was sent.
   if cc.maxAge >= 0: return cc.maxAge
   let expires = parseHttpDate(h.get("expires"))
   if expires.isSome:
     let dateHdr = parseHttpDate(h.get("date"))
-    return seconds(expires.get - (if dateHdr.isSome: dateHdr.get else: now))
+    let left = expires.get - (if dateHdr.isSome: dateHdr.get else: now)
+    return if left < DurationZero: -seconds(-left) else: seconds(left)
   0
 
 proc initialAge(h: Headers, began, now: Time): int =
@@ -241,7 +257,7 @@ proc usable(e: CacheEntry, asked: CacheControl, age: int): bool =
   ## Whether the entry may be served without asking the server.
   if e.noCache or asked.noCache or (asked.maxAge >= 0 and age >= asked.maxAge):
     return false
-  let left = e.lifetime - age
+  let left = if e.lifetime < age - forever: -forever else: e.lifetime - age
   if left > 0: left >= asked.minFresh
   else: asked.minFresh <= 0 and not e.mustRevalidate and -left <= asked.maxStale
 
@@ -277,14 +293,23 @@ proc asSent*(req: Request, jar: CookieJar, e: Exchange): Request =
   else:
     applyCookies(jar, result)
 
+proc variants(store: CacheStore, req: Request, who: string): seq[DoublyLinkedNode[Slot]] =
+  ## The entries that are for `req` as far as `Vary` goes, the last stored first.
+  for node in store.index.getOrDefault(entryKey(req, who)):
+    if varyKeyFor(req, node.value.entry.vary) == node.value.entry.varyKey: result.add node
+
+proc dropFor*(store: CacheStore, req: Request, who = "") =
+  ## Drop what `lookup` could find for `req`.
+  for node in store.variants(req, who): store.drop(node)
+
 proc lookup*(store: CacheStore, req: Request, who = "", now = getTime()): Lookup =
   ## Find a stored entry for `req` and classify it fresh / stale / miss. A stale
   ## entry with a validator can be revalidated (see `revalidationHeaders`).
   if not isCacheableRequest(req): return Lookup(kind: fMiss)
-  let node = store.index.getOrDefault(entryKey(req, who))
-  if node.isNil: return Lookup(kind: fMiss)
+  let found = store.variants(req, who)
+  if found.len == 0: return Lookup(kind: fMiss)
+  let node = found[0]
   let e = node.value.entry
-  if varyKeyFor(req, e.vary) != e.varyKey: return Lookup(kind: fMiss)
   store.recent.list.remove node
   store.recent.list.prepend node
   let age = currentAge(e, now)
@@ -324,12 +349,11 @@ proc overtaken*(store: CacheStore, f: Fetch): bool =
 
 proc storeResponse*(store: CacheStore, req: Request, resp: Response, who = "",
                     now = getTime(), began = now) =
-  ## Store `resp` for `req` if it is cacheable; otherwise evict any stale entry
-  ## for the key (a `no-store`/`private`/uncacheable response invalidates it). A server
+  ## Store `resp` for `req` if it is cacheable; otherwise evict what is stored for such a
+  ## request (a `no-store`/`private`/uncacheable response invalidates it). A server
   ## error says nothing about the entry. `began` is when the request was sent.
   if resp.status >= 500 or not isCacheableRequest(req): return
-  let key = entryKey(req, who)
-  store.drop(key)
+  store.dropFor(req, who)
   let cc = parseCacheControl(resp.headers)
   let names = varyNames(resp)
   if resp.status notin cacheableStatuses or cc.noStore or cc.private or
@@ -344,10 +368,10 @@ proc storeResponse*(store: CacheStore, req: Request, resp: Response, who = "",
     etag: resp.headers.get("etag"), lastModified: resp.headers.get("last-modified"),
     vary: names, varyKey: varyKeyFor(req, names))
   # Without a lifetime or a validator nothing could ever use it.
-  if e.etag.len == 0 and e.lastModified.len == 0 and (e.lifetime == 0 or e.noCache):
+  if e.etag.len == 0 and e.lastModified.len == 0 and (e.lifetime <= 0 or e.noCache):
     return
   e.body = resp.body
-  store.insert(key, uriKey(req.url), e)
+  store.insert(entryKey(req, who), uriKey(req.url), e)
 
 proc refreshed*(lk: Lookup, resp304: Response): Response =
   ## The stored response, with the header fields that a 304 Not Modified updates.

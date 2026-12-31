@@ -58,6 +58,9 @@ says what happened:
 | `closeNoStatus` (1005) | The close frame had no code, which is legal and not the same as 1000 |
 | `closeAbnormal` (1006) | The connection ended without a close frame |
 
+Closing the client does not close a WebSocket that is open: it carries on until you close it, on all clients and
+protocols.
+
 A close is reported once. A `receive` after it, or after your own `close`, raises an `IOError`. So does one that is
 waiting while you close, and messages that had arrived but not been received are dropped. Once a WebSocket has
 failed, every later `receive` raises that error again.
@@ -73,6 +76,12 @@ On `navi/js` the runtime sends no code but 1000 and 3000 to 4999. With any other
 
 ## Subprotocols and handshakes
 
+The handshake carries what a request to the same URL would: `config.headers`, [`config.auth`](/guide/authentication)
+and the [cookies](/guide/cookies) of the client. The `headers` that you pass win over all of them, and cookies that
+the server sets in its answer are kept. Digest authentication is the exception, since navi does not answer a challenge
+to a handshake. Fields of the handshake itself, such as `Host` and `Upgrade`, are navi's own and dropped if you set
+them, and `user:password@` in the URL is ignored, as in a request.
+
 Offer subprotocols in the headers, and read the server's choice from `ws.protocol`, which is `""` for none.
 `ws.headers` has the whole handshake response.
 
@@ -87,7 +96,9 @@ except WsHandshakeError as e:
 
 A server that refuses the handshake, or selects a subprotocol or an extension that you did not offer, raises
 `WsHandshakeError`, an `IOError` with its `status` and `headers`. This
-section applies to the native clients: on `navi/js` the runtime does the handshake and ignores custom headers.
+section applies to the native clients: on `navi/js` the runtime does the handshake. It decides which cookies go along,
+and your `headers`, `config.headers` and `config.auth` are ignored. A handshake that fails is a plain `IOError` there.
+[More on that](/guide/choosing-a-client#what-the-runtime-decides).
 
 ## Limits
 
@@ -158,6 +169,12 @@ cuts off raises `IOError`, and `reader.closeCode` tells why. As with
 [downloads](/guide/downloads#pull-with-a-handle), `break` cannot leave `each`. Raise to stop early, which closes the
 connection.
 
+To skip the rest of a message, stop calling `readChunk` and ask for the next one: `receive` and `stream` read past what
+is left, however large, without keeping it. That takes as long as the server goes on sending the message, and
+`maxMessageBytes` does not end it. The reader that you left raises `IOError` from then on. That also holds
+after a `readChunk` that was cancelled or timed out, or you can go on reading with it. In the same way `stream` gives
+you all of a message of which a `receive` that timed out had read a part.
+
 **Writing.** Leaving the block sends the final frame. Use `ws.streamBinary(writer)` for a binary message. An
 exception inside the block closes the connection, since half a message cannot be completed. While the block is open
 no other message can start: `send` and a second `stream(writer)` raise `WsBusyError`, in the block and in any other
@@ -167,7 +184,8 @@ task. That is an `IOError` which says that the WebSocket is fine: try again afte
 closed, and the next `send` or `receive` raises.
 
 On `navi/js` the runtime owns the framing: a streamed read gives you the message as one chunk, and a streamed write
-is buffered until the block ends, where `return` and `break` raise if it cannot be sent.
+is buffered until the block ends, where `return` and `break` raise if it cannot be sent. After an exception the
+connection is closed with a frame that has no code.
 
 ## Over HTTP/2 and HTTP/3
 

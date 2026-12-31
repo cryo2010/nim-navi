@@ -256,6 +256,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # URL host.
       let transport = await connect(unixTAddress(proxy.host))
       conn.transport = transport
+      noSigPipe(SocketHandle(transport.fd))
       if tls:
         when defined(ssl):
           try:
@@ -304,6 +305,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       while pool.len > 0:
         let (transport, idx) = await happyConnect(pool)
         conn.transport = transport
+        noSigPipe(SocketHandle(transport.fd))
         try:
           if proxy.kind == pkSocks5:
             await socksConnect(conn, host, port, proxy.user, proxy.pass)
@@ -346,6 +348,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             # than the ones that never did.
             raise (if lastErr.isNil: e else: lastErr)
           conn.transport = transport
+          noSigPipe(SocketHandle(transport.fd))
           try:
             if proxy.tls:
               # Verified before the first byte of the CONNECT, the credentials or the
@@ -542,6 +545,10 @@ proc closedCleanly*(c: Conn): bool =
   of weClosed: true
   of weReset: false
 
+proc peerStalled*(c: Conn): bool = not c.waits.isNil and c.waits.stalled
+  ## Whether navi ended the connection because the peer took nothing for `timeouts.read`.
+  ## That is why a read has come to the end of it then.
+
 proc startRead(c: Conn): Future[string] =
   ## Begin one read, resuming the one a previous `recvWithin` parked rather than
   ## starting a second read on the same transport (which would race it for the bytes).
@@ -625,6 +632,7 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
   ## leaves both futures alone, so the unfinished read is parked intact and the next
   ## read resumes it.
   if ms <= 0: return (true, "")
+  yieldSlice()
   let readFut = c.startRead()
   let timer = sleepAsync(ms.milliseconds)
   discard await race(readFut, timer)

@@ -43,9 +43,9 @@ proc main() {.async.} =
     discard await api.request(POST, base & "/always", headers = hdrs("always", "k4"), body = "x")
     check("always-dropping keyed POST raises", false, "request succeeded")
   except CatchableError:
-    # Default retry.limit 2: three attempts, each with one immediate replay.
+    # The immediate replay, and no more: `retry.limit` is not for a POST (#645).
     let n = await api.hits("always")
-    check("always-dropping keyed POST is bounded", n == 6, $n & " sends")
+    check("always-dropping keyed POST is replayed once", n == 2, $n & " sends")
 
   try:
     discard await api.request(GET, base & "/midbody", headers = hdrs("mid"))

@@ -9,13 +9,13 @@ const maxHeaderListBytes* = 128 * 1024
   ## Cap on one message's accumulated header section, shared by every protocol so
   ## a peer cannot grow navi's parse buffers without bound.
   ##
-  ## h2 applies it to a stream's accumulated (compressed) header block, bounding a
-  ## CONTINUATION flood (CVE-2024-27316 and related). h1 applies it to the bytes of
-  ## the status line plus header fields it has accumulated without seeing the
-  ## terminating blank line, and to a single chunk-size or trailer line, bounding a
-  ## peer that never sends CRLF; the WebSocket handshake readers apply it to the 101
+  ## h2 applies it to a (compressed) header block, and takes in up to eight times as much
+  ## to keep the connection's HPACK table in step (see `maxHeaderWire` there). h1
+  ## applies it to the bytes of the status line plus header fields it has accumulated
+  ## without seeing the terminating blank line, and to a single chunk-size or trailer
+  ## line, bounding a peer that never sends CRLF; the WebSocket handshake readers apply it to the 101
   ## response head. Generous for real headers: what exceeds it is a flood, not a
-  ## message, and is rejected (h2 RSTs the stream, h1 raises `HeaderTooLargeError`).
+  ## message, and is rejected with a `HeaderTooLargeError`.
 
 type
   Headers* = object
@@ -75,7 +75,7 @@ proc hasCtlChars*(s: string): bool =
     if c in {'\r', '\n', '\0'}: return true
   false
 
-const blanks = {' ', '\t'}     # OWS, RFC 9110 5.6.3; `strip` takes VT, FF and more by default
+const blanks* = {' ', '\t'}     # OWS, RFC 9110 5.6.3; `strip` takes VT, FF and more by default
 
 proc isToken(s: string): bool =
   ## Whether `s` can be a field name (RFC 9110 5.6.2).
