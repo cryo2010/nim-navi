@@ -8,6 +8,12 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Security
+- **A damaged certificate is an error wherever it is.** One behind a good one in `caBundle`,
+  `certPem` or `certFile` was dropped silently, sometimes with the good one that followed.
+  `clearTlsSecrets` raises for one in the client's own chain too (#638).
+- **A NUL in a `TlsConfig` field raises `ValueError`.** `caFile`, `certFile`, `keyFile`,
+  `pkcs12File`, `password`, `ciphers` and `cipherSuites` were cut off there, which meant
+  another file, a shorter password or fewer ciphers than the config said (#639).
 - **CR, LF or NUL in the user name or password of a URL raises `UrlError`.** They were
   dropped with the rest of it, while other programs read such a URL differently (#640).
 - **A URL that is not `http` or `https` is no longer sent in cleartext.** `request`,

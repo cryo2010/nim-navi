@@ -600,6 +600,7 @@ proc h3Start(d: H3Dial, ip: string, port: int, name, authority: string,
     elif ':' in name and not name.startsWith("["): "[" & name & "]:" & $port
     else: name & ":" & $port
   let sni = name.tlsName
+  tls.refuseNul()
   var t = toH3Tls(tls, max(1, remainingMs(d.deadline)))
   result = navi_h3_new(ip.cstring, ($port).cstring, sni.cstring, auth.cstring, addr t)
   if result == nil:

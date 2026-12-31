@@ -236,11 +236,65 @@ when defined(ssl):
     ## Transfers ownership of `x` to `ctx` on success.
     SSL_CTX_ctrl(ctx, SSL_CTRL_EXTRA_CHAIN_CERT.cint, 0, cast[pointer](x)) > 0
 
-  proc useCertChainPem(ctx: SslCtx, pem: string) =
-    ## Install the leaf certificate, then any following certs as the chain.
+  proc osslVersionNumber(): uint {.raises: [].} =
+    ## `getOpenSSLVersion()` with its inferred `Exception` contained -- std/openssl
+    ## forward-declares it without a raises annotation, which the strict paths here
+    ## reject (the same reason `tlsLib` is wrapped). When the number cannot be read
+    ## at all we answer 0x10100000 (OpenSSL 1.1.0), the era whose entry points this
+    ## module hand-resolves; both callers then take their conservative branch on
+    ## the symbol lookup instead.
+    try: uint(getOpenSSLVersion())
+    except Exception: 0x10100000'u
+
+  const pemBoundary = "-----BEGIN"
+
+  proc isPemEnd*(err: culong, version: uint): bool {.raises: [].} =
+    ## Whether `err`, the last error of a PEM reader, says that there is no further block,
+    ## rather than that one is damaged. `version` as for `isSslFailure`, which has more on
+    ## the two packings. Exported for the unit tests.
+    const
+      ERR_LIB_PEM = 9
+      PEM_R_NO_START_LINE = 108
+    let e = uint(err)
+    if version >= 0x30000000'u:
+      (e and 0x80000000'u) == 0 and ((e shr 23) and 0xFF) == ERR_LIB_PEM and
+        (e and 0x7FFFFF) == PEM_R_NO_START_LINE
+    else: ((e shr 24) and 0xFF) == ERR_LIB_PEM and (e and 0xFFF) == PEM_R_NO_START_LINE
+
+  proc nextCert(bio: BIO, what: string): PX509 =
+    ## The next certificate of the PEM text in `bio`, for the caller to free; nil after the
+    ## last one. Raises for a damaged block, which must not pass for the end: the chain or
+    ## the trust store would silently lack a certificate.
+    ErrClearError()
+    result = PEM_read_bio_X509(bio, nil, nil, nil)
+    if not result.isNil: return
+    let ended = isPemEnd(ERR_peek_last_error(), osslVersionNumber())
+    ErrClearError()
+    if not ended: fail("damaged certificate in " & what)
+
+  proc checkPemBlocks(pem, what: string) =
+    ## Raise unless every block in `pem` has its first and its last line. OpenSSL takes a
+    ## block without the former for text between the blocks, and one without the latter
+    ## swallows the next.
+    var open = ""                        # the last line that the current block has to have
+    for text in pem.splitLines:
+      let line = text.strip(leading = false)
+      if line.startsWith(pemBoundary):
+        if open.len > 0 or line.len < pemBoundary.len + 6 or not line.endsWith("-----"):
+          fail("damaged PEM block in " & what)
+        open = "-----END" & line[pemBoundary.len .. ^1]
+      elif line.startsWith("-----END"):
+        if line != open: fail("damaged PEM block in " & what)
+        open = ""
+    if open.len > 0: fail("damaged PEM block in " & what)
+
+  proc useCertChainPem(ctx: SslCtx, pem: string, what: string) =
+    ## Install the leaf certificate, then any following certs as the chain. `what` is where
+    ## `pem` comes from, for the error text.
+    checkPemBlocks(pem, what)
     let bio = memBio(pem)
     defer: discard BIO_free(bio)
-    let leaf = PEM_read_bio_X509(bio, nil, nil, nil)
+    let leaf = bio.nextCert(what)
     if leaf.isNil: fail("no certificate found in the PEM data")
     # SSL_CTX_use_certificate bumps the object's refcount, so we free our
     # reference on every exit path (success or failure) once the leaf exists.
@@ -248,7 +302,7 @@ when defined(ssl):
     if SSL_CTX_use_certificate(ctx, leaf) != 1:
       fail("could not use the client certificate")
     while true:
-      var extra = PEM_read_bio_X509(bio, nil, nil, nil)
+      var extra = bio.nextCert(what)
       if extra.isNil: break                      # end of certs (or the key block)
       # addChainCert transfers ownership of `extra` to `ctx` on success, so we do
       # NOT free it then; on failure ownership stays with us, so we free it. The
@@ -329,8 +383,6 @@ when defined(ssl):
         fail("could not install the PKCS#12 certificate chain")
       caOwned = false
 
-  const pemBoundary = "-----BEGIN"
-
   proc isPem(data: string): bool =
     ## Whether `data` is armoured PEM: a `-----BEGIN` encapsulation boundary
     ## starts one of its lines. RFC 7468 section 5.2 allows explanatory text
@@ -360,7 +412,7 @@ when defined(ssl):
       if SSL_CTX_use_certificate_file(ctx, path.cstring, SSL_FILETYPE_ASN1) != 1:
         fail("could not load the DER certificate: " & path)
     else:
-      useCertChainPem(ctx, data)              # PEM leaf + any following chain
+      useCertChainPem(ctx, data, path)        # PEM leaf + any following chain
 
   proc useKeyDer(ctx: SslCtx, der, password, path: string) =
     ## Install a DER private key. Three shapes reach here: a traditional RSA/EC
@@ -426,7 +478,7 @@ when defined(ssl):
       defer: cleanse(p12)
       usePkcs12(ctx, p12, tls.password)
     elif tls.certPem.len > 0:
-      useCertChainPem(ctx, tls.certPem)
+      useCertChainPem(ctx, tls.certPem, "TlsConfig.certPem")
       # Two calls rather than `useKeyPem(ctx, (if ...: tls.keyPem else: ...))`:
       # the `if` expression materialises a COPY of the key in a temporary, and a
       # temporary is precisely what cannot be cleansed. Passing the field itself
@@ -447,28 +499,20 @@ when defined(ssl):
     ## trust an extra CA while public roots keep working.
     let store = SSL_CTX_get_cert_store(ctx)
     if store.isNil: fail("could not access the TLS trust store")
+    const what = "TlsConfig.caBundle"
+    checkPemBlocks(pem, what)
     let bio = memBio(pem)
     defer: discard BIO_free(bio)
     var added = 0
     while true:
-      let cert = PEM_read_bio_X509(bio, nil, nil, nil)
+      let cert = bio.nextCert(what)
       if cert.isNil: break
       # X509_STORE_add_cert bumps the object's refcount, so we free our reference
       # after handing it over; the defer covers this iteration's exit either way.
       defer: X509_free(cert)
       discard X509_STORE_add_cert(store, cert)
       inc added
-    if added == 0: fail("no certificate found in TlsConfig.caBundle")
-
-  proc osslVersionNumber(): uint {.raises: [].} =
-    ## `getOpenSSLVersion()` with its inferred `Exception` contained -- std/openssl
-    ## forward-declares it without a raises annotation, which the strict paths here
-    ## reject (the same reason `tlsLib` is wrapped). When the number cannot be read
-    ## at all we answer 0x10100000 (OpenSSL 1.1.0), the era whose entry points this
-    ## module hand-resolves; both callers then take their conservative branch on
-    ## the symbol lookup instead.
-    try: uint(getOpenSSLVersion())
-    except Exception: 0x10100000'u
+    if added == 0: fail("no certificate found in " & what)
 
   # --- allocating the ex_data index in the SSL class ----------------------
 
@@ -909,6 +953,7 @@ when defined(ssl):
     ## cert is present it is installed by `loadClientCert`, so `newContext` is
     ## handed an empty cert/key and every credential form (plain PEM included)
     ## takes one path. Raises `ValueError` on malformed or mismatched TLS material.
+    refuseNul(cfg)
     let custom = hasClientCert(cfg)
     # A key with no certificate cannot be used, and handing it to `newContext`
     # would run it through std/net's SSL_CTX_use_PrivateKey_file, whose default
