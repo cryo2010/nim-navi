@@ -165,6 +165,11 @@ cuts off raises `IOError`, and `reader.closeCode` tells why. As with
 [downloads](/guide/downloads#pull-with-a-handle), `break` cannot leave `each`. Raise to stop early, which closes the
 connection.
 
+To skip the rest of a message, stop calling `readChunk` and ask for the next one: `receive` and `stream` read past what
+is left, however large, without keeping it. The reader that you left raises `IOError` from then on. That also holds
+after a `readChunk` that was cancelled or timed out, or you can go on reading with it. In the same way `stream` gives
+you all of a message of which a `receive` that timed out had read a part.
+
 **Writing.** Leaving the block sends the final frame. Use `ws.streamBinary(writer)` for a binary message. An
 exception inside the block closes the connection, since half a message cannot be completed. While the block is open
 no other message can start: `send` and a second `stream(writer)` raise `WsBusyError`, in the block and in any other

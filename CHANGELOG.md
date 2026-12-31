@@ -212,6 +212,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   401. The `headers` argument wins, `Secure` cookies only go out over `wss`, and cookies that
   the answer sets are kept. A Digest challenge is not answered. On `navi/js` the runtime
   decides what goes along, as before.
+- **A `ws.stream()` reader can be left in the middle of its message (#669).** The next
+  `receive` or `stream` closed the connection with 1002 and blamed the server. It now skips
+  the rest of the message, and the reader that was left raises an `IOError`. `stream` also
+  takes over a message of which a `receive` that timed out had read a part.
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that

@@ -56,6 +56,9 @@ type
     over: bool                ## nothing more may be received: the caller has closed the
                               ## WebSocket, or its end has been reported
     streaming: bool           ## a `stream(writer)` block is open, its message unfinished
+    partial: bool             ## the message that `stream()` began has not ended yet
+    streamed: int             ## changes when `stream()` begins another and when a part of one
+                              ## is skipped: a `WsReader` with an older number is over
     failure: ref CatchableError  ## what ended the WebSocket, if it was an error: raised
                               ## by every later receive
   WebSocket* = ref WebSocketObj
@@ -614,7 +617,8 @@ proc receive*(ws: WebSocket): WsMessage =
       # frame, bad length, a mask) is a protocol error like any other: fail the connection
       # instead of leaving the transport open with a desynced decoder.
       try:
-        got = ws.dec.next(f, ws.maxMessageBytes, ws.asmb.held, rejectMasked = true)
+        got = ws.nextFrame(f)
+        while got and ws.skipped(f): got = ws.nextFrame(f)
       except CatchableError as e:                # (or one that is too large)
         ws.failClose(e)
         raise
@@ -670,9 +674,10 @@ proc close*(ws: WebSocket, code = closeNormal, reason = "") =
 
 # --- WebSocket streaming (a large message, one frame at a time) ---
 
-proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
+proc readDataFrame(ws: WebSocket, r: WsReader = nil): tuple[f: Frame, eof: bool] =
   ## The next non-control frame (data / continuation / close), or a piece of a large one,
-  ## answering pings along the way; keepalive applies (via `nextData`). A transport EOF
+  ## answering pings along the way; keepalive applies (via `nextData`). It is for `r`, or
+  ## the first of a new message. A transport EOF
   ## yields a synthetic close frame with `eof` set, which the close paths report as 1006
   ## without validating or echoing it (it never came from the peer).
   while true:
@@ -682,6 +687,7 @@ proc readDataFrame(ws: WebSocket): tuple[f: Frame, eof: bool] =
       ws.checkReceivable()
       try:                                     # a malformed frame fails the
         got = ws.dec.nextPiece(f)              # connection (see receive)
+        while got and r == nil and ws.skipped(f): got = ws.dec.nextPiece(f)
       except CatchableError as e:
         ws.failClose(e)
         raise
@@ -724,13 +730,14 @@ proc openStreamReader(ws: WebSocket): WsReader =
   ## template (a proc + template overload would force early symbol resolution of the
   ## `stream(writer)` block's injected identifier).
   result = WsReader(ws: ws)
+  var held: (WsMessageKind, string)
+  if ws.asmb.handOver(held[0], held[1]):   # a `receive` that timed out has begun with it
+    ws.begin(result, held[0], move(held[1]), done = false)
+    return
   var (f, eof) = ws.readDataFrame()
   case f.opcode
   of opText, opBinary:
-    result.kind = if f.opcode == opText: wmText else: wmBinary
-    result.first = move(f.payload)
-    result.hasFirst = true
-    result.done = f.fin
+    ws.begin(result, (if f.opcode == opText: wmText else: wmBinary), move(f.payload), f.fin)
   of opClose:
     result.kind = wmClose
     result.done = true
@@ -761,7 +768,8 @@ proc readChunk*(r: WsReader): string =
   ## frame larger than that, as it arrives), or "" at its end. A message that a close cuts
   ## off raises an `IOError`, and `closeCode` is set then. An error is raised by every
   ## later call as well, except a `TimeoutError` of `timeouts.read`, after which it goes
-  ## on.
+  ## on. A reader can be left before the end: the next `receive` or `stream()` skips the rest
+  ## of the message, and this raises an `IOError` then.
   ##
   ## Frames without a payload are skipped, since "" would tell of the end. The server may
   ## send nothing else for `timeouts.read` at most, or it could keep this going for good.
@@ -769,6 +777,7 @@ proc readChunk*(r: WsReader): string =
   if r.done and not r.hasFirst: return ""
   try:
     r.ws.checkReceivable()
+    if not r.done: r.checkCurrent()
     let ends = deadlineAfter(r.ws.readMs)
     while true:
       var chunk: string
@@ -778,10 +787,11 @@ proc readChunk*(r: WsReader): string =
         # copy of the first frame for its whole lifetime otherwise (#411).
         chunk = move(r.first)
       else:
-        var (f, eof) = r.ws.readDataFrame()
+        var (f, eof) = r.ws.readDataFrame(r)
         case f.opcode
         of opContinuation:
           r.done = f.fin
+          r.ws.partial = not f.fin
           chunk = move(f.payload)
         of opClose:
           r.cutOff(r.ws.peerCloseCode(f, eof))
@@ -819,7 +829,7 @@ proc drain*(r: WsReader, sink: BodySink) =
       if chunk.len == 0: break
       sink(chunk)
   except CatchableError:
-    r.ws.leaveMessage()
+    if r.id == r.ws.streamed: r.ws.leaveMessage()   # (else another message is under way)
     raise
 
 template each*(r: WsReader; chunk, body: untyped): untyped =

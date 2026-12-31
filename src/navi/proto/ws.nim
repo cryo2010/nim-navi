@@ -554,6 +554,15 @@ proc invalidText*(): ref WsInvalidUtf8 =
 proc held*(a: WsAssembler): int = a.buf.len
   ## The size so far of the fragmented message that is under way.
 
+proc handOver*(a: var WsAssembler, kind: var WsMessageKind, data: var string): bool =
+  ## Give up the fragmented message that is under way, if there is one: its kind and what
+  ## there is of it, for a caller that reads the rest in pieces.
+  result = a.fragmented
+  if result:
+    kind = a.kind
+    data = move(a.buf)
+    a = WsAssembler()
+
 proc offer*(a: var WsAssembler, f: sink Frame): WsOutcome =
   ## Feed one decoded frame. Handles fragmentation (text/binary + continuation)
   ## and the control frames: a ping asks for a pong, a close both yields a

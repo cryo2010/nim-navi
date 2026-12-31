@@ -1438,6 +1438,8 @@ for a binary message). Neither `maxMessageBytes` nor the 64 MiB limit applies to
 streaming read -- you bound your own sink.
 A message that a close or a lost connection cuts off raises `IOError` from `each` and
 `readChunk`, and `reader.closeCode` tells why.
+A reader can be left in the middle of its message: the next `receive` or `stream()` skips the
+rest, and the reader raises `IOError` from then on.
 While a `ws.stream(writer)` block is open no other message can start: `send` and a second
 `stream(writer)` raise `WsBusyError`, in the block and in any other task. That is an
 `IOError` which says that the WebSocket is fine, so a heartbeat task can skip a beat. Pings,

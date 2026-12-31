@@ -131,6 +131,34 @@ suite "the wire of a WebSocket, " & backendName:
       check "cookie: c=own" in third
       check third.countIt(it.startsWith("cookie")) == 1
 
+    test "a message whose reader was left early should be skipped" & over:
+      let peer = startWsPeer(WsPeerPlan(h2: h2, parts: says(
+        part(opText, "one", fin = false), part(opContinuation, "\xe2\x82", fin = false),
+        part(opPing, "p"), part(opContinuation, "\xac"),
+        part(opText, "two"),
+        part(opBinary, "three", fin = false),
+        header(opContinuation, 20_000) & "b".repeat(10_000), "b".repeat(10_000),
+        part(opText, "four", fin = false), part(opContinuation, "4"),
+        part(opBinary, "five"))))
+      scenario:
+        let ws = await api(h2).websocket(peer.url, maxMessageBytes = 1000)
+        let first = await ws.stream()
+        check (await first.readChunk()) == "one"
+        check (await ws.receive()).data == "two"
+        let third = await ws.stream()              # and not even begun to read
+        let fourth = await ws.stream()
+        var got = ""
+        fourth.each(chunk): got.add chunk
+        check got == "four4"
+        check (await fourth.readChunk()) == ""
+        template goOn() = first.each(chunk): discard
+        check "skipped" in errorMsg((goOn(); true))    # which leaves the WebSocket alone
+        check (await ws.receive()).data == "five"
+        check "skipped" in errorMsg(await first.readChunk())
+        check "skipped" in errorMsg(await third.readChunk())
+        await ws.close()
+      check peer.ended.frames.mapIt(it.payload) == @["p", closePayload(closeNormal)]
+
   test "the answer that refuses a handshake should set its cookies as well":
     let peers = [startWsPeer(WsPeerPlan(status: "401 Unauthorized",
                                         fields: @[("Set-Cookie", "login=1; Path=/")])),
@@ -154,6 +182,32 @@ suite "the wire of a WebSocket, " & backendName:
         await ws.close()
     discard peers[0].ended
     check "\r\ncookie: b=2\r\n" in peers[1].ended.request.toLowerAscii
+
+  test "a new message in place of the rest of a skipped one should be answered with 1002":
+    let peer = startWsPeer(WsPeerPlan(
+      parts: says(part(opText, "half", fin = false) & part(opText, "new"))))
+    scenario:
+      let ws = await api(false).websocket(peer.url)
+      check (await (await ws.stream()).readChunk()) == "half"
+      check errorOf(await ws.receive()) == "ValueError"
+    check peer.ended.frames[^1].payload == closePayload(closeProtocolError)
+
+  test "a message that a receive has given up should be read on by a stream":
+    let peer = startWsPeer(WsPeerPlan(parts: @[
+      WsPeerPart(say: part(opText, "one", fin = false), ack: true),
+      WsPeerPart(say: part(opContinuation, "two") & part(opText, "three"))]))
+    scenario:
+      let ws = await api(false, read = 300).websocket(peer.url)
+      check errorOf(await ws.receive()) == "TimeoutError"
+      await ws.send("go on")
+      let r = await ws.stream()
+      check r.kind == wmText
+      var got: seq[string]
+      r.each(chunk): got.add chunk
+      check got == @["one", "two"]
+      check (await ws.receive()).data == "three"
+      await ws.close()
+    discard peer.ended
 
   test "no line break or NUL should get into the handshake, on any protocol":
     scenario:
