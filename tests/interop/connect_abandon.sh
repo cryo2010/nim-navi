@@ -38,7 +38,7 @@ disown 2>/dev/null || true
 for which in 4 6; do
   ready=""
   for _ in $(seq 1 50); do
-    grep -q ready "$work/s$which.log" 2>/dev/null && { ready=1; break; }
+    grep -qx ready "$work/s$which.log" 2>/dev/null && { ready=1; break; }
     sleep 0.1
   done
   [ -n "$ready" ] || {

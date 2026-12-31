@@ -50,7 +50,7 @@ start_server() {
   disown 2>/dev/null || true
   local _
   for _ in $(seq 1 50); do
-    grep -q ready "$work/$name.log" 2>/dev/null && return 0
+    grep -qx ready "$work/$name.log" 2>/dev/null && return 0
     sleep 0.1
   done
   echo "$name TLS server did not start"; cat "$work/$name.log"; exit 1
