@@ -103,6 +103,25 @@ suite "the wire of a WebSocket, " & backendName:
         check errorOf(await api(true).websocket(peer.url)) == "WsHandshakeError"
       discard peer.ended
 
+  when backendName != "sync":
+    test "a reader and a receive that wait at the same time should not mix their messages":
+      let peer = startWsPeer(WsPeerPlan(parts: @[
+        WsPeerPart(say: part(opText, "one", fin = false), ack: true),
+        WsPeerPart(say: part(opContinuation, "rest") & part(opText, "two") &
+                        part(opText, "three"))]))
+      scenario:
+        let ws = await api(false).websocket(peer.url)
+        let r = await ws.stream()
+        check (await r.readChunk()) == "one"
+        let next = ws.receive()                    # is woken first, so it skips "rest"
+        let chunk = r.readChunk()
+        await ws.send("go on")
+        check (await next).data == "two"
+        check "skipped" in errorMsg(await chunk)
+        check (await ws.receive()).data == "three"
+        await ws.close()
+      discard peer.ended
+
   for h2 in [false, true]:
     let over = if h2: " (h2)" else: " (h1)"
 
@@ -141,7 +160,8 @@ suite "the wire of a WebSocket, " & backendName:
     test "a message whose reader was left early should be skipped" & over:
       let peer = startWsPeer(WsPeerPlan(h2: h2, parts: says(
         part(opText, "one", fin = false), part(opContinuation, "\xe2\x82", fin = false),
-        part(opPing, "p"), part(opContinuation, "\xac"),
+        part(opPing, "p"), part(opContinuation, "c".repeat(3000), fin = false),
+        part(opContinuation, "\xac"),
         part(opText, "two"),
         part(opBinary, "three", fin = false),
         header(opContinuation, 20_000) & "b".repeat(10_000), "b".repeat(10_000),
