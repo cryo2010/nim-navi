@@ -37,6 +37,7 @@ claimEntry("navi")
 export public
 
 type
+  Navi* = NaviRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   NaviContext* = ref object
     ## Carried through the middleware chain. A middleware reads and mutates it,
     ## then calls `next` to run the rest of the chain (which fills `res`).
@@ -88,7 +89,7 @@ type
         ## dead connection to time out -- per request. Unsynchronised, like `pool`:
         ## one sync client is used by one thread at a time. A `TableRef`, so a
         ## `sharedView` reaches the very same connections (#466).
-  Navi* = ref NaviObj
+  NaviRef = ref NaviObj
 
 proc closeIdle(pool: Pool[PooledConn[Conn]]) =
   ## Close every idle pooled connection, freeing each one's OpenSSL context.

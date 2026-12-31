@@ -18,6 +18,7 @@ template onAbort(abort: CancelToken, teardown: untyped): int =
         except Exception: discard)
 
 type
+  Navi* = NaviRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   NaviContext* = ref object
     ## Carried through the middleware chain. A middleware reads and mutates it,
     ## then `await ctx.next()` runs the rest of the chain (which fills `res`).
@@ -68,7 +69,7 @@ type
     unclaimed: bool          ## ... while this is set
     error: ref CatchableError  ## outcome: why there is no connection
 
-  Navi* = ref object
+  NaviRef = ref object
     config*: NaviConfig
       ## The client's live configuration. Mutate it to reconfigure between
       ## requests, e.g. `client.config.headers["authorization"] = "Bearer " & tok`;

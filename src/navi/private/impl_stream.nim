@@ -6,6 +6,7 @@
 # --- Streaming downloads (pull-based handle) ---
 
 type
+  StreamResponse* = StreamResponseRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   StreamKind = enum skH1, skH2, skH3
   StreamResponseObj = object
     ## The response of a streaming request: status/headers are available
@@ -45,7 +46,7 @@ type
         qc: QuicConn      ## the shared h3 connection (stays live for reuse)
         h3sid: int64           ## our QUIC stream on it
       else: discard
-  StreamResponse* = ref StreamResponseObj
+  StreamResponseRef = ref StreamResponseObj
 
 proc close*(sr: StreamResponse): Future[void] {.async.} =
   ## Dispose a streaming handle whose body will not be fully drained: closes the

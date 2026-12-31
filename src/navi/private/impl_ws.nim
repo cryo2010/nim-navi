@@ -6,6 +6,7 @@
 # --- WebSocket (RFC 6455) ---
 
 type
+  WebSocket* = WebSocketRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   WsKind = enum wkH1, wkH2, wkH3
   WsTransport = object
     ## The duplex byte channel under a WebSocket: an h1 Upgrade connection, an h2
@@ -33,7 +34,7 @@ type
     pongDue, pingDue: bool    ## control frames that have still to be written
     writing: bool             ## the task is at work
     failure: ref CatchableError  ## why the task gave the connection up
-  WebSocket* = ref object
+  WebSocketRef = ref object
     link: WsLink
     guard: StreamGuard        ## closes the transport if the WebSocket is dropped
     dec: WsDecoder

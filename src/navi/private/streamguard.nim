@@ -12,6 +12,14 @@
 ## raw pointer with a reference count of its own: that keeps the closure, and everything
 ## it captured, out of the garbage until the guard has let go of it. `dispose` must not
 ## capture the handle, or nothing would ever drop that.
+##
+## The handles are declared as `Handle* = HandleRef`, ahead of `HandleRef = ref ...`. When
+## a program names a `ref` type of another module by `type T = navi.Navi` or
+## `typeof(newNavi())`, Nim (2.2.10) copies the type with the mark that its destructor is
+## made, but without the destructor. `reset`, and with it `del` and `clear` of a `Table`,
+## then only sets the reference to nil: nothing is released. A copied alias still leads to
+## the type itself. That Nim keeps the alias takes the forward reference; it replaces one
+## to a type that it already knows by that type.
 
 type
   Disposer = ref object

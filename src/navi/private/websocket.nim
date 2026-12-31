@@ -5,6 +5,7 @@
 # --- WebSocket (RFC 6455) ---
 
 type
+  WebSocket* = WebSocketRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   WsKind = enum wkH1, wkH2, wkH3
   WsH2 = ref object
     ## Blocking driver for a WebSocket-over-h2 tunnel (RFC 8441 Extended CONNECT).
@@ -56,7 +57,7 @@ type
     streaming: bool           ## a `stream(writer)` block is open, its message unfinished
     failure: ref CatchableError  ## what ended the WebSocket, if it was an error: raised
                               ## by every later receive
-  WebSocket* = ref WebSocketObj
+  WebSocketRef = ref WebSocketObj
 
 include navi/private/ws_common
 

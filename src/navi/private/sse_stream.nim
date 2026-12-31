@@ -5,6 +5,7 @@
 # --- Server-Sent Events (text/event-stream) ---
 
 type
+  SseStream* = SseStreamRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   SseStreamObj = object
     ## A first-class SSE stream. Pulls parsed events via `next`/`each`, reconnecting
     ## transparently (Last-Event-ID + the server's retry:) unless `reconnect` is off.
@@ -31,7 +32,7 @@ type
     parser: SseParser
     started: bool
     closed: bool
-  SseStream* = ref SseStreamObj
+  SseStreamRef = ref SseStreamObj
 
 proc openConn(s: SseStream) =
   ## (Re)open the underlying stream and require a 200 text/event-stream response.

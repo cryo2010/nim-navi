@@ -5,6 +5,7 @@
 # --- Streaming downloads (pull-based handle) ---
 
 type
+  StreamResponse* = StreamResponseRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   StreamKind = enum skH1, skH2, skH3
   StreamResponseObj = object
     ## The response of a streaming request: status/headers are available
@@ -44,7 +45,7 @@ type
         h3sid: int64           ## its h3 stream id
         turn: H3Turn           ## one step before each wait: the upload and the bounds
       else: discard
-  StreamResponse* = ref StreamResponseObj
+  StreamResponseRef = ref StreamResponseObj
 
 proc noteSent(sr: StreamResponse) =
   ## Record whether the whole request body is out, while the transport can still tell.

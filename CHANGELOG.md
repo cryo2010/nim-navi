@@ -989,6 +989,11 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`mw.cache` leaves alone what it cannot answer.** A GET with a body got the answer to an
   earlier one with another body, and a request with its own condition (`If-None-Match` and
   the like) got one that ignored it. Both go to the server now.
+- **A client, stream or WebSocket that leaves a `Table`, or is dropped with `reset`, is
+  released however its type was named.** For `type T = navi.Navi` and
+  `type T = typeof(newNavi())`, Nim makes a copy of the type that `reset`, and so `del` and
+  `clear` of a `Table`, does not destroy: the connections stayed open for the life of the
+  process (#659).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as
