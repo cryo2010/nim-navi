@@ -73,6 +73,12 @@ On `navi/js` the runtime sends no code but 1000 and 3000 to 4999. With any other
 
 ## Subprotocols and handshakes
 
+The handshake carries what a request to the same URL would: `config.headers`, [`config.auth`](/guide/authentication)
+and the [cookies](/guide/cookies) of the client. The `headers` that you pass win over all of them, and cookies that
+the server sets in its answer are kept. Digest authentication is the exception, since navi does not answer a challenge
+to a handshake. Fields of the handshake itself, such as `Host` and `Upgrade`, are navi's own and dropped if you set
+them, and `user:password@` in the URL is ignored, as in a request.
+
 Offer subprotocols in the headers, and read the server's choice from `ws.protocol`, which is `""` for none.
 `ws.headers` has the whole handshake response.
 
@@ -87,8 +93,9 @@ except WsHandshakeError as e:
 
 A server that refuses the handshake, or selects a subprotocol or an extension that you did not offer, raises
 `WsHandshakeError`, an `IOError` with its `status` and `headers`. This
-section applies to the native clients: on `navi/js` the runtime does the handshake, custom headers are ignored, and a
-handshake that fails is a plain `IOError`. [More on that](/guide/choosing-a-client#what-the-runtime-decides).
+section applies to the native clients: on `navi/js` the runtime does the handshake. It decides which cookies go along,
+and your `headers`, `config.headers` and `config.auth` are ignored. A handshake that fails is a plain `IOError` there.
+[More on that](/guide/choosing-a-client#what-the-runtime-decides).
 
 ## Limits
 
@@ -158,6 +165,12 @@ limit applies here, not even `maxMessageBytes`, so bound what you store. A messa
 cuts off raises `IOError`, and `reader.closeCode` tells why. As with
 [downloads](/guide/downloads#pull-with-a-handle), `break` cannot leave `each`. Raise to stop early, which closes the
 connection.
+
+To skip the rest of a message, stop calling `readChunk` and ask for the next one: `receive` and `stream` read past what
+is left, however large, without keeping it. That takes as long as the server goes on sending the message, and
+`maxMessageBytes` does not end it. The reader that you left raises `IOError` from then on. That also holds
+after a `readChunk` that was cancelled or timed out, or you can go on reading with it. In the same way `stream` gives
+you all of a message of which a `receive` that timed out had read a part.
 
 **Writing.** Leaving the block sends the final frame. Use `ws.streamBinary(writer)` for a binary message. An
 exception inside the block closes the connection, since half a message cannot be completed. While the block is open

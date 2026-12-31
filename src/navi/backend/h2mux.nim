@@ -13,7 +13,7 @@ from ../core/headers import contentEncoding
 import ../core/response          # for ResponseTooLargeError
 import ../core/request           # for BodyProducer
 import ./lifetime                # closedError
-from ./timing import deadlineAfter, handoutMs, readTimeoutMsg, remainingMs
+from ./timing import deadlineAfter, handoutMs, readTimeoutMsg, remainingMs, writeTimeoutMsg
 from ../core/sinkgate import maxDiscardBytes, discardMs
 from ./unsent import QuietStep, quietInterval, renew, waitMs
 import ../core/cancel            # for giving a request up

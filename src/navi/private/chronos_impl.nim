@@ -12,12 +12,12 @@ import navi/core/[engine, pool, session, proxy, h2glue, sinkgate, exchange]
 import navi/core/[redirect, cookies, digest, cancel, retry, response, url]
 import navi/core/decompress   # StreamDecoder, for the readChunk decode state
 from navi/core/headers import contentEncoding
-from navi/core/request import attach, settings, callSettings, CallSettings
+from navi/core/request import attach, addAuth, settings, callSettings, CallSettings, freeze
 from navi/core/response import oneReadErr
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[chronos, chronos_timers, h2mux_chronos]
-from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
+from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg, writeTimeoutMsg,
   budgetMs, naviTimerSliceMs
 from navi/backend/lifetime import isClosed, onClose, forget
 from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
@@ -27,7 +27,6 @@ from std/times import Duration, initDuration, inMilliseconds  # deadline (sync p
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic_chronos
-  from navi/backend/timing import readTimeoutMsg, writeTimeoutMsg
 
 claimEntry("navi/chronos")
 export public, chronos

@@ -115,6 +115,14 @@ proc waitWritable(fd: SocketHandle, ms: int): bool =
     if getSockOptInt(fd, SOL_SOCKET.int, SO_ERROR.int) != 0: return true
 
 type
+  ConnEnd = object
+    ## How each direction ended, for all the value copies of a Conn: the reader that sees
+    ## an unclean close and the engine that has to reject a read-until-close body hold
+    ## different ones.
+    unclean: bool       ## the transport ended without a TLS close_notify (a RST, a bare
+                        ## FIN, a dead peer), or in cleartext with an error
+    unwritable: bool    ## (TLS) a write failed; see `sslWriteFailed`
+
   Conn* = object
     fd: SocketHandle
     protocol*: string   ## ALPN-negotiated protocol ("h2" or "", meaning http/1.1)
@@ -123,13 +131,7 @@ type
     readMs: int         ## per-read stall timeout in ms; 0 blocks indefinitely
     deadline: MonoTime  ## absolute overall deadline; enforced when `bounded`
     bounded: bool       ## whether `deadline` is active (total timeout set)
-    uncleanEof: ref bool
-                        ## set when the transport ended without a TLS close_notify (a
-                        ## RST, a bare FIN, a dead peer), or in cleartext with an error.
-                        ## A `ref` so every value copy
-                        ## of the Conn observes it, like the async backends' `state`:
-                        ## the reader that sees the unclean close and the engine that
-                        ## has to reject a read-until-close body are different copies
+    ended: ref ConnEnd
     when defined(ssl):
       ssl: SslPtr       ## the TLS connection; nil for plain http
       ctx: SslContext   ## the (usually shared) SSL_CTX this connection used
@@ -642,8 +644,8 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # `result.slot` is set by every TLS branch above, so a rejection here also
       # evicts this peer's cached session and blocks a late ticket (issue #440).
       postHandshakeVerify(result.ssl, host, cfg, result.slot)
-  # One cell per connection, allocated here (never on a read path), for `closedCleanly`.
-  result.uncleanEof = new(bool)
+  # One cell per connection, allocated here, never on a read path.
+  result.ended = new(ConnEnd)
   # From here on the socket never blocks: every read and write waits in a poll, which
   # is what lets a deadline cover it.
   result.fd.setBlocking(false)
@@ -686,7 +688,7 @@ proc closedCleanly*(c: Conn): bool =
   ## transport die without a close_notify (issue #426), or one in cleartext fails, on a
   ## reset for example (issue #522): a bare FIN is all that plain http has. The engine
   ## consults it before accepting a body that is delimited by the close itself.
-  c.uncleanEof.isNil or not c.uncleanEof[]
+  c.ended.isNil or not c.ended.unclean
 
 proc readBudgetMs(c: Conn): int =
   ## The wait budget for one read: the per-read stall limit capped by the time left
@@ -757,11 +759,24 @@ proc awaitSend(c: Conn, forRead = false) =
 proc markUncleanEof(c: Conn) {.inline.} =
   ## Remember for `closedCleanly` how the stream ended. Writes through the shared cell,
   ## so the flag survives the Conn being passed by value.
-  if not c.uncleanEof.isNil: c.uncleanEof[] = true
+  if not c.ended.isNil: c.ended.unclean = true
 
 proc raiseWriteFailed(c: Conn) {.noreturn.} =
   if wasReset(): c.markUncleanEof()       # a write takes the error: reads see a plain end
   raise newException(IOError, "navi: socket write failed")
+
+when defined(ssl):
+  const sslWriteErr = "navi: SSL_write failed"
+
+  proc checkWritable(c: Conn) =
+    ## Raise if a write has failed before. OpenSSL still holds the record of that one, takes
+    ## any other data for a "bad write retry", and gives up the whole session over it, with
+    ## everything that the peer sent before it closed and nobody has read yet (#667).
+    if not c.ended.isNil and c.ended.unwritable: raise newException(IOError, sslWriteErr)
+
+  proc sslWriteFailed(c: Conn) {.noreturn.} =
+    if not c.ended.isNil: c.ended.unwritable = true
+    raise newException(IOError, sslWriteErr)
 
 proc sendAll*(c: Conn, data: string) =
   ## Write all of `data`, bounded by the read limit and the overall deadline (see
@@ -772,6 +787,7 @@ proc sendAll*(c: Conn, data: string) =
   var off = 0
   when defined(ssl):
     if not c.ssl.isNil:
+      c.checkWritable()
       while off < data.len:
         ErrClearError()   # see `sslReadSome`: SSL_get_error needs an empty error queue
         # A retry has to repeat the same buffer and length, which it does: `off` only
@@ -784,7 +800,7 @@ proc sendAll*(c: Conn, data: string) =
         case SSL_get_error(c.ssl, n.cint)
         of SSL_ERROR_WANT_WRITE: c.awaitSend()
         of SSL_ERROR_WANT_READ: c.awaitSend(forRead = true)
-        else: raise newException(IOError, "navi: SSL_write failed")
+        else: c.sslWriteFailed()
       return
   while off < data.len:
     let n = sysSend(c.fd, unsafeAddr data[off], sendLen(data.len - off))
@@ -890,6 +906,7 @@ proc trySend*(c: Conn, data: string, off: int): int =
   if left <= 0: return 0
   when defined(ssl):
     if not c.ssl.isNil:
+      c.checkWritable()
       discard SSL_ctrl(c.ssl, SSL_CTRL_MODE.cint, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, nil)
       ErrClearError()
       let n = SSL_write(c.ssl, cast[cstring](unsafeAddr data[off]), min(left, 16 * 1024)).int
@@ -899,7 +916,7 @@ proc trySend*(c: Conn, data: string, off: int): int =
       if n > 0: return n
       case SSL_get_error(c.ssl, n.cint)
       of SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_READ: return 0
-      else: raise newException(IOError, "navi: SSL_write failed")
+      else: c.sslWriteFailed()
   # In slices: Windows takes a write of any size into its buffers whole, and then there is
   # no telling a server that is busy with it from one that has gone silent.
   result = sysSend(c.fd, unsafeAddr data[off], min(left, 64 * 1024))

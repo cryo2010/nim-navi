@@ -1382,6 +1382,10 @@ Text has to be UTF-8, and the reason of a close as well, with at most 123 bytes:
 Send other data with `binary = true`. Text from the peer that is not UTF-8 raises `ValueError`
 too, and closes with 1007. (On `navi/js` the runtime does the closing, and tells of it as 1006.)
 
+The handshake carries `config.headers`, `config.auth` (Basic and Bearer; a Digest challenge
+is not answered) and the cookies of the jar, as a request to the same URL would, and the
+`headers` argument wins over them. Cookies that the answer sets are kept, also if it refuses.
+
 To negotiate a subprotocol, offer it in the `headers` argument and read the server's
 choice from `ws.protocol` ("" for none); `ws.headers` has the whole handshake response.
 A server that refuses the handshake, or selects a subprotocol or an extension that you did
@@ -1456,6 +1460,8 @@ for a binary message). Neither `maxMessageBytes` nor the 64 MiB limit applies to
 streaming read -- you bound your own sink.
 A message that a close or a lost connection cuts off raises `IOError` from `each` and
 `readChunk`, and `reader.closeCode` tells why.
+A reader can be left in the middle of its message: the next `receive` or `stream()` skips the
+rest, and the reader raises `IOError` from then on.
 While a `ws.stream(writer)` block is open no other message can start: `send` and a second
 `stream(writer)` raise `WsBusyError`, in the block and in any other task. That is an
 `IOError` which says that the WebSocket is fine, so a heartbeat task can skip a beat. Pings,
@@ -1498,8 +1504,8 @@ the block exits; `closeCode` comes from the runtime's `CloseEvent`, which report
 same 1005 and 1006 the native clients synthesise.
 
 On `navi/js` the WebSocket wraps the runtime's native one, so custom handshake
-`headers` are ignored and the runtime handles ping/pong; the send/receive/close
-surface is otherwise the same.
+`headers`, `config.headers` and `config.auth` are ignored, and the runtime decides which
+cookies go along and handles ping/pong; the send/receive/close surface is otherwise the same.
 
 ## Advanced
 

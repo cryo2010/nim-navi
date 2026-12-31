@@ -78,8 +78,8 @@ to, is replaced on every client.
 
 The async clients check that a quiet HTTP/2 connection is alive while requests are running on it. After
 `timeouts.h2KeepAlive` milliseconds without a frame they send a PING. If another interval passes in silence, they treat
-the connection as dead and close it, so that its requests fail over instead of hanging. The default is 20 seconds, and
-`0` turns it off.
+the connection as dead and close it, so that its requests fail over instead of hanging. A
+[WebSocket](/guide/websockets) over HTTP/2 raises `TimeoutError` then. The default is 20 seconds, and `0` turns it off.
 
 ## HTTP/2 windows
 

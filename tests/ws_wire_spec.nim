@@ -48,7 +48,213 @@ template sentBy(peer: WsPeer): string =
     if f.opcode in {opText, opBinary, opContinuation} and f.fin: all.add "."
   all
 
+proc cutWrites(ws: WebSocket) =
+  ## Have every further write on the connection of `ws` fail, as once the peer has closed it.
+  ## What the peer has sent can still be read.
+  privateAccess(WebSocket)
+  privateAccess(typeof(ws[]))
+  let link = when backendName == "sync": ws else: ws.link
+  privateAccess(typeof(link))
+  privateAccess(typeof(link.tr))
+  privateAccess(be.Conn)
+  template fdOf(c: be.Conn): SocketHandle =
+    when backendName == "chronos": SocketHandle(c.transport.fd) else: SocketHandle(c.fd)
+  let fd =
+    if $link.tr.kind == "wkH1": fdOf(link.tr.conn)
+    else:
+      when backendName == "sync":
+        privateAccess(typeof(link.tr.h2c))
+        privateAccess(typeof(link.tr.h2c[]))
+        fdOf(link.tr.h2c.sock)
+      else:
+        privateAccess(typeof(link.tr.mux))
+        fdOf(link.tr.mux.transport)
+  check shutdown(fd, 1) == 0                      # SHUT_WR, SD_SEND
+
 suite "the wire of a WebSocket, " & backendName:
+  test "what has arrived should survive writes that fail":
+    # The peer sends its messages and closes, while the client is still sending.
+    const all = 12
+    for (h2, tls) in [(false, false), (false, true), (true, true)]:
+      checkpoint "h2 " & $h2 & ", tls " & $tls
+      var parts = @[WsPeerPart(say: part(opText, "hi"), ack: true)]
+      for i in 0 ..< all: parts.add says(part(opText, $i & "a".repeat(2000)))
+      let peer = startWsPeer(WsPeerPlan(h2: h2, tls: tls, parts: parts,
+                                        ends: peHangUp))
+      scenario:
+        let ws = await api(h2).websocket(peer.url)
+        check (await ws.receive()).data == "hi"
+        await ws.send("go on")
+        ws.cutWrites()
+        # Of different lengths: OpenSSL takes the second for a bad retry of the first.
+        for n in [900, 5]: discard errorOf((await ws.send("a".repeat(n)); true))
+        for i in 0 ..< all:
+          let m = await ws.receive()
+          check m.kind == wmText and m.data == $i & "a".repeat(2000)
+        check (await ws.receive()).closeCode == closeAbnormal
+        check errorOf((await ws.send("b"); true)) == "IOError"
+        await ws.close()
+      discard peer.ended
+
+  when defined(posix):
+    test "a refusal that has arrived should survive a write that fails (h2)":
+      let peer = startWsPeer(WsPeerPlan(h2: true, cut: true, status: "403 Forbidden"))
+      scenario:
+        check errorOf(await api(true).websocket(peer.url)) == "WsHandshakeError"
+      discard peer.ended
+
+  when backendName != "sync":
+    test "a reader and a receive that wait at the same time should not mix their messages":
+      let peer = startWsPeer(WsPeerPlan(parts: @[
+        WsPeerPart(say: part(opText, "one", fin = false), ack: true),
+        WsPeerPart(say: part(opContinuation, "rest") & part(opText, "two") &
+                        part(opText, "three"))]))
+      scenario:
+        let ws = await api(false).websocket(peer.url)
+        let r = await ws.stream()
+        check (await r.readChunk()) == "one"
+        let next = ws.receive()                    # is woken first, so it skips "rest"
+        let chunk = r.readChunk()
+        await ws.send("go on")
+        check (await next).data == "two"
+        check "skipped" in errorMsg(await chunk)
+        check (await ws.receive()).data == "three"
+        await ws.close()
+      discard peer.ended
+
+  for h2 in [false, true]:
+    let over = if h2: " (h2)" else: " (h1)"
+
+    test "the handshake should carry what the config and the jar have for its URL" & over:
+      proc lines(request: string): seq[string] =
+        for line in request.splitLines:
+          let at = line.find(": ")
+          if at > 0: result.add line[0 ..< at].toLowerAscii & line[at .. ^1]
+      let peers = [
+        startWsPeer(WsPeerPlan(h2: h2, tls: true,
+          fields: @[("Set-Cookie", "sid=1; Path=/; Secure")])),
+        startWsPeer(WsPeerPlan(h2: h2, tls: true)),
+        startWsPeer(WsPeerPlan(h2: h2, tls: true))]
+      scenario:
+        let client = api(h2)
+        client.config.headers = initHeaders({"X-Api": "config", "X-Both": "config"})
+        client.config.auth = basicAuth("me", "pw")
+        for i, peer in peers:
+          let own = if i < 2: @[("x-both", "own")]
+                    else: @[("Authorization", "Bearer own"), ("Cookie", "c=own")]
+          let ws = await client.websocket(peer.url, initHeaders(own))
+          await ws.close()
+      let first = peers[0].ended.request.lines
+      let second = peers[1].ended.request.lines
+      let third = peers[2].ended.request.lines
+      check "x-api: config" in first
+      check "x-both: own" in first and "x-both: config" notin first
+      check "authorization: Basic bWU6cHc=" in first
+      check first.countIt(it.startsWith("cookie")) == 0
+      check "cookie: sid=1" in second            # what the first answer has set
+      check "authorization: Bearer own" in third
+      check third.countIt(it.startsWith("authorization")) == 1
+      check "cookie: c=own" in third
+      check third.countIt(it.startsWith("cookie")) == 1
+
+    when backendName != "sync":
+      test "what the config says when the open begins should count for the WebSocket" & over:
+        let peer = startWsPeer(WsPeerPlan(h2: h2, tls: true))
+        scenario:
+          privateAccess(WebSocket)
+          let client = api(h2)
+          client.config.auth = bearerAuth("then")
+          client.config.timeouts.read = 7000
+          client.config.timeouts.total = 8000
+          let opening = client.websocket(peer.url)
+          client.config.auth = bearerAuth("now")
+          client.config.timeouts.read = 1
+          client.config.timeouts.total = 1
+          let ws = await opening
+          privateAccess(typeof(ws.link))
+          check ws.readMs == 7000 and ws.link.sendMs == 8000
+          await ws.close()
+        check "Bearer then" in peer.ended.request
+
+    test "a message whose reader was left early should be skipped" & over:
+      let peer = startWsPeer(WsPeerPlan(h2: h2, parts: says(
+        part(opText, "one", fin = false), part(opContinuation, "\xe2\x82", fin = false),
+        part(opPing, "p"), part(opContinuation, "c".repeat(3000), fin = false),
+        part(opContinuation, "\xac"),
+        part(opText, "two"),
+        part(opBinary, "three", fin = false),
+        header(opContinuation, 20_000) & "b".repeat(10_000), "b".repeat(10_000),
+        part(opText, "four", fin = false), part(opContinuation, "4"),
+        part(opBinary, "five"))))
+      scenario:
+        let ws = await api(h2).websocket(peer.url, maxMessageBytes = 1000)
+        let first = await ws.stream()
+        check (await first.readChunk()) == "one"
+        check (await ws.receive()).data == "two"
+        let third = await ws.stream()              # and not even begun to read
+        let fourth = await ws.stream()
+        var got = ""
+        fourth.each(chunk): got.add chunk
+        check got == "four4"
+        check (await fourth.readChunk()) == ""
+        template goOn() = first.each(chunk): discard
+        check "skipped" in errorMsg((goOn(); true))    # which leaves the WebSocket alone
+        check (await ws.receive()).data == "five"
+        check "skipped" in errorMsg(await first.readChunk())
+        check "skipped" in errorMsg(await third.readChunk())
+        await ws.close()
+      check peer.ended.frames.mapIt(it.payload) == @["p", closePayload(closeNormal)]
+
+  test "the answer that refuses a handshake should set its cookies as well":
+    let peers = [startWsPeer(WsPeerPlan(status: "401 Unauthorized",
+                                        fields: @[("Set-Cookie", "login=1; Path=/")])),
+                 startWsPeer(WsPeerPlan())]
+    scenario:
+      let client = api(false)
+      check errorOf(await client.websocket(peers[0].url)) == "WsHandshakeError"
+      let ws = await client.websocket(peers[1].url)
+      await ws.close()
+    discard peers[0].ended
+    check "\r\ncookie: login=1\r\n" in peers[1].ended.request.toLowerAscii
+
+  test "a cookie for TLS only should not go out without it":
+    let peers = [startWsPeer(WsPeerPlan(tls: true,
+                   fields: @[("Set-Cookie", "a=1; Secure"), ("Set-Cookie", "b=2")])),
+                 startWsPeer(WsPeerPlan())]
+    scenario:
+      let client = api(false)
+      for peer in peers:
+        let ws = await client.websocket(peer.url)
+        await ws.close()
+    discard peers[0].ended
+    check "\r\ncookie: b=2\r\n" in peers[1].ended.request.toLowerAscii
+
+  test "a new message in place of the rest of a skipped one should be answered with 1002":
+    let peer = startWsPeer(WsPeerPlan(
+      parts: says(part(opText, "half", fin = false) & part(opText, "new"))))
+    scenario:
+      let ws = await api(false).websocket(peer.url)
+      check (await (await ws.stream()).readChunk()) == "half"
+      check errorOf(await ws.receive()) == "ValueError"
+    check peer.ended.frames[^1].payload == closePayload(closeProtocolError)
+
+  test "a message that a receive has given up should be read on by a stream":
+    let peer = startWsPeer(WsPeerPlan(parts: @[
+      WsPeerPart(say: part(opText, "one", fin = false), ack: true),
+      WsPeerPart(say: part(opContinuation, "two") & part(opText, "three"))]))
+    scenario:
+      let ws = await api(false, read = 300).websocket(peer.url)
+      check errorOf(await ws.receive()) == "TimeoutError"
+      await ws.send("go on")
+      let r = await ws.stream()
+      check r.kind == wmText
+      var got: seq[string]
+      r.each(chunk): got.add chunk
+      check got == @["one", "two"]
+      check (await ws.receive()).data == "three"
+      await ws.close()
+    discard peer.ended
+
   test "no line break or NUL should get into the handshake, on any protocol":
     scenario:
       for http in [{H1}, {H2}, {H3}]:

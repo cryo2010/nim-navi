@@ -10,7 +10,9 @@
 ## yields `chunk` `n` times.
 import std/[strutils, times, sets]
 from std/os import getCurrentProcessId, getEnv
-when defined(posix): from std/posix import fcntl, F_GETFD
+when defined(posix):
+  from std/posix import fcntl, F_GETFD
+  from ./support_port import cutWrites
 
 type Leg = object
   name, base: string
@@ -126,6 +128,43 @@ proc duplexSpec(leg: Leg) =
         checkpoint "outcome: " & api.outcome(id, "complete")
         check api.outcome(id, "complete").startsWith("1 complete " & $wanted(40).len & " ")
         await api.close()
+
+    when not syncClient:
+      if H3 notin leg.http:
+        test "an upload that the server stops taking is a timeout, not an end":
+          # The write notices and hangs up. Often the read sees that before the write has told
+          # why, so there are several.
+          scenario:
+            var clients: seq[Navi]
+            var all: seq[Future[Response]]
+            for _ in 1 .. 8:                     # a client each, or h2 would share the connection
+              clients.add newApi(leg, readMs = 500)
+              clients[^1].config.retry.limit = 0
+              all.add clients[^1].post("/chatty/" & fresh(), body = repeat('x', 8_000_000))
+            for each in all:
+              check failureOf(block: discard await each).startsWith("TimeoutError: ")
+            for api in clients: await api.close()
+
+    when defined(posix):
+      if H3 notin leg.http:
+        test "an answer that has arrived survives writes that fail":
+          scenario:
+            var want = ""
+            for i in 0 ..< 100: want.add $i & ","
+            for streamed in [true, false]:
+              checkpoint "streamed " & $streamed
+              let api = newApi(leg)
+              let id = fresh()
+              let body = chunks(20):
+                if i == 1:
+                  while burstPort(id) == 0: await nap(2)
+                  cutWrites(burstPort(id))
+              if streamed:
+                let sr = await api.stream(POST, "/burst/" & id, body = body)
+                check readAll(sr) == want
+              else:
+                check (await api.request(POST, "/burst/" & id, body = body)).body == want
+              await api.close()
 
     test "after an error every read raises it, and none tells of an end of the body":
       scenario:

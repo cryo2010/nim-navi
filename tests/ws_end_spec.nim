@@ -198,6 +198,40 @@ suite "the end of a WebSocket, " & backendName:
     joinThread(th)
     check got == @["0", "1", "2"]
 
+  test "a peer that takes nothing for timeouts.read should be a timeout, not an end":
+    # The write of an answer to a ping notices and hangs up. Often the read sees that before
+    # the write has told why, so there are several.
+    for h2 in [false, true]:
+      checkpoint "h2 " & $h2
+      var peers: seq[WsPeer]
+      for _ in 1 .. 6: peers.add startWsPeer(WsPeerPlan(tls: true, h2: h2, ends: peFlood))
+      proc one(url: string, h2: bool): Future[string] {.async.} =
+        var cfg = initNaviConfig()
+        cfg.timeouts.read = 500
+        cfg.tls.insecureSkipVerify = true
+        cfg.http = if h2: {H2} else: {H1}
+        return await (await newNavi(cfg).websocket(url)).outcome()
+      proc run(urls: seq[string], h2: bool): Future[seq[string]] {.async.} =
+        var all: seq[Future[string]]
+        for url in urls: all.add one(url, h2)
+        for each in all: result.add await each.within(60_000)
+      var urls: seq[string]
+      for peer in peers: urls.add peer.url
+      let got = waitFor run(urls, h2)
+      for peer in peers: discard peer.ended
+      check got.countIt(it.startsWith("TimeoutError navi: ")) == got.len
+
+  test "a peer that answers no http/2 PING should be a timeout, not an end":
+    let peer = startWsPeer(WsPeerPlan(h2: true))
+    proc run(url: string): Future[string] {.async.} =
+      var cfg = initNaviConfig()
+      cfg.timeouts.h2KeepAlive = 200
+      cfg.tls.insecureSkipVerify = true
+      cfg.http = {H2}
+      return await (await newNavi(cfg).websocket(url)).outcome().within(20_000)
+    check waitFor(run(peer.url)).startsWith("TimeoutError navi: http/2 keepalive")
+    discard peer.ended
+
   test "the keepalive should leave a long send alone while the peer takes it":
     var th: Thread[WsSrv]
     var port: int

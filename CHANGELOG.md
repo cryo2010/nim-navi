@@ -257,7 +257,8 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **A change of the config no longer reaches into requests that are under way.** `auth`,
   `maxResponseBytes`, `decompress`, `maxRedirects` and more were read again in the middle of a
   call, so that a digest challenge could be answered with the credentials that were meant for
-  the next request. A call now keeps the settings and the middleware it began with. Over
+  the next request. A call now keeps the settings and the middleware it began with, and so
+  does the opening of a WebSocket. Over
   HTTP/2 on the async clients, `decompress` for a `stream()` was that of whoever had opened the
   connection (#646).
 - **The cache keeps several variants of a URL.** With `Vary` there was room for one, so that
@@ -307,6 +308,27 @@ onward (pre-1.0, minor versions may include breaking changes).
   ENABLE_CONNECT_PROTOCOL above 1 or taken back, PRIORITY on stream 0, and DATA, RST_STREAM or
   WINDOW_UPDATE on a stream that was never opened now end the connection, as RFC 9113 and
   RFC 8441 say.
+- **WebSocket over TLS, sync and asyncdispatch: messages that have arrived are no longer lost
+  when a send crosses the peer's close (#667).** The first send that failed left a record in
+  OpenSSL, and the next one made it give up the session, with all that had not been read yet.
+  `receive` then reported 1006 at once. It now returns those messages first, as it did on
+  chronos and without TLS. The sync client lost them over HTTP/2 as well, and there also an
+  answer that refuses the handshake.
+- **The WebSocket handshake carries `config.headers`, `config.auth` and the client's cookies
+  (#668).** They were left out without a word, so a server that wants a token refused with
+  401. The `headers` argument wins, `Secure` cookies only go out over `wss`, and cookies that
+  the answer sets are kept. A Digest challenge is not answered. On `navi/js` the runtime
+  decides what goes along, as before.
+- **A `ws.stream()` reader can be left in the middle of its message (#669).** The next
+  `receive` or `stream` closed the connection with 1002 and blamed the server. It now skips
+  the rest of the message, and the reader that was left raises an `IOError`. `stream` also
+  takes over a message of which a `receive` that timed out had read a part.
+- **asyncdispatch, chronos: a peer that takes nothing for `timeouts.read` is always a
+  `TimeoutError` (#671).** When it was the answer to a ping that got stuck, `receive` often
+  returned `wmClose` with 1006 instead, and an HTTP/1.1 upload to a server that went on
+  sending interim responses could fail with an `IOError` that said the connection was closed.
+  So could one over HTTP/2. A WebSocket over HTTP/2 whose peer answers no PING
+  (`timeouts.h2KeepAlive`) raises `TimeoutError` as well, not `wmClose` with 1006.
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that

@@ -188,7 +188,13 @@ proc recvBounded(h: H1Side): Future[string] {.async.} =
   ## `recvSome` while the request body is still going out. `timeouts.read` is there to
   ## notice a silent server, so a wait counts only if the server was the one waited for:
   ## not while the producer has yet to come up with a chunk, nor while the server was
-  ## taking the body. One that stops taking it is noticed by the write.
+  ## taking the body. One that stops taking it is noticed by the write, whose end of the
+  ## connection can be seen here before the upload has said why.
+  template checked(data: string): string =
+    let chunk = data
+    if chunk.len == 0 and h.conn.peerStalled:
+      raise newException(TimeoutError, writeTimeoutMsg(h.readMs))
+    chunk
   var since = getMonoTime()
   while not (h.up.sent or h.up.stopped):
     if h.up.pulling != nil or h.up.writing: since = getMonoTime()
@@ -197,8 +203,8 @@ proc recvBounded(h: H1Side): Future[string] {.async.} =
     if left <= 0:
       raise newException(TimeoutError, "navi: read timed out after " & $h.readMs & " ms")
     let got = await recvWithin(h.conn, left)
-    if not got.timedOut: return got.data
-  return await recvSome(h.conn)
+    if not got.timedOut: return checked(got.data)
+  return checked(await recvSome(h.conn))
 
 proc recvSome(h: H1Side): Future[string] =
   if h.up == nil or h.up.sent or h.up.stopped or h.readMs <= 0: recvSome(h.conn)
