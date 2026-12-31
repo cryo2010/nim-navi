@@ -221,6 +221,17 @@ suite "the end of a WebSocket, " & backendName:
       for peer in peers: discard peer.ended
       check got.countIt(it.startsWith("TimeoutError navi: ")) == got.len
 
+  test "a peer that answers no http/2 PING should be a timeout, not an end":
+    let peer = startWsPeer(WsPeerPlan(h2: true))
+    proc run(url: string): Future[string] {.async.} =
+      var cfg = initNaviConfig()
+      cfg.timeouts.h2KeepAlive = 200
+      cfg.tls.insecureSkipVerify = true
+      cfg.http = {H2}
+      return await (await newNavi(cfg).websocket(url)).outcome().within(20_000)
+    check waitFor(run(peer.url)).startsWith("TimeoutError navi: http/2 keepalive")
+    discard peer.ended
+
   test "the keepalive should leave a long send alone while the peer takes it":
     var th: Thread[WsSrv]
     var port: int

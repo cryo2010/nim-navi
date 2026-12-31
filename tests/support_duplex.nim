@@ -24,7 +24,7 @@
 ##   /slow/ID     (h1) like /sink, reading 5 MB/s for two seconds, then all the rest.
 ##                Its receive buffer is small: one that took the whole body at once
 ##                would leave the client waiting for a server that shows no progress.
-##   /chatty/ID   (h1) one 103 after another, and the body is not read.
+##   /chatty/ID   one 103 after another, and the body is not read.
 ##   /cut/ID      (h1) a complete 413 at once, then the connection is closed for good:
 ##                more of the body is answered with a reset.
 ##   /refuse/ID   a 103, then a complete 413 ("no") at once. The body is not read (h2: gets
@@ -418,6 +418,20 @@ proc serveH2(c: Socket, first: string) =
                 answer(sid, "413")
                 s.reply = "no"
                 s.finishing = true
+              of "burst":
+                answer(sid, "200")
+                for i in 0 ..< 100:
+                  c.put(encodePing("12345678"))
+                  c.put(encodeData(sid, $i & ",", endStream = i == 99))
+                s.attempt.burst(c)
+                while c.more(20_000).data.len > 0: discard
+                return
+              of "chatty":
+                setSockOptInt(c.getFd, SOL_SOCKET.int, int(SO_RCVBUF), 128 * 1024)
+                c.put(encodeWindowUpdate(0, 1 shl 30) & encodeWindowUpdate(sid, 1 shl 30))
+                while true:                      # until the client is gone, which raises
+                  answer(sid, "103", @[("link", "</x>")])
+                  sleep(1)
               of "half":
                 answer(sid, "413", @[("content-length", "4")])
                 c.put(encodeData(sid, "no", false))

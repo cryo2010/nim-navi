@@ -129,6 +129,22 @@ proc duplexSpec(leg: Leg) =
         check api.outcome(id, "complete").startsWith("1 complete " & $wanted(40).len & " ")
         await api.close()
 
+    when not syncClient:
+      if H3 notin leg.http:
+        test "an upload that the server stops taking is a timeout, not an end":
+          # The write notices and hangs up. Often the read sees that before the write has told
+          # why, so there are several.
+          scenario:
+            var clients: seq[Navi]
+            var all: seq[Future[Response]]
+            for _ in 1 .. 8:                     # a client each, or h2 would share the connection
+              clients.add newApi(leg, readMs = 500)
+              clients[^1].config.retry.limit = 0
+              all.add clients[^1].post("/chatty/" & fresh(), body = repeat('x', 8_000_000))
+            for each in all:
+              check failureOf(block: discard await each).startsWith("TimeoutError: ")
+            for api in clients: await api.close()
+
     when defined(posix):
       if H3 notin leg.http:
         test "an answer that has arrived survives writes that fail":
@@ -1410,19 +1426,6 @@ proc duplexSpec(leg: Leg) =
               check took < (when defined(windows): 5.5 else: 3.7)
               discard await newApi(leg).get("/release/" & id)
               await api.close()
-
-        test "an upload that the server stops taking is a timeout, not an end":
-          # The write notices and hangs up. Often the read sees that before the write has told
-          # why, so there are several.
-          scenario:
-            let api = newApi(leg, readMs = 500)
-            api.config.retry.limit = 0
-            var all: seq[Future[Response]]
-            for _ in 1 .. 8:
-              all.add api.post("/chatty/" & fresh(), body = repeat('x', 8_000_000))
-            for each in all:
-              check failureOf(block: discard await each).startsWith("TimeoutError: ")
-            await api.close()
 
       test "the read timeout does not count the time a server takes over a big chunk":
         scenario:

@@ -221,6 +221,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   `TimeoutError` (#671).** When it was the answer to a ping that got stuck, `receive` often
   returned `wmClose` with 1006 instead, and an HTTP/1.1 upload to a server that went on
   sending interim responses could fail with an `IOError` that said the connection was closed.
+  So could one over HTTP/2. A WebSocket over HTTP/2 whose peer answers no PING
+  (`timeouts.h2KeepAlive`) raises `TimeoutError` as well, not `wmClose` with 1006.
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that

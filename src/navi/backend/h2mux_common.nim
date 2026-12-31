@@ -126,7 +126,8 @@ type
     drainSpent: int             ## body bytes `readChunk` has handed out (across every
                                 ## stream on this mux) since a body puller last parked
                                 ## or yielded; see the turn budget above (#461)
-    readTimedOut: bool          ## `readerError` is that of `timeouts.read`
+    readTimedOut: bool          ## `readerError` is that of `timeouts.read`, or of a peer
+                                ## that answered no PING
     readerError: string         ## why the reader stopped, unless the peer just closed:
                                 ## a transport read error, a runtime fault. Appended to
                                 ## the connection-closed failure, so that the two can be
@@ -521,8 +522,9 @@ proc reader(mux: H2Mux) {.async.} =
         await yieldTurn()
         sliceRestart()                            # the loop just turned
   except CatchableError as e:
-    mux.readerError = e.msg
-    mux.readTimedOut = e of response.TimeoutError
+    if not mux.readTimedOut:
+      mux.readerError = e.msg
+      mux.readTimedOut = e of response.TimeoutError
   if mux.stalled.len == 0 and mux.transport.peerStalled:     # (the pump is yet to say so)
     mux.stalled = writeTimeoutMsg(mux.transport.readMs)
   mux.failAll()
@@ -563,6 +565,8 @@ proc keepAlive(mux: H2Mux) {.async.} =
         of qsWait: continue                   # its answer is due only behind that upload
         of qsDead:                            # pinged last interval, still silent
           mux.alive = false
+          mux.readerError = "navi: http/2 keepalive timed out"
+          mux.readTimedOut = true
           be.shutdownConn(mux.transport)      # wake the reader; it fails streams + closes
           break
         of qsPing: discard
@@ -901,8 +905,8 @@ proc drainDownload*(mux: H2Mux, st: H2Stream, sink: BodySink): Future[void] {.as
 
 proc tunnelEnd*(mux: H2Mux, e: ref CatchableError): ref CatchableError =
   ## What the failure `e` of a tunnel means: a `TimeoutError` if the peer was silent for
-  ## `timeouts.read` or has stopped taking data, nil if the tunnel or its connection is
-  ## simply gone (reset, GOAWAY, hung up), else `e`.
+  ## `timeouts.read`, answered no PING or has stopped taking data, nil if the tunnel or its
+  ## connection is simply gone (reset, GOAWAY, hung up), else `e`.
   if e of response.TimeoutError: e
   elif mux.readTimedOut: newException(response.TimeoutError, mux.readerError)
   elif mux.readerError.len > 0: e                  # say, a TLS record that is corrupt
