@@ -7,9 +7,9 @@
 ## `private`), and honors the request directives; revalidates stale entries with
 ## `If-None-Match` / `If-Modified-Since` and refreshes them on a 304. `Vary` is honored by
 ## comparing the named request headers, as they are sent (a `Vary: *` response is never
-## stored); a URL can have several responses that differ in them. An entry is only used for the credentials it was fetched with (`identity`).
-## Unsafe methods invalidate (`invalidate`). Not a shared proxy cache: `s-maxage` is out
-## of scope.
+## stored); a URL can have several responses that differ in them. An entry is only used for
+## the credentials it was fetched with (`identity`). Unsafe methods invalidate
+## (`invalidate`). Not a shared proxy cache: `s-maxage` is out of scope.
 ##
 ## The server picks what is stored and for how long, so the store is bounded in bytes and
 ## entries, and drops what was not used for the longest time.
