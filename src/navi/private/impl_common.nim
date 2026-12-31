@@ -77,8 +77,8 @@ type
     config*: NaviConfig
       ## The client's live configuration. Mutate it to reconfigure between
       ## requests, e.g. `client.config.headers["authorization"] = "Bearer " & tok`;
-      ## the change applies from the next request on (the request path reads these
-      ## fields live). Exceptions: `tls`, `http`, and `proxy` are bound when
+      ## the change applies from the next request on (one that is under way goes
+      ## on as it began). Exceptions: `tls`, `http`, and `proxy` are bound when
       ## connections are opened, so change those by building a new client (or
       ## `extend`), not in place.
     pool*: Pool[PooledConn[Conn]]
