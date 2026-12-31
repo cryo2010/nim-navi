@@ -11,6 +11,8 @@
 import std/importutils
 import navi/core/[cancel, response]
 import navi/proto/ws
+when defined(naviHttp3) and not defined(js):
+  from navi/backend/quic import QuicError, QuicTlsError
 from system/stacktraces import reraisedFromBegin
 
 const keptTrace = 64
@@ -42,6 +44,9 @@ proc equalTo(e: ref CatchableError): ref CatchableError =
   equal ProtocolError
   equal IOError
   equal ValueError
+  when declared(QuicError):
+    equal QuicError
+    equal QuicTlsError
   if e of OSError and e.name == "OSError":
     return (ref OSError)(msg: e.msg, errorCode: (ref OSError)(e).errorCode)
 
