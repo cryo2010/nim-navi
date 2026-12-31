@@ -471,14 +471,25 @@ const turn = () => { turns++; globalThis.turning = setImmediate(turn); };
 turn();""".}
     proc turns(): int {.importjs: "turns@".}
     let events = await api.sse(Base & "/events-many?20", reconnect = false)
-    discard await events.next()              # with this one, all have arrived
-    let before = turns()
-    for _ in 2 .. 20:
-      doAssert (await events.next()).isSome
-      let since = nowMs()
-      while nowMs() - since < 3: discard     # a caller that is busy
-    doAssert turns() - before >= 15, $(turns() - before) & " turns"
+    let ws = await api.websocket("ws://" & Host & "/ws-many?20")
+    await after(100)                         # all have arrived, for both
+    for ofSocket in [false, true]:
+      var before = 0
+      for i in 1 .. 20:
+        if ofSocket: doAssert (await ws.receive()).data == "x"
+        else: doAssert (await events.next()).isSome
+        if i == 1: before = turns()
+        let since = nowMs()
+        while nowMs() - since < 3: discard   # a caller that is busy
+      doAssert turns() - before >= 15, $(turns() - before) & " turns, " & $ofSocket
+    await ws.close()
     {.emit: "clearImmediate(turning);".}
+  for missing in ["setImmediate", "MessageChannel"]:       # as in a browser, and in Workers
+    {.emit: "(globalThis.kept ??= {})[toJSStr(`missing`)] = globalThis[toJSStr(`missing`)];".}
+    {.emit: "globalThis[toJSStr(`missing`)] = undefined;".}
+    await after(5)                           # (more than a slice)
+    doAssert (await api.get(Base & "/ok?x")).body == "x", missing
+  {.emit: "Object.assign(globalThis, kept);".}
   for path in ["/events", "/events-once"]:   # wake a read, and the wait for a reconnect
     for ending in Ending:
       let api = newNavi()

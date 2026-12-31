@@ -171,6 +171,7 @@ proc receive*(ws: WebSocket): Future[WsMessage] {.async.} =
   ## raises `WsMessageTooLarge`, as every later call does then. After a close, by the
   ## peer (once `wmClose` was returned) or your own, it raises `IOError`. Call it again only
   ## when it has returned: a `receive` while another one is waiting raises `ValueError`.
+  yieldSlice()                      # thousands can be in the queue
   ws.checkReceivable()
   var m: WsMessage
   if ws.queue.len > 0:

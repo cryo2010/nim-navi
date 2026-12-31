@@ -31,6 +31,11 @@ const paths = {
   // ?SUBPROTOCOL that nobody offered. And one that tells what was offered.
   '/ws-protocol': (c, r) => paths['/ws'](c, r, `sec-websocket-protocol: ${r.query}\r\n`),
   '/ws-offer': (c, r) => paths['/ws'](c, {...r, query: r.headers['sec-websocket-protocol'] ?? 'nothing'}),
+  // ?N messages in one write
+  '/ws-many': (c, r) => {
+    paths['/ws'](c, {...r, query: 'x'});
+    c.write(Buffer.from(Array(r.query - 1).fill([0x81, 1, 0x78]).flat()));
+  },
   '/status': (c, r) => c.write(answer(r.query)),
   '/bytes': (c, r) => c.write(answer(200, {'x-latin': 'caf\xe9 \xff', 'set-cookie': 'a=\xe9'},
     Buffer.from(r.query, 'hex').toString('latin1'))),

@@ -137,12 +137,14 @@ proc run*[T](s: Scope, work: Future[T]): Future[T] {.async.} =
 proc nowMs(): float {.importjs: "performance.now(@)".}
 proc nextTurn(): Future[void] {.importjs: """(new Promise((done) => {
   if (globalThis.setImmediate) return setImmediate(done);
+  if (!globalThis.MessageChannel) return setTimeout(done, 0);
   const {port1, port2} = new MessageChannel();
   port1.onmessage = () => { port1.close(); done(); };
   port2.postMessage(0);
 }))@""".}
-  ## Resolved by the event loop, once it has seen to timers and the network. Not with
-  ## `setTimeout`, which makes a browser wait for 4 ms.
+  ## Resolved by the event loop, once it has seen to timers and the network. With
+  ## `setTimeout`, which makes a browser wait for 4 ms, only where there is nothing else:
+  ## Workers may have neither of the two.
 
 const sliceMs = 2.0
 var sliceStart = 0.0
