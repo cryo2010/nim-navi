@@ -219,6 +219,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   off, a sink over h2 on the async clients keeps them for the body of an `HttpError` (#661).
 - **chronos: an upload whose server takes nothing more is a `TimeoutError` over TLS too.** It
   was reported as a truncated response, as if the server had closed the connection (#660).
+- **asyncdispatch, chronos: closing the client ends an event stream that waits for its next
+  event.** `next()` went on waiting, for good if there was no `idleTimeoutMs`. It now returns
+  `none`. So it does on the sync client with `reconnect` off, which raised an error (#663).
+- **An event id with a blank at an end no longer stops an event stream for good.** Sent back
+  as `Last-Event-ID` it made each reconnect over h2 and h3 a malformed request. The header
+  now goes without the blanks. The application still sees the id as it came (#664).
 - **A sink or body producer of the sync client can use the client.** It did not compile, as
   its calls were declared to raise any `Exception`. `request(GET, url, sink = ...)` no longer
   needs the headers and the body spelled out, and the first streaming example of the README

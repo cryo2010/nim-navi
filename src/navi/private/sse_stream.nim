@@ -37,7 +37,7 @@ proc openConn(s: SseStream) =
   ## (Re)open the underlying stream and require a 200 text/event-stream response.
   s.parser.reset()
   var h = s.headers
-  let lid = s.parser.lastEventId()
+  let lid = s.parser.resumeId()
   if lid.len > 0: h["last-event-id"] = lid
   let handle = s.client.stream(s.verb, s.target, h, s.params, s.cancel, s.body)
   if s.started and handle.status == 204:   # how a server says not to come back
@@ -48,7 +48,7 @@ proc openConn(s: SseStream) =
     handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
       " (expected 200)")
-  if not handle.headers.get("content-type").toLowerAscii.startsWith("text/event-stream"):
+  if not handle.headers.get("content-type").isEventStream:
     let ct = handle.headers.get("content-type")
     handle.close()
     raise newException(IOError,
@@ -256,6 +256,9 @@ proc next*(s: SseStream): Option[SseEvent] =
         s.baseRetryMs = sseRetryDelay(s.parser.retryMs(), s.minRetryMs, s.maxRetryMs)
       s.sawEvent = true                      # this connect earned a base-delay reset
       return ev
+    if s.client.config.tls.contextStore.isClosed:      # it ends with its client
+      s.close()
+      return none(SseEvent)
     if s.handle == nil:                      # need a (re)connection
       if not s.reconnect: return none(SseEvent)
       sleep(sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))

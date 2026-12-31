@@ -460,6 +460,30 @@ suite "streamed responses (" & streamedBackend & ")":
             await s.close()
             await api.close()
 
+    test "closing the client should end an event stream that waits for its next event (#663)":
+      scenario:
+        for origin in origins:
+          for reconnect in [true, false]:
+            for limited in [true, false]:
+              checkpoint origin & " " & $reconnect & " " & $limited
+              let api = newApi()
+              let s = await api.sse(origin & "/events-held", reconnect = reconnect,
+                                    idleTimeoutMs = (if limited: 20_000 else: 0),
+                                    retryMs = 1, minRetryMs = 1)
+              check (await s.next()).get.data == "one"
+              let pending = s.next()
+              await sleepAsync(ms(5))
+              check not pending.finished
+              await api.close()
+              var got = "nothing"
+              try:
+                if await pending.withTimeout(ms(5_000)):
+                  got = if (await pending).isNone: "none" else: "an event"
+              except CatchableError as e: got = $e.name
+              check got == "none"
+              check (await s.next()).isNone
+              await s.close()
+
     test "an exception of the body producer should arrive as it is (#562)":
       type OwnError = object of CatchableError
       proc producer(chunks: int): AsyncBodyProducer =
@@ -528,6 +552,44 @@ suite "streamed responses (" & streamedBackend & ")":
               discard await p                    # an event or none
             check (await s.next()).isNone
           await api.close()
+
+  test "an event stream should end with its client (#663)":
+    scenario:
+      for origin in origins:
+        for (path, reconnect) in {"/events": true, "/events-held": true,
+                                  "/events-held": false}:
+          checkpoint origin & path & " " & $reconnect
+          let api = newApi()
+          let s = await api.sse(origin & path, reconnect = reconnect, retryMs = 1,
+                                minRetryMs = 1, idleTimeoutMs = 5_000)
+          check (await s.next()).get.data == "one"
+          await api.close()
+          check (await s.next()).isNone
+          await s.close()
+
+  test "a Last-Event-ID should have no blanks at its ends (#664)":
+    # h2 and h3 refuse a request with them, so that no reconnect would ever succeed.
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        let api = newApi()
+        for (path, id, sent) in [("/events-padded", " 7 \t", "[7]"),
+                                 ("/events-blank", " \t", "[none]")]:
+          let s = await api.sse(origin & path, retryMs = 1, minRetryMs = 1)
+          let first = (await s.next()).get
+          check first.data == "[none]"
+          check first.id == id                         # the caller sees it as it came
+          check (await s.next()).get.data == sent
+          await s.close()
+        await api.close()
+
+  test "only an event stream should be taken for one":
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        let api = newApi()
+        expect IOError: discard await api.sse(origin & "/events-not")
+        await api.close()
 
   test "a 204 should end an event stream for good (#564)":
     scenario:

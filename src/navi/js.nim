@@ -25,7 +25,6 @@ when not defined(js):
            "(import `navi` for the native sync client).".}
 
 import std/[asyncjs, jsffi, options]
-from std/strutils import startsWith, toLowerAscii
 import navi/private/entryguard
 import navi/proto/sse
 from navi/proto/ws import checkHandshake
@@ -647,7 +646,7 @@ proc openConn(s: SseStream, again = false): Future[void] {.async.} =
   checkUnsupported(s.client.config)
   s.parser.reset()
   var req = s.req
-  let lid = s.parser.lastEventId()
+  let lid = s.parser.resumeId()
   if lid.len > 0: req.headers["last-event-id"] = lid
   s.connScope = s.scope.within()     # no total timeout: long-lived
   s.connScope.startTimer(s.idleTimeoutMs, "SSE connect")
@@ -661,7 +660,7 @@ proc openConn(s: SseStream, again = false): Future[void] {.async.} =
     if head.status != 200:
       fail(IOError, "navi: SSE got status " & $head.status & " (expected 200)")
     let ct = head.headers.get("content-type")
-    if not ct.toLowerAscii.startsWith("text/event-stream"):
+    if not ct.isEventStream:
       fail(IOError,
         "navi: SSE expected Content-Type text/event-stream, got '" & ct & "'")
   except CatchableError as e:

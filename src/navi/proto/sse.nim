@@ -133,16 +133,14 @@ proc processLine(p: var SseParser, first, last: int) =
       if p.buf[i] == '\0': return            # an id containing NUL is ignored
     p.idBuf.setRange(p.buf, vs, n)
   elif p.buf.fieldIs(first, c, "retry"):
-    # All-digit but possibly out of int range; ignore an unparseable value rather
-    # than crash the stream. Accumulated in place, with the range check `parseInt`
-    # would make, so a handful of digits costs no slice.
+    # Accumulated in place, so that a handful of digits costs no slice. A number that no
+    # `int` holds is as good as the largest: the delay has a ceiling.
     if n <= 0: return
     var v = 0
     for i in vs ..< last:
       let d = ord(p.buf[i]) - ord('0')
       if d < 0 or d > 9: return              # not all digits: ignored
-      if v > (int.high - d) div 10: return   # out of int range: ignored
-      v = v * 10 + d
+      v = if v > (int.high - d) div 10: int.high else: v * 10 + d
     p.retry = v
   else: discard                              # unknown field: ignored
 
@@ -198,7 +196,16 @@ proc retryMs*(p: SseParser): int = p.retry
   ## The most recent `retry:` value (ms), or -1 if the stream never sent one.
 
 proc lastEventId*(p: SseParser): string = p.lastId
-  ## The persistent last event id, to resend as Last-Event-ID on reconnect.
+  ## The persistent last event id.
+
+proc resumeId*(p: SseParser): string = p.lastId.strip(chars = {' ', '\t'})
+  ## The same as the value of a Last-Event-ID header, or "" for none. A server gets it
+  ## without the blanks around it: http/1.1 drops those on the way, and h2 and h3 refuse a
+  ## request that has them (RFC 9113 8.2.1), so that no reconnect would ever succeed.
+
+proc isEventStream*(contentType: string): bool =
+  ## Whether a Content-Type, whatever its parameters, is that of an event stream.
+  cmpIgnoreCase(contentType.split(';', 1)[0].strip, "text/event-stream") == 0
 
 # --- reconnect delay policy (shared by every client's reconnect loop) ---
 
