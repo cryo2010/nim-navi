@@ -36,7 +36,7 @@ template detach(task: Future[void]) =
   try: asyncCheck task
   except Exception: discard
 
-proc settles[T](fut: Future[T], ms: int): Future[bool] = be.withinMs(fut, ms)
+proc settles(fut: Future[void], ms: int): Future[bool] = be.withinMs(fut, ms)
   ## Whether `fut` finishes within `ms`. It is left running if not.
 
 template outlasting(fut: Future[void]): Future[void] = fut
@@ -58,6 +58,12 @@ proc firstOf(ms: int, fut: Future[void]): Future[void] =
   ## a tick that wakes after that ends the loop instead of
   ## re-arming the `or` and clearing the continuation `close` just appended.
   sleepAsync(ms) or fut
+
+proc lands(read: Future[string], ms: int): Future[bool] {.async.} =
+  ## Whether `read`, for which only the reader waits, finishes within `ms`. It may be asked
+  ## again and again: a wait in vain leaves nothing behind on `read`.
+  result = await be.withinMs(read, ms)
+  if not result: read.clearCallbacks()
 
 proc dropRead(conn: be.Conn, read: Future[string]) {.async.} =
   ## Give up a pending read; the connection is over. asyncdispatch cannot cancel it, so it

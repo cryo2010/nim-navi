@@ -108,6 +108,43 @@ suite "h2 answers (" & answerBackend & ")":
       await ws.close()
       await api.close()
 
+  when answerBackend != "sync":           # which closes a connection that it gives up on
+    test "a request that joined a silent connection late goes on over a new one (#619)":
+      scenario:
+        let api = newApi()
+        api.config.retry.limit = 0
+        api.config.timeouts.read = 1500
+        connections.store(0)
+        let first = api.post(answers & "/silent", "x")
+        await napMs(900)
+        let late = api.get(answers & "/stuck")               # it has not waited for 1500 ms
+        expect TimeoutError: discard await first
+        check (await late).body == "fine"
+        check connections.load == 2
+        await api.close()
+
+    test "a silent connection gets no more requests, even if each gives up before timeouts.read":
+      scenario:
+        for cancels in [false, true]:
+          checkpoint "cancels: " & $cancels
+          let api = newApi()
+          api.config.retry.limit = 0
+          api.config.timeouts.read = 400
+          check api.outcome("/ok", streamed = false) == "200 fine"
+          if not cancels: api.config.timeouts.total = 150
+          connections.store(0)
+          for _ in 1 .. 40:
+            let token = newCancelToken()
+            let asked = api.post(answers & "/silent", "x", cancel = token)
+            if cancels:
+              await napMs(150)
+              token.cancel()
+            try: discard await asked
+            except TimeoutError, RequestCancelledError: discard
+            if connections.load > 0: break
+          check connections.load == 1
+          await api.close()
+
   test "timeouts.read does not run while nobody waits for the server":
     scenario:
       let api = newApi()

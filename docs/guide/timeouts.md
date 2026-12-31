@@ -80,7 +80,8 @@ are doing:
   without an inbound byte means the peer has gone dark, so navi retires the connection, and the requests
   that waited on it raise `TimeoutError`. As with any other timeout, only
   [`retry.limit`](/guide/retries) allows another attempt. It runs while somebody waits for the server:
-  a download that you do not read from for a while does not end. A peer that answers PINGs but never
+  a download that you do not read from for a while does not end. If requests give up sooner, by `total` or a
+  cancel, a connection that has been silent for that long gets no new ones. A peer that answers PINGs but never
   the request is caught by `total` or `attempt`.
 - **HTTP/3.** It bounds each request by itself.
 - **WebSockets.** It ends a `receive` when nothing has arrived for that long, however much you send in the

@@ -213,7 +213,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   `retry.limit` now allows another attempt. A WebSocket send that it ends raises
   `TimeoutError` too. The limit runs only while somebody waits for the server: it no longer
   ends a WebSocket or a download that nobody reads from just now, nor cuts short a request
-  that starts on a connection which had been silent for a while.
+  that starts on a connection which had been silent for a while. A connection that stays silent
+  gets no new requests, even if each of them gives up before the limit.
 - **Requests that share a connect which fails no longer stall the event loop (#618).** All got
   the same exception object, and its trace grew with each: with asyncdispatch 1000 requests
   took over 6 seconds. Each now gets an error of its own, over HTTP/3 as well.

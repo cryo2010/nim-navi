@@ -2,7 +2,7 @@
 ## and `h2mux_chronos.nim` (chronos). The includer imports its own async runtime and its
 ## backend `Conn` (aliased `be`) first, so `Future`, `newFuture`, `await`, `{.async.}` and
 ## the transport ops resolve per backend, and defines before this fragment what the two runtimes do
-## not have in common: `yieldTurn`, `detach`, `settles`, `outlasting`, `firstOf`,
+## not have in common: `yieldTurn`, `detach`, `settles`, `outlasting`, `firstOf`, `lands`,
 ## `dropRead`, `hangUp`, `onPulled` and `dropPull`.
 ##
 ## Not a standalone module: it references symbols the includer imports, so do not
@@ -126,6 +126,8 @@ type
                                 ## keepalive tick (any frame proves liveness)
     pingOutstanding: bool       ## a keepalive PING is awaiting any inbound frame
     idleSince: MonoTime         ## since when nobody has used it (see `idleMs`)
+    inVain: MonoTime            ## if not 0: since when the peer has not answered somebody
+                                ## who has given up since (see `arrives`)
     drainSpent: int             ## body bytes `readChunk` has handed out (across every
                                 ## stream on this mux) since a body puller last parked
                                 ## or yielded; see the turn budget above (#461)
@@ -341,6 +343,9 @@ proc kick(mux: H2Mux) {.gcsafe, raises: [].} =
   mux.pumping = true
   detach mux.pump()
 
+proc waitedInVain(mux: H2Mux, since: MonoTime) =
+  if mux.inVain == MonoTime() or since < mux.inVain: mux.inVain = since
+
 proc written(mux: H2Mux, st: H2Stream, goal: int): Future[bool] {.async.} =
   ## Wait until the first `goal` bytes of the request body (0: its header block) are
   ## written. False if the stream ended before they were framed, or the write failed.
@@ -348,9 +353,11 @@ proc written(mux: H2Mux, st: H2Stream, goal: int): Future[bool] {.async.} =
   if st.over and (mux.writeFailed or not mux.framed(st, goal)): return false
   if not mux.pumping and mux.framed(st, goal): return true
   let done = newFuture[bool]("h2mux.written")
-  mux.sends.add SendWait(stream: st, goal: goal, since: getMonoTime(), done: done)
+  let since = getMonoTime()
+  mux.sends.add SendWait(stream: st, goal: goal, since: since, done: done)
   try: return await done
   except CatchableError as e:            # cancelled
+    mux.waitedInVain(since)
     mux.sends.keepItIf(it.done != done)
     raise e
 
@@ -406,6 +413,10 @@ proc giveUp(mux: H2Mux, st: H2Stream, error: ref CatchableError) {.gcsafe, raise
   ## for a stream that was never opened is a connection error (RFC 9113 6.4), which takes
   ## every other stream down.
   try:
+    if not st.over:
+      if st.changed != nil: mux.waitedInVain(st.since)
+      for w in mux.sends:
+        if w.stream == st: mux.waitedInVain(w.since)
     if not st.over and st.id != 0 and mux.alive:
       mux.noteFramed(st)
       mux.control.add mux.h2.resetStream(st.id)
@@ -468,6 +479,7 @@ proc advance(mux: H2Mux, st: H2Stream) =
 
 proc received(mux: H2Mux, chunk: string) =
   mux.sawFrameSinceTick = true             # inbound bytes: liveness for the keepalive
+  mux.inVain = MonoTime()
   let answers = mux.h2.receive(chunk)
   if not mux.writeFailed: mux.control.add answers
   if mux.h2.sawPeerSettings: finish mux.settingsSeen   # for a waiting Extended CONNECT
@@ -530,6 +542,10 @@ proc arrives(mux: H2Mux, read: Future[string]): Future[bool] {.async.} =
   ## waits for the peer: a request that comes after a long silence has all of it, and a
   ## WebSocket or a download that nobody reads just now does not end. A connection with no
   ## stream on it does. False if the grace after a GOAWAY is over.
+  ##
+  ## If each gives up before its time is up (`timeouts.total`, a cancel), none sees the
+  ## limit through. The connection then takes no new requests, or a peer that has gone dark
+  ## would get every one of them, for ever.
   let ms = mux.transport.readMs
   let inGrace = mux.h2.goneAway and mux.activeStreams > 0
   let graceEnds = deadlineAfter(goAwayGraceMs)
@@ -538,13 +554,14 @@ proc arrives(mux: H2Mux, read: Future[string]): Future[bool] {.async.} =
   while true:
     var wait = if ms > 0: limit.waitMs else: goAwayGraceMs
     if inGrace: wait = min(wait, max(remainingMs(graceEnds), 1))
-    if await settles(read, wait): return true
+    if await lands(read, wait): return true
     if ms > 0 and mux.transport.readExpired(limit):
       let left = if mux.activeStreams == 0: 0 else: mux.anyoneFor(ms)
       if left == 0:
         await dropRead(mux.transport, read)
         raise newException(response.TimeoutError, readTimeoutMsg(ms))
       limit.renew(left)
+      if mux.inVain != MonoTime() and mux.inVain.waitedMs >= ms: mux.retired = true
     if inGrace and remainingMs(graceEnds) <= 0:
       await dropRead(mux.transport, read)
       return false

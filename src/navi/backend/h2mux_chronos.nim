@@ -36,7 +36,7 @@ proc yieldTurn(): Future[void] {.async: (raw: true, raises: [CancelledError]).} 
 template detach(task: untyped) = asyncSpawn task
   ## Leave `task` to itself. It has to handle its errors.
 
-proc settles[T](fut: Future[T], ms: int): Future[bool] =
+proc settles(fut: Future[void], ms: int): Future[bool] =
   ## Whether `fut` finishes within `ms`. It is left running if not.
   withinMs(fut, ms)
 
@@ -48,6 +48,9 @@ proc firstOf(ms: int, fut: Future[void]) {.async.} =
   let timer = sleepAsync(ms.milliseconds)
   discard await race(timer, fut)
   if not timer.finished: await timer.cancelAndWait()
+
+proc lands(read: Future[string], ms: int): Future[bool] = withinMs(read, ms)
+  ## Whether `read` finishes within `ms`. It is left running if not.
 
 proc dropRead(conn: be.Conn, read: Future[string]): Future[void] = read.cancelAndWait()
   ## Give up a pending read; the connection is over.
