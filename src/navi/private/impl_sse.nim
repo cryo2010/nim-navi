@@ -55,7 +55,7 @@ proc openConn(s: SseStream, abort: CancelToken): Future[void] {.async.} =
     try: await s.client.openWithin(s.idleTimeoutMs, s.verb, s.target, h, s.params,
                                    abort, toBody(s.body))
     except TimeoutError:
-      raise newException(IOError, "navi: SSE connect timed out after " &
+      raise newException(TimeoutError, "navi: SSE connect timed out after " &
                          $s.idleTimeoutMs & " ms")
   handle.cancel = s.cancel         # what ends the reads
   if s.closed:                     # while it was opening

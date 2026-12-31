@@ -609,6 +609,15 @@ suite "streamed responses (" & streamedBackend & ")":
           await s.close()
         await api.close()
 
+  test "an event stream whose open gets no answer should be a timeout (#666)":
+    scenario:
+      for origin in origins:
+        checkpoint origin
+        let api = newApi()
+        expect TimeoutError:         # (time enough for the handshake of h3)
+          discard await api.sse(origin & "/silent", idleTimeoutMs = 4 * shortMs)
+        await api.close()
+
   test "only an event stream should be taken for one":
     scenario:
       for origin in origins:
