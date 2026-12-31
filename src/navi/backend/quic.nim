@@ -20,6 +20,7 @@ import std/[strutils, os, times, monotimes]
 import ../core/altsvc
 from ../core/headers import maxHeaderListBytes, wireCap
 import ../core/response   # ResponseTooLargeError, raised when a body exceeds maxResponseBytes
+from ../core/sinkgate import maxDiscardBytes, discardMs
 import ./api              # TlsConfig: the full TLS policy the QUIC leg honours (#419)
 import ./timing           # establishMs precedence + shared timeout wording
 import ./resolver
@@ -291,6 +292,9 @@ proc navi_h3_response_headers*(c: pointer, sid: int64, outStatus: ptr clong,
 proc navi_h3_read_body*(c: pointer, sid: int64, buf: ptr char, cap: csize_t,
                         outEof: ptr cint): int {.importc, cdecl.}
   ## bytes drained (0 + eof=0 means "nothing yet"); does not drop the stream on eof
+proc navi_h3_stream_skim(c: pointer, sid: int64, most: culonglong): cint {.importc, cdecl.}
+  ## Nobody wants the response body of `sid`: hold on to no more than `most` bytes of it, past
+  ## which the stream counts as done. -1 if it is known to have more.
 proc navi_h3_stream_free*(c: pointer, sid: int64) {.importc, cdecl.}
   ## drop a stream (after eof+reset check, or to abandon a handle)
 
@@ -852,6 +856,33 @@ proc checkFields*(c: pointer, sid: int64) =
     raise newException(HeaderTooLargeError,
       "navi: h3 header section exceeds maxHeaderListBytes (" & $maxHeaderListBytes & " bytes)")
 
+type Superseded* = proc(status: int, headers: seq[(string, string)]): bool {.closure, gcsafe,
+                                                                             raises: [].}
+  ## Whether nobody will want the body of the response with this status and these headers.
+
+proc responseHead*(c: pointer, sid: int64, head: var Http3Response): bool =
+  ## Whether the status and headers of `sid` are in: then they are in `head`.
+  var status: clong
+  var len: csize_t
+  var ready: cint
+  var buf = newString(4 * 1024)
+  while true:
+    if navi_h3_response_headers(c, sid, addr status, cast[ptr char](addr buf[0]),
+                                csize_t(buf.len), addr len, addr ready) != 0 or
+       ready == 0: return false
+    if int(len) <= buf.len: break
+    buf = newString(int(len))
+  buf.setLen(int(len))
+  head = Http3Response(status: int(status), headers: parseH3Fields(buf))
+  true
+
+proc skim*(c: pointer, sid: int64): bool =
+  ## Nobody wants the body of this response any more. Whether it is worth waiting for the
+  ## end of the stream all the same, for `discardMs` at most, which spares the peer a reset.
+  ## Not if the request is not all out.
+  navi_h3_upload_sent(c, sid) != 0 and
+    navi_h3_stream_skim(c, sid, culonglong(maxDiscardBytes)) == 0
+
 proc givenUp(c: QuicConn, deadlineMs: int, deadline: MonoTime):
     proc() {.closure, raises: [CatchableError].} =
   result = proc() =
@@ -864,7 +895,7 @@ proc request*(c: QuicConn, verb: string, path = "/",
               headers: openArray[(string, string)] = [], body = "",
               producer: proc(): string {.closure, raises: [CatchableError].} = nil,
               trailers: openArray[(string, string)] = [],
-              deadlineMs = 0, readMs = 0, maxBody = 0):
+              deadlineMs = 0, readMs = 0, maxBody = 0, superseded: Superseded = nil):
               Http3Response =
   ## Issue an HTTP/3 request on an open connection and return status, body, and
   ## response headers and trailers. `verb` is the method (GET/POST/PUT/...), `headers`
@@ -887,6 +918,9 @@ proc request*(c: QuicConn, verb: string, path = "/",
   ## matching the timeout taxonomy of the h1/h2 backends. The check runs between pump
   ## cycles, and no cycle waits past the deadline. `readMs` (0 = unbounded) is how long
   ## the server may do nothing at all for the request, neither answer nor take the body.
+  ##
+  ## If `superseded` holds for the headers, they are all there is to the response, and it
+  ## does not matter how it goes on.
   ##
   ## Raises `UnprocessedError` if the server promised that it did not process it.
   if c.handle == nil:
@@ -921,7 +955,18 @@ proc request*(c: QuicConn, verb: string, path = "/",
       c.standing.look(c.handle)
       navi_h3_close(c.handle)
       c.handle = nil
-  while navi_h3_stream_done(c.handle, sid) == 0:   # drive until this stream completes
+  var asked = superseded == nil
+  var unwanted = false
+  var ends: MonoTime                               # if `unwanted`
+  var head: Http3Response
+  while true:                                      # drive until this stream completes
+    if not asked and responseHead(c.handle, sid, head):
+      asked = true
+      unwanted = superseded(head.status, head.headers)
+      if unwanted:
+        if not skim(c.handle, sid): break
+        ends = deadlineAfter(discardMs)
+    if navi_h3_stream_done(c.handle, sid) != 0 or unwanted and remainingMs(ends) <= 0: break
     if navi_h3_draining(c.handle) != 0: break      # peer closed gracefully (#278)
     try: check()
     except CatchableError:
@@ -938,13 +983,17 @@ proc request*(c: QuicConn, verb: string, path = "/",
         c.freeStream(sid)
         raise newException(TimeoutError, readTimeoutMsg(readMs))
       leftMs = min(leftMs, ms)
+    if unwanted: leftMs = min(leftMs, max(1, remainingMs(ends)))
     if navi_h3_pump(c.handle, cint(leftMs)) != 0:
-      if navi_h3_stream_done(c.handle, sid) != 0:    # the answer came before the failure
+      if unwanted or navi_h3_stream_done(c.handle, sid) != 0:    # the answer came before the failure
         broken = true
         break
       let e = submittedError(c.handle, sid, h3Reason("navi HTTP/3 pump failed"))
       c.freeStream(sid)                              # (clears both)
       raise e
+  if unwanted:
+    c.freeStream(sid)
+    return head
   if navi_h3_stream_done(c.handle, sid) == 0:      # connection drained before the response
     let e = submittedError(c.handle, sid, "navi HTTP/3 connection closed before response")
     c.freeStream(sid)

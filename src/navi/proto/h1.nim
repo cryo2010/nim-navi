@@ -327,6 +327,9 @@ proc continued*(p: H1Parser): bool {.inline.} = p.continued
   ## Whether the server has sent a `100 Continue`. Another interim response, a 103 for one,
   ## says nothing about the request body (RFC 9110 15.2).
 
+proc status*(p: H1Parser): int {.inline.} = p.status
+  ## Of the final response, once `headersReady`.
+
 proc responseBegan*(p: H1Parser): bool {.inline.} =
   ## True once the peer has sent ANY byte of a response. Used to classify a connection
   ## drop, like the h2 `responseBegan`: after that it is a truncation and no safe
@@ -658,6 +661,11 @@ proc mayBeReused*(p: H1Parser): bool =
   # deliberately decline to reuse a 1.0 connection rather than risk a desync (#274).
   if p.version != "HTTP/1.1": return false
   not p.headers.asksToClose()
+
+proc worthDraining*(p: H1Parser, most: int): bool =
+  ## Whether the connection can be reused once the rest of the body was read, and that is,
+  ## as far as one can tell, no more than `most` bytes.
+  p.mayBeReused() and (p.bodyMode != bmLength or p.remaining <= most)
 
 proc keepAliveAfter*(p: H1Parser): bool =
   ## Whether the connection can be reused once this response is fully read.

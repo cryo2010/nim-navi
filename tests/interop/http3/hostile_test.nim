@@ -362,6 +362,39 @@ proc testCappedDrip() =
   now api.close()
   echo "a response was cut off at maxResponseBytes"
 
+proc testPassedBodies() =
+  ## Nobody gets the body of a redirect that is followed, a challenge that is answered or a
+  ## status that is retried. One that does not end holds nothing, and costs the server a
+  ## reset, not the connection. One that ends soon does not even cost that.
+  for how in ["hang", "later"]:
+    for status in [302, 401, 503]:
+      let path = "/" & how & "/" & $status
+      let api = client()
+      api.config.throwHttpErrors = false
+      api.config.auth = digestAuth("u", "p")
+      api.config.retry.limit = 1
+      api.config.retry.maxDelay = 1
+      api.config.timeouts.total = 8_000
+      api.served("/ok")
+      let joined = logged("joined")
+      let r = now api.get(origin & path)
+      doAssert (r.status, r.body) == (200, "ok"), path
+      api.served("/ok")
+      if how == "hang": doAssert api.comesTrue(logged("gone " & path) == 1), path
+      doAssert logged("joined") == joined, path & ": another connection"
+      doAssert logged("gone /later") == 0
+      now api.close()
+  # Nor does it matter what becomes of the request.
+  let api = client()
+  api.config.timeouts.total = 8_000
+  var pulls = 0
+  let r = now api.post(origin & "/hang/303", body = BodyProducer(proc(): string =
+    inc pulls
+    repeat('b', chunk)))
+  doAssert (r.status, r.body) == (200, "ok") and pulls > 0
+  now api.close()
+  echo "nobody waits for a body that nobody gets"
+
 proc testCapChanges() =
   ## `maxResponseBytes` is that of the request, not the one its connection was opened with.
   let api = client(total = 3000)
@@ -1188,6 +1221,7 @@ run testFailedWrite
 run testInterim
 run testFatFields
 run testCappedDrip
+run testPassedBodies
 run testCapChanges
 run testRefusedBody
 run testLateError

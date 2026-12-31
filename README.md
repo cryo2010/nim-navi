@@ -651,6 +651,8 @@ api.config.retry.limit = 0         # and no status is retried either
 
 `noReplay` rules out every re-send after an error, those of `limit` and after a `timeouts.attempt` included, since the server may have acted on the request. A status that `retry.statuses` lists is an answer, and is still retried up to `limit` times. With both settings each request is sent at most once.
 
+navi does not wait for the end of a response that it retries, follows or answers with a new request, as nobody gets to see its body: it reads on for a quarter of a second and 32 KiB at most, which spares the connection, then drops the connection (HTTP/1.1) or the stream (HTTP/2, HTTP/3).
+
 Redirects and digest challenges are still answered with a new request, and a request that finds no HTTP/3 connection still goes to HTTP/2 or HTTP/1.1, since nothing has been sent then.
 
 ### Timeouts

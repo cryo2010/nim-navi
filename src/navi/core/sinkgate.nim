@@ -23,8 +23,18 @@
 ## the one-shot fallback in `performRequest`, which delivers a buffered final body to
 ## the sink. A false positive (it streams a body that later turns out NOT to be
 ## final) would be a correctness bug, so `wantsDelivery` errs toward `false`.
+##
+## With or without a sink, the gate also tells the drain site which responses are only
+## passed through (`superseded`): nobody gets to see such a body, so a server that never
+## ends one must not hold the request (#631).
 
-import ./headers, ./request, ./redirect, ./retry, ./cancel, ./digest
+import ./headers, ./request, ./response, ./redirect, ./retry, ./cancel, ./digest
+
+const
+  maxDiscardBytes* = 32 * 1024
+  discardMs* = 250
+    ## How much of a body that nobody wants is read, and for how long, to spare the
+    ## connection (http/1.1) or a reset (h2, h3). Then it is dropped.
 
 type
   SinkGate* = ref object
@@ -35,6 +45,7 @@ type
     retryReplayable*: bool     ## the request body may be replayed (retry mirror)
     retryVerb*: HttpVerb       ## the verb the retry policy tests
     policy*: RetryPolicy       ## the retry policy in force
+    ends*: RetryDeadline       ## of the whole call: no retry after that
     hops*: int                 ## redirect hops taken so far (followRedirects)
     redirectLimit*: int        ## the configured redirect limit
     hopReplayable*: bool       ## the current hop's request body may be replayed
@@ -58,6 +69,43 @@ type
 
 proc newSinkGate*(): SinkGate = SinkGate()
 
+proc orNew*(g: SinkGate): SinkGate = (if g.isNil: newSinkGate() else: g)
+
+proc followed(g: SinkGate, status: int, headers: Headers): bool =
+  ## Whether `followRedirects` follows the response. It breaks on a hop that would carry the
+  ## body forward (`preservesBody`) if this hop's request is NOT replayable.
+  shouldFollowRedirect(status, g.hops, g.redirectLimit, headers.get("location")) and
+    (g.hopReplayable or not preservesBody(status, g.hopVerb))
+
+proc digested(g: SinkGate, status: int, headers: Headers): bool =
+  ## Whether the response is a digest challenge that may be answered.
+  g.digestReady and status == 401 and
+    bestChallenge(headers.getAll("www-authenticate")).isSome
+
+proc supersedes(g: SinkGate, head: Response): bool =
+  ## Whether another request is certain to follow the response with this status and these
+  ## headers, so that its body is of no use to anybody: a redirect that is followed, a
+  ## digest challenge that is answered, a status that is retried in the time there is.
+  if g.followed(head.status, head.headers) or
+     g.hopReplayable and g.digested(head.status, head.headers): return true
+  shouldRetryAfterResponse(g.attempt, head.status, g.retryReplayable, g.retryVerb,
+                           g.policy) and
+    backoffWithinDeadline(g.ends, discardMs + backoffMs(g.attempt + 1, head, g.policy)) >= 0
+
+proc mayRepeat(g: SinkGate, status: int): bool =
+  g != nil and (status in 300 .. 399 or status == 401 or status in g.policy.statuses)
+
+template superseded*(g: SinkGate, status: int, head: untyped): bool =
+  ## `supersedes`, with a `head` that is evaluated only for a status that can be.
+  bind mayRepeat, supersedes
+  mayRepeat(g, status) and supersedes(g, head)
+
+proc passed*(head: sink Response): Response =
+  ## A `superseded` response, without its body.
+  result = head
+  result.body = ""
+  result.bodyTruncated = true
+
 proc wantsDelivery*(g: SinkGate, httpVersion: string, status: int,
                     headers: Headers): bool =
   ## Whether the response with this `httpVersion`/`status`/`headers` is certain to be
@@ -74,18 +122,7 @@ proc wantsDelivery*(g: SinkGate, httpVersion: string, status: int,
   ##   * a non-2xx that throwHttpErrors will raise.
   if not protocolAllowed(g.http, httpVersion):
     return false
-  let location = headers.get("location")
-  if shouldFollowRedirect(status, g.hops, g.redirectLimit, location):
-    # A redirect that would be followed. The one carve-out mirrors the break in
-    # `followRedirects` exactly: a hop that would carry the body forward
-    # (`preservesBody`) while this hop's request is NOT replayable cannot be
-    # followed, so that response is surfaced and must be delivered. Everything else
-    # is not the final response.
-    if g.hopReplayable or not preservesBody(status, g.hopVerb):
-      return false
-  if g.digestReady and status == 401 and
-     bestChallenge(headers.getAll("www-authenticate")).isSome:
-    return false
+  if g.followed(status, headers) or g.digested(status, headers): return false
   if shouldRetryAfterResponse(g.attempt, status, g.retryReplayable, g.retryVerb,
                               g.policy):
     return false

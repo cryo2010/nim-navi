@@ -1003,6 +1003,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   ends its connection.** It is still read, by its length, but others may read it to the
   close, so nothing else is sent on that connection. `chunked, identity` is refused, like
   every coding that comes after `chunked` (#629).
+- **A redirect, a digest challenge or a status that is retried no longer holds the request
+  until its body has ended.** One that never did used up `timeouts.total`, or hung without
+  one, on the sync, asyncdispatch and chronos clients, over http/1.1, h2 and HTTP/3, also in
+  `parallel`; `stream()` and `navi/js` did not wait. The body, which nobody gets to see, is
+  now read for 250 ms and 32 KiB at most, so that the connection can be used again. Then
+  the connection (http/1.1) or the stream is dropped (#631).
 
 ### Changed
 - **`retry.maxDelay = 0` means no wait.** 0 or less used to mean no limit, so a server

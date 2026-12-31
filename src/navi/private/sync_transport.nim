@@ -32,13 +32,21 @@ proc serveOnce(client: Navi, pc: var PooledConn[Conn], req: Request, sink: BodyS
                          client.config.h2ConnWindow)
       pc.transport.sendAll(pc.h2.preamble())
     let d = h2OpenDuplex(pc.transport, pc.h2, req, up, cap)
-    result = h2Finish(d, pc.h2, d.sid, (if gated: userSink else: sink),
-                      (if gated: gate else: nil), decompress, cap)
+    let head = toResponse(pc.h2.respSnapshot(d.sid))
+    if gate.superseded(head.status, head):
+      d.h2Discard()
+      result = passed(head)
+    else:
+      result = h2Finish(d, pc.h2, d.sid, head, (if gated: userSink else: sink),
+                        (if gated: gate else: nil), decompress, cap)
     keep = d.finish() and pc.h2.canReuse
   else:
     var parser: H1Parser
     let d = h1OpenDuplex(pc.transport, req, up, streaming = sink != nil or gated, parser)
-    if gated:
+    if gate.superseded(parser.status, parser.toResponse()):
+      keep = d.h1Discard(parser)
+      result = passed(parser.toResponse())
+    elif gated:
       result = h1GatedFinish(d, parser, userSink, gate, keep, decompress, cap)
     else:
       h1DrainBody(d, parser, sink, keep, decompress, cap)

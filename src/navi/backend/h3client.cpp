@@ -2723,6 +2723,17 @@ int navi_h3_stream_length_mismatch(H3Conn *c, std::int64_t sid) {
   return (s && s->length_mismatch) ? 1 : 0;
 }
 
+// Nobody wants the body of buffered stream `sid`'s response any more, only its end, if that
+// comes within `most` bytes: past them the stream counts as done. -1 if there is more.
+int navi_h3_stream_skim(H3Conn *c, std::int64_t sid, unsigned long long most) {
+  Stream *s = find_stream(c, sid);
+  if (!s || s->body_total > most ||
+      (s->content_length > 0 && static_cast<unsigned long long>(s->content_length) > most))
+    return -1;
+  s->max_body = most;
+  return 0;
+}
+
 // 1 if stream `sid`'s response body exceeded the max_body of its request (navi
 // maxResponseBytes), for which navi raises ResponseTooLargeError. 2 if a header or trailer
 // section of it exceeded kMaxFields: HeaderTooLargeError.

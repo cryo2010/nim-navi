@@ -570,10 +570,15 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   if userSink.isNil or gate.isNil:
     # The buffered request path: `sink` is always nil here (stream() drains via the
     # handle's own h2OpenDuplex, not muxRequest), so this buffers into r.body.
+    var dropped = false
     let r = await mux.request(h2HeaderList(req), req.body, req.bodyStream,
                               h2TrailerList(req), asyncStream,
-                              client.config.maxResponseBytes, req.abort)
-    return reply(toResponse(move r[]))
+                              client.config.maxResponseBytes, req.abort,
+      proc(head: H2Response): bool {.gcsafe, raises: [].} =
+        dropped = gate.superseded(head.status, toResponse(head))
+        dropped)
+    let resp = toResponse(move r[])
+    return reply(if dropped: passed(resp) else: resp)
   let up =
     if asyncStream != nil or req.bodyStream != nil:
       newUpload(req, StreamSource(producer: asyncStream, cancel: req.abort))
@@ -583,6 +588,10 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   defer: req.abort.disarmHook(hook)
   defer: stop(up)                      # the response has ended, and the request with it
   var snap = toResponse(stream.respSnapshot)
+  if gate.superseded(snap.status, snap):
+    stop(up)
+    await mux.discardBody(stream)
+    return reply(passed(snap))
   let eff = (if gate.wantsDelivery(snap.httpVersion, snap.status, snap.headers):
                userSink else: BodySink(nil))
   if not eff.isNil:
@@ -630,7 +639,11 @@ proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
   let hook = onAbort(req.abort, (stop(up); shutdownConn(conn)))
   try:
     var parser = await h1OpenDuplex(conn, req, up, side.readMs, sink != nil or gated)
-    if gated:
+    if gate.superseded(parser.status, parser.toResponse()):
+      # Nobody waits for what is left of the request either.
+      if await settle(up, discardMs): keep = h1DiscardBody(conn, parser)
+      result = reply(passed(parser.toResponse()))
+    elif gated:
       result = reply(h1GatedFinish(side, parser, userSink, gate, keep,
                                    client.config.wantsDecompress,
                                    client.config.maxResponseBytes))
@@ -1026,7 +1039,7 @@ when defined(naviHttp3):
       # The next request may well leave h3 alone, and so not find that it is of no use.
       client.retireH3(originKey(req.url), qc)
 
-  proc h3Transport(client: Navi, req: Request): Future[Reply] {.async.} =
+  proc h3Transport(client: Navi, req: Request, gate: SinkGate): Future[Reply] {.async.} =
     ## Send `req` (any verb with a buffered body) over a shared HTTP/3 connection
     ## (multiplexed with concurrent requests), building a navi Response so the
     ## policy layer is reused unchanged. Raises `QuicError`.
@@ -1041,14 +1054,20 @@ when defined(naviHttp3):
     let qc = await client.getH3Conn(origin, req)
     req.setOnExpiry(proc() {.gcsafe, raises: [].} =
       {.cast(raises: []).}: client.retireH3(origin, qc))
+    var dropped = false
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
                                      req.bodyStream, fwdTrl, req.abort,
                                      client.config.readMs,
-                                     max(0, client.config.maxResponseBytes))
+                                     max(0, client.config.maxResponseBytes),
+        proc(status: int, fields: seq[(string, string)]): bool {.gcsafe, raises: [].} =
+          dropped = gate.superseded(status,
+            initResponse(status, "", "HTTP/3", initHeaders(fields), ""))
+          dropped)
       result = reply(initResponse(r.status, "", "HTTP/3", initHeaders(r.headers),
                                   move r.body))
       result.trailers = initHeaders(r.trailers)
+      if dropped: result[] = passed(move result[])
       client.reportH3(qc, req, since)
       client.recordAltSvc(req, result[])
     except CatchableError as e:
@@ -1104,7 +1123,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           rq = h3rq
         var answered = false
         try:
-          result = await h3Transport(client, h3rq)
+          result = await h3Transport(client, h3rq, gate)
           answered = true
         except CatchableError as e:
           if not (e of QuicError or e of UnprocessedError): raise

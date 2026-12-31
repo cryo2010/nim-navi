@@ -20,6 +20,9 @@ not, and logs what it gets.
     /die          closes the connection instead of answering
     /tardy        answers "ok" 300 ms after the request, and has it acknowledged
     /reset/<code> resets the stream instead of answering
+    /hang/<status> the first time, as soon as the head is in: a redirect to /ok, a Digest
+                  challenge or just the status, with a body that never ends. Then "ok"
+    /later/<status> the same, but the body ends after 20 ms
     /much         accepts a WebSocket and sends 4 MB of messages on it
     /where        answers with its port
     /clear        answers "ok" and withdraws h3 (Alt-Svc)
@@ -221,6 +224,18 @@ class Origin(QuicConnectionProtocol):
             self.answer(sid, more=[(b"alt-svc", b"clear")])
         elif what == "moved":
             self.answer(sid, more=[(b"alt-svc", b'h3=":%s"' % arg.encode())])
+        elif what in ("hang", "later"):
+            if list(self.paths.values()).count(self.paths[sid]) > 1:
+                self.answer(sid)
+                return
+            more = {"302": (b"location", b"/ok"), "303": (b"location", b"/ok"), "401":
+                    (b"www-authenticate", b'Digest realm="r", nonce="n"')}
+            self.h3.send_headers(sid, [(b":status", arg.encode())] +
+                                 ([more[arg]] if arg in more else []))
+            self.h3.send_data(sid, b"bo", end_stream=False)
+            self.transmit()
+            if what == "later":
+                after(0.02, self.raw, sid, 0x0, b"dy", True)
         elif what == "give":
             self.h3.send_headers(sid, [(b":status", b"200")])
             self.h3.send_data(sid, b"x" * int(arg), end_stream=True)

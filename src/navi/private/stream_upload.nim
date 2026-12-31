@@ -258,6 +258,28 @@ proc h2OpenDuplex(conn: Conn, h2: H2Conn, req: Request, up: UploadBody,
   else: result.wire = h2.encodeRequestHead(sid, h2HeaderList(req))
   h2AwaitHeaders(result, h2, sid)
 
+proc h1Discard(d: Duplex, parser: var H1Parser): bool =
+  ## Drop the body of a response that is `superseded`. Whether the connection is fit for
+  ## another request.
+  if d.sent: h1DiscardBody(d.conn, parser) else: false
+
+proc h2Discard(d: Duplex) =
+  ## Drop the body of a response that is `superseded`, and end its stream: with its last
+  ## frames if they come soon, else with a reset.
+  if d.sent and not d.h2.streamDone(d.sid) and d.h2.skim(d.sid, maxDiscardBytes):
+    let ends = deadlineAfter(discardMs)
+    try:
+      while not d.h2.streamDone(d.sid):
+        let got = d.conn.recvWithin(remainingMs(ends))
+        if got.timedOut: break
+        if got.data.len == 0: raise newException(IOError, h2TruncatedErr)
+        d.sendAll(d.h2.feed(got.data))
+        discard d.flushSome()
+    except TimeoutError: raise         # it was the time of the request that ran out
+    except CatchableError as e: d.sendErr = e        # `finish` retires the connection
+  if d.h2.streamDone(d.sid): discard d.h2.takeResponse(d.sid)
+  else: d.sendAll(d.h2.resetStream(d.sid))
+
 when defined(naviHttp3):
   proc h3Turn(qc: QuicConn, sid: int64, up: UploadBody, cancel: CancelToken,
               deadline: MonoTime, bounded: bool): H3Turn =

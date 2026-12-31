@@ -369,7 +369,8 @@ when defined(naviHttp3):
     if e == nil or e.blames:
       conn.report(client.altSvc, url.host, url.port, failed = e != nil)
 
-  proc h3Transport(client: Navi, req: Request, ep: AltSvcEndpoint): Response =
+  proc h3Transport(client: Navi, req: Request, ep: AltSvcEndpoint,
+                   gate: SinkGate): Response =
     ## Send `req` (any verb with a buffered body) over HTTP/3 to a discovered
     ## endpoint and build a navi Response, so the caller's policy layer (cookies,
     ## redirects, retries, throw-on-non-2xx) is reused unchanged. Raises
@@ -420,13 +421,20 @@ when defined(naviHttp3):
           client.h3conns[origin] = conn
       defer:
         if spare: conn.close()
+      var dropped = false
       try:
         let r = conn.request($req.verb, req.url.requestTarget, fwd, req.body,
                              req.bodyStream, fwdTrl, deadlineMs = leftMs(),
                              readMs = client.config.readMs,
-                             maxBody = max(0, client.config.maxResponseBytes))
+                             maxBody = max(0, client.config.maxResponseBytes),
+                             superseded = proc(status: int,
+                                 fields: seq[(string, string)]): bool {.gcsafe, raises: [].} =
+          dropped = gate.superseded(status,
+            initResponse(status, "", "HTTP/3", initHeaders(fields), ""))
+          dropped)
         result = initResponse(r.status, "", "HTTP/3", initHeaders(r.headers), r.body)
         result.trailers = initHeaders(r.trailers)
+        if dropped: result = passed(result)
         client.reportH3(conn, req.url)
         return
       except QuicError, UnprocessedError:
@@ -487,7 +495,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
         let limits = initGiveUp(budgetMs, req.abort)
         var answered = false
         try:
-          result = h3Transport(client, req, ep.get)
+          result = h3Transport(client, req, ep.get, gate)
           client.recordAltSvc(req, result)
           answered = true
         except QuicError, UnprocessedError:

@@ -60,7 +60,10 @@ type
     streamed: bool           ## the body is staged piece by piece once the stream is open
     sink: bool               ## the response body is read with `readChunk`, which paces the
                              ## peer: the receive window opens as the chunks are taken
-    headersIn: bool          ## `sink` only: `resp` has the status and headers
+    headersIn: bool          ## `sink`, or `unwanted`: `resp` has the status and headers
+    superseded: Superseded   ## asked once the headers are in, if there is one
+    unwanted: bool           ## what it said: the headers are all of the response that
+                             ## counts, so `error` does not either once they are in
     chunks: Deque[string]    ## `sink` only: body that `readChunk` has yet to take, one
                              ## entry per read off the socket, so that it is handed on in
                              ## the steps it came in
@@ -75,6 +78,8 @@ type
     changed: Future[void]    ## whoever waits for the response is parked here
     pulled: Future[void]     ## and here the upload that waits for its producer
     framed: int              ## `over` only: what `H2Conn.bodySent` had come to by then
+  Superseded* = proc(head: H2Response): bool {.closure, gcsafe, raises: [].}
+    ## Whether nobody will want the body of the response with these headers.
   LateTrailers* = proc(): seq[(string, string)] {.closure, gcsafe,
                                                  raises: [CatchableError].}
     ## The request trailers, asked for once the body producer has ended.
@@ -416,6 +421,16 @@ proc advance(mux: H2Mux, st: H2Stream) =
   ## is still handed out, and then the error. Not if the reset is navi's own, unless `st`
   ## is a tunnel: the messages that came before the peer's mistake are whole.
   let h2 = mux.h2
+  if st.superseded != nil and not st.headersIn and h2.headersReady(st.id):
+    if st.superseded(h2.peekResponse(st.id)):
+      st.unwanted = true
+      st.headersIn = true
+      st.resp = h2.respSnapshot(st.id)
+      st.wake()
+      if not mux.framed(st, wholeRequest):     # nor the rest of the request
+        mux.giveUp(st, nil)
+        return
+    st.superseded = nil
   if h2.streamReset(st.id) and not (st.tunnel or h2.streamResetByPeer(st.id)):
     let error = mux.resetError(st)
     mux.noteFramed(st)
@@ -740,20 +755,42 @@ template carryOut(mux: H2Mux, st: H2Stream, bodyStream, asyncStream, requestTrai
         proc(): seq[(string, string)] {.gcsafe, raises: [].} = fields)
     awaitHead(st)
 
+proc discardBody*(mux: H2Mux, st: H2Stream) {.async.} =
+  ## End a stream whose headers are in, but whose body nobody wants: with its last frames
+  ## if they come soon, else with a reset.
+  if not st.over and mux.framed(st, wholeRequest) and mux.h2.skim(st.id, maxDiscardBytes):
+    let ends = deadlineAfter(discardMs)
+    try:
+      while not st.over:
+        let leftMs = remainingMs(ends)
+        if leftMs <= 0 or not await settles(st.parked(), leftMs): break
+    except CatchableError as e:
+      mux.giveUp(st, e)
+      raise e
+  mux.dropStream(st)
+
 proc request*(mux: H2Mux, headers: seq[(string, string)], body: string,
               bodyStream: BodyProducer = nil,
               trailers: seq[(string, string)] = @[],
               asyncStream: be.AsyncBodyProducer = nil,
-              cap = -1, abort: CancelToken = nil): Future[ref H2Response] {.async.} =
+              cap = -1, abort: CancelToken = nil,
+              superseded: Superseded = nil): Future[ref H2Response] {.async.} =
   ## Send a request and wait for the whole response, which is a `ref` because a future
   ## would copy the body. When `bodyStream` is set the body is
   ## streamed chunk by chunk instead of `body`; `asyncStream` (awaited per chunk) outranks
   ## both. `cap` is the requesting client's `maxResponseBytes` (see `H2Stream.cap`).
   ## `abort` (`Request.abort`) gives the request up.
+  ##
+  ## If `superseded` holds for the headers, they are all there is to the response, and it
+  ## does not matter how it goes on.
   let st = mux.start(headers, body, trailers, bodyStream != nil or asyncStream != nil,
                      sink = false, cap, abort)
+  st.superseded = superseded
   mux.carryOut(st, bodyStream, asyncStream, trailers, abort)
-  if st.error != nil: raise st.error
+  if st.unwanted:
+    mux.whileWanted(st, abort): await mux.discardBody(st)
+    throwIfCancelled(abort)
+  elif st.error != nil: raise st.error
   new result
   result[] = move st.resp
 

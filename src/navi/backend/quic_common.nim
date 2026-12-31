@@ -98,7 +98,8 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
                     headers: seq[(string, string)], body: string,
                     producer: proc(): string {.closure, raises: [CatchableError].} = nil,
                     trailers: seq[(string, string)] = @[],
-                    abort: CancelToken = nil, readMs = 0, maxBody = 0):
+                    abort: CancelToken = nil, readMs = 0, maxBody = 0,
+                    superseded: Superseded = nil):
                     Future[ref Http3Response] {.async.} =
   ## Run one buffered HTTP/3 request on the shared connection, concurrently with
   ## others. Awaits the whole response, a `ref` because a future would copy the body. The
@@ -115,6 +116,9 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   ##
   ## `abort` (`Request.abort`) ends the wait and frees the stream, as does a server that
   ## does nothing for `readMs`.
+  ##
+  ## If `superseded` holds for the headers, they are all there is to the response, and it
+  ## does not matter how it goes on.
   throwIfCancelled(abort)
   if not qc.alive: raise qc.lost(QuicError, "navi HTTP/3 connection is closed")
   let reqHdr = encodeH3Fields(headers)
@@ -147,7 +151,9 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
     else: abort.armHook(proc() {.gcsafe, raises: [].} =
       {.cast(raises: []).}:
         if not fut.finished:
-          fut.fail(newException(RequestCancelledError, "navi: request cancelled")))
+          fut.fail(newException(RequestCancelledError, "navi: request cancelled"))
+        let looking = qc.recvReady.getOrDefault(sid, nil)
+        if looking != nil and not looking.finished: looking.complete())
   var consumed = false                     # true once take_response has taken the stream
   defer:
     abort.disarmHook(hook)
@@ -165,6 +171,15 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   # reclassification belongs here, where the submit is in scope. Chain the original
   # as the parent so its message, subtype and stack trace are not lost.
   try:
+    if superseded != nil:
+      var head: Http3Response
+      while not fut.finished and not responseHead(qc.c, sid, head): await qc.waitProgress(sid)
+      if head.status != 0 and superseded(head.status, head.headers):
+        if not fut.finished and skim(qc.c, sid): discard await fut.withinMs(discardMs)
+        throwIfCancelled(abort)
+        new result
+        result[] = move head
+        return
     await fut
   except QuicSubmittedError:
     raise

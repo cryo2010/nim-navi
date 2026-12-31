@@ -33,7 +33,9 @@ type
                                ## trailers are absent. On h1 the connection is closed
                                ## (not pooled); on h2 the stream is reset while the
                                ## connection is kept; on js the fetch body is aborted.
-                               ## Always false on a full drain or a buffered request.
+                               ## Always false on a full drain or a buffered request,
+                               ## except that a `parallel` which runs out of time before
+                               ## it can retry a response returns that without its body.
     dataCache: ref JsonNode    ## lazily-parsed, cached JSON (see `data`)
 
   HttpError* = object of CatchableError
