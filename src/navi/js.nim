@@ -222,17 +222,18 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   var resp: Response
   var attempt = 0
   let policy = client.config.retry
-  if gate != nil:
-    # js uploads are buffered (fetch cannot stream), so a js request body is always
-    # replayable. The mirrors of redirects and digest stay inert: `exchange`
-    # returns the last response of both.
-    gate.retryReplayable = true
-    gate.retryVerb = req.verb
-    gate.policy = policy
-    gate.wantsThrow = client.config.wantsThrow
-    gate.http = client.config.http
+  # js uploads are buffered (fetch cannot stream), so a js request body is always
+  # replayable. The mirrors of redirects and digest stay inert: `exchange`
+  # returns the last response of both.
+  let gate = orNew(gate)
+  gate.retryReplayable = true
+  gate.retryVerb = req.verb
+  gate.policy = policy
+  gate.wantsThrow = client.config.wantsThrow
+  gate.http = client.config.http
+  gate.ends = scope.deadline
   while true:
-    if gate != nil: gate.attempt = attempt
+    gate.attempt = attempt
     var failed = false
     let trying = scope.within(client.config.attemptMs)      # (#375)
     try:
@@ -243,7 +244,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
       # (The end of the call is no failure to retry: it cuts the backoff short.)
       # A half-delivered gated body must never be re-issued (double-feed): once the
       # sink has been fed, propagate rather than retry.
-      if gate != nil and gate.fed: rethrow e
+      if gate.fed: rethrow e
       # The same request would be refused again, and get the same response.
       if e of ValueError or e of ResponseTooLargeError: rethrow e
       # The policy loop, as on native: an idempotent verb via `isRetryableVerb`, any verb

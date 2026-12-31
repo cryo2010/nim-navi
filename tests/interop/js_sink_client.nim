@@ -8,7 +8,8 @@
 ##   4. delivery rule: a 503-then-200 (retry) delivers only the final 200 body.
 ##   5. throw + non-2xx: a 404 never calls the sink and raises HttpError.
 ##   6. stream() cancelled while its body producer runs sends nothing.
-##   7. the headers are those of the body handed out: fetch decodes it, but leaves the
+##   7. the body of a response that is retried is not waited for (#662).
+##   8. the headers are those of the body handed out: fetch decodes it, but leaves the
 ##      Content-Encoding and the Content-Length of the encoded one in them.
 
 import std/strutils
@@ -93,6 +94,17 @@ proc cancelledProducer(): Future[void] {.async.} =
   doAssert cancelled, "the request went out in spite of the cancellation"
   echo "OK: a cancelled producer sends nothing"
 
+proc retriedBodyIsDropped(): Future[void] {.async.} =
+  let api = newNavi()
+  api.config.timeouts.total = 8_000             # so that it fails rather than hangs
+  var got = ""
+  let sink = proc(data: seq[byte]): Future[bool] {.async.} =
+    got.add bytesToStr(data); return true
+  discard await api.get(base & "/endless/sink", sink = sink)
+  doAssert got == "recovered", "delivered: " & got
+  doAssert (await api.get(base & "/endless/buffered")).body == "recovered"
+  echo "OK: the body of a retried response is not waited for"
+
 proc headersFitBody(): Future[void] {.async.} =
   const plain = """{"ok":true}"""
   let api = newNavi()
@@ -142,6 +154,7 @@ proc main() {.async.} =
   await retryDeliversFinalOnly()
   await throwNeverCallsSink()
   await cancelledProducer()
+  await retriedBodyIsDropped()
   await headersFitBody()
   echo "ALL OK: navi/js response sink"
 

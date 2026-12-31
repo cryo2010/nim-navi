@@ -228,6 +228,16 @@ suite "streamed responses (" & streamedBackend & ")":
         await api.close()
         await raw.close()
 
+  test "the body of a redirect should not be decoded (#662)":
+    # It would take the memory of a bomb, or fail the request. passed_spec.nim has more.
+    scenario:
+      for origin in origins:
+        let api = newApi(cap = 1000)
+        for how in How:
+          checkpoint origin & " " & $how
+          check api.outcome(origin & "/moved", how) == "200 ok"
+        await api.close()
+
   test "maxResponseBytes should count decoded bytes only (#564)":
     scenario:
       for origin in origins:

@@ -283,8 +283,11 @@ proc receive*(f: Fetched, userSink: BodySink = nil,
   ## The whole response, with its body. With `userSink` and `gate` the
   ## body streams to the sink if the gate lets this response be surfaced, and is buffered
   ## for the policy layer if not. The sink raises `SinkStopSignal` to stop early; the
-  ## response is then truncated.
+  ## response is then truncated. One that is `superseded` is dropped without its body.
   var response = f.head
+  if gate.superseded(response.status, response):
+    f.abort()
+    return passed(response)
   # httpVersion is "" here, which passes the gate as config.http is {}.
   if not userSink.isNil and
      gate.wantsDelivery("", response.status, response.headers):

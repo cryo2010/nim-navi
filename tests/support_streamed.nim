@@ -102,6 +102,9 @@ proc answerTo(path, lastId: string): Answer =
   of "/sized", "/refused":
     Answer(status: (if path == "/sized": 200 else: 404), pieces: @[stacked],
            fields: @[("content-encoding", "gzip, br"), ("content-length", $stackedSize)])
+  of "/moved":                      # with a body that nobody gets to see
+    Answer(status: 302, pieces: @[brBomb],
+           fields: @[("location", "/"), ("content-encoding", "br")])
   of "/unknown": encoded("gzip, compress", "as it is")
   else: Answer(status: 200, pieces: @["ok"])
 

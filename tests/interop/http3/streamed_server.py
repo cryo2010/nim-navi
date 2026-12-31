@@ -61,6 +61,7 @@ FIXED = {
     "/five": encoded(FIVE, "gzip, gzip, gzip, gzip, gzip"),
     "/six": encoded(FIVE, "gzip, gzip, gzip, gzip, gzip, gzip"),
     "/unknown": encoded(b"as it is", "gzip, compress"),
+    "/moved": (302, [("location", "/"), ("content-encoding", "br")], [fixture("brBomb")]),
     "/sized": sized(200),
     "/refused": sized(404),
     "/events-held": (

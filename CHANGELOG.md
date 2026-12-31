@@ -217,6 +217,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   gzip, and cut them. Both are now removed, as `Content-Encoding` is for buffered responses.
   `navi/js` did it for those too, since `fetch` leaves the headers alone. With `decompress`
   off, a sink over h2 on the async clients keeps them for the body of an `HttpError` (#661).
+- **The body of a redirect, a digest challenge or a retried status is no longer decoded or
+  collected**, with a sink or without. A few bytes could expand to any amount of memory
+  there, and a body that was corrupt or over `maxResponseBytes` failed the request, although
+  nobody gets to see it. `navi/js` does not wait for that of a retried status either (#662).
 - **chronos: an upload whose server takes nothing more is a `TimeoutError` over TLS too.** It
   was reported as a truncated response, as if the server had closed the connection (#660).
 - **asyncdispatch, chronos: closing the client ends an event stream that waits for its next

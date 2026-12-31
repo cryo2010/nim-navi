@@ -173,7 +173,8 @@ proc requestOnConn*(qc: QuicConn, verb, path: string,
   try:
     if superseded != nil:
       var head: Http3Response
-      while not fut.finished and not responseHead(qc.c, sid, head): await qc.waitProgress(sid)
+      while qc.c != nil and not responseHead(qc.c, sid, head) and not fut.finished:
+        await qc.waitProgress(sid)      # (a short response may have ended by the first look)
       if head.status != 0 and superseded(head.status, head.headers):
         if not fut.finished and skim(qc.c, sid): discard await fut.withinMs(discardMs)
         throwIfCancelled(abort)

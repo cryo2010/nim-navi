@@ -20,6 +20,7 @@ cat > "$work/server.mjs" <<'EOF'
 import http from 'node:http';
 import zlib from 'node:zlib';
 let retryHits = 0;
+const seen = new Set();
 const server = http.createServer((req, res) => {
   if (req.url === '/body') {
     res.writeHead(200, {'Content-Type': 'text/plain', 'Transfer-Encoding': 'chunked'});
@@ -30,6 +31,9 @@ const server = http.createServer((req, res) => {
     retryHits++;
     if (retryHits === 1) { res.writeHead(503); res.end('unavailable'); }
     else { res.writeHead(200); res.end('recovered'); }
+  } else if (req.url.startsWith('/endless')) {     // a 503 that never ends, then an answer
+    if (seen.has(req.url)) { res.writeHead(200); res.end('recovered'); }
+    else { seen.add(req.url); res.writeHead(503); res.write('x'); }
   } else if (req.url.startsWith('/coded/')) {      // by /coded/STATUS/CODINGS
     const [, , status, codings] = req.url.split('/');
     let body = Buffer.from('{"ok":true}');
