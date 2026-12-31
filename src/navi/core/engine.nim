@@ -522,7 +522,7 @@ template maybeDigest(client, rreq, resp, digestOrigin, attemptEnds, answered: ty
   # truncated (empty) body. Return the 401 to the caller instead (mirrors the
   # retry layer's guard and the 307/308 guard in followRedirects).
   if isReplayable(rreq) and originKey(rreq.url) == digestOrigin:
-    let auth = digestAnswer(client.config.auth, rreq, resp)
+    let auth = digestAnswer(rreq.settings.auth, rreq, resp)
     if auth.len > 0:
       rreq.headers["authorization"] = auth
       answered = true
@@ -571,7 +571,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
   let attemptEnds = initRetryDeadline(startReq.deadlineMs)
   let digestOrigin = originKey(startReq.url)   # digest creds only for this origin
   var hops = 0
-  let limit = client.config.redirectLimit
+  let limit = startReq.settings.redirectLimit
   # Set once a rewrite drops the body (303, or 301/302 off a non-GET/HEAD method).
   # `redirectRequest` clears the Request's own body/`bodyStream`/trailers, but the
   # async producer lives outside the Request, so it has to be dropped here too: a
@@ -589,7 +589,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
       gate.hopVerb = rreq.verb          # with hopReplayable: does this hop break?
       # Digest is only in play on the original origin, before an Authorization is set
       # (mirrors maybeDigest's own guard); off any other hop the 401 is surfaced.
-      gate.digestReady = client.config.auth.kind == akDigest and
+      gate.digestReady = rreq.settings.auth.kind == akDigest and
         not rreq.headers.contains("authorization") and
         originKey(rreq.url) == digestOrigin
     if bodyDropped:      # a rewrite dropped the body: send no body, chunked or not
@@ -597,7 +597,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
     else:
       resp = run(client, rreq, BodySink(nil), asyncStream, userSink, gate)
     maybeDigest(client, rreq, resp, digestOrigin, attemptEnds, answered, userSink, gate)
-    decodeBody(resp, client.config): pause
+    decodeBody(resp, rreq.settings): pause
     let location = resp.headers.get("location")
     if shouldFollowRedirect(resp.status, hops, limit, location):
       # A hop that carries the body forward (307/308 always; 301/302 when the method
@@ -651,13 +651,13 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     var req = req0
     var resp: Response
     var attempt = 0
-    let policy = client.config.retry
+    let policy = req.settings.retry
     let gate = orNew(sinkGate)
     gate.retryReplayable = isReplayable(req)
     gate.retryVerb = req.verb
     gate.policy = policy
-    gate.wantsThrow = client.config.wantsThrow
-    gate.http = client.config.http
+    gate.wantsThrow = req.settings.wantsThrow
+    gate.http = req.settings.http
     # `config.timeouts.total` covers the whole request including retries/redirects
     # and their backoff sleeps. The async backends enforce that with an outer `guard`
     # that aborts in-flight IO; the sync/batch paths have no such guard, so they carry
@@ -669,7 +669,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     # `deadlineMs`) is ignored at connect and `backoffWithinDeadline` only trims a sleep
     # the guard would preempt anyway, so behavior there is unchanged.
     let deadline = if callEnds.isActive: callEnds
-                   else: initRetryDeadline(client.config.totalMs)
+                   else: initRetryDeadline(req.settings.totalMs)
     gate.ends = deadline
     # A streamed request body (`bodyStream`) can't be rewound once its producer has
     # advanced, so replaying it would send a truncated body. Such a request is never
@@ -679,7 +679,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     while true:
       throwIfCancelled(cancel)
       throwIfCancelled(req.abort)
-      if deadline.isSpent: raiseTotalTimeout(client.config)
+      if deadline.isSpent: raiseTotalTimeout(req.settings)
       # This attempt's budget: the remaining whole-request time, further capped by
       # `config.timeouts.attempt` when set (issue #375). On the sync/batch paths
       # `deadlineMs` bounds connect + reads directly; on the async backends it is
@@ -687,7 +687,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
       # (below), which wraps this attempt in an inner `guard`. Either way, an attempt
       # timeout surfaces as a retryable error, while `total` exhaustion still stops
       # the loop via `backoffWithinDeadline`.
-      let attemptMs = effectiveAttemptMs(deadline.attemptBudgetMs, client.config.attemptMs)
+      let attemptMs = effectiveAttemptMs(deadline.attemptBudgetMs, req.settings.attemptMs)
       req.deadlineMs = attemptMs
       gate.attempt = attempt
       var gotResp = false
@@ -701,12 +701,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         # the sink), so once the sink has been fed, propagate rather than retry.
         if gate.fed: raise
         if e.isFinal: raise
-        # An idempotent verb retries via the policy (`isRetryableVerb`); a non-idempotent
-        # one only when `replayableAnyMethod` holds -- a proven-unprocessed error, or an
-        # Idempotency-Key-vouched keep-alive race (see retry.nim). This mirrors Go
-        # net/http's post-write policy and RFC 9110 9.2.2.
-        if not shouldRetryAfterError(attempt, bodyReplayable,
-                                     replayableAnyMethod(req, e), req.verb, policy):
+        if not shouldRetryAfterError(attempt, bodyReplayable, req.verb, policy):
           raise # not retryable: propagate the transport error
       if gotResp and
          not shouldRetryAfterResponse(attempt, resp.status, bodyReplayable,
@@ -720,11 +715,12 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
       # whose body was given up for a retry that there is no time for after all.
       if backoff < 0:
         if gotResp and not resp.bodyTruncated: break
-        raiseTotalTimeout(client.config)
+        raiseTotalTimeout(req.settings)
+      throwIfCancelled(req.abort)
       await sleep(backoff)
-    enforceMaxResponse(resp, client.config.maxResponseBytes)
-    enforceProtocol(client.config, resp.httpVersion)  # strict: used proto in config.http
-    if client.config.wantsThrow and not resp.ok:
+    enforceMaxResponse(resp, req.settings.maxResponseBytes)
+    enforceProtocol(req.settings, resp.httpVersion)  # strict: used proto in config.http
+    if req.settings.wantsThrow and not resp.ok:
       raiseHttpError(req, resp)      # HttpError carries the buffered body
     # Delivery-rule fallback: the surfaced response is settled. If a gated sink was
     # set, the body was not already streamed to it (bodyTruncated) and a buffered body

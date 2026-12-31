@@ -242,6 +242,40 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **An IPv6 zone in a URL raises `UrlError`.** `http://[fe80::1%25en0]/` was accepted, but the
   zone was ignored for the connect and sent to the server in the `Host` header. The same goes
   for one in a proxy URL (#635).
+- chronos: a cancelled or timed-out call ends with that error whatever its middleware does.
+  One that caught every `CatchableError` caught the cancellation too, so its fallback was
+  returned, or its retries went on. `cancel()` is not lost any more either if it comes
+  together with an answer that is to be retried, nor the cancellation of a `receive` that is
+  saying goodbye to a WebSocket peer. (#642, #649)
+- `timeouts.total` and `cancel()` end a call also when a middleware goes on calling `next()`
+  after every error. On all four clients such a loop kept the call going for ever, and on the
+  async ones it kept the event loop busy, so that nothing else in the program ran. `next()`
+  now only raises once the call is over, and a middleware that asks yet again is ended. (#641)
+- **A change of the config no longer reaches into requests that are under way.** `auth`,
+  `maxResponseBytes`, `decompress`, `maxRedirects` and more were read again in the middle of a
+  call, so that a digest challenge could be answered with the credentials that were meant for
+  the next request. A call now keeps the settings and the middleware it began with. Over
+  HTTP/2 on the async clients, `decompress` for a `stream()` was that of whoever had opened the
+  connection (#646).
+- **The cache keeps several variants of a URL.** With `Vary` there was room for one, so that
+  requests which alternate between, say, two `Accept-Language` values never got a hit. Up to
+  16 are kept now, within the limits of the store, and an unsafe request drops them all (#648).
+- **The cache no longer takes a long expired response for one that has just expired.** An
+  `Expires` before the `Date` counted as zero seconds, so that a request with
+  `max-stale=100` got a response that had expired 1000 seconds before it was sent (#647).
+- **`retry.limit` applies to the verbs in `retry.methods` only.** A connection that closed
+  before the answer had a `POST` with an `Idempotency-Key`, or any request that the server
+  proved it had not processed, sent up to `limit` more times, even with `methods` empty. The
+  one replay at once on a broken pooled connection stays as documented. Add `POST` to
+  `methods` to have one retried (#645).
+- **HTTP/2, HTTP/3: a header value with a blank at either end no longer breaks the connection.**
+  Over HTTP/1.1 the receiver ignores such a blank, as in `bearerAuth("tok ")`, or
+  `bearerAuth("")` for a token that is not set. Over HTTP/2 it makes the request malformed,
+  and a strict server closed the connection under every other request on it. navi now takes
+  the blanks off, in trailers and WebSocket handshakes too (#643).
+- **A `__Host-` cookie without `Path=/` is refused.** One without the attribute was stored if
+  the default path happened to be `/`, as was one with an empty or relative `Path`, where
+  RFC 6265bis has the attribute present and `/` (#644).
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that

@@ -29,5 +29,7 @@ waitFor main()
 - **One token can cover several requests.** `cancel()` aborts them all.
 - **It covers a stream after it has opened.** Reading the body of a [`stream()`](/guide/downloads) or an
   [`sse()`](/guide/server-sent-events) then raises `RequestCancelledError` too.
+- **A [middleware](/guide/middleware) cannot undo it.** The call ends with `RequestCancelledError` even if one
+  catches that and answers in its place or tries again.
 - **On the sync client it is cooperative.** navi checks the token between attempts and cannot interrupt a
   read that is blocked in the system. Use [`timeouts.read`](/guide/timeouts) for that.

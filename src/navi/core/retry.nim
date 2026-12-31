@@ -101,17 +101,16 @@ proc isFinal*(e: ref CatchableError): bool =
   e of ClientClosedError or e of ResponseTooLargeError or e of UrlError or
     e of ProtocolError
 
-proc shouldRetryAfterError*(attempt: int; bodyReplayable, replayableAnyMethod: bool;
-                            verb: HttpVerb; policy: RetryPolicy): bool =
+proc shouldRetryAfterError*(attempt: int; bodyReplayable: bool; verb: HttpVerb;
+                            policy: RetryPolicy): bool =
   ## Whether a raised transport error should be retried by the policy loop: attempts
-  ## remain, the body can be replayed, and either the verb is in the retry policy or the
-  ## error is replayable regardless of method (`replayableAnyMethod` -- a proven-
-  ## unprocessed error, or an Idempotency-Key-vouched keep-alive race; see that proc).
+  ## remain, the body can be replayed, and the verb is in the retry policy. What the
+  ## transport sends again by itself, for any verb, is the matter of `replayableAfterError`.
   ##
   ## Never with `noReplay`: what is known of most errors is only that no answer came, and
   ## the request may have been sent and acted on by then.
   not policy.noReplay and attempt < policy.limit and bodyReplayable and
-    (isRetryableVerb(verb, policy) or replayableAnyMethod)
+    isRetryableVerb(verb, policy)
 
 proc shouldRetryAfterResponse*(attempt, status: int; bodyReplayable: bool;
                                verb: HttpVerb; policy: RetryPolicy): bool =

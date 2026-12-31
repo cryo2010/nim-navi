@@ -5,6 +5,9 @@ import navi/js
 const Base = "http://127.0.0.1:9538"
 var fails = 0
 
+proc setTimeout(cb: proc (), ms: int) {.importjs: "setTimeout(#, #)".}
+proc sleep(ms: int): Future[void] = newPromise(proc(done: proc()) = setTimeout(done, ms))
+
 proc check(name: string, ok: bool, detail = "") =
   echo (if ok: "OK: " else: "FAIL: "), name, (if detail.len > 0: " [" & detail & "]" else: "")
   if not ok: inc fails
@@ -40,13 +43,35 @@ proc asking(ctx: NaviContext): Future[void] {.async.} =
     except TimeoutError: discard
   await ctx.next()
 
+proc forEver(ctx: NaviContext): Future[void] {.async.} =
+  while true:
+    try:
+      await ctx.next()
+      if ctx.res.ok: return
+    except CatchableError: discard
+
+var unwound = 0
+proc tidy(ctx: NaviContext): Future[void] {.async.} =
+  try: await ctx.next()
+  finally: inc unwound
+
+proc cancelling(token: CancelToken): NaviMiddleware =
+  ## Trips `token` before the third request.
+  var seen = 0
+  let step: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
+    inc seen
+    if seen == 3: token.cancel()
+    await ctx.next()
+  step
+
 proc main() {.async.} =
   timesOut("timeouts.total, no answer", 500):
     discard await newApi(total = 500).get(Base & "/silent")
   timesOut("timeouts.total spans the retries of a silent server", 700):
     discard await newApi(total = 700, attempt = 300, limit = 9).get(Base & "/silent")
-  timesOut("timeouts.total ends the retries of a status", 700):
-    discard await newApi(total = 700, limit = 50).get(Base & "/busy")
+  # (after one answer, and well before the next: one that comes just in time is returned)
+  timesOut("timeouts.total ends the retries of a status", 300):
+    discard await newApi(total = 300, limit = 50).get(Base & "/busy")
   block:
     let api = newApi(total = 2000, limit = 2)
     api.config.retry.maxDelay = 60_000
@@ -59,6 +84,28 @@ proc main() {.async.} =
     api.config.middleware.add asking
     timesOut("a middleware that asks again gets no more of it", 600):
       discard await api.get(Base & "/silent")
+
+  # A loop around `next` without an end (#641). The runtime must not hang on it either.
+  for path in ["/silent", "/drop"]:
+    let api = newApi(total = 300)
+    unwound = 0
+    api.config.middleware = @[NaviMiddleware(tidy), forEver]
+    timesOut("a middleware that asks again for ever, " & path, 300):
+      discard await api.get(Base & path)
+    let sent = await hits()
+    await sleep(200)
+    check("it is ended with the call", unwound == 1 and await(hits()) == 0,
+          $unwound & ", " & $sent & " requests")
+  block:
+    let api = newApi()
+    let token = newCancelToken()
+    api.config.middleware = @[NaviMiddleware(forEver), cancelling(token)]
+    var got = "nothing"
+    try: discard await api.get(Base & "/later", cancel = token)
+    except RequestCancelledError: got = "cancelled"
+    except CatchableError as e: got = e.msg
+    let n = await hits()
+    check("cancel() ends it too", got == "cancelled" and n == 2, got & ", " & $n & " requests")
 
   for (total, attempt) in [(500, 0), (0, 500), (5000, 500)]:
     let what = "total " & $total & ", attempt " & $attempt

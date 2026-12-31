@@ -166,6 +166,9 @@ type
     ## forwarding another request, a running checksum) does not have to buffer the body
     ## first. The fields are sent after those given up front as `trailers`.
 
+  CallSettings* = ref NaviConfigBase
+    ## What `freeze` keeps of the config for one call.
+
   Request* = object
     verb*: HttpVerb
     url*: Url
@@ -213,6 +216,7 @@ type
                                 ## do if this attempt times out. See `setOnExpiry`.
     exchange: Exchange          ## what the middleware wants to know about the sending of
                                 ## this request (see `exchangeOf`); set by `next`
+    frozen: CallSettings        ## see `settings`
 
 proc armExpiry*(req: var Request) = new(req.onExpiry)
   ## Let `setOnExpiry` take effect on `req` and all copies of it that are made from now on.
@@ -232,6 +236,28 @@ proc exchangeOf*(req: Request): Exchange = req.exchange
   ## nil without middleware.
 
 proc attach*(req: var Request, e: Exchange) = req.exchange = e
+
+proc freeze(opts: NaviConfigBase): CallSettings =
+  ## The settings that decide about a call after it has begun, as they are now. The config
+  ## of a client can be changed at any time, and what is under way must not end up with the
+  ## credentials or the limits of the next request. Not here is what makes a connection
+  ## (`tls`, but for what tells it apart, and the h2 windows) and what is in the `Request`
+  ## already.
+  CallSettings(
+    http: opts.http, tls: TlsConfig(insecureSkipVerify: opts.tls.insecureSkipVerify),
+    decompress: opts.decompress, throwHttpErrors: opts.throwHttpErrors,
+    maxRedirects: opts.maxRedirects, retry: opts.retry,
+    maxResponseBytes: opts.maxResponseBytes, auth: opts.auth, proxy: opts.proxy,
+    unixSocket: opts.unixSocket, timeouts: opts.timeouts,
+    resolvedProxy: opts.resolvedProxy)
+
+proc settings*(req: Request): lent NaviConfigBase = req.frozen[]
+  ## What applies to the call that `req` belongs to, whatever has become of the client's
+  ## config since it began.
+
+proc callSettings*(req: Request): CallSettings = req.frozen
+proc attach*(req: var Request, s: CallSettings) = req.frozen = s
+  ## For a request that a middleware has put in the place of the one it was given.
 
 proc noteStart*(req: Request) =
   ## For the `Exchange`: an attempt begins. A later digest answer or a redirect
@@ -584,6 +610,7 @@ proc buildRequest*(opts: NaviConfigBase, verb: HttpVerb, target: string,
   ## a trailing HEADERS block on h2/h3); they are per-request and not merged with
   ## the client's default headers.
   opts.checkH2Windows()
+  result.frozen = opts.freeze()
   result.verb = verb
   result.url = join(opts.prefixUrl, target)
   if params.len > 0:

@@ -643,6 +643,8 @@ api.config.retry.statuses = @[429, 503]           # response statuses that trigg
 api.config.retry.maxDelay = 30_000                # cap the wait between attempts (ms)
 ```
 
+`limit` applies to the verbs in `methods` only: an `Idempotency-Key` does not add a `POST` to them.
+
 `limit` does not cover one case. A pooled connection that the server closed while it was idle is not used, but one may still be closed at the moment a request is sent on it, and navi then sends the request again on a fresh connection, at once and without telling the caller, if that is safe: the method is idempotent, the request carries an `Idempotency-Key`, or the server proved that it did not process it (an h2 or h3 stream it refused, or one that its GOAWAY leaves out), which allows it for any method and up to twice per attempt. If that does not help either, the request fails with the error of the last try, such as `UnprocessedError`, whose message says why. This holds for `request()` and `stream()` on every protocol. Once any part of a response has arrived, an interim one included, only `limit` allows another attempt, and so it does after a timeout: a slow server is not a closed connection. A caller that has to account for each attempt, such as a gateway or a load generator, turns it off:
 
 ```nim
@@ -809,7 +811,9 @@ proc refreshToken(ctx: NaviContext): Future[void] {.async.} =
 Middleware wraps the whole request including the built-in retries and redirects,
 so it runs once per call; to act on each retry, implement the retry loop in a
 middleware: each `next()` runs the whole rest of the chain again. On the async clients
-wait for one `next()` before you call another, since they share the `ctx`. It does not apply to `websocket()`.
+wait for one `next()` before you call another, since they share the `ctx`. Once
+`timeouts.total` is up or the call was cancelled, `next()` only raises, and the call ends
+with that error whatever the middleware makes of it. It does not apply to `websocket()`.
 
 Per-instance config is captured by a middleware factory (or kept on the
 `NaviContext`). Write middleware the same way on every async client
@@ -852,7 +856,8 @@ api.config.middleware = @[
   successful PUT, POST, PATCH or DELETE drops what is stored for its URL. Pass a
   shared `store` to reuse a cache across clients. `newCacheStore(maxBytes = 64 MiB,
   maxEntries = 10_000)` sets its limits: beyond them the least recently used responses are
-  dropped, and one over a quarter of `maxBytes` is not stored.
+  dropped, and one over a quarter of `maxBytes` is not stored. A URL has room for 16
+  answers that differ in what `Vary` names.
   A response is only reused for the `Authorization` and `Host` it was fetched with, and `Vary` sees the
   request as it is sent, jar cookies included. What else tells users apart (a client
   certificate, or a cookie or API key header that the server does not name in `Vary`) is
@@ -1292,7 +1297,7 @@ client that *issued* it, not from the connection, so the stream reads unbounded 
 your own `stream()` and `get()` on that connection still stop at your cap.
 
 Everything else is the client's live configuration, with one exception:
-`tls`, `http` and `decompress` are bound when a connection is opened (as for
+`tls` and `http` are bound when a connection is opened (as for
 any navi request), so a stream that reuses one of the caller's connections gets what
 that connection was opened with. A sync `SseStream` also shares mutable
 state with its client (the pool, the cookie jar, the h3 connection table), so the two
@@ -1500,7 +1505,9 @@ surface is otherwise the same.
 
 ### Auth and proxy
 
-`auth` and `proxy` can be changed on a live client and apply from the next request on. A
+`auth` and `proxy` can be changed on a live client and apply from the next request on. One
+that is under way goes on as it began, with its retries and redirects: the settings of the
+client at the start of a call are those of the whole call, middleware included. A
 connection is only reused for the proxy it was opened through. An invalid `proxy` raises
 `ValueError` in `newNavi`, or from the request if it was set later. The environment
 variables are read when the client is created and when `proxy` changes.

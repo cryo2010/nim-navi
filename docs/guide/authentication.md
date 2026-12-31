@@ -22,7 +22,8 @@ api.config.auth = digestAuth("user", "pass")
 
 :::
 
-You can change it on a live client. It applies from the next request on.
+You can change it on a live client. It applies from the next request on: one that is under way
+goes on with the credentials it began with.
 
 - **Digest** needs a challenge from the server first. navi sends the request, reads the challenge from the 401
   response and answers it, with MD5 or SHA-256. A [streamed upload](/guide/uploads#replays) cannot be sent twice, so it

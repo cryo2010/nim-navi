@@ -31,11 +31,13 @@ import navi/proto/sse
 from navi/proto/ws import checkHandshake
 import navi/core/public
 from navi/core/url import parseWsUrl
+from navi/core/cancel import CallEnded
 export sse.SseEvent, sse.defaultSseMinRetryMs
 import navi/core/[digest, redirect, retry]
 import navi/core/[sinkgate, exchange]
 from navi/core/cancel import armHook, disarmHook
-from navi/core/request import attach, exchangeOf, noteStart, noteRedirect, noteAnswer,
+from navi/core/request import attach, settings, callSettings, CallSettings, exchangeOf,
+                              noteStart, noteRedirect, noteAnswer,
                               raiseHttpError
 import navi/backend/js
 import navi/backend/[jserrors, jsscope]
@@ -51,6 +53,12 @@ export jsws.WebSocket, jsws.WsMessage, jsws.WsMessageKind,
        jsws.readChunk, jsws.drain, jsws.write
 
 type
+  Step = ref object
+    ## A middleware that is running, and what its `next` has told it.
+    asked: bool              ## it has called one before
+    told: bool               ## one has failed because the call is over
+    pauseMs: int             ## the last wait of one that asks in vain
+
   NaviContext* = ref object
     ## Carried through the middleware chain. A middleware reads and mutates it,
     ## then `await ctx.next()` runs the rest of the chain (which fills `res`).
@@ -62,6 +70,9 @@ type
     userSink: BodySink       ## wrapped gated response sink (nil for a buffered call)
     gate: SinkGate           ## the sink's delivery gate (nil for a buffered call)
     exchange: Exchange       ## for navi's own middleware
+    chain: seq[NaviMiddleware]  ## `config.middleware` as it was when the call began, and
+    settings: CallSettings   ## the other settings; `req` is the middleware's to replace
+    step: Step               ## the middleware that is running
   NaviMiddleware* = proc(ctx: NaviContext): Future[void] {.closure.}
     ## A middleware step; may be async. A closure, so it can capture: read/modify
     ## `ctx.req`, `await ctx.next()` to proceed -- or skip it to short-circuit --
@@ -182,7 +193,7 @@ proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetch
   # a 401 for its own login prompt: Chrome lets the request wait for that, for ever if there
   # is none. So a request that navi is to answer the challenge of goes without (#610).
   let credentials =
-    if client.config.auth.kind == akDigest and not req.headers.contains("authorization"):
+    if req.settings.auth.kind == akDigest and not req.headers.contains("authorization"):
       cstring"omit"
     else: cstring"include"
   let origin = originKey(req.url)
@@ -201,13 +212,13 @@ proc exchange(client: Navi, req0: Request, scope: Scope, cap: int): Future[Fetch
     # Only the origin that the credentials were configured for gets an answer.
     if answer.len == 0 and originKey(req.url) == origin and not fetched.redirected and
        isReplayable(req):
-      answer = digestAnswer(client.config.auth, req, head)
+      answer = digestAnswer(req.settings.auth, req, head)
       if answer.len > 0:
         fetched.abort()
         continue
     let location = head.headers.get("location")
     if client.jar.isNil or
-       not shouldFollowRedirect(head.status, hops, client.config.redirectLimit, location):
+       not shouldFollowRedirect(head.status, hops, req.settings.redirectLimit, location):
       return fetched
     let keepsBody = preservesBody(head.status, req.verb)
     if keepsBody and not isReplayable(req): return fetched
@@ -232,7 +243,7 @@ proc deliverWhole(resp: Response, sink: BodySink): Future[Response] {.async.} =
 
 proc sendOnce(client: Navi, req: Request, scope: Scope, userSink: BodySink,
               gate: SinkGate): Future[Response] {.async.} =
-  let fetched = await client.exchange(req, scope, client.config.maxResponseBytes)
+  let fetched = await client.exchange(req, scope, req.settings.maxResponseBytes)
   return await fetched.receive(userSink, gate)
 
 proc runCore(client: Navi, req: Request, scope: Scope,
@@ -247,7 +258,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   scope.ignore(client.closing)
   var resp: Response
   var attempt = 0
-  let policy = client.config.retry
+  let policy = req.settings.retry
   # A producer is drained before the request is sent, so its body could be sent again. It is
   # not, as on the native clients: code that relies on that must not send twice here (#613).
   let replayable = isReplayable(req)
@@ -257,12 +268,12 @@ proc runCore(client: Navi, req: Request, scope: Scope,
     gate.retryReplayable = replayable
     gate.retryVerb = req.verb
     gate.policy = policy
-    gate.wantsThrow = client.config.wantsThrow
-    gate.http = client.config.http
+    gate.wantsThrow = req.settings.wantsThrow
+    gate.http = req.settings.http
   while true:
     if gate != nil: gate.attempt = attempt
     var failed = false
-    let trying = scope.within(client.config.attemptMs)      # (#375)
+    let trying = scope.within(req.settings.attemptMs)      # (#375)
     try:
       trying.check()
       resp = await trying.run(client.sendOnce(req, trying, userSink, gate))
@@ -273,10 +284,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
       if gate != nil and gate.fed: rethrow e
       # The same request would be refused again, and get the same response.
       if e of ValueError or e.isFinal: rethrow e
-      # The policy loop, as on native: an idempotent verb via `isRetryableVerb`, any verb
-      # when `replayableAnyMethod` holds (a keyed keep-alive race).
-      if not shouldRetryAfterError(attempt, replayable, replayableAnyMethod(req, e),
-                                   req.verb, policy):
+      if not shouldRetryAfterError(attempt, replayable, req.verb, policy):
         rethrow e   # not retryable: propagate the fetch error
       failed = true
     finally:
@@ -289,14 +297,14 @@ proc runCore(client: Navi, req: Request, scope: Scope,
     let backoff = backoffWithinDeadline(scope.deadline, backoffMs(attempt, resp, policy))
     if backoff < 0:
       if not failed: break
-      raiseTotalTimeout(client.config)
+      raiseTotalTimeout(req.settings)
     var closing = 0                  # the client's `close` ends the wait, and the request
     try:
       await scope.sleep(backoff, proc (wake: proc ()) =
         closing = client.closing.armHook(proc () {.gcsafe, raises: [].} =
           {.cast(gcsafe), cast(raises: []).}: wake()))
     finally: client.closing.disarmHook(closing)
-  if client.config.wantsThrow and not resp.ok:
+  if req.settings.wantsThrow and not resp.ok:
     raiseHttpError(req, resp)     # HttpError carries the buffered body
   # Delivery-rule fallback: deliver a surfaced final body that was buffered (a gate
   # miss, e.g. a retry-budget-exhausted final with throwHttpErrors off) to the sink in
@@ -317,21 +325,47 @@ proc cookies*(client: Navi): seq[StoredCookie] =
   if client.jar.isNil: return @[]
   for c in client.jar: result.add c
 
+proc runRest(ctx: NaviContext): Future[void] {.async.} =
+  ## The rest of the chain, or the request.
+  if ctx.idx >= ctx.chain.len:
+    ctx.req.attach ctx.exchange
+    ctx.req.attach ctx.settings
+    ctx.res = await runCore(ctx.clientv, ctx.req, ctx.scope, ctx.userSink, ctx.gate)
+  else:
+    let at = ctx.idx
+    let outer = ctx.step
+    inc ctx.idx
+    ctx.step = Step()
+    try: await ctx.chain[at](ctx)
+    except:  # noqa: bare - see jserrors
+      let e = getCurrentException()
+      if e != nil and e of CallEnded: ctx.scope.check()
+      raise
+    finally:
+      ctx.idx = at
+      ctx.step = outer
+
 proc next*(ctx: NaviContext): Future[void] {.async.} =
   ## Run the rest of the chain: the next middleware, or -- once they are
   ## exhausted -- the request itself. The outcome lands in `ctx.res`.
   ## A middleware may call it again, to retry for one: the same rest runs once more.
   ## Not before the first call has ended, though: there is one `ctx` for all of them.
-  ctx.scope.check()            # a middleware may have taken its time
-  let mws = ctx.clientv.config.middleware
-  if ctx.idx >= mws.len:
-    ctx.req.attach ctx.exchange
-    ctx.res = await runCore(ctx.clientv, ctx.req, ctx.scope, ctx.userSink, ctx.gate)
-  else:
-    let at = ctx.idx
-    inc ctx.idx
-    try: await mws[at](ctx)
-    finally: ctx.idx = at
+  ##
+  ## Once `timeouts.total` is up or the call was cancelled it only raises, and the call ends
+  ## with that error whatever the middleware does. One that asks yet again is ended.
+  let step = ctx.step
+  let told = step.told
+  # A loop around this may do so without any wait but for promises that are settled, and
+  # the runtime fires no timer before the last of those is through.
+  if step.asked: await sleep(step.pauseMs)
+  step.asked = true
+  try:
+    if ctx.scope.why == nil: await ctx.runRest()
+    elif told:
+      step.pauseMs = max(10, min(2 * step.pauseMs, high(int32).int))
+      rethrow newError(CallEnded, "navi: the call is over")
+    else: ctx.scope.check()
+  finally: step.told = ctx.scope.why != nil
 
 proc runChain(ctx: NaviContext): Future[Response] {.async.} =
   await ctx.next()
@@ -386,11 +420,14 @@ proc perform(client: Navi, verb: HttpVerb, target: string, headers: Headers,
              form, params: seq[(string, string)], scope: Scope,
              userSink: BodySink, gate: SinkGate): Future[Response] {.async.} =
   ## The work of a `request` within its `scope`.
+  let chain = client.config.middleware     # as it is now: draining the producer may take long
   var req = await client.prepare(verb, target, headers, body, asyncStream, form, params,
                                  scope)
-  if client.config.middleware.len == 0:
+  if chain.len == 0:
     return await runCore(client, req, scope, userSink, gate)
+  let settings = req.callSettings
   return await runChain(NaviContext(req: move(req), clientv: client, scope: scope,
+                                    chain: chain, settings: settings, step: Step(),
                                     userSink: userSink, gate: gate,
                                     exchange: newExchange(nil, not userSink.isNil)))
 
@@ -529,7 +566,7 @@ proc openStream(client: Navi, verb: HttpVerb, target: string, headers: Headers,
                 params: seq[(string, string)], scope: Scope): Future[Fetched] {.async.} =
   ## The work of `stream` within its `scope`.
   let req = await client.prepare(verb, target, headers, body, asyncStream, @[], params, scope)
-  return await client.exchange(req, scope, client.config.maxResponseBytes)
+  return await client.exchange(req, scope, req.settings.maxResponseBytes)
 
 proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Headers,
                     params: seq[(string, string)], cancel: CancelToken,

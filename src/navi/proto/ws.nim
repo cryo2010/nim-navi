@@ -146,7 +146,7 @@ proc wsExtraFields*(headers: Headers): seq[(string, string)] =
        lk in ["host", "proxy-authorization", "content-length", "http2-settings",
               "sec-websocket-key", "sec-websocket-accept",
               "sec-websocket-version"]: continue
-    result.add((lk, v))
+    result.add((lk, v.strip(chars = blanks)))       # as for a request
   result.add(("sec-websocket-version", wsVersion))
 
 proc checkHandshake*(u: Url, headers: Headers) =

@@ -16,3 +16,20 @@ template step(name, body: untyped) =
 proc nap(ms: int) {.async.} = await sleepAsync(ms.milliseconds)
 
 include ./dropped_spec
+
+suite "an open that is cancelled (chronos)":
+  test "a stream that has opened by then is closed, and not left to the garbage collector":
+    scenario:
+      let origin = startOrigin(tls = false)
+      let api = newApi()
+      let before = live.load
+      # The cancellation has to come between the end of the open and that of `stream`.
+      for i in 1 .. 80:
+        let opening = api.stream.get(origin & "/endless")
+        for _ in 0 .. i mod 13: await sleepAsync((i * 37 mod 150).microseconds)
+        await opening.cancelAndWait()
+        if opening.completed: await opening.value.close()
+      for _ in 1 .. 300:
+        if live.load > before: await nap(10)
+      check live.load <= before
+      await api.close()

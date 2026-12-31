@@ -9,13 +9,15 @@ proc appendMappedHeaders(result: var seq[HeaderPair], headers: Headers) =
   ## (RFC 9113 8.2.2, RFC 9114 4.2): the connection-specific fields, any field a
   ## `Connection` header nominates, a user pseudo-header (name starting ':', which would land after the
   ## regular fields and be malformed), and a `TE` that is not exactly "trailers".
+  ## A blank at either end of a value goes too: http/1.1 has the receiver ignore it, here it
+  ## makes the message malformed (RFC 9113 8.2.1).
   ##
   ## A caller's `content-length` is dropped too: `appendRequestFields` adds the right one.
   var nominated: seq[string]
   for (name, value) in headers.pairs:
     if name.toLowerAscii == "connection":
       for tok in value.split(','):
-        let t = tok.strip(chars = {' ', '\t'}).toLowerAscii
+        let t = tok.strip(chars = blanks).toLowerAscii
         if t.len > 0: nominated.add t
   for (name, value) in headers.pairs:
     let lower = name.toLowerAscii
@@ -24,7 +26,8 @@ proc appendMappedHeaders(result: var seq[HeaderPair], headers: Headers) =
     if lower in connectionFields or
        lower in ["host", "proxy-authorization", "content-length"]: continue
     if lower in nominated: continue
-    if lower == "te" and value.strip(chars = {' ', '\t'}).toLowerAscii != "trailers": continue
+    let value = value.strip(chars = blanks)
+    if lower == "te" and value.toLowerAscii != "trailers": continue
     result.add((lower, value))
 
 proc appendRequestFields(result: var seq[HeaderPair], req: Request) =
@@ -61,10 +64,10 @@ proc h2TrailerList*(trailers: Headers): seq[HeaderPair] =
   ## Request trailer fields as HPACK pairs (lowercased names). Pseudo-headers and
   ## fields that are meaningless or forbidden in a trailer section (framing,
   ## routing, and `Trailer` itself, RFC 9110 6.5.1) are dropped -- through the shared
-  ## `isForbiddenTrailer`, which h1 and h3 filter with too (#296).
+  ## `isForbiddenTrailer`, which h1 filters with too (#296). For h3 as well.
   for (name, value) in trailers.pairs:
     if isForbiddenTrailer(name): continue
-    result.add((name.toLowerAscii, value))
+    result.add((name.toLowerAscii, value.strip(chars = blanks)))
 
 proc h2TrailerList*(req: Request): seq[HeaderPair] = h2TrailerList(req.trailers)
 

@@ -44,16 +44,16 @@ type H2Turn = object
                      ## for, until `ends`
   ends: MonoTime
 
-proc gateOf(client: Navi, item: BatchItem, ends: RetryDeadline): SinkGate =
+proc gateOf(item: BatchItem, ends: RetryDeadline): SinkGate =
   ## What `performRequest` and `followRedirects` tell the transport, for one of a batch.
   ##
   ## With a deadline it depends on the others as well whether there is time for a retry, and
   ## if not, the caller gets the response after all. So a body that does end soon is kept.
-  SinkGate(attempt: item.attempt, policy: client.config.retry, ends: ends,
+  SinkGate(attempt: item.attempt, policy: item.req.settings.retry, ends: ends,
            retryReplayable: isReplayable(item.req), retryVerb: item.req.verb,
-           hops: item.hops, redirectLimit: client.config.redirectLimit,
+           hops: item.hops, redirectLimit: item.req.settings.redirectLimit,
            hopReplayable: isReplayable(item.req), hopVerb: item.req.verb,
-           digestReady: client.config.auth.kind == akDigest and
+           digestReady: item.req.settings.auth.kind == akDigest and
              not item.req.headers.contains("authorization") and
              originKey(item.req.url) == item.origin)
 
@@ -181,13 +181,13 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
   let url0 = req0.url
   let proxy = resolveProxy(client.config, url0)
   let key = connKey(url0, proxy)
-  client.config.enforceCleartext(url0)
+  req0.settings.enforceCleartext(url0)
   let budgetMs = totalMsFor(client.config, req0)
   let deadline = deadlineAfter(budgetMs)
   var open: seq[int]
   for k in 0 ..< members.len: open.add k
   var gates: seq[SinkGate]
-  for m in members: gates.add client.gateOf(items[m], ends)
+  for m in members: gates.add gateOf(items[m], ends)
   var firstTry = true
 
   while open.len > 0:
@@ -196,7 +196,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
     var fault: ref CatchableError
     let leftMs = if budgetMs > 0: remainingMs(deadline) else: 0
     if firstTry:
-      (pooled, pc) = client.takeIdle(key)
+      (pooled, pc) = client.takeIdle(key, req0.settings.http)
       firstTry = false
     try:
       if budgetMs > 0 and leftMs <= 0:
@@ -206,7 +206,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
         # opened with, honoring navi's live-config contract (issue #360).
         rearm(pc.transport, client.config.readMs, leftMs)
       else:
-        pc = PooledConn[Conn](transport: client.dial(url0, proxy, leftMs))
+        pc = PooledConn[Conn](transport: client.dial(req0, proxy, leftMs))
       connected = true
       try:
         if not pooled and pc.transport.protocol == "h2":
@@ -260,11 +260,12 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
   let deadline = initRetryDeadline(client.config.totalMs)
   if client.config.middleware.len > 0:
     for i, target in targets:
-      let ctx = NaviContext(req: buildRequest(client.config, GET, target),
-                        clientv: client, deadline: deadline,
+      let req = buildRequest(client.config, GET, target)
+      let ctx = NaviContext(req: req, clientv: client, deadline: deadline,
+                        chain: client.config.middleware, settings: req.callSettings,
                         exchange: newExchange(nil))
       try:
-        ctx.next()
+        ctx.run()
         result[i] = ctx.res
       except HttpError as e:
         result[i] = e.response          # keep parallel's non-throwing contract
@@ -318,8 +319,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
           # Policy as in `performRequest`.
           let e = raw[k].error
           if e.isFinal or
-             not shouldRetryAfterError(item.attempt, isReplayable(item.req),
-                                       replayableAnyMethod(item.req, e), item.req.verb,
+             not shouldRetryAfterError(item.attempt, isReplayable(item.req), item.req.verb,
                                        client.config.retry): raise e
           again(item)
           backoff = max(backoff, backoffMs(item.attempt, Response(), client.config.retry))

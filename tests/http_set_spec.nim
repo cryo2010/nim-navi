@@ -71,3 +71,19 @@ suite "a set that the server does not speak, " & backendName:
     check sync(api.get(url)).body == "ok"
     sync api.close()
     peer.stop()
+
+  when backendName != "sync":
+    test "requests that share a connect should each go by their own set":
+      for (first, then) in [({H1, H2}, {H2}), ({H2}, {H1, H2})]:
+        let peer = startPeer(pkHttp, "valid")
+        let url = "https://127.0.0.1:" & $peer.port & "/"
+        let api = only(first)
+        let one = api.get(url)
+        api.config.http = then
+        let two = api.get(url)                # joins the connect of `one`
+        let (served, not2) = if H1 in first: (one, two) else: (two, one)
+        check refused(not2)
+        check sync(served).body == "ok"
+        check peer.requests == 1
+        sync api.close()
+        peer.stop()

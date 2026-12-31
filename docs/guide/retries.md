@@ -14,10 +14,13 @@ Only idempotent verbs are retried by default: `GET`, `HEAD`, `PUT`, `DELETE` and
 
 ```nim
 api.config.retry.limit = 5                 # attempts after the first; 0 disables retries
-api.config.retry.methods = {GET, HEAD}     # verbs that may be retried
+api.config.retry.methods = {GET, HEAD}     # the only verbs that are retried
 api.config.retry.statuses = @[429, 503]    # statuses that trigger a retry
 api.config.retry.maxDelay = 30_000         # longest wait between attempts, in ms
 ```
+
+An `Idempotency-Key` header does not make `limit` apply to another verb. To have such a `POST` retried, add
+`POST` to `methods`.
 
 `maxDelay` also clamps `Retry-After`, so a server cannot park the client for hours. With 0 there is no wait at
 all.

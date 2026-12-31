@@ -35,10 +35,10 @@ proc rateLimit*(perSec: float, burst = 0): NaviMiddleware =
     var waited = false
     while true:
       throwIfCancelled(ctx.exchange.cancel)
-      if ctx.deadline.isSpent: raiseTotalTimeout(ctx.client.config)
+      if ctx.deadline.isSpent: raiseTotalTimeout(ctx.settings[])
       let ms = bucket.take(waited)
       if ms == 0: break
-      if ms >= ctx.deadline.remainingMs: raiseTotalTimeout(ctx.client.config)
+      if ms >= ctx.deadline.remainingMs: raiseTotalTimeout(ctx.settings[])
       sleep(min(ms, maxPauseMs))
       waited = true
     ctx.next()
