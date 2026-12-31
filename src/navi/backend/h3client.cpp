@@ -1463,8 +1463,12 @@ bool apply_client_cert(SSL_CTX *ctx, const NaviH3Tls *t) {
          use_key_pem(ctx, is_set(t->key_pem) ? t->key_pem : t->cert_pem, t->password);
   } else {
     const char *keyPath = is_set(t->key_file) ? t->key_file : t->cert_file;
-    ok = SSL_CTX_use_certificate_chain_file(ctx, t->cert_file) == 1 ||
-         SSL_CTX_use_certificate_file(ctx, t->cert_file, SSL_FILETYPE_ASN1) == 1;
+    // The PEM text goes through the same check as certPem, as it does in openssl_ctx.
+    std::string file;
+    ok = read_whole_file(t->cert_file, file) &&
+         (file.find("-----BEGIN") != std::string::npos
+              ? use_cert_chain_pem(ctx, file, t->cert_file)
+              : SSL_CTX_use_certificate_file(ctx, t->cert_file, SSL_FILETYPE_ASN1) == 1);
     if (ok)
       ok = SSL_CTX_use_PrivateKey_file(ctx, keyPath, SSL_FILETYPE_PEM) == 1 ||
            use_key_der_file(ctx, keyPath, t->password);

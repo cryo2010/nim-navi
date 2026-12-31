@@ -273,6 +273,9 @@ proc runMatrix(ca: string) =
 
   check "a config that OpenSSL would only read in part: refused, nothing sent":
     const damaged = "-----BEGIN CERTIFICATE-----\nMIIBgarbage\n-----END CERTIFICATE-----\n"
+    let headless = getTempDir() / "navi_headless.pem"    # its second one has no first line
+    writeFile(headless, readFile(getEnv("NAVI_H3V_CLIENT") & ".pem") &
+                        damaged[damaged.find('\n') + 1 .. ^1])
     discard seenByOrigins(0):
       for (tls, why) in {TlsConfig(caFile: ca & "\0x"): "NUL in TlsConfig.caFile",
           TlsConfig(caFile: ca, password: "secret\0x"): "NUL in TlsConfig.password",
@@ -280,6 +283,8 @@ proc runMatrix(ca: string) =
           TlsConfig(caFile: ca, certPem: readFile(getEnv("NAVI_H3V_CLIENT") & ".pem") & damaged,
                     keyPem: readFile(getEnv("NAVI_H3V_CLIENT") & ".key")):
             "damaged certificate in TlsConfig.certPem",
+          TlsConfig(caFile: ca, certFile: headless, keyFile: getEnv("NAVI_H3V_CLIENT") & ".key"):
+            "damaged PEM block in " & headless,
           TlsConfig(caBundle: readFile(ca) & "-----BEGIN CERTIFICATE-----\nMIIB"):
             "damaged PEM block in TlsConfig.caBundle"}:
         let outcome = outcomeOf exchange(valid, tls)
