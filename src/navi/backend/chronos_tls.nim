@@ -56,6 +56,8 @@ when defined(ssl):
   const maxEncrypt = 1 shl 20
     ## How much to encrypt before sending it: the memory BIO in between holds all of it
     ## (and at most about 1.5 GB), and SSL_write takes a C int.
+  const maxUnsent = 65536
+    ## How much the read path may have queued for a writer to send before it waits.
   const closeNotifyMs = 1000
     ## upper bound on pushing the close_notify alert out in `close`, so a peer that
     ## has stopped reading cannot stall a teardown
@@ -122,7 +124,7 @@ when defined(ssl):
     ## Drain the write-BIO under `writeLock`, waiting for the lock if a writer holds
     ## it. Only for paths where that wait is harmless: the handshake (the only task
     ## on the connection; no writer exists yet) and `close` (bounded by its own
-    ## timeout). The read path uses `tryFlushOut` instead.
+    ## timeout). The read path uses `tryFlushOut` instead, up to `maxUnsent`.
     ##
     ## The pending check comes before the acquire. Taking the lock only to find
     ## there is nothing to send is what used to park the h2 mux reader behind every
@@ -339,7 +341,11 @@ when defined(ssl):
         return ""
       case err
       of SSL_ERROR_WANT_READ:
-        await t.tryFlushOut()                # rare post-handshake output, never waiting
+        # Rare post-handshake output, which does not hold up the reads. Unless it piles up:
+        # while a write is stuck, a peer could have any number of KeyUpdates answered into
+        # memory. One that does not read the answers has to wait with its next ones.
+        if bioCtrlPending(t.wbio) > maxUnsent: await t.flushOut()
+        else: await t.tryFlushOut()
         if not await t.moreInput(): return ""   # peer closed: EOF for the parser
       of SSL_ERROR_WANT_WRITE:
         # Unreachable with a memory write-BIO, which grows instead of filling up.

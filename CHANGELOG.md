@@ -14,7 +14,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   from ever timing out, and stopped the whole event loop on asyncdispatch and chronos, even
   from an idle pooled connection. During the handshake no key is needed for that, so anyone
   on the network path could do it. All native clients now interrupt OpenSSL after a while,
-  look at the timeouts, and let other tasks run (#632).
+  look at the timeouts, and let other tasks run. On chronos the answers to KeyUpdates no
+  longer pile up in memory while a write is stuck (#632).
 - **A server refused by `pinnedKeys` or `verifyCallback` no longer gets the client
   certificate.** Over HTTP/1.1 and HTTP/2 both ran after the handshake, when it had been sent
   already. They now run inside it, as they did over HTTP/3 (#637).

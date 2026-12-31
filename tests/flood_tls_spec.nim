@@ -46,6 +46,18 @@ suite "a flood of TLS records without data, " & backendName:
     sync api.close()
     peer.stop()
 
+  test "a response behind them should arrive, though nothing comes after it":
+    # It is in memory by the time that OpenSSL is interrupted, and the socket is empty.
+    if not canFloodKeys(): skip()
+    else:
+      let peer = startPeer(pkHopBurst, "valid")
+      var cfg = impatient(read = 5000)
+      cfg.proxy = "https://localhost:" & $peer.port
+      let api = newNavi(cfg)
+      check sync(api.get("https://localhost/")).body == "ok"
+      sync api.close()
+      peer.stop()
+
   test "one instead of a response should not outlast timeouts.read":
     if not canFloodKeys(): skip()
     else:

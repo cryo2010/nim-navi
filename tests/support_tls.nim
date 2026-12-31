@@ -25,7 +25,10 @@ type
     # should take, until the client leaves:
     pkHelloFlood   ## HelloRequests instead of a ServerHello, for which it needs no key
     pkHopFlood     ## the same inside the session of an https:// proxy
-    pkKeyFlood     ## KeyUpdates after a TLS 1.3 handshake, `keyFloodBytes` of them
+    pkKeyFlood     ## KeyUpdates after a TLS 1.3 handshake, `keyFloodRecords` of them
+    pkAskFlood     ## the same, and each asks for one back, which it does not read
+    pkHopBurst     ## an https:// proxy and the target behind it: a response after KeyUpdates,
+                   ## all of it in one record of the proxy's session, and then silence
 
   PeerCtx = object
     fd: SocketHandle
@@ -172,15 +175,15 @@ proc canFloodKeys*(): bool =
   let api = keyFloodApi()
   not (api.keyUpdate.isNil or api.setWbio.isNil or api.padTo.isNil)
 
-proc keyUpdates*(ssl: SslPtr, count: int): string =
-  ## The records of `count` KeyUpdates of the server `ssl`, whose handshake is over. What
-  ## it writes goes nowhere from now on.
+proc keyUpdates*(ssl: SslPtr, count: int, ask = false): string =
+  ## The records of `count` KeyUpdates of the server `ssl`, whose handshake is over, which
+  ## `ask` the client for one of its own. What it writes goes nowhere from now on.
   let api = keyFloodApi()
   let sink = bioNew(bioSMem())
   api.setWbio(ssl, sink)
   var chunk = newString(1 shl 20)
   for i in 1 .. count:
-    doAssert api.keyUpdate(ssl, 0) == 1 and sslDoHandshake(ssl) == 1
+    doAssert api.keyUpdate(ssl, cint(ord(ask))) == 1 and sslDoHandshake(ssl) == 1
     if i mod 256 == 0 or i == count:
       while (let n = bioRead(sink, cast[cstring](addr chunk[0]), chunk.len.cint); n > 0):
         result.add chunk[0 ..< n]
@@ -206,6 +209,33 @@ proc floods(client: Socket, start: MonoTime) =
   while (getMonoTime() - start).inMilliseconds < clientPatienceMs and
         client.sendAll(helloRequests): discard
 
+proc serveBurst(ctx: SslContext, outer: Socket) =
+  ## What `pkHopBurst` does once `outer`, its session as a proxy, is a tunnel.
+  let ssl = SSL_new(ctx.context)
+  defer: SSL_free(ssl)
+  let input = bioNew(bioSMem())
+  let output = bioNew(bioSMem())
+  sslSetBio(ssl, input, output)
+  sslSetAcceptState(ssl)
+  var buf: array[16_000, char]           # fits in one record
+  proc flush() =
+    let n = bioRead(output, cast[cstring](addr buf[0]), buf.len.cint)
+    if n > 0: outer.send(buf[0 ..< n].join, flags = {})
+  template until(done: bool) =
+    while not done:
+      flush()
+      var byte: char
+      if outer.recv(addr byte, 1) != 1: raise newException(IOError, "the client hung up")
+      discard bioWrite(input, cast[cstring](addr byte), 1)
+  until sslDoHandshake(ssl) == 1
+  until SSL_read(ssl, addr buf[0], buf.len) > 0
+  flush()
+  let api = keyFloodApi()
+  for _ in 1 .. 200: doAssert api.keyUpdate(ssl, 0) == 1 and sslDoHandshake(ssl) == 1
+  let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+  doAssert SSL_write(ssl, answer.cstring, answer.len.cint) == answer.len
+  flush()
+
 proc serveTls(ctx: SslContext, client: Socket, peer: PeerCtx): tuple[shook, left: bool] =
   ## Answer one client: handshake, then hold the connection until it hangs up. Tells
   ## whether the handshake completed and whether the client ever left. A failure is the
@@ -230,8 +260,13 @@ proc serveTls(ctx: SslContext, client: Socket, peer: PeerCtx): tuple[shook, left
         discard client.recv(addr byte, 1)      # anything sooner is no part of the tunnel
         while (getMonoTime() - start).inMilliseconds < clientPatienceMs:
           client.send(helloRequests, flags = {})   # or it goes on without the client
-      of pkKeyFlood:
-        if client.sendAll(client.sslHandle.keyUpdates(keyFloodRecords)):
+      of pkHopBurst:
+        while client.recvLine() notin ["\r\n", ""]: discard
+        client.send("HTTP/1.1 200 OK\r\n\r\n", flags = {})
+        ctx.serveBurst(client)
+        while client.recv(addr byte, 1) > 0: discard
+      of pkKeyFlood, pkAskFlood:
+        if client.sendAll(client.sslHandle.keyUpdates(keyFloodRecords, peer.kind == pkAskFlood)):
           discard peer.drained[].fetchAdd(1)
         while recv(client.getFd, cast[cstring](addr byte), 1, 0'i32) > 0: discard
       else:
@@ -278,7 +313,7 @@ proc servePeer(ctx: PeerCtx) {.thread.} =
         if ctx.kind == pkAskCert:
           certsSeen = ctx.certs
           SSL_CTX_set_verify(tls.context, SSL_VERIFY_PEER, takeAnyCert)
-        elif ctx.kind == pkKeyFlood:
+        elif ctx.kind in {pkKeyFlood, pkAskFlood}:
           discard keyFloodApi().padTo(tls.context, csize_t(keyFloodRecordBytes))
       while true:
         let client = server.acceptFrom(ctx.domain)
@@ -463,7 +498,7 @@ proc sawClientCert*(peer: TlsPeer): bool = peer.certs.load > 0
   ## Whether a client has shown a `pkAskCert` peer its certificate.
 
 proc floodTaken*(peer: TlsPeer): bool = peer.drained.load > 0
-  ## Whether a client has read all that a `pkKeyFlood` peer sends.
+  ## Whether a client has read all that a `pkKeyFlood` or `pkAskFlood` peer sends.
 
 proc join(peer: TlsPeer) =
   ## End the peer's thread and only then let go of what it was using.
