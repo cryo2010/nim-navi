@@ -1153,7 +1153,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
             var chunk: string
             {.cast(gcsafe).}:
               {.cast(raises: [CatchableError]).}:
-                chunk = await producer()
+                holdingDefects: chunk = await producer()
             if chunk.len == 0: break
             buffered.add chunk
           h3rq.body = buffered
