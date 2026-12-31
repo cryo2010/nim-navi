@@ -1388,6 +1388,22 @@ proc duplexSpec(leg: Leg) =
               discard await newApi(leg).get("/release/" & id)
               await api.close()
 
+      test "a server that takes no more of the body is a timeout, not a cut response (#660)":
+        # navi closes the connection then. Over TLS that woke the read before the write had
+        # reported why, and the read took it for the server's doing.
+        scenario:
+          let api = newApi(leg, readMs = 500)
+          let id = fresh()
+          let sr = await api.stream(POST, "/stall/" & id,
+                                    body = blobs(400, repeat('x', 70_000)))
+          check (await sr.readChunk()) == "hi"
+          for _ in 1 .. 2: check sr.readError.startsWith("TimeoutError: ")
+          let why = firstLine(failureOf(block:
+            discard await api.post("/stall/" & id, body = blobs(400, repeat('x', 70_000)))))
+          check why.startsWith("TimeoutError: ")
+          discard await newApi(leg).get("/release/" & id)
+          await api.close()
+
       test "the read timeout does not count the time a server takes over a big chunk":
         scenario:
           let api = newApi(leg, readMs = 1_000)

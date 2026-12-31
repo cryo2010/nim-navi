@@ -217,6 +217,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   gzip, and cut them. Both are now removed, as `Content-Encoding` is for buffered responses.
   `navi/js` did it for those too, since `fetch` leaves the headers alone. With `decompress`
   off, a sink over h2 on the async clients keeps them for the body of an `HttpError` (#661).
+- **chronos: an upload whose server takes nothing more is a `TimeoutError` over TLS too.** It
+  was reported as a truncated response, as if the server had closed the connection (#660).
 - **A sink or body producer of the sync client can use the client.** It did not compile, as
   its calls were declared to raise any `Exception`. `request(GET, url, sink = ...)` no longer
   needs the headers and the body spelled out, and the first streaming example of the README

@@ -28,6 +28,8 @@ type
     ## The writes of one transport, in the order they were started.
     last: Future[void]      ## the pump of the latest one
     ended*: WriteEnd
+    stalledMs*: int         ## a write has closed the transport, because the peer took nothing
+                            ## for this long; 0 if none has
 
 when not defined(windows):
   proc room(transport: StreamTransport): Future[void] =
@@ -112,6 +114,7 @@ proc boundedWrite*(transport: StreamTransport, data: ref string, stallMs: int,
       else:
         while not await sending.withinMs(limit.waitMs):
           if limit.stalled(queue, fd):
+            queue.stalledMs = stallMs
             transport.close()
             raise newException(response.TimeoutError, writeTimeoutMsg(stallMs))
     finally: endWait(queue, wait)

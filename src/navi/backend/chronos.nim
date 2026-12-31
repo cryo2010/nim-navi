@@ -568,6 +568,12 @@ proc quiet*(c: Conn): bool {.raises: [].} =
     if not c.tls.isNil: return c.tls.quiet()
   c.transport.waiting() == inNothing
 
+proc checkOurClose(c: Conn, read: string) =
+  ## Raise if a write that timed out is what has ended the stream. Its close wakes the read
+  ## first, for which it is no more than an end that the peer might have made.
+  if read.len == 0 and c.waits.stalledMs > 0:
+    raise newException(response.TimeoutError, writeTimeoutMsg(c.waits.stalledMs))
+
 proc recvSome*(c: Conn): Future[string] {.async.} =
   ## One chunk; "" means the peer closed. Bounded by `readMs` (the per-read stall
   ## timeout) when set; on expiry the read is cancelled and TimeoutError is raised
@@ -594,6 +600,7 @@ proc recvSome*(c: Conn): Future[string] {.async.} =
       await noCancel readFut.cancelAndWait()
       raise e
   result = await readFut
+  c.checkOurClose(result)
   if parks: sliceRestart()       # the read waited on the loop: a fresh slice
 
 proc recvKept*(c: Conn): Future[string] {.async.} =
@@ -603,6 +610,7 @@ proc recvKept*(c: Conn): Future[string] {.async.} =
   let readFut = c.startRead()
   let parks = not readFut.finished
   result = await readFut
+  c.checkOurClose(result)
   if parks: sliceRestart()
 
 proc readLimit*(c: Conn): ReadLimit = unsent.startRead(c.waits, SocketHandle(c.transport.fd), c.readMs)
@@ -632,7 +640,9 @@ proc recvWithin*(c: Conn, ms: int): Future[tuple[timedOut: bool, data: string]] 
     if not c.parked.isNil: c.parked.fut = readFut
     return (true, "")
   timer.cancelSoon()               # the loser: drop it from the timer heap
-  return (false, await readFut)
+  let data = await readFut
+  c.checkOurClose(data)
+  return (false, data)
 
 proc discardParked(c: Conn) =
   ## Retire a parked read on teardown: nobody will await it, so cancel it rather
