@@ -612,7 +612,8 @@ is dialled, and is not retried. `request`, `stream`, `sse` and `parallel` take `
 `https`; `websocket` takes `ws` and `wss` as well. The URL must name a host (`https:///path`
 does not), and a port must be a number from 1 to 65535. A host must not contain a blank, a
 control character or any of `\ % " < > @ ^ { | }` or a backtick, only an IPv6 address may
-stand in brackets, and a user name or password needs `%5B` and `%5D` for its own. The same
+stand in brackets, without a zone (`fe80::1%en0`), and a user name or password needs `%5B`
+and `%5D` for its own and cannot contain CR, LF, NUL or `\`. The same
 goes for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is
 not followed. A target without a scheme is resolved against `prefixUrl`; without that, only
 a web page's own URL can complete it (`navi/js`). There the runtime reads the `Location` of a

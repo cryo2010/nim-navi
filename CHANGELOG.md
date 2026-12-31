@@ -8,6 +8,8 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Security
+- **CR, LF or NUL in the user name or password of a URL raises `UrlError`.** They were
+  dropped with the rest of it, while other programs read such a URL differently (#640).
 - **A URL that is not `http` or `https` is no longer sent in cleartext.** `request`,
   `stream`, `sse` and `parallel` took any scheme, `wss` and `ftp` too, for plain HTTP on
   port 80, and followed a redirect to one. They now raise `UrlError`, a `ValueError`,
@@ -202,6 +204,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **An IPv6 zone in a URL raises `UrlError`.** `http://[fe80::1%25en0]/` was accepted, but the
+  zone was ignored for the connect and sent to the server in the `Host` header (#635).
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that
