@@ -46,6 +46,9 @@ type H2Turn = object
 
 proc gateOf(client: Navi, item: BatchItem, ends: RetryDeadline): SinkGate =
   ## What `performRequest` and `followRedirects` tell the transport, for one of a batch.
+  ##
+  ## With a deadline it depends on the others as well whether there is time for a retry, and
+  ## if not, the caller gets the response after all. So a body that does end soon is kept.
   SinkGate(attempt: item.attempt, policy: client.config.retry, ends: ends,
            retryReplayable: isReplayable(item.req), retryVerb: item.req.verb,
            hops: item.hops, redirectLimit: client.config.redirectLimit,
@@ -115,7 +118,10 @@ proc runH2(client: Navi, pc: PooledConn[Conn], fresh: bool, items: seq[BatchItem
       var finished: seq[uint32]
       for sid, t in inFlight.mpairs:
         if h2.streamDone(sid):
-          if t.passing: discard h2.takeResponse(sid)
+          if t.passing:
+            var whole: BatchOutcome
+            h2.settle(sid, whole)
+            if whole.arrived: outcomes[t.k].resp = move whole.resp
           else: h2.settle(sid, outcomes[t.k])
           finished.add sid
         elif h2.hasPassed(sid, t, gates[t.k], outcomes[t.k]):
@@ -141,13 +147,16 @@ proc runH1(client: Navi, conn: Conn, items: seq[BatchItem], members, open: seq[i
     var parser: H1Parser
     try:
       let d = h1OpenDuplex(conn, req, newUpload(req), streaming = false, parser)
-      let dropped = gates[k].superseded(parser.status, parser.toResponse())
-      if dropped: result.reusable = d.h1Discard(parser)
+      var dropped = gates[k].superseded(parser.status, parser.toResponse())
+      if dropped:
+        result.reusable = d.h1Discard(parser)
+        dropped = not parser.finished
       else:
         h1DrainBody(d, parser, BodySink(nil), result.reusable,
                     client.config.wantsDecompress, client.config.maxResponseBytes)
       result.reusable = d.finish() and d.sent and result.reusable
-      outcomes[k].resp = if dropped: passed(parser.toResponse()) else: parser.takeResponse()
+      outcomes[k].resp = if dropped: passed(parser.toResponse())
+                         else: parser.takeResponse()
     except CatchableError as e:
       outcomes[k].error = e
       return (false, e)

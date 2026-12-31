@@ -35,7 +35,8 @@ type
                                ## connection is kept; on js the fetch body is aborted.
                                ## Always false on a full drain or a buffered request,
                                ## except that a `parallel` which runs out of time before
-                               ## it can retry a response returns that without its body.
+                               ## it can retry a response may have dropped its body: one
+                               ## that is long or slow to end.
     dataCache: ref JsonNode    ## lazily-parsed, cached JSON (see `data`)
 
   HttpError* = object of CatchableError

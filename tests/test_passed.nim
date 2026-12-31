@@ -43,4 +43,8 @@ suite "bodies of responses that are not the last (parallel)":
       api.config.retry.maxDelay = 60_000
       for r in api.parallel([passing & "/slow/302", passing & "/slow/401",
                              passing & "/slow/503/late"]): check r.body == "body"
+      # One that could be retried in time, were it not for another.
+      forget()
+      for r in api.parallel([passing & "/small/503/late", passing & "/small/503"]):
+        check r.status == 503 and r.body == "body" and not r.bodyTruncated
       api.close()

@@ -643,9 +643,9 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
   ## After the policy layer has settled on the surfaced response, if the sink was set,
   ## the body was not already streamed to it (bodyTruncated) and a buffered body
   ## remains, the whole (already decoded) body is delivered in one sink call and the
-  ## body cleared. There is a gate without a sink as well, which tells the transport what
-  ## bodies it need not wait for (`superseded`). So a gate miss (retry-budget-exhausted final, unsupported digest
-  ## algorithm) still delivers the final body exactly once.
+  ## body cleared. So a gate miss (retry-budget-exhausted final, unsupported digest
+  ## algorithm) still delivers the final body exactly once. There is a gate without a sink
+  ## as well, which tells the transport what bodies it need not wait for (`superseded`).
   mixin sleep, BodySink, guardedAttempt
   block:
     var req = req0
@@ -716,9 +716,10 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
       let backoff = backoffWithinDeadline(deadline, backoffMs(attempt, resp, policy))
       # Budget exhausted (or a backoff sleep would overrun it): stop retrying and
       # surface what we have -- the last response if one arrived, else the timeout
-      # matching the async guard's expiry (same TimeoutError/message).
+      # matching the async guard's expiry (same TimeoutError/message). So is a response
+      # whose body was given up for a retry that there is no time for after all.
       if backoff < 0:
-        if gotResp: break
+        if gotResp and not resp.bodyTruncated: break
         raiseTotalTimeout(client.config)
       await sleep(backoff)
     enforceMaxResponse(resp, client.config.maxResponseBytes)
