@@ -152,8 +152,10 @@ template pass(step: Step, abort: CancelToken, work: Future[void]) =
     except CancelledError as e:
       gone = e
       running.cancelSoon()
-      if abort.cancelled and not step.asking: step.leaveSoon()
-      discard await noCancel race(FutureBase(running), FutureBase(step.left))
+      while not (running.finished or step.left.finished):
+        if abort.cancelled and not step.asking: step.leaveSoon()     # maybe only by now
+        discard await noCancel race(FutureBase(running), FutureBase(step.left),
+                                    FutureBase(sleepAsync(graceMs.milliseconds)))
   if gone != nil: raise gone
   if not running.finished: raise newException(RequestCancelledError, "navi: request cancelled")
   await running

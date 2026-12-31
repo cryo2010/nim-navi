@@ -67,6 +67,20 @@ suite "a cancelled caller (chronos)":
       check waited and tries == 2
       await api.close()
 
+  test "one that has ignored the cancellation of an outer middleware does not hold the end up":
+    scenario:
+      middleware(stubborn, ctx):
+        while true:
+          try: await sleepAsync(20.milliseconds)
+          except CatchableError: discard
+      middleware(impatient, ctx):
+        discard await ctx.next().withTimeout(50.milliseconds)
+      let api = newApi(300, impatient, stubborn)
+      let call = api.get(origin & "/ok")
+      check await call.join().withTimeout(5.seconds)
+      check call.failed and call.error of TimeoutError
+      await api.close()
+
   for total in [0, 60_000]:
     test "a reply that comes all the same does not undo it, limit " & $total & " (#649)":
       # An attempt whose last step was not to be cancelled, such as a close.

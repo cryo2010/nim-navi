@@ -130,7 +130,8 @@ proc refreshToken(ctx: NaviContext): Future[void] {.async.} =
 - Once [`timeouts.total`](/guide/timeouts) is up or the call was [cancelled](/guide/cancellation), `next()` only
   raises, and the call ends with that error even if a step catches it and sets `ctx.res`. A loop that goes on after
   every error is ended too, if it catches `CatchableError` and not every `Exception`. On the async clients the call
-  does not wait for a step that is still busy by then.
+  does not wait for a step that is still busy by then. chronos has no way to end such a loop: it is left behind,
+  asleep, and keeps a few kilobytes and the client in memory, so give a loop an end there.
 - It wraps `request()` and the verb procs. It does not apply to `stream()`, `sse()` or `websocket()`, so
   streamed responses are not cached. Neither is a response that goes to a [sink](/guide/downloads), but a hit
   is given to it.
