@@ -705,7 +705,6 @@ proc openConn(s: SseStream, again = false): Future[void] {.async.} =
         "navi: SSE expected Content-Type text/event-stream, got '" & ct & "'")
   except CatchableError as e:
     s.release()
-    if e of TimeoutError: fail(IOError, e.msg)      # as on the native clients
     rethrow e
 
 proc sse*(client: Navi, target: string, verb = GET,
@@ -887,10 +886,10 @@ proc websocket*(client: Navi, url: string,
   ##
   ## Any other scheme, or no host (`wss:///path`), raises `UrlError`, matching the native
   ## clients rather than leaving the runtime to reject it (#435, #507).
-  ## `timeouts.total` bounds the opening.
+  ## `timeouts.total` and `timeouts.attempt` bound the opening, whichever is shorter.
   discard keepAlive
   checkUnsupported(client.config)
-  let scope = newScope(nil, client.closing, client.config.totalMs)
+  let scope = newScope(nil, client.closing, client.config.streamMs)
   try:
     # http(s) for ws(s), as the native clients dial it
     let target = parseWsUrl($join(client.config.prefixUrl, url), relativeOk = true)

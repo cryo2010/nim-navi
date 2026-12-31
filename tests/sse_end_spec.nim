@@ -69,6 +69,20 @@ suite "the end of an event stream (" & sseBackend & ")":
           await s.close()
           await api.close()
 
+  test "a reconnect that can never succeed ends the stream with its error":
+    scenario:
+      let events = answer(200, "Content-Type: text/event-stream\r\n", "data: one\n\n")
+      let peer = startHeads(events, answer(302, "Location: ftp://127.0.0.1/\r\n"), events)
+      let api = newNavi()
+      let s = await api.sse("http://127.0.0.1:" & $peer.port & "/", retryMs = 1, minRetryMs = 1)
+      check (await s.next()).get.data == "one"
+      for _ in 1 .. 2:
+        let why = failureOf: discard await s.next()
+        check "UrlError" in why
+      await s.close()
+      await api.close()
+      check peer.finish().len == 2
+
   test "a stream that the server ends, or the caller closes, has no next event":
     scenario:
       let api = newNavi()

@@ -688,10 +688,15 @@ proc closeOrphanMux(mux: H2Mux) {.async.} =
   try: await mux.close()
   except CatchableError: discard
 
-proc closeEvicted(client: Navi) =
-  ## Close the connections that `popIdle` passed over, and any others that are too old
-  ## (#313), off the request path: the one it returned is checked and should be used at
-  ## once.
+proc takeIdle(client: Navi, origin: string): (bool, PooledConn[Conn]) =
+  ## A pooled http/1.1 connection for `origin`, if there is one that can be used. It is
+  ## checked and should be used at once, so what else there is to close is closed off the
+  ## request path: those that `config.http` does not allow any more, those that were passed
+  ## over, and any others that are too old (#313).
+  while true:
+    result = popIdle(client.pool, origin)
+    if not result[0] or protocolAllowed(client.config.http, plainHttpVersion): break
+    client.trackOrphan(closeQuietly(result[1].transport))
   for dead in reapExpired(client.pool): client.trackOrphan(closeQuietly(dead.transport))
 
 proc dropUnclaimed(client: Navi, sc: SharedConnect, origin: string) =
@@ -710,7 +715,12 @@ proc runConnect(client: Navi, sc: SharedConnect, rq: Request, origin: string,
                              client.config.tls, proxy, @["h2", "http/1.1"],
                              client.config.connectMs, client.config.readMs,
                              abort = sc.stop)
-    if conn.protocol == "h2":
+    try: enforceProtocol(client.config, alpnVersion(conn.protocol))
+    except ProtocolError as e:         # no request may go out over this version
+      sc.error = e
+      await closeQuietly(conn)
+    if sc.error != nil: discard
+    elif conn.protocol == "h2":
       let mux = await newH2Mux(conn, client.sharedConnCap,
                                client.config.wantsDecompress,
                                client.config.h2KeepAliveMs,
@@ -837,6 +847,7 @@ proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySi
   ## awaited pull-based upload producer, streamed up in place of a buffered body.
   ## `userSink`/`gate` (when set) stream the FINAL response body to the caller's gated
   ## sink (the buffered `request()` sink path). `applyProxy` must have run on `req` for `proxy`.
+  client.config.enforceCleartext(req.url)
   let origin = connKey(req.url, proxy)
   let wantH2 = client.config.wantsH2 and req.url.isTls
   client.pruneDeadMuxes()          # evict muxes that died since the last request (#312)
@@ -877,8 +888,7 @@ proc transportInner(client: Navi, req: Request, proxy: ProxyTarget, sink: BodySi
         attempted = true             # loop once more through resolveReusableMux
 
   # 2. A pooled http/1.1 connection.
-  var (found, pc) = popIdle(client.pool, origin)
-  client.closeEvicted()
+  var (found, pc) = client.takeIdle(origin)
   if found:
     # A pooled connection adopts the CURRENT config read timeout, not the one it was
     # opened with, honoring navi's live-config contract (issue #360). The whole-request

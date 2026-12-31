@@ -71,16 +71,20 @@ proc releaseTls*(sessions, contexts: RootRef) =
   when defined(naviHttp3): h3ReleaseTlsContexts(contexts)
 
 when defined(ssl):
+  proc slotFor(cfg: TlsConfig, origin: string, checks: PeerChecks): SessionSlot =
+    let cache = if cfg.wantsResume: cast[TlsSessionCache](cfg.sessionCache) else: nil
+    if not cache.isNil or not checks.isEmpty: result = newSlot(cache, origin, checks)
+
   proc resumeSlot*(cfg: TlsConfig, origin: string): SessionSlot =
-    ## When resumption is on and the client has a session cache, return a slot keyed
-    ## by `origin`; otherwise nil. The context itself is armed once in
-    ## `obtainContext`, so this only mints the per-connection link.
-    if cfg.wantsResume and not cfg.sessionCache.isNil:
-      result = newSlot(cast[TlsSessionCache](cfg.sessionCache), origin)
+    ## What a new connection to `origin` needs beside its SSL: the client's session cache,
+    ## if it resumes sessions, and the pins and callback that the handshake has to apply
+    ## to the server's certificate. nil if there is neither. The context itself is armed
+    ## once in `obtainContext`.
+    slotFor(cfg, origin, cfg.peerChecks)
 
   proc proxyResumeSlot*(cfg: TlsConfig, host: string, port: int): SessionSlot =
-    ## `resumeSlot` for the hop to an https:// proxy. The key can never equal a
-    ## target's "host:port", even when the proxy is also requested as an origin: a
-    ## session made under the proxy's policy (no pins, no callback) must not be offered
-    ## where the target's applies, nor the other way round.
-    resumeSlot(cfg, "proxy " & host & ":" & $port)
+    ## `resumeSlot` for the hop to an https:// proxy, to which the pins and the callback do
+    ## not apply. The key can never equal a target's "host:port", even when the proxy is
+    ## also requested as an origin: a session made under the proxy's policy must not be
+    ## offered where the target's applies, nor the other way round.
+    slotFor(cfg, "proxy " & host & ":" & $port, PeerChecks())

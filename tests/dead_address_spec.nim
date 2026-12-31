@@ -54,6 +54,41 @@ suite "an address that does not connect, " & backendName:
     check "refused" in why.toLowerAscii
     sync api.close()
 
+  test "a WebSocket and an event stream should name the timeout that expired (#633, #634)":
+    # The peer completes the TCP connect and then says nothing, so a TLS handshake or an
+    # answer never comes.
+    let peer = newSocket()
+    peer.bindAddr(Port(0), "127.0.0.1")
+    peer.listen()
+    let origin = "127.0.0.1:" & $peer.getLocalAddr()[1].int
+    var cfg = initNaviConfig()
+    cfg.retry.limit = 0
+    cfg.timeouts.total = 20_000          # what an expiry of the wrong one would name
+    let api = newNavi(cfg)
+    template whyNot(call: untyped): string =
+      block:
+        var why = "it opened"
+        try: discard sync call
+        except CatchableError as e: why = $e.name & ": " & e.msg
+        checkpoint why
+        why
+    api.config.timeouts.attempt = 150
+    for scheme in ["ws://", "wss://"]:
+      let start = getMonoTime()
+      let why = whyNot api.websocket(scheme & origin & "/")
+      check why.startsWith("TimeoutError") and "20000 ms" notin why
+      check (getMonoTime() - start).inMilliseconds < 10_000
+    api.config.timeouts.attempt = 0
+    api.config.timeouts.connect = 160
+    let connecting = whyNot api.sse("https://" & origin & "/")
+    check connecting.startsWith("TimeoutError") and "160 ms" in connecting
+    api.config.timeouts.connect = 0
+    for scheme in ["http://", "https://"]:
+      let why = whyNot api.sse(scheme & origin & "/", idleTimeoutMs = 170)
+      check why.startsWith("TimeoutError") and "45000" notin why
+    sync api.close()
+    peer.close()
+
   when defined(posix):
     test "its socket should be closed with the wait for it (#509)":
       # On asyncdispatch it stayed open until the system gave up, after minutes.

@@ -8,6 +8,32 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Security
+- **A flood of TLS records without data no longer switches the timeouts off.** OpenSSL works
+  through any number of HelloRequests, session tickets or KeyUpdates in one call. A server
+  that sent them fast enough kept a request, a WebSocket or an https:// proxy's handshake
+  from ever timing out, and stopped the whole event loop on asyncdispatch and chronos, even
+  from an idle pooled connection. During the handshake no key is needed for that, so anyone
+  on the network path could do it. All native clients now interrupt OpenSSL after a while,
+  look at the timeouts, and let other tasks run. On chronos the answers to KeyUpdates no
+  longer pile up in memory while a write is stuck (#632).
+- **A server refused by `pinnedKeys` or `verifyCallback` no longer gets the client
+  certificate.** Over HTTP/1.1 and HTTP/2 both ran after the handshake, when it had been sent
+  already. They now run inside it, as they did over HTTP/3 (#637).
+- **`config.http` is strict before the request, not after it.** With `{H2}`, a server that
+  speaks only HTTP/1.1 got the request and carried it out, and then the call raised
+  `ProtocolError`; `stream` and `sse` did not raise at all. navi now looks at the outcome of
+  the TLS handshake first, for `request`, `stream`, `sse` and `parallel`, and does not retry.
+  An event stream whose reconnect meets such a server ends with that error.
+  An `http://` URL is not dialled at all unless the set has `H1`, also for `{H3}`, since only
+  an `https://` origin can offer HTTP/3 (#636).
+- **A damaged certificate is an error wherever it is.** One behind a good one in `caBundle`,
+  `certPem` or `certFile` was dropped silently, sometimes with the good one that followed.
+  `clearTlsSecrets` raises for one in the client's own chain too (#638).
+- **A NUL in a `TlsConfig` field raises `ValueError`.** `caFile`, `certFile`, `keyFile`,
+  `pkcs12File`, `password`, `ciphers` and `cipherSuites` were cut off there, which meant
+  another file, a shorter password or fewer ciphers than the config said (#639).
+- **CR, LF or NUL in the user name or password of a URL raises `UrlError`.** They were
+  dropped with the rest of it, while other programs read such a URL differently (#640).
 - **A URL that is not `http` or `https` is no longer sent in cleartext.** `request`,
   `stream`, `sse` and `parallel` took any scheme, `wss` and `ftp` too, for plain HTTP on
   port 80, and followed a redirect to one. They now raise `UrlError`, a `ValueError`,
@@ -206,6 +232,16 @@ onward (pre-1.0, minor versions may include breaking changes).
   else navi cannot keep the runtime from ("What the runtime decides") (#617).
 
 ### Fixed
+- **`timeouts.attempt` bounds the opening of a `websocket()`**, on all clients, as it does that
+  of a `stream()`. With only `attempt` set, a server that did not answer was waited for without
+  end (#633).
+- **`sse()` raises a `TimeoutError` that names the timeout which expired.** On asyncdispatch and
+  chronos any timeout during the opening was an `IOError` about "45000 ms", even that of
+  `timeouts.connect`; on `navi/js` it was an `IOError` as well. A connect timeout on the sync
+  client names the configured limit, not what name lookup had left of it (#634).
+- **An IPv6 zone in a URL raises `UrlError`.** `http://[fe80::1%25en0]/` was accepted, but the
+  zone was ignored for the connect and sent to the server in the `Host` header. The same goes
+  for one in a proxy URL (#635).
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that

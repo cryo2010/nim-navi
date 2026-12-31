@@ -51,12 +51,8 @@ proc openConn(s: SseStream, abort: CancelToken): Future[void] {.async.} =
   let lid = s.parser.lastEventId()
   if lid.len > 0: h["last-event-id"] = lid
   # `idleTimeoutMs` bounds the open: the view has no total timeout.
-  let handle =
-    try: await s.client.openWithin(s.idleTimeoutMs, s.verb, s.target, h, s.params,
-                                   abort, toBody(s.body))
-    except TimeoutError:
-      raise newException(IOError, "navi: SSE connect timed out after " &
-                         $s.idleTimeoutMs & " ms")
+  let handle = await s.client.openWithin(s.idleTimeoutMs, s.verb, s.target, h, s.params,
+                                         abort, toBody(s.body))
   handle.cancel = s.cancel         # what ends the reads
   if s.closed:                     # while it was opening
     await handle.close()
@@ -128,8 +124,8 @@ proc sse*(client: Navi, target: string, verb = GET,
   ##   what that connection was opened with.
   ## * `decompress` is likewise fixed per shared h2/h3 connection, so a stream riding
   ##   one another stream opened decodes (or does not) as that connection was opened.
-  ## * `timeouts.connect` is NOT overridden; the whole (re)open is instead bounded by
-  ##   `idleTimeoutMs` below, which is the smaller bound in practice.
+  ## * `timeouts.connect` is NOT overridden, and applies beside `idleTimeoutMs` below, which
+  ##   bounds the whole (re)open. Either raises a `TimeoutError` from the first open.
   ##
   ## `idleTimeoutMs` bounds how long a single read or (re)open may block before the
   ## stream is treated as wedged and reconnected (resending Last-Event-ID), so a
@@ -294,11 +290,13 @@ proc reopen(s: SseStream) {.async.} =
   let wake = armCancelHook(s.stop, woken)
   let byCaller = s.cancel.armHook(trip)
   let byClient = onClose(store, trip)
+  var final: ref CatchableError
   try:
     let delay = max(1, sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
     if not store.isClosed and not await settlesWithin(woken, delay):
       await s.openConn(s.stop)
-  except CatchableError:
+  except CatchableError as e:
+    if e.isFinal: final = e
     s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
   finally:
     forget(store, byClient)
@@ -309,13 +307,15 @@ proc reopen(s: SseStream) {.async.} =
   if store.isClosed: s.closed = true           # it can never connect again
   elif s.cancel.cancelled:
     await s.giveUp(newException(RequestCancelledError, "navi: request cancelled"))
+  elif final != nil: await s.giveUp(final)
 
 proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## The next event, or none once the stream ends. Reconnects transparently on a
   ## drop when enabled, resending Last-Event-ID.
   ##
   ## An error ends the stream, and every later `next` raises it again: a drop or an idle
-  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, and
+  ## timeout with `reconnect` off, an event over `maxSseEventBytes`, a reconnect that can
+  ## never succeed (`ProtocolError`, `UrlError`), and
   ## `RequestCancelledError` once the stream's `cancel` token is tripped.
   ##
   ## On chronos a `next` that is cancelled takes no event with it: the one after it goes on

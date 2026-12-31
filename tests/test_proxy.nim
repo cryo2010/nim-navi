@@ -262,6 +262,7 @@ suite "proxy URL parsing (#483)":
                 "http://proxy.test:0", "http://proxy.test:65536", "http://proxy.test:-1",
                 "http://proxy.test:99999999999999999999", "http://::1:3128",
                 "http://[::1", "http://[::1]3128", "http://pro xy.test",
+                "http://[fe80::1%25en0]:3128", "socks5://[fe80::1%en0]",
                 "http://proxy.test\r\nx:1", "proxy.test/path", "http:proxy.test:3128"]:
       checkpoint url
       check refusal(url).len > 0

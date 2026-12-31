@@ -323,9 +323,25 @@ proc reapIdle(client: Navi) =
         except CatchableError: discard
 
 proc takeIdle(client: Navi, key: string): (bool, PooledConn[Conn]) =
-  ## A pooled connection for `key`, if there is one that can be used.
-  result = popIdle(client.pool, key)
+  ## A pooled connection for `key`, if there is one that can be used. One that speaks what
+  ## `config.http` does not allow any more is closed.
+  while true:
+    result = popIdle(client.pool, key)
+    if not result[0] or protocolAllowed(client.config.http,
+        alpnVersion(result[1].transport.protocol)): break
+    result[1].transport.close()
   client.reapIdle()
+
+proc dial(client: Navi, url: Url, proxy: ProxyTarget, totalMs: int): Conn =
+  ## A new connection for requests to `url`, which speaks a version that `config.http`
+  ## allows: a server must not get a request over another one.
+  let alpn = if client.config.wantsH2 and url.isTls: @["h2", "http/1.1"] else: @[]
+  result = connect(url.host, url.port, url.isTls, client.config.tls, proxy, alpn,
+                   client.config.connectMs, client.config.readMs, totalMs)
+  try: enforceProtocol(client.config, alpnVersion(result.protocol))
+  except ProtocolError:
+    result.close()
+    raise
 
 when defined(naviHttp3):
   proc evictH3(client: Navi, origin: string, conn: QuicConn) =

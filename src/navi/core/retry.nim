@@ -96,9 +96,10 @@ proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): boo
 
 proc isFinal*(e: ref CatchableError): bool =
   ## Whether no later attempt can do better than the one that ended with `e`: the client
-  ## is closed, the response is over `maxResponseBytes`, and would be again, or the URL (or
-  ## `Location`) is not one.
-  e of ClientClosedError or e of ResponseTooLargeError or e of UrlError
+  ## is closed, the response is over `maxResponseBytes`, and would be again, the URL (or
+  ## `Location`) is not one, or the server does not speak what `config.http` allows.
+  e of ClientClosedError or e of ResponseTooLargeError or e of UrlError or
+    e of ProtocolError
 
 proc shouldRetryAfterError*(attempt: int; bodyReplayable, replayableAnyMethod: bool;
                             verb: HttpVerb; policy: RetryPolicy): bool =

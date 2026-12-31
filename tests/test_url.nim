@@ -25,13 +25,14 @@ suite "a URL's host and port":
   test "brackets should only be accepted around an address":
     for host in ["[::1", "::1]", "[::1]x", "[::1]]", "h[::1]", "[[::1]]", "a]b[c", "::1",
                  "[good.test]", "[127.0.0.1]", "[evil.com:80]", "[]", "[::1%]", "[::1%a/b]", "[1::2::3]",
+                 "[fe80::1%en0]", "[fe80::1%25en0]",
                  "[1:2:3:4:5:6:7]", "[1:2:3:4:5:6:7:8:9]", "[1:2:3:4:5:6:7::8]", "[12345::]",
                  "[::g]", "[:1::2]", "[1:]", "[::1.2.3]", "[::1.2.3.256]", "[1.2.3.4::]",
                  "u[x@h.test", "u:p]@h.test", "[::1]@h.test"]:
       checkpoint host
       expect UrlError: discard parseUrl("http://" & host & "/")
     for host in ["::", "::1", "1::", "1:2:3:4:5:6:7:8", "1:2:3::5:6:7:8", "2001:DB8::a", "::ffff:1.2.3.4",
-                 "1:2:3:4:5:6:1.2.3.4", "fe80::1%en0", "fe80::1%25en0"]:
+                 "1:2:3:4:5:6:1.2.3.4"]:
       checkpoint host
       let u = parseUrl("http://[" & host & "]:81/")
       u.requireHttp()
@@ -117,18 +118,24 @@ suite "the form in which a URL is sent":
       for scheme in ["http:", "https:", ""]:
         expect UrlError: parseUrl(scheme & "//" & host & "/").requireHttp(relativeOk = true)
       expect UrlError: discard parseWsUrl("ws://" & host & "/")
-    for host in ["caf\xc3\xa9.test", "a_b.test", "[fe80::1%en0]", "u:p%40x@h.test", "u:p@x@h.test"]:
+    for host in ["caf\xc3\xa9.test", "a_b.test", "[fe80::1]", "u:p%40x@h.test", "u:p@x@h.test"]:
       checkpoint host
       parseUrl("http://" & host & "/").requireHttp()
 
+  test "a user name or password should not carry a control character that splits a line":
+    for part in ["u\r\n", "u:p\r", "u:\n", "u\0", "u\r\nX: y:p", "u:p\r\nX: y",
+                 "u\r\n@", "u:p\n@x"]:
+      checkpoint part.escape
+      expect UrlError: parseUrl("http://" & part & "@h.test/").requireHttp()
+
   test "a host that a middleware has set should be one as well":
     for host in ["evil.test/.api.test", "evil.test?.api.test", "evil.test#.api.test", "evil.test:80",
-                 "[good.test]", "a]b", "[::1", "::1]:80"]:
+                 "[good.test]", "a]b", "[::1", "::1]:80", "fe80::1%en0"]:
       checkpoint host
       var u = parseUrl("http://api.test/x")
       u.raw.hostname = host
       expect UrlError: validateRequest(Request(url: u))
-    for host in ["::1", "[::1]", "fe80::1%en0", "b.test"]:
+    for host in ["::1", "[::1]", "fe80::1", "b.test"]:
       var u = parseUrl("http://api.test/x")
       u.raw.hostname = host
       validateRequest(Request(url: u))

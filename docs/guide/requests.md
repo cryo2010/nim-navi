@@ -33,7 +33,8 @@ discard api.get("users/42")   # https://api.example.com/users/42
 `request`, `stream`, `sse` and `parallel` take `http` and `https`; `websocket` takes `ws` and `wss` as well.
 The URL must name a host, which `https:///path` does not, and a port must be a number from 1 to 65535.
 A host must not contain a blank, a control character or any of `\ % " < > @ ^ { | }` or a backtick.
-Only an IPv6 address may stand in brackets, and a user name or password needs `%5B` and `%5D` instead.
+Only an IPv6 address may stand in brackets, without a zone such as `%en0`. A user name or password needs `%5B` and
+`%5D` instead, and cannot contain CR, LF, NUL or `\`.
 Anything else raises `UrlError`, a `ValueError`, before anything is dialled, and is not retried. The same goes
 for a URL that a middleware sets and for a redirect: one to `ftp://` is an error and is not followed.
 :::

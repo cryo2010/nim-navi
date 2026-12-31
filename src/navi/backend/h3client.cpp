@@ -1258,6 +1258,45 @@ bool read_whole_file(const char *path, std::string &out) {
   return true;
 }
 
+// The h3 twins of openssl_ctx.nextCert and openssl_ctx.checkPemBlocks: a damaged
+// certificate must not pass for the end of the text, or the trust store or the chain
+// silently lacks one. `next_cert` returns null at the end, and also, having recorded it,
+// for a damaged certificate (`damaged`). `what` is where the text comes from.
+X509Ptr next_cert(BIO *bio, const char *what, bool &damaged) {
+  ERR_clear_error();
+  X509Ptr cert{PEM_read_bio_X509(bio, nullptr, navi_pw_cb, nullptr)};
+  if (!cert) {
+    unsigned long e = ERR_peek_last_error();
+    damaged = ERR_GET_LIB(e) != ERR_LIB_PEM || ERR_GET_REASON(e) != PEM_R_NO_START_LINE;
+    if (damaged) set_error(NAVI_H3_ERR_TLS, "damaged certificate in %s", what);
+  }
+  ERR_clear_error();
+  return cert;
+}
+
+bool check_pem_blocks(std::string_view pem, const char *what) {
+  const std::string_view begin = "-----BEGIN", end = "-----END", dashes = "-----";
+  std::string open;   // the last line that the current block has to have
+  bool good = true;
+  for (std::size_t at = 0; good && at < pem.size();) {
+    const std::size_t stop = std::min(pem.find_first_of("\r\n", at), pem.size());
+    std::string_view line = pem.substr(at, stop - at);
+    line = line.substr(0, line.find_last_not_of(" \t\v\f") + 1);
+    if (line.starts_with(begin)) {
+      good = open.empty() && line.size() > begin.size() + dashes.size() &&
+             line.ends_with(dashes);
+      if (good) open = std::string(end) + std::string(line.substr(begin.size()));
+    } else if (line.starts_with(end)) {
+      good = line == open;
+      open.clear();
+    }
+    at = stop + 1;
+  }
+  if (good && open.empty()) return true;
+  set_error(NAVI_H3_ERR_TLS, "damaged PEM block in %s", what);
+  return false;
+}
+
 // Add every certificate in an in-memory PEM string to the context's trust store, so
 // a chain anchored at one of them verifies. Supplements caFile / the system roots
 // rather than replacing them (same contract as openssl_ctx.addCaBundle).
@@ -1274,15 +1313,19 @@ bool apply_ca_bundle(SSL_CTX *ctx, const char *pem) {
               ossl_error(eb, sizeof eb));
     return false;
   }
+  const char *what = "TlsConfig.caBundle";
+  if (!check_pem_blocks(pem, what)) return false;
   int added = 0;
   while (true) {
-    X509Ptr cert{PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)};
+    bool damaged = false;
+    X509Ptr cert = next_cert(bio.get(), what, damaged);
+    if (damaged) return false;
     if (!cert) break;
     // X509_STORE_add_cert bumps the refcount, so our reference is still ours to free.
     X509_STORE_add_cert(store, cert.get());
     ++added;
   }
-  ERR_clear_error();   // the loop always ends on a PEM "no start line" error
+  ERR_clear_error();   // what adding a certificate twice may have left
   if (added == 0) {
     set_error(NAVI_H3_ERR_TLS, "no certificate found in TlsConfig.caBundle");
     return false;
@@ -1292,15 +1335,18 @@ bool apply_ca_bundle(SSL_CTX *ctx, const char *pem) {
 
 // Install the leaf + any chain certificates from a PEM blob (the first certificate
 // is the leaf; the rest extend the chain, matching openssl_ctx.useCertChainPem).
-bool use_cert_chain_pem(SSL_CTX *ctx, const std::string &pem) {
+bool use_cert_chain_pem(SSL_CTX *ctx, const std::string &pem, const char *what) {
   BioPtr bio{BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()))};
   if (!bio) return false;
-  X509Ptr leaf{PEM_read_bio_X509(bio.get(), nullptr, navi_pw_cb, nullptr)};
+  if (!check_pem_blocks(pem, what)) return false;
+  bool damaged = false;
+  X509Ptr leaf = next_cert(bio.get(), what, damaged);
   if (!leaf) return false;
   if (SSL_CTX_use_certificate(ctx, leaf.get()) != 1) return false;
   SSL_CTX_clear_chain_certs(ctx);
   while (true) {
-    X509Ptr extra{PEM_read_bio_X509(bio.get(), nullptr, navi_pw_cb, nullptr)};
+    X509Ptr extra = next_cert(bio.get(), what, damaged);
+    if (damaged) return false;
     if (!extra) break;
     if (SSL_CTX_add1_chain_cert(ctx, extra.get()) != 1) return false;
   }
@@ -1413,12 +1459,16 @@ bool apply_client_cert(SSL_CTX *ctx, const NaviH3Tls *t) {
     std::string der;
     ok = read_whole_file(t->pkcs12_file, der) && use_pkcs12(ctx, der, t->password);
   } else if (is_set(t->cert_pem)) {
-    ok = use_cert_chain_pem(ctx, t->cert_pem) &&
+    ok = use_cert_chain_pem(ctx, t->cert_pem, "TlsConfig.certPem") &&
          use_key_pem(ctx, is_set(t->key_pem) ? t->key_pem : t->cert_pem, t->password);
   } else {
     const char *keyPath = is_set(t->key_file) ? t->key_file : t->cert_file;
-    ok = SSL_CTX_use_certificate_chain_file(ctx, t->cert_file) == 1 ||
-         SSL_CTX_use_certificate_file(ctx, t->cert_file, SSL_FILETYPE_ASN1) == 1;
+    // The PEM text goes through the same check as certPem, as it does in openssl_ctx.
+    std::string file;
+    ok = read_whole_file(t->cert_file, file) &&
+         (file.find("-----BEGIN") != std::string::npos
+              ? use_cert_chain_pem(ctx, file, t->cert_file)
+              : SSL_CTX_use_certificate_file(ctx, t->cert_file, SSL_FILETYPE_ASN1) == 1);
     if (ok)
       ok = SSL_CTX_use_PrivateKey_file(ctx, keyPath, SSL_FILETYPE_PEM) == 1 ||
            use_key_der_file(ctx, keyPath, t->password);

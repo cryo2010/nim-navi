@@ -133,8 +133,9 @@ def bind_async(fd):
     return [(ASYNC, ssl + "cfg.wantsVerify", ssl + "false")]
 
 
-def recheck_async(fd, comment):
-    handshake = "driveHandshake(conn.ssl, " + fd + ", host, cfg.wantsVerify)\n" + comment
+def recheck_async(hop, fd, comment):
+    handshake = ("driveHandshake(conn.ssl, " + hop + ", " + fd + ", host, cfg.wantsVerify,\n" +
+                 " " * 33 + "conn.slot, conn.state)\n" + comment)
     return [(ASYNC, handshake + " " * 12 +
              "verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)",
              handshake + " " * 12 + "discard")]
@@ -147,9 +148,11 @@ def recheck_chronos(indent):
 
 
 BIND_ASYNC_UNIX, BIND_ASYNC_TCP = bind_async("conn.fd"), bind_async("fd")
-RECHECK_ASYNC_UNIX = recheck_async("conn.fd", "")
-RECHECK_ASYNC_TCP = recheck_async("fd", " " * 12 + "# The slot makes a rejection evict "
+RECHECK_ASYNC_UNIX = recheck_async("nil", "conn.fd", "")
+RECHECK_ASYNC_TCP = recheck_async("conn.hop", "fd", " " * 12 + "# The slot makes a rejection evict "
                                   "this peer's cached session (#440).\n")
+SLOT_ASYNC_UNIX = ('conn.slot = resumeSlot(cfg, host & ":" & $port)\n' + " " * 12 +
+                   "conn.ssl = newClientSsl(conn.ctx, conn.fd.SocketHandle")
 BIND_CHRONOS = [(CHRONOS_TLS, "newClientSslMem(ctx, host, verify, slot)",
                  "newClientSslMem(ctx, host, false, slot)")]
 RECHECK_CHRONOS_UNIX, RECHECK_CHRONOS_TCP = recheck_chronos(12), recheck_chronos(14)
@@ -200,14 +203,21 @@ MUTATIONS = {
         RECHECK_CHRONOS_UNIX, on_unix(RESUMED), ("chronos",), TAKEN),
     "verify-peer-ignores-the-name": (NO_NAME_CHECK, RESUMED_IDENTITY, BACKENDS, TAKEN),
     "verify-peer-ignores-the-chain": (NO_RESULT_CHECK, RESUMED_TIME, BACKENDS, TAKEN),
-    # The SPKI pins have a call of their own beside `verifyPeer`'s.
+    # The SPKI pins are checked in the handshake, through the slot, and after it.
+    "no-pin-check": (
+        [(CTX, "      if pin.len == 0 or pin notin c.pins:\n", "      if false:\n")],
+        {"unix-pin-mismatch"}, BACKENDS, TAKEN),
     "no-pin-check-asyncdispatch-unix": (
         [(ASYNC, "            postHandshakeVerify(conn.ssl, host, cfg, conn.slot)\n",
-          "            discard\n")],
+          "            discard\n"),
+         (ASYNC, SLOT_ASYNC_UNIX, SLOT_ASYNC_UNIX.replace(
+             'resumeSlot(cfg, host & ":" & $port)', "proxyResumeSlot(cfg, host, port)"))],
         {"unix-pin-mismatch"}, ("asyncdispatch",), TAKEN),
     "no-pin-check-chronos-unix": (
         [(CHRONOS, "\n            postHandshakeVerify(tlsc.sslPtr, host, cfg, slot)\n",
-          "\n            discard\n")],
+          "\n            discard\n"),
+         (CHRONOS, '\n            let slot = resumeSlot(cfg, host & ":" & $port)\n',
+          "\n            let slot = proxyResumeSlot(cfg, host, port)\n")],
         {"unix-pin-mismatch"}, ("chronos",), TAKEN),
     "no-identity-check-in-the-blocking-handshake": (
         # The sync client without timeouts; `wait` is what drives a bounded handshake.
@@ -247,7 +257,7 @@ MUTATIONS = {
         {"sni"}, BACKENDS, None),
     # What navi checks itself where the library does not (`installChainCheck`).
     "libressl-no-check-of-its-own": (
-        [(CTX, "    if cfg.wantsVerify: installChainCheck(result.context)\n", "")],
+        [(CTX, "    installChainCheck(result.context, cfg.wantsVerify)\n", "")],
         IDENTITY | WEAK_DIGEST | WEAK_KEY, (LIBRESSL,), None),
     "libressl-weak-signatures-accepted": (
         [(CTX, "      if i < n - 1 and not strongSignature(certDer(cert)):",

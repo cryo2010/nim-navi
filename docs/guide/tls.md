@@ -64,7 +64,7 @@ reach a server with a private certificate, use `caFile` or `caBundle`.
 ## Pinning a public key
 
 `pinnedKeys` accepts only servers whose public key is on the list, on top of the usual checks. A connection that does
-not match is rejected before a request goes out.
+not match is rejected before a request, or a [client certificate](/guide/client-certificates), goes out.
 
 ```nim
 config.tls.pinnedKeys = @["r/pas0ue6zqoBH4vVvBxz7i+94EMJ3kAdyJWSd381TY="]
@@ -91,6 +91,7 @@ config.tls.verifyCallback = proc(leafDer: string): bool =
   isAllowed(leafDer)
 ```
 
+A server that the callback rejects gets neither a request nor your client certificate.
 Pins and the callback also run with `insecureSkipVerify` set, so you can replace the verification entirely.
 
 ## TLS versions

@@ -36,7 +36,8 @@ proc main() {.async.} =
   doAssert "no scheme" in refused(api.websocket("/x"))
 
   # `fetch` would go to evil.test, and navi send it the cookies of good.test.
-  for host in ["evil.test\\.good.test", "evil.test\\@good.test", "%65vil.test"]:
+  for host in ["evil.test\\.good.test", "evil.test\\@good.test", "%65vil.test",
+               "[fe80::1%25en0]", "u\r\n@good.test", "u:p\n@good.test"]:
     for start in ["http://", "//"]:
       let why = refused(api.get(start & host & "/"))
       doAssert why.len > 0 and "no scheme" notin why, why     # refused for its host

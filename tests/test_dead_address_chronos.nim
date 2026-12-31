@@ -1,6 +1,7 @@
 ## Failing connects on chronos; see dead_address_spec.nim.
 import unittest
-import std/[nativesockets, net, strutils]
+import std/[monotimes, nativesockets, net, strutils]
+from std/times import inMilliseconds
 import navi/chronos
 
 const backendName = "chronos"

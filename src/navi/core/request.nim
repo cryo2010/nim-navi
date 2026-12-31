@@ -413,6 +413,21 @@ proc enforceProtocol*(opts: NaviConfigBase, httpVersion: string) =
     "navi: negotiated " & $used & ", which config.http (" & $opts.http &
     ") does not allow; widen config.http or accept the downgrade")
 
+const plainHttpVersion* = "HTTP/1.1"
+  ## What an unencrypted connection speaks, there being no ALPN.
+
+proc alpnVersion*(protocol: string): string =
+  ## The HTTP version of a connection on which ALPN chose `protocol` ("" for none), in the
+  ## form of `Response.httpVersion`.
+  if protocol == "h2": "HTTP/2" else: plainHttpVersion
+
+proc enforceCleartext*(opts: NaviConfigBase, url: Url) =
+  ## `enforceProtocol` for an `http://` URL, before anything is dialled. `{H3}` alone is no
+  ## exception here: only an `https` origin can offer h3.
+  if not url.isTls and opts.http.card > 0 and H1 notin opts.http:
+    raise newException(ProtocolError, "navi: an http:// URL takes HTTP/1.1, which " &
+      "config.http (" & $opts.http & ") does not allow")
+
 proc mergeBase*[T: NaviConfigBase](base, overrides: T): T =
   ## Layer `overrides`' addressing/identity fields over `base` for `.extend`,
   ## preserving `base`'s policy knobs and derived fields (e.g. middleware). The

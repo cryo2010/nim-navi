@@ -105,6 +105,12 @@ the h3 endpoint for a while and use h2/h1, where the same checks apply. An origi
 names a host with many addresses gets connection attempts to 16 of them at most, and
 forged ICMP errors are ignored once the server has sent an authentic packet. Turning verification off is a deliberate, explicit `tls.insecureSkipVerify = true`.
 
+The pins and the callback run inside the handshake on every leg, after the standard checks and
+before the client's certificate goes out, so a server that they refuse does not learn who the
+client is (#637). A resumed TLS session carries neither side's certificate; there they check
+the remembered one, right after the handshake. A damaged certificate among good ones, and a NUL
+in a file name, password or cipher list, are errors, not something to skip (#638, #639).
+
 An `https://` proxy gets the same verification, against the proxy's own name, before
 navi sends it a `CONNECT`, credentials or a request, and `insecureSkipVerify` does not
 switch that off. The target is then verified separately inside the tunnel, pins and
@@ -123,7 +129,8 @@ check after the handshake (`verifyPeer`) can refuse, on each of those paths;
 `tls_sabotage.sh`, nightly, which removes parts of the verification, each of the two
 layers alone included, and requires that suite to fail; `tests/interop/http3/verify.sh` for the QUIC path;
 `ca_verify.sh` with `host_verify.nim` and `host_wildcard.nim` (SAN, CN and wildcard
-rules); `tls_pin.sh` (SPKI pins and the verify callback); `mtls.sh`
+rules); `tls_pin.sh` (SPKI pins and the verify callback), `test_tls_reject*.nim` (that a refused server
+does not get the client certificate); `mtls.sh`
 (client-certificate handshake). TESTING.md lists what these cannot catch.
 
 On a Mac without OpenSSL 3, navi falls back to Apple's LibreSSL. The copy `std/openssl`
@@ -232,6 +239,11 @@ indefinitely, or spin.
 - **CONTINUATION flood.** A peer streaming endless CONTINUATION frames to grow one
   header list is bounded by a per-stream 128 KiB accumulation cap; the stream is
   RST past it (`src/navi/proto/h2/conn.nim`).
+- **TLS records without data.** HelloRequests, session tickets and KeyUpdates give the caller
+  nothing, and OpenSSL processes as many as there are in one call. After 256 reads from the
+  connection navi makes it stop, looks at the timeouts and lets the event loop have a turn. That
+  goes for the handshake too, where anyone on the path can send them (#632)
+  (`src/navi/backend/openssl_ctx.nim`, `limitReads`).
 - **Endless HTTP/3 header sections and datagrams.** Each header or trailer section of an h3
   response is capped at 128 KiB, those of interim (1xx) responses are dropped, and at most
   256 datagrams are read before the timeouts are looked at again

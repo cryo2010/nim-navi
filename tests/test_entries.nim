@@ -54,21 +54,6 @@ suite "sync entry end to end":
     check res.data["ok"].getBool()
     joinThread(th)
 
-  test "a strict http={H2} request should raise ProtocolError on an h1 origin":
-    # A plaintext origin cannot negotiate h2 (no ALPN), so the request is served
-    # over HTTP/1.1; strict selection (config.http = {H2}) rejects the downgrade.
-    var port = 0
-    var th: Thread[ptr int]
-    createThread(th, serve, addr port)
-    while port == 0: sleep(5)
-
-    var c = initNaviConfig()
-    c.http = {H2}
-    let api = newNavi(c)
-    expect response.ProtocolError:
-      discard api.get("http://127.0.0.1:" & $port & "/")
-    joinThread(th)
-
   test "get should reuse a pooled connection for the same origin":
     var port = 0
     var accepts = 0

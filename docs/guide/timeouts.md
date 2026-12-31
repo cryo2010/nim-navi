@@ -50,7 +50,8 @@ redirect hop, or the answer to a digest challenge, gets what the ones before it 
 
 A `stream()` is a single attempt, from the connect to the end of its body, and it is not retried. So `attempt` ends it
 just as `total` does: leave both off, or set them on a client of their own, for downloads that may take long. An
-[SSE stream](/guide/server-sent-events#limits-and-timeouts) ignores both.
+[SSE stream](/guide/server-sent-events#limits-and-timeouts) ignores both. Opening a
+[WebSocket](/guide/websockets) is a single attempt too, bounded by the smaller of the two.
 
 ## Name lookups
 

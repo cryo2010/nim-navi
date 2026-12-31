@@ -64,7 +64,7 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
   var rq = req
   let proxy = resolveProxy(client.config, rq.url)
   rq.applyProxy(proxy)
-  let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
+  client.config.enforceCleartext(rq.url)
   let key = connKey(rq.url, proxy)
 
   var (found, pc) = client.takeIdle(key)
@@ -92,9 +92,7 @@ proc poolTransport(client: Navi, req: Request, sink: BodySink, userSink: BodySin
       rq.deadlineMs = deadline.nextHopMs
 
   var npc = PooledConn[Conn](transport:
-    connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls, proxy, alpn,
-            client.config.connectMs, client.config.readMs,
-            totalMsFor(client.config, rq)))
+    client.dial(rq.url, proxy, totalMsFor(client.config, rq)))
   # A failed exchange closes the just-opened transport before re-raising, instead of
   # leaking the fd/TLS handle.
   try: result = client.serveOnce(npc, rq, sink, key, userSink, gate)

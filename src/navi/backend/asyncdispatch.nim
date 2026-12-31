@@ -571,17 +571,25 @@ proc boundedSend(c: Conn, fut: Future[void], size = high(int)) {.async.} =
 # --- TLS over the owned fd (ssl only) ----------------------------------
 
 when defined(ssl):
-  proc driveHandshake(ssl: SslPtr, fd: AsyncFD, host: string,
-                      verify: bool) {.async.} =
-    ## Non-blocking SSL_connect, awaiting readiness only when OpenSSL asks.
+  proc waitInput(ssl, hop: SslPtr, fd: AsyncFD): Future[void] =
+    ## Wait until an SSL call that wants to read can go on. After a cut (`takeCut`) that
+    ## is as soon as the event loop has had a turn.
+    if takeCut(ssl, hop): sleepAsync(0) else: waitRead(fd)
+
+  proc driveHandshake(ssl, hop: SslPtr, fd: AsyncFD, host: string, verify: bool,
+                      slot: SessionSlot, state: ref ConnectionState) {.async.} =
+    ## Non-blocking SSL_connect, awaiting readiness only when OpenSSL asks. Ends when
+    ## `state` says that nobody wants the connection any more: a peer that keeps sending
+    ## can still be read from after the socket was shut down.
     while true:
+      if state[] != csOpen: raise newException(IOError, "navi: connection closed")
       ErrClearError()   # see `sslRead`: SSL_get_error is only reliable on an empty queue
       let r = SSL_connect(ssl)
       if r == 1: return
       case SSL_get_error(ssl, r)
-      of SSL_ERROR_WANT_READ: await waitRead(fd)
+      of SSL_ERROR_WANT_READ: await waitInput(ssl, hop, fd)
       of SSL_ERROR_WANT_WRITE: await waitWrite(fd)
-      else: raise tlsHandshakeError(ValueError, ssl, host, verify)
+      else: raise tlsHandshakeError(ValueError, ssl, host, verify, slot)
 
   proc sslWrite(c: Conn, data: string) {.async.} =
     var off = 0
@@ -606,7 +614,7 @@ when defined(ssl):
         c.gate.waits.accepted += n
       else:
         case SSL_get_error(c.ssl, n.cint)
-        of SSL_ERROR_WANT_READ: await waitRead(c.fd)
+        of SSL_ERROR_WANT_READ: await waitInput(c.ssl, c.hop, c.fd)
         of SSL_ERROR_WANT_WRITE:
           let parked = waitWrite(c.fd)
           if c.readMs > 0: await c.boundedSend(parked)
@@ -692,7 +700,12 @@ when defined(ssl):
       case step
       of tsData: discard               # not without data
       of tsWantRead:
-        await waitRead(c.fd)
+        if not c.state.isNil and c.state[] == csShutdown:
+          # Shut down, so there is nothing to wait for. Not left to the socket: a peer
+          # that keeps sending can still be read from on Linux.
+          c.readEnd.unclean = true
+          result.setLen(0); return
+        await waitInput(c.ssl, c.hop, c.fd)
         sliceRestart()                 # the loop just ran
       of tsWantWrite:
         await waitWrite(c.fd)
@@ -1072,7 +1085,8 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             conn.slot = resumeSlot(cfg, host & ":" & $port)
             conn.ssl = newClientSsl(conn.ctx, conn.fd.SocketHandle, host,
                                     cfg.wantsVerify, conn.slot)
-            await driveHandshake(conn.ssl, conn.fd, host, cfg.wantsVerify)
+            await driveHandshake(conn.ssl, nil, conn.fd, host, cfg.wantsVerify,
+                                 conn.slot, conn.state)
             verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)
             postHandshakeVerify(conn.ssl, host, cfg, conn.slot)
             conn.protocol = negotiatedProtocol(conn.ssl)
@@ -1130,7 +1144,8 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               finally:
                 # The SSL holds its own reference, so an unshared context can go.
                 if hopOwned: hopCtx.destroyContext()
-              await driveHandshake(conn.ssl, fd, proxy.host, true)
+              await driveHandshake(conn.ssl, nil, fd, proxy.host, true, conn.hopSlot,
+                                   conn.state)
               verifyPeer(conn.ssl, proxy.host, true, conn.hopSlot)
             except CatchableError as e:
               blameProxy(e)
@@ -1164,10 +1179,11 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
               conn.ssl = newClientSslOver(conn.ctx, hop, host, cfg.wantsVerify,
                                           conn.slot)
               conn.hop = hop
-            await driveHandshake(conn.ssl, fd, host, cfg.wantsVerify)
+            await driveHandshake(conn.ssl, conn.hop, fd, host, cfg.wantsVerify,
+                                 conn.slot, conn.state)
             # The slot makes a rejection evict this peer's cached session (#440).
             verifyPeer(conn.ssl, host, cfg.wantsVerify, conn.slot)
-            postHandshakeVerify(conn.ssl, host, cfg, conn.slot)  # SPKI pin + callback
+            postHandshakeVerify(conn.ssl, host, cfg, conn.slot)  # pin + callback
             conn.protocol = negotiatedProtocol(conn.ssl)
           else:
             raise newException(ValueError, "navi: https requires compiling with -d:ssl")
