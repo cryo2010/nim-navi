@@ -18,6 +18,15 @@ when defined(linux):
 elif defined(macosx):
   var SO_NWRITE {.importc, header: "<sys/socket.h>".}: cint
 
+proc noSigPipe*(fd: SocketHandle) {.raises: [].} =
+  ## Have a write to `fd` whose peer has gone fail with EPIPE, and not with the signal
+  ## SIGPIPE as well, which ends a program that does not ignore it. Nim's runtime does, but
+  ## not with `-d:noSignalHandler`, and a program may undo it. macOS has this for a socket;
+  ## elsewhere each send says it, with MSG_NOSIGNAL.
+  when defined(macosx):
+    var on = 1.cint
+    discard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, addr on, SockLen(sizeof on))
+
 proc unsentBytes*(fd: SocketHandle): int {.raises: [].} =
   ## Bytes queued in the kernel for `fd` that the peer has not acknowledged, or -1
   ## where the platform cannot tell (Windows, the BSDs).

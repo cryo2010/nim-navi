@@ -1005,6 +1005,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **The thread of a sync WebSocket over HTTP/3 ends with the WebSocket.** It stayed, idle,
   for the next one, so a program kept as many threads as it once had such WebSockets open
   (#678).
+- **A server that hangs up while navi sends no longer raises `SIGPIPE`.** It ended a
+  program that does not ignore the signal, such as one built with `-d:noSignalHandler`.
+  navi leaves the program's signal handling alone: it sets the flag for its own sockets
+  and writes, those of OpenSSL included (#674).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

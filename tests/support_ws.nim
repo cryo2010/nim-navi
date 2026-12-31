@@ -524,7 +524,8 @@ proc startWsTorn*(th: var Thread[WsSrv], port: var int, cert, key: string) =
   startWs(th, serveWsTorn, port, cert = cert, key = key)
 proc startWsPingCounter*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsPingCounter, port)
 proc startWsStreamEcho*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsStreamEcho, port)
-proc startWsLastWords*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsLastWords, port)
+proc startWsLastWords*(th: var Thread[WsSrv], port: var int, cert = "", key = "") =
+  startWs(th, serveWsLastWords, port, cert = cert, key = key)
 proc startWsEarly*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsEarly, port)
 proc startWsHeaderFlood*(th: var Thread[WsSrv], port: var int) = startWs(th, serveWsHeaderFlood, port)
 

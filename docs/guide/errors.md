@@ -53,6 +53,13 @@ Other network failures surface as the error of the socket layer, such as `OSErro
 an HTTP/1.1 answer without a `Content-Length` or chunked framing from a server that closes before it has read all
 of the request: that resets the connection, so nothing says that the answer is complete.
 
+A server that hangs up while navi sends is always such an error, never the signal `SIGPIPE`. So a program that
+does not ignore the signal, as with `-d:noSignalHandler`, is safe too. (On Linux that takes OpenSSL 1.1 or later.
+chronos ignores the signal for the whole program itself, and relies on that: leave it so with that client.)
+
+An exception that your own sink, body producer or `trailersAtEnd` raises reaches you from the call, and the
+request ends there. That goes for a `Defect` too, except on chronos, where a `Defect` always ends the program.
+
 ## TLS failures
 
 A failed handshake raises `ValueError` on the sync and asyncdispatch clients and `IOError` on chronos. If

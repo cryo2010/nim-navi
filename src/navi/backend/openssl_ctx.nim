@@ -21,7 +21,7 @@ when defined(ssl):
   import ./ossl_rpath   # where std/openssl's by-name load finds OpenSSL 3 (macOS)
   import checksums/sha2
   when defined(posix):
-    from std/posix import errno, EAGAIN, EWOULDBLOCK
+    from std/posix import errno, EAGAIN, EWOULDBLOCK, MSG_NOSIGNAL
   # Re-export the context type + destructor so backends can own the socket and
   # handshake while still building the (verified) context through newContext.
   export net.SslContext, net.destroyContext
@@ -1349,6 +1349,78 @@ when defined(ssl):
     sslSetHostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS)
     sslSet1Host(ssl, name.cstring) == 1
 
+  # OpenSSL writes to a socket with write(2), which raises SIGPIPE once the peer has gone.
+  # `noSigPipe` (unsent.nim) turns that off for the socket on macOS. Where only a flag of
+  # each send does, the SSL gets a socket BIO of navi's own, which writes with that flag.
+  when defined(posix) and not defined(macosx):
+    type
+      BioWrite = proc(b: BIO, data: cstring, n: cint): cint {.cdecl, gcsafe, raises: [].}
+      BioMethodNew = proc(typ: cint, name: cstring): PBIO_METHOD {.cdecl, gcsafe, raises: [].}
+      BioMethodGet = proc(m: PBIO_METHOD): pointer {.cdecl, gcsafe, raises: [].}
+      BioMethodSet = proc(m: PBIO_METHOD, f: pointer): cint {.cdecl, gcsafe, raises: [].}
+      BioMethodOf = proc(): PBIO_METHOD {.cdecl, gcsafe, raises: [].}
+      BioFlags = proc(b: BIO, flags: cint) {.cdecl, gcsafe, raises: [].}
+      BioRetry = proc(res: cint): cint {.cdecl, gcsafe, raises: [].}
+
+    const
+      BIO_TYPE_SOCKET = 5 or 0x0400 or 0x0100
+      BIO_C_SET_FD = 104.cint
+      BIO_C_GET_FD = 105.cint
+      BIO_NOCLOSE = 0
+      BIO_RETRY_FLAGS = 0x0f.cint            # which BIO_clear_retry_flags clears
+      BIO_RETRY_WRITE = 0x0a.cint            # which BIO_set_retry_write sets
+
+    var
+      bioClearFlags, bioSetFlags: BioFlags
+      bioShouldRetry: BioRetry
+
+    {.push stackTrace: off, checks: off.}
+    proc writeQuietly(b: BIO, data: cstring, n: cint): cint {.cdecl, gcsafe, raises: [].} =
+      ## BIO_s_socket's write, but for the flag.
+      var fd: cint
+      discard BIO_ctrl(b, BIO_C_GET_FD, 0, cast[cstring](addr fd))
+      errno = 0
+      result = posix.send(SocketHandle(fd), data, n.int, MSG_NOSIGNAL).cint
+      {.cast(gcsafe).}:
+        bioClearFlags(b, BIO_RETRY_FLAGS)
+        if result <= 0 and bioShouldRetry(result) != 0: bioSetFlags(b, BIO_RETRY_WRITE)
+    {.pop.}
+
+    proc quietSocketMethod(): PBIO_METHOD {.raises: [].} =
+      ## BIO_s_socket with `writeQuietly`, or nil with an OpenSSL before 1.1, which has none
+      ## of what it takes: there the program has to ignore SIGPIPE itself.
+      let lib = tlsLib(DLLUtilName)
+      let base = cast[BioMethodOf](lib.tlsSym("BIO_s_socket"))
+      let make = cast[BioMethodNew](lib.tlsSym("BIO_meth_new"))
+      bioClearFlags = cast[BioFlags](lib.tlsSym("BIO_clear_flags"))
+      bioSetFlags = cast[BioFlags](lib.tlsSym("BIO_set_flags"))
+      bioShouldRetry = cast[BioRetry](lib.tlsSym("BIO_sock_should_retry"))
+      if base.isNil or make.isNil or bioClearFlags.isNil or bioSetFlags.isNil or
+         bioShouldRetry.isNil: return nil
+      let fresh = make(BIO_TYPE_SOCKET, "navi socket")
+      if fresh.isNil: return nil
+      proc set(what: string, f: pointer): bool =
+        let setter = cast[BioMethodSet](lib.tlsSym(cstring("BIO_meth_set_" & what)))
+        not setter.isNil and setter(fresh, f) != 0
+      if not set("write", cast[pointer](writeQuietly)): return nil
+      for what in ["read", "puts", "ctrl", "create", "destroy"]:
+        let getter = cast[BioMethodGet](lib.tlsSym(cstring("BIO_meth_get_" & what)))
+        if getter.isNil or not set(what, getter(base())): return nil
+      fresh
+
+    let quietSocket = quietSocketMethod()    # one for the process, and never freed
+
+  proc attachSocket(ssl: SslPtr, fd: SocketHandle) =
+    when defined(posix) and not defined(macosx):
+      if not quietSocket.isNil:
+        let bio = bioNew(quietSocket)
+        if bio.isNil: fail("could not allocate the TLS socket BIO")
+        var handle = fd.cint
+        discard BIO_ctrl(bio, BIO_C_SET_FD, BIO_NOCLOSE, cast[cstring](addr handle))
+        sslSetBio(ssl, bio, bio)             # which owns it now
+        return
+    discard SSL_set_fd(ssl, fd)
+
   proc newClientSsl*(ctx: SslContext, fd: SocketHandle, host: string,
                      verify: bool, slot: SessionSlot = nil): SslPtr =
     ## Create a client SSL bound to `fd`, set SNI (DNS-name hosts only, as
@@ -1364,7 +1436,10 @@ when defined(ssl):
     requireVerifiableHost(host, verify)
     result = SSL_new(ctx.context)
     if result.isNil: fail("SSL_new failed")
-    discard SSL_set_fd(result, fd)
+    try: attachSocket(result, fd)
+    except CatchableError:
+      SSL_free(result)
+      raise
     applySession(result, slot)   # present a cached session before the handshake
     if not nameTo(result, host, verify):
       SSL_free(result)

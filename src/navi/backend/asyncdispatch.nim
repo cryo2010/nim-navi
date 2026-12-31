@@ -884,6 +884,7 @@ else:
     if sock == osInvalidSocket: raiseOSError(osLastError())
     try:
       sock.setBlocking(false)
+      noSigPipe(sock)
       if domain != Domain.AF_UNIX: setNoDelay(sock)
       register(sock.AsyncFD)              # fails when there are too many descriptors
     except CatchableError:

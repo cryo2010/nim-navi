@@ -256,6 +256,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       # URL host.
       let transport = await connect(unixTAddress(proxy.host))
       conn.transport = transport
+      noSigPipe(SocketHandle(transport.fd))
       if tls:
         when defined(ssl):
           try:
@@ -304,6 +305,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
       while pool.len > 0:
         let (transport, idx) = await happyConnect(pool)
         conn.transport = transport
+        noSigPipe(SocketHandle(transport.fd))
         try:
           if proxy.kind == pkSocks5:
             await socksConnect(conn, host, port, proxy.user, proxy.pass)
@@ -346,6 +348,7 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             # than the ones that never did.
             raise (if lastErr.isNil: e else: lastErr)
           conn.transport = transport
+          noSigPipe(SocketHandle(transport.fd))
           try:
             if proxy.tls:
               # Verified before the first byte of the CONNECT, the credentials or the

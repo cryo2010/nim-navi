@@ -292,7 +292,7 @@ end-to-end suites drive).
 | `test_ws_end_async.nim`, `test_ws_end_chronos.nim` | The end of a WebSocket (`ws_end_spec.nim`): its error is raised by every later read, a timed-out or cancelled read loses nothing, reading goes on beside a stuck send, and the keepalive spares a peer that takes a long send |
 | `test_big_timeouts.nim`, `test_big_timeouts_async.nim`, `test_big_timeouts_chronos.nim` | Every timeout at `high(int)`, `low(int)` or -1 works (`big_timeouts_spec.nim`) |
 | `test_unsent.nim` | The progress check behind `timeouts.read` (`backend/unsent`): a level backlog is not a stall if data was accepted, small sends do not extend a read, a backlog the peer works through does; and the length of one TLS write fits a C int |
-| `test_ws_closed.nim`, `test_ws_closed_async.nim`, `test_ws_closed_chronos.nim` | WebSockets on every native client: after a close (`ws_closed_spec.nim`), empty frames (`ws_empty_spec.nim`), and what each side may put on the wire over h1 and h2 (`ws_wire_spec.nim`): the handshake, limits, cut-off messages, streamed writes, close codes and UTF-8 |
+| `test_ws_closed.nim`, `test_ws_closed_async.nim`, `test_ws_closed_chronos.nim` | WebSockets on every native client: after a close (`ws_closed_spec.nim`), empty frames (`ws_empty_spec.nim`), no `SIGPIPE` from a server that has gone (POSIX), and what each side may put on the wire over h1 and h2 (`ws_wire_spec.nim`): the handshake, limits, cut-off messages, streamed writes, close codes and UTF-8 |
 | `test_ws_async.nim` | Async WebSocket client (navi/asyncdispatch) against an in-process echo server built from the same sans-io core |
 | `test_ws_chronos.nim` | chronos WebSocket client (navi/chronos) against the same in-process echo server |
 
