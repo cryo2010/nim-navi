@@ -990,10 +990,12 @@ onward (pre-1.0, minor versions may include breaking changes).
   earlier one with another body, and a request with its own condition (`If-None-Match` and
   the like) got one that ignored it. Both go to the server now.
 - **A client, stream or WebSocket that leaves a `Table`, or is dropped with `reset`, is
-  released however its type was named.** For `type T = navi.Navi` and
-  `type T = typeof(newNavi())`, Nim makes a copy of the type that `reset`, and so `del` and
-  `clear` of a `Table`, does not destroy: the connections stayed open for the life of the
-  process (#659).
+  released, also if its type was named by `type T = navi.Navi` or
+  `type T = typeof(newNavi())`.** For these Nim makes a copy of the type that `reset`, and so
+  `del` and `clear` of a `Table`, does not destroy: the connections stayed open for the life
+  of the process. (Nim still does so for a type taken from what a generic proc returns, as
+  in `typeof(some(newNavi()).get)`: write `navi.Navi`.) In compiler messages and `$T` the
+  types are called `NaviRef`, `WebSocketRef` and so on now (#659).
 - **With `--mm:arc`, `timeouts.attempt` no longer leaks on HTTP/2 and HTTP/3.** On the
   asyncdispatch and chronos clients each request left 1 to 2 KB behind, and a client that
   was dropped without `close()` kept its connections open (#673).

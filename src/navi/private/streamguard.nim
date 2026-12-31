@@ -19,7 +19,8 @@
 ## made, but without the destructor. `reset`, and with it `del` and `clear` of a `Table`,
 ## then only sets the reference to nil: nothing is released. A copied alias still leads to
 ## the type itself. That Nim keeps the alias takes the forward reference; it replaces one
-## to a type that it already knows by that type.
+## to a type that it already knows by that type. So does a generic proc: the type of what
+## `id(newNavi())` or `default(Navi)` returns is `NaviRef`, whose copy is still broken.
 
 type
   Disposer = ref object
