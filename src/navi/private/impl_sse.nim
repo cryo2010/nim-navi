@@ -126,8 +126,6 @@ proc sse*(client: Navi, target: string, verb = GET,
   ## * `tls`, `http` and `proxy` are bound when a connection is opened, as they are for
   ##   any navi request -- so a stream that REUSES one of the caller's connections gets
   ##   what that connection was opened with.
-  ## * `decompress` is likewise fixed per shared h2/h3 connection, so a stream riding
-  ##   one another stream opened decodes (or does not) as that connection was opened.
   ## * `timeouts.connect` is NOT overridden; the whole (re)open is instead bounded by
   ##   `idleTimeoutMs` below, which is the smaller bound in practice.
   ##
