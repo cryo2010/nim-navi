@@ -26,7 +26,8 @@ suite "sync closures":
       got.add api.stream.get(url).readChunk()
       true)
     var left = 1
-    discard api.post(url, proc(): string =
+    # Not `url`: that answers before it has the body, which may then not be asked for.
+    discard api.post(url & "whole", proc(): string =
       if left > 0:
         dec left
         result = api.get(url).body)
