@@ -63,7 +63,7 @@ Several codings on one response, as in `Content-Encoding: gzip, br`, are all und
 
 The headers are those of the body you get. Once it is decoded, `Content-Encoding` is gone, and `Content-Length` is
 the decoded size, or gone as well for `stream()` and sinks, where the size is not known yet. So you can
-[pass both on](/guide/full-duplex). The answer to a `HEAD` request keeps them.
+[pass both on](/guide/full-duplex), but not `Transfer-Encoding`. The answer to a `HEAD` request keeps them.
 
 To get the encoded bytes instead:
 
