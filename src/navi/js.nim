@@ -372,7 +372,7 @@ proc prepare(client: Navi, verb: HttpVerb, target: string, headers: Headers,
   var content = ""
   swap(content, body.content)
   var req = buildRequest(client.config, verb, target, headers, body, form, params)
-  if req.body.len == 0: swap(req.body, content)            # (if not, it is the `form`)
+  if body.typed or form.len == 0: swap(req.body, content)      # (else the `form` is sent)
   req.hasStreamedBody = produced
   while produced:
     let chunk = if pull != nil: pull() else: await asyncStream()

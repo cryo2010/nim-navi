@@ -379,6 +379,8 @@ proc uploads() {.async.} =
                                     headers = initHeaders({"Content-Length": length}))).data
       doAssert seen["body"].getStr == body
       doAssert seen{"length"}.getStr("0") == $body.len, $seen
+  # A form outranks a raw body, also one that encodes to nothing.
+  doAssert (await api.post(Base & "/echo", body = "raw", form = @{"": ""})).data["body"].getStr == ""
   # A body in a Nim string takes eight times its size, so navi copies it once at most: when
   # it takes it from the caller, who may go on to change it (#609).
   const size = 300_000
