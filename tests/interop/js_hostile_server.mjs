@@ -6,6 +6,7 @@ import { gzipSync } from 'node:zlib';
 
 const HOST = '127.0.0.1', PORT = 9540;
 const hits = {};                      // requests by path
+let held = [];                        // answers that wait for /release
 
 const answer = (status, headers = {}, body = '') => Buffer.from(`HTTP/1.1 ${status} X\r\n` +
   Object.entries({'content-length': body.length, ...headers})
@@ -20,12 +21,22 @@ const paths = {
       'data: one\n\n');
     setTimeout(() => c.destroy(), 50);
   },
-  '/ws': (c, r) => {
+  '/ws': (c, r, fields = '') => {
     const accept = createHash('sha1').update(r.headers['sec-websocket-key'] +
       '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     c.write('HTTP/1.1 101 X\r\nupgrade: websocket\r\nconnection: upgrade\r\n' +
-      `sec-websocket-accept: ${accept}\r\n\r\n`);
+      `sec-websocket-accept: ${accept}\r\n${fields}\r\n`);
     c.write(Buffer.concat([Buffer.from([0x81, r.query.length]), Buffer.from(r.query, 'latin1')]));
+  },
+  // ?SUBPROTOCOL that nobody offered. And one that tells what was offered.
+  '/ws-protocol': (c, r) => paths['/ws'](c, r, `sec-websocket-protocol: ${r.query}\r\n`),
+  '/ws-offer': (c, r) => paths['/ws'](c, {...r, query: r.headers['sec-websocket-protocol'] ?? 'nothing'}),
+  // ?N chunks in one write, or ?N messages
+  '/chunks-many': (c, r) => c.write('HTTP/1.1 200 X\r\ntransfer-encoding: chunked\r\n\r\n' +
+    '1\r\nx\r\n'.repeat(r.query) + '0\r\n\r\n'),
+  '/ws-many': (c, r) => {
+    paths['/ws'](c, {...r, query: 'x'});
+    c.write(Buffer.from(Array(r.query - 1).fill([0x81, 1, 0x78]).flat()));
   },
   '/status': (c, r) => c.write(answer(r.query)),
   '/bytes': (c, r) => c.write(answer(200, {'x-latin': 'caf\xe9 \xff', 'set-cookie': 'a=\xe9'},
@@ -66,14 +77,21 @@ const paths = {
   },
   '/events-id': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
     `retry: 1\nid: ${hits['/events-id']}\ndata: after ${r.headers['last-event-id']}\n\n`)),
+  // ?N events in one write, and the end
+  '/events-many': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
+    'data: x\n\n'.repeat(Number(r.query)))),
   '/events-once': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
     'retry: 20000\ndata: one\n\n')),
   // to?STATUS LOCATION, with a cookie that is set on the way
   '/to': (c, r) => c.write(answer(r.query.split(' ')[0],
     {location: r.query.split(' ')[1], 'set-cookie': ['session=abc; Path=/', 'own=1; Path=/to']})),
+  // held?STATUS LOCATION: answers when /release is asked for
+  '/held': (c, r) => { held.push(() => c.write(answer(r.query.split(' ')[0],
+    {location: r.query.split(' ')[1], 'www-authenticate': 'Digest realm="a", nonce="b"'}, 'held'))); },
+  '/release': (c) => { held.forEach((go) => go()); held = []; c.write(answer(200)); },
   '/loop': (c, r) => c.write(answer(302, {location: `/loop?${Number(r.query || 0) + 1}`})),
   '/echo': (c, r) => c.write(answer(200, {}, JSON.stringify({method: r.method, host: r.headers.host,
-    type: r.headers['content-type'],
+    type: r.headers['content-type'], length: r.headers['content-length'],
     cookie: r.headers.cookie, auth: r.headers.authorization, body: r.body.toString('latin1')}))),
   '/events-echo': (c, r) => c.write(answer(200, {'content-type': 'text/event-stream'},
     `data: ${r.headers.cookie}\n\n`)),
@@ -94,6 +112,8 @@ const paths = {
       : `Digest realm="here", nonce="n0nce", qop="auth", algorithm=${a}, opaque="of ${a}"`)
       .join('\r\nwww-authenticate: ')}, 'who are you?'));
   },
+  '/size': (c, r) => c.write(answer(200, {}, String(r.body.length))),
+  '/hangup': (c) => c.destroy(),
   '/ok': (c, r) => c.write(answer(200, {}, r.query)),
 };
 

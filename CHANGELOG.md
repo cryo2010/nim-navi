@@ -200,6 +200,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   1009 and raises `WsMessageTooLarge` as soon as a frame's header tells that the message will
   not fit. A large frame also takes about one and a half times its size of memory with the sync
   client and two and a half with the async ones, no longer four, and only as it arrives.
+- **`navi/js`: a WebSocket server can no longer end a Node program.** Node's `WebSocket`
+  throws where nothing can catch it when the server selects a subprotocol that nobody
+  offered. The opening now fails with an `IOError`, as in a browser. The guide lists what
+  else navi cannot keep the runtime from ("What the runtime decides") (#617).
 
 ### Fixed
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
@@ -1009,6 +1013,28 @@ onward (pre-1.0, minor versions may include breaking changes).
   `parallel`; `stream()` and `navi/js` did not wait. The body, which nobody gets to see, is
   now read for 250 ms and 32 KiB at most, so that the connection can be used again. Then
   the connection (http/1.1) or the stream is dropped (#631).
+- `navi/js`: a `Content-Length` of the caller's is ignored, as documented. Node waited for
+  ever for the rest of the body if it was too small, and failed if it was too large (#608).
+- `navi/js`: a request body took some 65 times its size in memory, enough for an upload of
+  5 MB to end a small Node process. navi now makes one copy of it (#609).
+- `navi/js`: Digest works in Chrome. The request waited for ever, because the browser keeps
+  a 401 for its own login prompt where it sends its cookies along. A request that navi is to
+  answer a Digest challenge of now goes without them; all others still have them (#610).
+- `navi/js`: an exception in a `ws.stream(writer)` block or in the reader's `each` closes the
+  WebSocket, as documented. It stayed open and kept a Node program running, and after a
+  Defect the half message was sent (#611).
+- `navi/js`: the `data` of a `wmClose` message is the reason that the peer gave. It was
+  always empty (#612).
+- `navi/js`: a request with a body from a producer is sent once, as on the native clients. It
+  was sent again after a 503, for a 307 or 308 and for a Digest challenge; now you get that
+  answer. A browser still follows a 307 by itself (#613).
+- `navi/js`: an event stream or a WebSocket whose server sends without a pause gives timers and other
+  requests their turn. They waited for up to 340 ms (#614).
+- `navi/js` in a page: `//host/path` goes to that host, and not to the page's own server, and
+  `websocket()` takes a relative URL, as the other calls do (#615).
+- `navi/js`: `close()` lets a request that the server already has go on to its end, as on the
+  native clients. It raised `ClientClosedError`, which now only comes for what still has to be
+  sent, and for a `stream()` (#616).
 
 ### Changed
 - **`retry.maxDelay = 0` means no wait.** 0 or less used to mean no limit, so a server

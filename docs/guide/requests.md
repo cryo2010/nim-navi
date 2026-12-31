@@ -149,4 +149,4 @@ api.config.throwHttpErrors = false  # and do not raise for it
 ```
 
 A request whose body is [streamed](/guide/uploads#replays) is not re-sent for a 307 or 308, because its
-producer cannot rewind.
+producer cannot rewind. Only a browser, which follows redirects itself, does send it again.

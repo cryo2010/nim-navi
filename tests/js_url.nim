@@ -33,6 +33,7 @@ proc main() {.async.} =
   doAssert "malformed URL host or port" in refused(api.get("http://h.test:80:80/x"))
   doAssert "CR, LF" in refused(api.get("http://h.test/a\r\nX: 1"))
   doAssert "no scheme" in refused(api.get("/x"))          # `fetch` would dial the host "x"
+  doAssert "no scheme" in refused(api.websocket("/x"))
 
   # `fetch` would go to evil.test, and navi send it the cookies of good.test.
   for host in ["evil.test\\.good.test", "evil.test\\@good.test", "%65vil.test"]:
@@ -64,6 +65,21 @@ proc main() {.async.} =
   setPage("https://page.test/")                           # now there is a base URL
   discard await api.get("/x?q=1")
   doAssert asked() == "https://page.test/x?q=1"
+  # `//` names a host, and a WebSocket has the same base URL (#615).
+  for (url, dialled) in {"//o.test/x": "https://o.test/x", "//o.test:8/x": "https://o.test:8/x",
+                         "//page.test": "https://page.test/"}:
+    discard await api.get(url)
+    let got = $asked()
+    doAssert got == dialled, got
+  setPage("https://page.test/a/b?c")
+  for (url, dialled) in {"/x?q=1": "wss://page.test/x?q=1", "x": "wss://page.test/a/x",
+                         "//o.test:8/x": "wss://o.test:8/x", "ws://o.test/": "ws://o.test/"}:
+    discard api.websocket(url)
+    let got = $asked()
+    doAssert got == dialled, got
+  setPage("http://page.test/")
+  discard api.websocket("/x")
+  doAssert asked() == "ws://page.test/x"
 
   setPage("about:blank")
   doAssert "invalid URL" in refused(api.get("/x"))

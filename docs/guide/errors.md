@@ -41,7 +41,7 @@ raise for a status, whatever this setting says. Check `ok` or `status` on what t
 | `ProtocolError` | The server does not speak a protocol that [`config.http`](/guide/http2-and-http3#choosing-protocols) allows. |
 | `UnprocessedError` | The server did not process the request, and trying again did not help. It is safe to send again. |
 | `KeepAliveRaceError` | The connection closed after the request was sent and before a response began. The server may have acted on it. An `IOError`. |
-| `ClientClosedError` | The request needs a new connection and the client is closed. An `IOError`. |
+| `ClientClosedError` | The request needs a new connection, or on `navi/js` has yet to be sent, and the client is closed. An `IOError`. |
 | `WsHandshakeError` | The server refused a [WebSocket](/guide/websockets) handshake, or selected what was not offered. An `IOError`, with `status` and `headers`. |
 | `WsBusyError` | Nothing was sent, since a `ws.stream(writer)` block has a message under way. An `IOError`, but the WebSocket is fine. |
 | `WsMessageTooLarge` | A WebSocket message is over `maxMessageBytes`. |

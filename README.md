@@ -224,7 +224,8 @@ Two clients carry caveats:
   runtime with no cookie store (Node, Deno, Bun, Workers), navi keeps its own
   cookie jar and follows redirects itself, as on the native clients; in a browser
   both are the platform's, and `maxRedirects` has no effect. Either way it needs no
-  configuration.
+  configuration. What else the runtime decides is in
+  [What the runtime decides](docs/guide/choosing-a-client.md#what-the-runtime-decides).
 
 ### The browser client (`navi/js`)
 
@@ -1099,7 +1100,8 @@ proc pipe() {.async.} =
 
 Like the synchronous `BodyProducer`, an async producer is **not replayable**: a
 request carrying one is sent once and never auto-retried, redirected (307/308), or
-digest-replayed, since its producer cannot rewind. The sync client rejects an async
+digest-replayed, since its producer cannot rewind. The same goes for `navi/js`, although it
+buffers the body (a browser follows a 307 or 308 out of navi's sight, though). The sync client rejects an async
 producer at compile time (it has no event loop to await it). Two paths buffer instead
 of streaming, awaiting each chunk into a full body before sending: `request()` over
 HTTP/3 (its C-side body pull is synchronous; `stream()` below has no such limit) and
@@ -1306,7 +1308,8 @@ anything of the client's;
 for any other request, and it is final: whatever still needs a new connection
 raises `ClientClosedError`, also a connect that was under way, and an event stream ends
 instead of reconnecting. On `navi/js` events go through `fetch`, so any method/headers
-work there too, and the client's `close()` ends its streams at once.
+work there too, and the client's `close()` ends its streams at once, a `stream()` with
+`ClientClosedError`. A request that the server already has goes on to its end.
 
 ### WebSocket
 
@@ -1342,7 +1345,8 @@ answers pings automatically and reassembles fragmented messages, so `receive` al
 yields a whole message. A `send` that returns has given the message to the connection, which
 does not mean that the peer got it. If the connection ends at about that time, `send` raises
 `IOError` or not, depending on timing; `receive` still returns what had arrived, and then the
-close. A relative URL is resolved against `prefixUrl`, as for a request.
+close. A relative URL is resolved against `prefixUrl`, as for a request, and without that
+against the page's own URL (`navi/js`).
 Middleware does not apply to `websocket()`.
 
 `closeCode` reports what the peer actually sent, following RFC 6455 7.1.5, and two of
@@ -1366,7 +1370,7 @@ is already closed by then, so nothing is sent.
 Text has to be UTF-8, and the reason of a close as well, with at most 123 bytes: `send` and
 `close` raise `ValueError` for anything else, since the peer would have to end the connection.
 Send other data with `binary = true`. Text from the peer that is not UTF-8 raises `ValueError`
-too, and closes with 1007.
+too, and closes with 1007. (On `navi/js` the runtime does the closing, and tells of it as 1006.)
 
 To negotiate a subprotocol, offer it in the `headers` argument and read the server's
 choice from `ws.protocol` ("" for none); `ws.headers` has the whole handshake response.

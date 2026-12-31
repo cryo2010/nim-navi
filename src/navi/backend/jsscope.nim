@@ -55,6 +55,13 @@ proc done*(s: Scope) =
   for (token, id) in s.outer: token.disarmHook(id)
   s.outer.setLen(0)
 
+proc ignore*(s: Scope, token: CancelToken) =
+  ## `token` does not end the scope any more.
+  for i in countdown(s.outer.high, 0):
+    if s.outer[i].token == token:
+      token.disarmHook(s.outer[i].id)
+      s.outer.delete(i)
+
 proc giveUp*(s: Scope, e: ref CatchableError) =
   if s.why != nil: return
   s.why = e
@@ -68,7 +75,7 @@ proc startTimer*(s: Scope, ms: int, what = "request") =
     s.giveUp(newError(TimeoutError, "navi: " & what & " timed out after " & $ms & " ms")), ms)
 
 proc cancelled(): ref CatchableError = newError(RequestCancelledError, "navi: request cancelled")
-proc closed(): ref CatchableError = newError(ClientClosedError, "navi: the client is closed")
+proc closed*(): ref CatchableError = newError(ClientClosedError, "navi: the client is closed")
 
 proc newScope*(cancel, closing: CancelToken, ms = 0): Scope =
   ## A scope that ends when `cancel` or `closing`, the end of the client, is tripped, and
@@ -107,13 +114,15 @@ proc within*(outer: Scope, ms = 0): Scope =
   s.startTimer(ms)
   s
 
-proc run*[T](s: Scope, work: proc (): Future[T]): Future[T] {.async.} =
+proc run*[T](s: Scope, work: Future[T]): Future[T] {.async.} =
   ## The result of `work`, or the end of the scope, whichever is first. `work` cannot be
   ## stopped from here: it has to `check` the scope after each `await`.
+  ##
+  ## It has begun by now, so `check` the scope before that. Whoever begins it should not do
+  ## so in a closure that takes a request body along: that copies it (see `withoutBody`).
   var hook = 0
   try:
-    s.check()
-    let either = race(work(), proc (fail: proc ()) =
+    let either = race(work, proc (fail: proc ()) =
       hook = s.onEnd(proc () {.gcsafe, raises: [].} =
         {.cast(gcsafe), cast(raises: []).}: fail()))
     when T is void: await either
@@ -124,6 +133,31 @@ proc run*[T](s: Scope, work: proc (): Future[T]): Future[T] {.async.} =
     rethrow e
   finally:
     s.forget(hook)
+
+proc nowMs(): float {.importjs: "performance.now(@)".}
+proc nextTurn(): Future[void] {.importjs: """(new Promise((done) => {
+  if (globalThis.setImmediate) return setImmediate(done);
+  if (!globalThis.MessageChannel) return setTimeout(done, 0);
+  const {port1, port2} = new MessageChannel();
+  port1.onmessage = () => { port1.close(); done(); };
+  port2.postMessage(0);
+}))@""".}
+  ## Resolved by the event loop, once it has seen to timers and the network. With
+  ## `setTimeout`, which makes a browser wait for 4 ms, only where there is nothing else:
+  ## Workers may have neither of the two.
+
+const sliceMs = 2.0
+var sliceStart = 0.0
+
+template yieldSlice*() =
+  ## Give the event loop a turn if navi's reads have gone on for `sliceMs` without one: an
+  ## `await` of what has already arrived does not go back to it, so timers and other
+  ## requests would wait for as long as the peer keeps up. One slice for all reads, as on
+  ## the native clients (see `fairness`). After a pause it gives a turn too many, which
+  ## costs next to nothing.
+  if nowMs() - sliceStart >= sliceMs:
+    await nextTurn()
+    sliceStart = nowMs()
 
 proc sleep*(ms: int): Future[void] =
   ## A pause, resolved by the runtime's timer.

@@ -75,7 +75,7 @@ while true:
   case path
   of "/close-code":
     if c.nextFrame(dec, trigger):
-      c.send(encodeFrame(opClose, closePayload(explicitCode, "so long"), masked = false))
+      c.send(encodeFrame(opClose, closePayload(explicitCode, "so long \xE2\x80\xA6"), masked = false))
       c.awaitCloseEcho(dec)
   of "/close-nostatus":
     if c.nextFrame(dec, trigger):
