@@ -63,6 +63,19 @@ proc rescues(body: string): NaviMiddleware =
       try: await ctx.next()
       except TimeoutError: ctx.res = Response(status: 200, body: body)
 
+proc puts(make: proc(req: Request): Request {.gcsafe, raises: [].}): NaviMiddleware =
+  ## Sends what `make` returns in the place of the request, and leaves an empty one behind.
+  when mwBackendName == "sync":
+    result = proc(ctx: NaviContext) =
+      ctx.req = make(ctx.req)
+      ctx.next()
+      ctx.req = Request()
+  else:
+    result = proc(ctx: NaviContext) {.async.} =
+      ctx.req = make(ctx.req)
+      await ctx.next()
+      ctx.req = Request()
+
 proc upper(runs = new int): NaviMiddleware =
   when mwBackendName == "sync":
     result = proc(ctx: NaviContext) =
@@ -435,6 +448,59 @@ suite "cache middleware (" & mwBackendName & ", end to end)":
     for fields in [{"Cache-Control": "no-cache"}.initHeaders, initHeaders()]:
       expect HttpError: discard waitFor api.get(s.url, fields)
     check s.stop().len == 2
+
+suite "a request that a middleware puts in the place of its own (" & mwBackendName & ")":
+  proc built(req: Request): Request {.gcsafe, raises: [].} =
+    Request(verb: req.verb, url: req.url, headers: initHeaders({"x-made": "here"}))
+
+  test "one that it has built":
+    # What `newNavi` made of the config applies all the same: redirects, digest, retries.
+    let s = startScript(answer(503), answer(401, [challenge]),
+                        answer(302, [("Location", "/there")]), answer(200, [fresh60], "ok"))
+    let api = withMw(cache(), rateLimit(100), puts(built), concurrencyLimit(1))
+    api.config.auth = digestAuth("u", "p")
+    api.config.retry.maxDelay = 1
+    check api.body(s.url) == "ok"
+    let heads = s.stop()
+    check heads.len == 4
+    for head in heads: check "x-made: here" in head.toLowerAscii
+    check "username=\"u\"" in heads[2]
+
+  test "one from a call of another client":
+    var kept: Request
+    let first = startScript(answer(200, [], "first"))
+    let other = withMw(puts(proc(req: Request): Request {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}: kept = req
+      req))
+    other.config.maxResponseBytes = 10
+    check other.body(first.url) == "first"
+    discard first.stop()
+    let s = startScript(answer(200, [], "more than ten bytes"))
+    let api = withMw(puts(proc(req: Request): Request {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}: result = kept
+      result.url = req.url))
+    check api.body(s.url) == "more than ten bytes"
+    discard s.stop()
+
+  when mwBackendName == "sync":
+    test "one that it has built, in parallel()":
+      let s = startScript(answer(200, [], "a"), answer(200, [], "b"))
+      let got = waitFor withMw(puts(built)).parallel(@[s.url, s.url])
+      check got.len == 2 and got[0].body == "a" and got[1].body == "b"
+      discard s.stop()
+  else:
+    test "one that it has built, for a body that can be produced only once":
+      let s = startScript(answer(503), answer(200, [], "sent again without its body"))
+      let api = withMw(puts(built))
+      api.config.retry.methods = {PUT}
+      var left = 1
+      let producer = proc(): Future[string] {.async.} =
+        if left == 0: return ""
+        dec left
+        return "body"
+      let res = waitFor api.request(PUT, s.url, body = AsyncBodyProducer(producer))
+      check res.status == 503
+      check s.stop().len == 1
 
 when mwBackendName != "sync":
   suite "a config that changes while a request is under way (" & mwBackendName & ", #646)":

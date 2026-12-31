@@ -281,6 +281,20 @@ proc configChanges() {.async.} =
   doAssert posted.body.startsWith("/one ") and posted.body.endsWith("!"), posted.body
   echo "OK: a config that changes while a request is under way"
 
+proc ownRequest() {.async.} =
+  ## A middleware puts a request that it has built in the place of the one it was given.
+  let puts: NaviMiddleware = proc(ctx: NaviContext): Future[void] {.async.} =
+    ctx.req = Request(verb: ctx.req.verb, url: ctx.req.url, headers: initHeaders())
+    await ctx.next()
+    ctx.req = Request()
+  let api = withMw(cache(), puts)
+  api.config.auth = digestAuth("alice", "pass")
+  let answered = await api.get("/digest?own")
+  doAssert answered.startsWith("alice "), answered
+  let redirected = await api.get("/redirect")
+  doAssert redirected.startsWith("/one "), redirected
+  echo "OK: a request that a middleware has built"
+
 proc failed() {.importjs: "(process.exitCode = 1)".}
 
 proc main() {.async.} =
@@ -291,6 +305,7 @@ proc main() {.async.} =
     await rateLimitWorks()
     await nextWorks()
     await configChanges()
+    await ownRequest()
     echo "all checks passed"
   except CatchableError, AssertionDefect:     # node prints a Nim exception as "#<Object>"
     echo getCurrentExceptionMsg()

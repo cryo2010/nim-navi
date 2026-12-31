@@ -1283,6 +1283,7 @@ proc runRest(ctx: NaviContext): Future[void] {.async.} =
   ## The rest of the chain, or the request.
   if ctx.idx >= ctx.chain.len:
     ctx.req.abort = ctx.abort
+    if ctx.asyncStream != nil: ctx.req.hasStreamedBody = true   # also if it is another one
     ctx.req.attach ctx.exchange
     ctx.req.attach ctx.settings
     ctx.res = move((await doRequest(ctx.clientv, ctx.req, ctx.givenUp, ctx.asyncStream,

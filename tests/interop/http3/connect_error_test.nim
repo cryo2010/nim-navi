@@ -11,7 +11,7 @@ else:
   import navi/asyncdispatch {.all.}
 from navi/backend/quic import QuicError
 import navi/core/altsvc
-from navi/core/url import parseUrl
+from navi/core/request import buildRequest
 privateAccess(Navi)
 
 proc main() {.async.} =
@@ -20,7 +20,7 @@ proc main() {.async.} =
     cfg.timeouts.connect = 300
     let api = newNavi(cfg)
     api.altSvc.record("https", "127.0.0.1", 1, "h3=\":9\"; ma=1000")   # nobody is there
-    let req = Request(verb: GET, url: parseUrl("https://127.0.0.1:1/"))
+    let req = buildRequest(api.config, GET, "https://127.0.0.1:1/")
     var asked: seq[Future[QuicConn]]
     for _ in 1 .. 40: asked.add api.getH3Conn(originKey(req.url), req)
     var errors: seq[ref CatchableError]
