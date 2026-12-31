@@ -134,8 +134,9 @@ proc headersFitBody(): Future[void] {.async.} =
       doAssert got == ("none " & size, plain), how & " " & codings & ": " & got[0]
     # What fetch does not know it leaves as it is. Whether it knows zstd depends on the
     # runtime, so only this is certain: a body with the label is encoded, one without is not.
-    let unknown = await get(GET, "gzip,foo", how)
-    doAssert unknown[0] == "gzip,foo 11", how & " unknown: " & unknown[0]
+    for codings in ["gzip,foo", "br,identity"]:
+      let unknown = await get(GET, codings, how)
+      doAssert unknown == (codings & " 11", plain), how & " unknown: " & unknown[0]
     let zstd = await get(GET, "zstd", how)
     doAssert (zstd[1] == plain) == zstd[0].startsWith("none"), how & " zstd: " & zstd[0]
     let head = await get(HEAD, "gzip", how)

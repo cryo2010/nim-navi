@@ -10,7 +10,7 @@ when not defined(js):
   {.error: "navi/backend/js is JavaScript-only; compile with `nim js` via `import navi/js`.".}
 
 import std/[asyncjs, jsffi]
-from std/strutils import cmpIgnoreCase
+from std/strutils import cmpIgnoreCase, split
 import ../core/[headers, url, request, response, sinkgate, codings]
 import ./[jserrors, jsscope]
 export jsscope.sleep
@@ -197,18 +197,20 @@ proc open*(req: Request, scope: Scope, follow: bool, cap: int): Future[Fetched] 
 
 proc decodesZstd(): bool {.importjs: """(() => {
   const [major, minor] = (globalThis.process?.versions?.undici ?? '99.0').split('.').map(Number);
-  return major > 7 || major === 7 && minor >= 16;
+  return major > 7 || major === 7 && minor >= 11;
 })(@)""".}
-  ## Node decodes it from some version on, whether it asked for it or not. Others that
-  ## do not know it do not ask for it.
+  ## Node decodes it from some version on, whether it asked for it or not. Nothing but the
+  ## version tells before the body is there. Others that do not know it do not ask for it.
 
 proc isDecoded(f: Fetched, headers: Headers): bool =
   ## Whether the runtime undoes the Content-Encoding, which it leaves in the headers. It
-  ## knows the same codings as the native clients, or none of a list that has another.
+  ## knows the same codings as the native clients, or none of a list that has another. For
+  ## it, "identity" in a list is another.
   let codings =
     try: codingsToUndo(headers.contentEncoding)
     except ValueError: return false
-  codings.len > 0 and ("zstd" notin codings or decodesZstd())
+  codings.len > 0 and codings.len == headers.contentEncoding.split(',').len and
+    ("zstd" notin codings or decodesZstd())
 
 proc head*(f: Fetched): Response =
   ## The status and the headers, with an empty body. The headers are those of the decoded
