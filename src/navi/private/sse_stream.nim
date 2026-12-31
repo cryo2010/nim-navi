@@ -91,8 +91,7 @@ proc sse*(client: Navi, target: string, verb = GET,
   ##
   ## Everything else is the client's live configuration, with these exceptions:
   ##
-  ## * `tls`, `http` and `proxy` are bound when a connection is opened, as they are for
-  ##   any navi request -- so a stream that REUSES one of the caller's pooled
+  ## * `tls` is bound when a connection is opened, as it is for any navi request -- so a stream that REUSES one of the caller's pooled
   ##   connections gets what that connection was opened with.
   ## * an h2 connection IS shared with the caller's own requests here, unlike on the
   ##   async backends: a sync h2 connection is checked out of the pool exclusively for

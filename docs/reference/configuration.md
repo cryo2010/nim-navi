@@ -22,7 +22,7 @@ let api = newNavi(config)
 ```
 
 ::: warning Set connection options first
-`tls`, `http` and the pool sizes are bound when the client is created or a connection opens.
+`tls` and the pool sizes are bound when the client is created or a connection opens.
 Changing them on a live client has no reliable effect, so pass them to `newNavi`. The other fields apply from the next
 request on: a call keeps the settings it began with, through its retries, redirects and middleware.
 :::

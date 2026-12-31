@@ -1292,7 +1292,7 @@ client that *issued* it, not from the connection, so the stream reads unbounded 
 your own `stream()` and `get()` on that connection still stop at your cap.
 
 Everything else is the client's live configuration, with one exception:
-`tls` and `http` are bound when a connection is opened (as for
+`tls` is bound when a connection is opened (as for
 any navi request), so a stream that reuses one of the caller's connections gets what
 that connection was opened with. A sync `SseStream` also shares mutable
 state with its client (the pool, the cookie jar, the h3 connection table), so the two

@@ -74,8 +74,8 @@ type
       ## The client's live configuration. Mutate it to reconfigure between
       ## requests, e.g. `client.config.headers["authorization"] = "Bearer " & tok`;
       ## the change applies from the next request on (one that is under way goes
-      ## on as it began). Exceptions: `tls`, `http`, and `proxy` are bound when
-      ## connections are opened, so change those by building a new client (or
+      ## on as it began). Exceptions: a connection keeps the `tls` that it was opened
+      ## with, and the pool its sizes, so change those by building a new client (or
       ## `extend`), not in place.
     pool*: Pool[PooledConn[Conn]]
     jar*: CookieJar      ## nil: cookies are neither kept nor sent

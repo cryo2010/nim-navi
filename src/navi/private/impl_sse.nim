@@ -131,9 +131,9 @@ proc sse*(client: Navi, target: string, verb = GET,
   ##
   ## Everything else is the client's live configuration, with these exceptions:
   ##
-  ## * `tls`, `http` and `proxy` are bound when a connection is opened, as they are for
-  ##   any navi request -- so a stream that REUSES one of the caller's connections gets
-  ##   what that connection was opened with.
+  ## * `tls` is bound when a connection is opened, as it is for any navi request -- so a
+  ##   stream that REUSES one of the caller's connections gets what that connection was
+  ##   opened with.
   ## * `timeouts.connect` is NOT overridden, and applies beside `idleTimeoutMs` below, which
   ##   bounds the whole (re)open. Either raises a `TimeoutError` from the first open.
   ##
