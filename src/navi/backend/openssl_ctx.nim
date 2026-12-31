@@ -1354,7 +1354,6 @@ when defined(ssl):
   # each send does, the SSL gets a socket BIO of navi's own, which writes with that flag.
   when defined(posix) and not defined(macosx):
     type
-      BioWrite = proc(b: BIO, data: cstring, n: cint): cint {.cdecl, gcsafe, raises: [].}
       BioMethodNew = proc(typ: cint, name: cstring): PBIO_METHOD {.cdecl, gcsafe, raises: [].}
       BioMethodGet = proc(m: PBIO_METHOD): pointer {.cdecl, gcsafe, raises: [].}
       BioMethodSet = proc(m: PBIO_METHOD, f: pointer): cint {.cdecl, gcsafe, raises: [].}
