@@ -53,6 +53,10 @@ The sync client blocks the calling thread. One client belongs to one thread at a
 several requests in flight, but [`parallel()`](/guide/http2-and-http3#parallel-on-the-sync-client) sends
 a batch over one HTTP/2 connection.
 
+If your program has threads that use https, let them finish (`joinThread`) before the program ends. When it exits,
+by `quit()` or by the end of the main thread, OpenSSL frees its global state, and a thread that is still in a TLS
+call can then crash. That goes for a client of any kind, in any thread but the one that exits.
+
 ## asyncdispatch and chronos
 
 Requests that run concurrently to the same origin share one HTTP/2 connection without any extra code.

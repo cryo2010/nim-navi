@@ -487,7 +487,14 @@ Build a long-running service that uses an async client with Nim 2.2.12 or later.
 ([nim-lang/Nim#23615](https://github.com/nim-lang/Nim/issues/23615)), whatever library
 the proc is from. On the asyncdispatch and chronos clients every failed attempt then
 leaks 1 to 3 KB: a refused connection, a timeout, a cut response, a failed h3 connect.
-Requests that succeed leak nothing, and neither does the sync client.
+An `HttpError` holds the response, so each answer with an error status leaks its whole body
+too: a server that sends 100 KB error pages costs 100 KB a request. If you cannot move to
+2.2.12, set `throwHttpErrors = false` and look at `response.status`, which leaks nothing, and
+`maxResponseBytes`, which bounds what one answer can cost.
+
+A sink that stops early leaks some 300 bytes in the same way. All other requests that succeed
+leak nothing, and neither does the sync client. (On asyncdispatch an SSE stream or an HTTP/2
+WebSocket that was closed still has a timer, of some 250 bytes, for up to 45 seconds.)
 
 ### Proxy
 

@@ -1009,6 +1009,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   program that does not ignore the signal, such as one built with `-d:noSignalHandler`.
   navi leaves the program's signal handling alone: it sets the flag for its own sockets
   and writes, those of OpenSSL included (#674).
+- **The docs say what a failed request costs with Nim 2.2.10 and an async client.** An
+  answer that raises `HttpError` leaks its whole body to a compiler bug
+  (nim-lang/Nim#23615), not just 1 to 3 KB. Use Nim 2.2.12, or set
+  `throwHttpErrors = false`. The guide also says to join threads that use TLS before the
+  program ends (#675).
 
 ### Changed
 - **A closed native client opens no new connection.** A later request used to connect as

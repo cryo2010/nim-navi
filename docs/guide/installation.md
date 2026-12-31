@@ -6,7 +6,9 @@ description: "Install navi and the system libraries it uses on Linux, macOS and 
 
 navi needs Nim 2.2.10 or later. Prefer 2.2.12 or later for a long-running program that uses
 the asyncdispatch or chronos client: with 2.2.10 each failed request
-[leaks 1 to 3 KB](https://github.com/nim-lang/Nim/issues/23615), because of a compiler bug.
+[leaks 1 to 3 KB](https://github.com/nim-lang/Nim/issues/23615), because of a compiler bug. An answer
+that raises `HttpError` leaks its whole body as well, so the server decides how much. If you have to stay on
+2.2.10, set [`throwHttpErrors = false`](/guide/errors#handling-status-codes-yourself), which leaks nothing.
 
 ```sh
 nimble add navi
