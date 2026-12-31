@@ -4,6 +4,8 @@
 ## `sync(x)` (await `x`, or just `x`) and, if there is an event loop, `turns()`, the turns
 ## it has had. Not named `t*`, so the runner does not compile it alone.
 
+from std/os import sleep
+
 proc impatient(connect = 0, read = 0): NaviConfig =
   result = initNaviConfig()
   result.retry.limit = 0
@@ -62,8 +64,13 @@ suite "a flood of TLS records without data, " & backendName:
     if not canFloodKeys(): skip()
     else:
       let peer = startPeer(pkKeyFlood, "valid")
-      let api = newNavi(impatient(read = 50))
-      check api.timesOut("https://127.0.0.1:" & $peer.port & "/")
+      let api = newNavi(impatient())
+      let url = "https://127.0.0.1:" & $peer.port & "/"
+      check sync(api.get(url)).body == "ok"
+      while peer.requests == 0: sleep(5)        # the flood is ready
+      api.config.timeouts.read = 50
+      check api.timesOut(url)
+      check peer.accepts == 1                   # it came on that connection
       check not peer.floodTaken
       sync api.close()
       peer.stop()

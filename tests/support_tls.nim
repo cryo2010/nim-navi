@@ -25,8 +25,8 @@ type
     # should take, until the client leaves:
     pkHelloFlood   ## HelloRequests instead of a ServerHello, for which it needs no key
     pkHopFlood     ## the same inside the session of an https:// proxy
-    pkKeyFlood     ## KeyUpdates after a TLS 1.3 handshake, `keyFloodRecords` of them
-    pkAskFlood     ## the same, and each asks for one back, which it does not read
+    pkKeyFlood     ## one response over TLS 1.3, and `keyFloodRecords` KeyUpdates for the next
+    pkAskFlood     ## as many after the handshake; each asks for one back, which it does not read
     pkHopBurst     ## an https:// proxy and the target behind it: a response after KeyUpdates,
                    ## all of it in one record of the proxy's session, and then silence
 
@@ -189,17 +189,18 @@ proc keyUpdates*(ssl: SslPtr, count: int, ask = false): string =
         result.add chunk[0 ..< n]
 
 const
-  keyFloodRecords = 20_000
+  keyFloodRecords = 40_000
   keyFloodRecordBytes = 2048     ## mostly padding, so that they do not fit in any buffer
   helloRequests = "\x16\x03\x03\x00\x04\x00\x00\x00\x00".repeat(20_000)
     ## more in one go than a client reads at once, so that there is always more for it
 
 proc sendAll(client: Socket, data: string): bool =
   ## Whether the client took all of `data`. Not `Socket.send`, which knows no partial
-  ## write.
+  ## write. In pieces, as Windows accepts one write of any size whole while its buffer has
+  ## room, and all of a flood would then be gone before the client has read any of it.
   var off = 0
   while off < data.len:
-    let n = send(client.getFd, cast[cstring](data[off].addr), (data.len - off).cint, 0'i32)
+    let n = send(client.getFd, cast[cstring](data[off].addr), min(data.len - off, 16384).cint, 0'i32)
     if n <= 0: return false
     off += n.int
   true
@@ -266,7 +267,15 @@ proc serveTls(ctx: SslContext, client: Socket, peer: PeerCtx): tuple[shook, left
         ctx.serveBurst(client)
         while client.recv(addr byte, 1) > 0: discard
       of pkKeyFlood, pkAskFlood:
-        if client.sendAll(client.sslHandle.keyUpdates(keyFloodRecords, peer.kind == pkAskFlood)):
+        # Encrypting the flood takes longer than a client that is to time out waits.
+        if peer.kind == pkKeyFlood:
+          while client.recvLine() notin ["\r\n", ""]: discard
+          client.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", flags = {})
+        let flood = client.sslHandle.keyUpdates(keyFloodRecords, peer.kind == pkAskFlood)
+        if peer.kind == pkKeyFlood:
+          discard peer.requests[].fetchAdd(1)
+          if recv(client.getFd, cast[cstring](addr byte), 1, 0'i32) != 1: return
+        if client.sendAll(flood):
           discard peer.drained[].fetchAdd(1)
         while recv(client.getFd, cast[cstring](addr byte), 1, 0'i32) > 0: discard
       else:
@@ -492,7 +501,7 @@ proc served*(peer: TlsPeer): int =
   peer.served.load
 
 proc requests*(peer: TlsPeer): int = peer.requests.load
-  ## What a `pkHttp` peer has answered.
+  ## What a `pkHttp` peer has answered. 1 for a `pkKeyFlood` peer whose flood is ready.
 
 proc sawClientCert*(peer: TlsPeer): bool = peer.certs.load > 0
   ## Whether a client has shown a `pkAskCert` peer its certificate.
