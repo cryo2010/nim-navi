@@ -379,8 +379,10 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
   let deadline = deadlineAfter(totalMs)
   let source = StreamSource(producer: asyncStream, trailersAtEnd: trailersAtEnd,
                             deadline: deadline, bounded: totalMs > 0)
-  let handle = await client.openWithin(totalMs, verb, target, headers, params, cancel,
-                                       body, trailers, source)
+  var handle: StreamResponse
+  releasingDefects:
+    handle = await client.openWithin(totalMs, verb, target, headers, params, cancel,
+                                     body, trailers, source)
   handle.deadline = deadline
   handle.bounded = totalMs > 0
   return handle
@@ -507,11 +509,14 @@ proc failWith(sr: StreamResponse, e: ref CatchableError) {.async.} =
   try: raiseUpload(sr.up, e)
   except CatchableError as seen:
     if sr.phase != spClosed: sr.failed = lasting(seen)     # not what followed from it
+    releaseDefect(seen)
     raise                                       # (`raise seen` would link it to itself)
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
-  if sr.failed != nil: sr.failed.again
+  if sr.failed != nil:
+    releaseDefect(sr.failed)
+    sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
 proc requireOpen(sr: StreamResponse) =
@@ -604,7 +609,7 @@ proc readChunk*(sr: StreamResponse): Future[string] {.async.} =
   ## body forever -- matching the sync backend, whose `Conn` deadline persists from
   ## connect across every body read. Unbounded (totalMs == 0) reads plainly.
   if sr.phase != spOpen:
-    if sr.failed != nil: raise sr.failed.again
+    if sr.failed != nil: raise sr.unreadable
     return ""
   if sr.reading: raise newException(IOError, oneReadErr)
   sr.reading = true
@@ -647,7 +652,7 @@ proc drain*(sr: StreamResponse, sink: BodySink): Future[void] {.async.} =
       throwIfCancelled(abort)            # given up: the sink gets nothing more
       {.cast(gcsafe).}:
         {.cast(raises: [CatchableError]).}:
-          await sink(chunk)
+          holdingDefects: await sink(chunk)
   try:
     throwIfCancelled(sr.cancel)
     if guarded: discard await guard(budget, pour(), sr.cancel, abort)

@@ -473,6 +473,56 @@ suite "streamed responses (" & streamedBackend & ")":
             check (await s.next()).isNone
           await api.close()
 
+  when streamedBackend != "chronos" and not compileOption("panics"):
+    # (chronos lets a Defect end the program)
+    test "a Defect of a callback should reach the caller and end the exchange (#672, #677)":
+      for origin in origins:
+        for place in ["sink", "body", "stream", "read", "trailers", "each"]:
+          checkpoint origin & " " & place
+          scenario:
+            let api = newApi(total = 5_000)
+            var got, seen = ""
+            var pulls = 0
+            proc bug(): string = raise newException(FieldDefect, "a bug")
+            proc chunk(): string =
+              inc pulls
+              if place == "trailers": return (if pulls == 1: "x" else: "")
+              if place != "read" and pulls == 2 or got.len > 0: bug() else: "x"
+            # (With a pause, or it fills the window before the answer.)
+            when streamedBackend == "sync":
+              let producer = producerOf(proc(): string = (os.sleep(1); chunk()))
+            else:
+              let producer: AsyncBodyProducer = proc(): Future[string] {.async.} =
+                await sleepAsync(1)
+                return chunk()
+            let trailers: TrailerProducer = proc(): Headers {.raises: [].} =
+              if place == "trailers": discard bug()
+            let failing = sinkOf(proc(data: string): bool = bug().len == 0)
+            try:
+              case place
+              of "sink": discard await api.get(origin & "/", sink = failing)
+              of "body": discard await api.post(origin & "/silent", body = producer)
+              of "each":
+                let sr = await api.stream(GET, origin & "/")
+                sr.each(piece): discard bug()
+              else:
+                let path = if place == "read": "/slow" else: "/silent"
+                let sr = await api.stream(POST, origin & path, body = producer,
+                                          trailersAtEnd = trailers)
+                for i in 1 .. 2: got.add await sr.readChunk()
+            except FieldDefect as e: seen = e.msg
+            except CatchableError as e: seen = $e.name
+            check seen.startsWith("a bug")       # asyncdispatch adds a trace
+            check got == (if place == "read": "one" else: "")
+            discard ask(origin, "/go")           # for a "/slow" that nobody reads
+            check api.outcome(origin & "/", buffered) == "200 ok"
+            await api.close()
+      if h3Origin.len == 0:                      # that one is another process
+        for _ in 1 .. 500:
+          if connected.load == 0: break
+          os.sleep(10)
+        check connected.load == 0
+
   test "a 204 should end an event stream for good (#564)":
     scenario:
       for origin in origins:

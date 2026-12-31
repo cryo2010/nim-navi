@@ -13,7 +13,7 @@ import navi/private/[entryguard, streamguard, remembered]
 import navi/proto/sse
 import navi/core/public
 import navi/core/[engine, pool, session, decompress, redirect, retry, proxy, h2glue]
-import navi/core/[cookies, digest, cancel, url, sinkgate, exchange]
+import navi/core/[cookies, digest, cancel, url, sinkgate, exchange, helddefect]
 from navi/core/headers import contentEncoding
 from navi/core/request import attach
 from navi/core/response import oneReadErr
@@ -526,7 +526,7 @@ proc runCore(client: Navi, req0: Request, cancel: CancelToken,
   req.abort = cancel
   # It may be a middleware's own by now.
   req.bodyStream = req.bodyStream.within(initGiveUp(deadline.attemptBudgetMs, cancel))
-  performRequest(client, req, cancel, nil, userSink, gate, deadline)
+  releasingDefects: result = performRequest(client, req, cancel, nil, userSink, gate, deadline)
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -562,7 +562,9 @@ proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   if s.isNil: return nil
   result = proc(data: string) {.closure, raises: [CatchableError].} =
     gate.fed = true
-    if not s(data):
+    var more = false
+    holdingDefects: more = s(data)
+    if not more:
       raise newException(SinkStopSignal, "navi: sink requested early stop")
 
 proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
@@ -571,7 +573,7 @@ proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
   if s.isNil: return nil
   result = proc(data: string) {.closure, raises: [CatchableError].} =
     gate.fed = true
-    s(data)
+    holdingDefects: s(data)
 
 proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      headers: Headers, body: ResolvedBody,
@@ -591,7 +593,7 @@ proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                         userSink: userSink, gate: gate, deadline: deadline,
                         exchange: newExchange(cancel, not userSink.isNil))
   ctx.next()
-  deliverRest(ctx)
+  releasingDefects: deliverRest(ctx)
   ctx.res
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,

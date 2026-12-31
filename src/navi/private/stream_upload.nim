@@ -59,7 +59,8 @@ proc nextChunk(up: UploadBody): string =
   throwIfCancelled(up.cancel)
   up.pulled = true
   if up.bodyStream != nil:
-    {.cast(gcsafe).}: result = up.bodyStream()
+    {.cast(gcsafe).}:
+      holdingDefects: result = up.bodyStream()
   elif up.off < up.body.len:
     result = up.body.substr(up.off, up.off + uploadSliceSize - 1)   # (a slice copies
                                                                      # byte by byte)
@@ -71,7 +72,8 @@ proc lastTrailers(up: UploadBody): Headers =
   ## The trailers to send, now that the body has ended.
   result = up.trailers
   if up.trailersAtEnd == nil: return
-  let late = up.trailersAtEnd()
+  var late: Headers
+  holdingDefects: late = up.trailersAtEnd()
   up.checkStopped()
   validateTrailers(late)               # CR/LF injection: `validateRequest` ran long ago
   throwIfCancelled(up.cancel)

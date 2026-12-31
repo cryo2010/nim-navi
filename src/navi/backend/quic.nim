@@ -17,7 +17,7 @@ when not defined(naviHttp3):
   {.error: "navi/backend/quic is a -d:naviHttp3-only module.".}
 
 import std/[strutils, os, times, monotimes]
-import ../core/altsvc
+import ../core/[altsvc, helddefect]
 from ../core/headers import maxHeaderListBytes, wireCap
 import ../core/response   # ResponseTooLargeError, raised when a body exceeds maxResponseBytes
 import ./api              # TlsConfig: the full TLS policy the QUIC leg honours (#419)
@@ -182,7 +182,7 @@ proc h3PullThunk*(env: pointer, outPtr: ptr cstring): int {.cdecl.} =
   defer: GC_unref(pe)
   {.cast(gcsafe).}:               # single-threaded stress/driver; producer touches the GC
     try:
-      pe.current = pe.producer()
+      holdingDefects: pe.current = pe.producer()
       pe.givenUp()
     except CatchableError as e:
       pe.failure = e

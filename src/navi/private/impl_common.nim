@@ -1219,7 +1219,8 @@ proc doRequest(client: Navi, req0: Request, givenUp: GiveUp,
   ## `callEnds` is `timeouts.total` of a call that began before this: by middleware.
   var req = req0
   req.bodyStream = req.bodyStream.within(givenUp)     # maybe a middleware's own
-  return reply(performRequest(client, req, nil, asyncStream, userSink, gate, callEnds))
+  releasingDefects:
+    return reply(performRequest(client, req, nil, asyncStream, userSink, gate, callEnds))
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -1261,7 +1262,7 @@ proc runChain(ctx: NaviContext): Future[Reply] {.async.} =
   # The attempts are over. One that failed has left its own token, tripped, in the gate,
   # and a middleware may answer for it.
   if ctx.gate != nil: ctx.gate.abort = ctx.abort
-  deliverRest(ctx)
+  releasingDefects: deliverRest(ctx)
   return reply(ctx.res)               # a copy: a middleware may have kept `ctx`
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
@@ -1278,7 +1279,7 @@ proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
     var keep: bool
     {.cast(gcsafe).}:
       {.cast(raises: [CatchableError]).}:
-        keep = await s(data)
+        holdingDefects: keep = await s(data)
     if not keep:
       raise newException(SinkStopSignal, "navi: sink requested early stop")
 
@@ -1291,7 +1292,7 @@ proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
     gate.fed = true
     {.cast(gcsafe).}:
       {.cast(raises: [CatchableError]).}:
-        await s(data)
+        holdingDefects: await s(data)
 
 proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      headers: Headers, body: ResolvedBody,

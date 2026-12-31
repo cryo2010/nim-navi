@@ -360,12 +360,15 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   ## The verb-named sugar `api.stream.get(target)` (and the six other verbs) forwards
   ## here; this verb-as-argument form is the full-control layer, as `request` is to
   ## the buffered verb helpers.
-  streamResolved(client, verb, target, headers, params, cancel, toBody(body), trailers,
-                 trailersAtEnd)
+  releasingDefects:
+    result = streamResolved(client, verb, target, headers, params, cancel, toBody(body),
+                            trailers, trailersAtEnd)
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
-  if sr.failed != nil: sr.failed.again
+  if sr.failed != nil:
+    releaseDefect(sr.failed)
+    sr.failed.again
   else: newException(IOError, "navi: stream already drained or closed")
 
 proc fail(sr: StreamResponse, e: ref CatchableError) =
@@ -388,7 +391,7 @@ proc readChunk*(sr: StreamResponse): string =
   ## timeout, a cancellation. So "" is only ever the real end of the body: a read after an
   ## error raises that error again. A handle that the caller has closed gives "".
   if sr.phase != spOpen:
-    if sr.failed != nil: raise sr.failed.again
+    if sr.failed != nil: raise sr.unreadable
     return ""
   if sr.reading: raise newException(IOError, oneReadErr)
   sr.reading = true
@@ -454,6 +457,7 @@ proc readChunk*(sr: StreamResponse): string =
   except CatchableError as e:
     sr.fail(e)
     if sr.phase == spClosed: return ""         # by the body producer
+    releaseDefect(e)
     raise
 
 proc drain*(sr: StreamResponse, sink: BodySink) =
@@ -473,9 +477,11 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
     if c.len == 0:
       if sr.phase == spClosed: raise sr.unreadable      # by the sink
       break
-    try: sink(c)
+    try:
+      holdingDefects: sink(c)
     except CatchableError as e:
       sr.fail(e)
+      releaseDefect(e)
       raise
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =

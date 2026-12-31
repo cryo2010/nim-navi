@@ -13,7 +13,7 @@ import ../core/request           # for BodyProducer
 import ./lifetime                # closedError
 from ./timing import deadlineAfter, handoutMs
 from ./unsent import QuietStep, quietInterval
-import ../core/cancel            # for giving a request up
+import ../core/[cancel, helddefect]   # for giving a request up
 import ../core/decompress        # for streaming response decompression
 import ./asyncdispatch as be     # for Conn / BodySink
 import ./api as beapi            # naviReadBufSize (the mux turn budget)
