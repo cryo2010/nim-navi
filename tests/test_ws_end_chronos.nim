@@ -1,10 +1,11 @@
 ## The end of a WebSocket, on chronos; see ws_end_spec.nim.
 import unittest
-import std/[heapqueue, os, strutils]
+import std/[heapqueue, os, sequtils, strutils]
 import pkg/chronos
 import navi/chronos as navic
 import ./support_tls
 import ./support_ws
+import ./support_wspeer
 
 const backendName = "chronos"
 proc within[T](fut: Future[T], ms: int): Future[T] {.async.} =

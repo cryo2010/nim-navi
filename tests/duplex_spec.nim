@@ -1388,6 +1388,19 @@ proc duplexSpec(leg: Leg) =
               discard await newApi(leg).get("/release/" & id)
               await api.close()
 
+        test "an upload that the server stops taking is a timeout, not an end":
+          # The write notices and hangs up. Often the read sees that before the write has told
+          # why, so there are several.
+          scenario:
+            let api = newApi(leg, readMs = 500)
+            api.config.retry.limit = 0
+            var all: seq[Future[Response]]
+            for _ in 1 .. 8:
+              all.add api.post("/chatty/" & fresh(), body = repeat('x', 8_000_000))
+            for each in all:
+              check failureOf(block: discard await each).startsWith("TimeoutError: ")
+            await api.close()
+
       test "the read timeout does not count the time a server takes over a big chunk":
         scenario:
           let api = newApi(leg, readMs = 1_000)

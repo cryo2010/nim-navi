@@ -204,6 +204,13 @@ proc startRead(ws: WebSocket): Future[string] =
     when defined(naviHttp3): ws.tr.qc.tunnelRecv(ws.tr.h3sid)
     else: raise newException(ValueError, "navi: h3 WebSocket without -d:naviHttp3")
 
+proc stall(tr: WsTransport): ref CatchableError =
+  ## Why the transport has ended if navi ended it, over a peer that took nothing for
+  ## `timeouts.read`; else nil. The write that noticed may be yet to say so itself. (Over
+  ## h2 the read raises that by itself, and over h3 the write says so first.)
+  if tr.kind == wkH1 and tr.conn.peerStalled:
+    result = newException(TimeoutError, writeTimeoutMsg(tr.conn.readMs))
+
 proc ended(tr: WsTransport, e: ref CatchableError): ref CatchableError =
   ## What the failure `e` of a read means: nil for a connection that is gone. That is the
   ## end of the transport like any other, on every protocol.
@@ -275,10 +282,13 @@ proc takeData(ws: WebSocket): bool =
         ws.pingOutstanding = false             # any inbound byte proves liveness
         ws.dec.feed(chunk)
         return true
-      elif ws.link.failure == nil and ws.failure == nil: ws.eof = true
+      elif ws.link.failure == nil and ws.failure == nil:
+        ws.failure = ws.tr.stall
+        ws.eof = ws.failure == nil
     except CatchableError as e:
       if ws.failure == nil and not ws.over:
-        ws.failure = if ws.link.failure != nil: ws.link.failure else: ws.tr.ended(e)
+        let why = if ws.link.failure != nil: ws.link.failure else: ws.tr.stall
+        ws.failure = if why != nil: why else: ws.tr.ended(e)
         ws.eof = ws.failure == nil
   if ws.link.failure != nil and ws.failure == nil and not ws.over:
     ws.failure = ws.link.failure

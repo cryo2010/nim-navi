@@ -22,6 +22,7 @@
 ##   /slow/ID     (h1) like /sink, reading 5 MB/s for two seconds, then all the rest.
 ##                Its receive buffer is small: one that took the whole body at once
 ##                would leave the client waiting for a server that shows no progress.
+##   /chatty/ID   (h1) one 103 after another, and the body is not read.
 ##   /cut/ID      (h1) a complete 413 at once, then the connection is closed for good:
 ##                more of the body is answered with a reset.
 ##   /refuse/ID   a 103, then a complete 413 ("no") at once. The body is not read (h2: gets
@@ -216,6 +217,11 @@ proc serveH1(c: Socket, first: string) =
     of "cut":
       c.respond("413 Content Too Large", "cut", "connection: close\r\n")
       raise newException(IOError, "cut")
+    of "chatty":
+      setSockOptInt(c.getFd, SOL_SOCKET.int, int(SO_RCVBUF), 128 * 1024)
+      while true:                                 # until the client is gone, which raises
+        c.put("HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n")
+        sleep(1)
     of "refuse":
       c.put("HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n")
       c.respond("413 Content Too Large", "no")

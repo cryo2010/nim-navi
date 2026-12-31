@@ -219,6 +219,7 @@ type
                         ## it returns first; `tsData` until then. Every later read reports
                         ## it from here: OpenSSL tells a fatal error only once
     unwritable: bool    ## (TLS) a write failed; see `sslWrite`
+    stalled: bool       ## navi has shut the connection down, as the peer took nothing
 
   SendGate = object
     ## Whose turn it is to write (see `Conn.gate`).
@@ -566,6 +567,7 @@ proc boundedSend(c: Conn, fut: Future[void], size = high(int)) {.async.} =
     while not await withinMs(fut, limit.waitMs):
       if limit.stalled(waits, c.fd.SocketHandle):
         retireFailure(fut)
+        c.readEnd.stalled = true         # a read may learn of the end before our caller
         c.shutdownConn()
         raise newException(response.TimeoutError, writeTimeoutMsg(c.readMs))
   await fut
@@ -1379,6 +1381,10 @@ proc closedCleanly*(c: Conn): bool =
   ## reset for example (issue #522): a bare FIN is all that plain http has. The engine
   ## consults it before accepting a body that is delimited by the close itself.
   c.readEnd.isNil or not c.readEnd.unclean
+
+proc peerStalled*(c: Conn): bool = not c.readEnd.isNil and c.readEnd.stalled
+  ## Whether navi ended the connection because the peer took nothing for `timeouts.read`.
+  ## That is why a read has come to the end of it then.
 
 proc startRead(c: Conn): Future[string] =
   ## Begin one read, resuming the one a previous `recvWithin` parked rather than

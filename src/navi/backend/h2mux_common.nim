@@ -523,6 +523,8 @@ proc reader(mux: H2Mux) {.async.} =
   except CatchableError as e:
     mux.readerError = e.msg
     mux.readTimedOut = e of response.TimeoutError
+  if mux.stalled.len == 0 and mux.transport.peerStalled:     # (the pump is yet to say so)
+    mux.stalled = writeTimeoutMsg(mux.transport.readMs)
   mux.failAll()
   mux.control.setLen(0)
   try: await mux.closeTransport()

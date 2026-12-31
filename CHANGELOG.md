@@ -216,6 +216,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   `receive` or `stream` closed the connection with 1002 and blamed the server. It now skips
   the rest of the message, and the reader that was left raises an `IOError`. `stream` also
   takes over a message of which a `receive` that timed out had read a part.
+- **asyncdispatch, chronos: a peer that takes nothing for `timeouts.read` is always a
+  `TimeoutError` (#671).** When it was the answer to a ping that got stuck, `receive` often
+  returned `wmClose` with 1006 instead, and an HTTP/1.1 upload to a server that went on
+  sending interim responses could fail with an `IOError` that said the connection was closed.
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that

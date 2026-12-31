@@ -542,6 +542,10 @@ proc closedCleanly*(c: Conn): bool =
   of weClosed: true
   of weReset: false
 
+proc peerStalled*(c: Conn): bool = not c.waits.isNil and c.waits.stalled
+  ## Whether navi ended the connection because the peer took nothing for `timeouts.read`.
+  ## That is why a read has come to the end of it then.
+
 proc startRead(c: Conn): Future[string] =
   ## Begin one read, resuming the one a previous `recvWithin` parked rather than
   ## starting a second read on the same transport (which would race it for the bytes).

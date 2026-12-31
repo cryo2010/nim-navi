@@ -17,7 +17,7 @@ from navi/core/response import oneReadErr
 import navi/proto/h1
 import navi/proto/ws
 import navi/backend/[asyncdispatch, h2mux]
-from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg,
+from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg, writeTimeoutMsg,
   budgetMs, naviTimerSliceMs
 from navi/backend/lifetime import isClosed, onClose, forget
 from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
@@ -27,7 +27,6 @@ from std/times import Duration, initDuration, inMilliseconds  # deadline (sync p
 when defined(naviHttp3):
   import navi/core/altsvc
   import navi/backend/quic_async
-  from navi/backend/timing import readTimeoutMsg, writeTimeoutMsg
 
 claimEntry("navi/asyncdispatch")
 export public, asyncdispatch
