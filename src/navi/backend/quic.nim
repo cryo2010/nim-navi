@@ -20,6 +20,8 @@ import std/[strutils, os, times, monotimes]
 import ../core/altsvc
 from ../core/headers import maxHeaderListBytes, wireCap
 import ../core/response   # ResponseTooLargeError, raised when a body exceeds maxResponseBytes
+from ../core/request import Request
+import ../core/retry      # which failed requests may go to h2/h1
 import ./api              # TlsConfig: the full TLS policy the QUIC leg honours (#419)
 import ./timing           # establishMs precedence + shared timeout wording
 import ./resolver
@@ -66,11 +68,11 @@ type
     version_num: cint
     version_str: cstring
 
-  QuicError* = object of CatchableError
-    ## QUIC/h3 transport failure (handshake, stream reset, timeout). The engine
-    ## treats a bare `QuicError` as PROVABLY pre-submit -- the connection was never
-    ## established, was found closed, or the stream could not be opened -- so nothing
-    ## reached the server and any method may fall back to h2/h1 for the origin.
+  QuicError* = object of IOError
+    ## QUIC/h3 transport failure. The engine treats a bare `QuicError` as PROVABLY
+    ## pre-submit -- the connection was never established, was found closed, or the stream
+    ## could not be opened -- so nothing reached the server and any method may fall back to
+    ## h2/h1 for the origin.
 
   QuicTlsError* = object of QuicError
     ## The h3 leg was refused by TLS rather than by the network: the peer's
@@ -87,11 +89,11 @@ type
     ## precedence over the network failures of the host's other addresses (#484).
 
   QuicSubmittedError* = object of QuicError
-    ## A QUIC/h3 failure raised AFTER the request was submitted on a stream: the
-    ## server may already have processed it, and a streamed body producer may
-    ## already have been pulled. Indeterminate, so the fall-through to h2/h1 is
-    ## only allowed for a replayable, idempotent request (see `mayFallBackFromH3`
-    ## in core/retry). Mirrors the h1/h2 `KeepAliveRaceError` classification.
+    ## The server reset the stream of a request before it began to answer. It may have
+    ## processed the request, so only a replayable, idempotent one falls back to h2/h1
+    ## (see `mayLeaveH3`). If the connection is lost instead, that is a
+    ## `KeepAliveRaceError`, as on h1 and h2, and once the response has begun a plain
+    ## `IOError`.
 
   Http3Response* = object
     status*: int
@@ -202,17 +204,23 @@ proc markBodyFailure*(e: ref CatchableError) =
 
 proc blames*(e: ref CatchableError): bool =
   ## Whether `e`, which ended a request, is held against the endpoint.
-  (e of QuicError or e of UnprocessedError or e of response.TimeoutError) and
+  (e of QuicError or e of KeepAliveRaceError or e of UnprocessedError or
+   e of response.TimeoutError) and
     not (e.parent of BodyFailure)
 
+proc mayLeaveH3*(req: Request, e: ref CatchableError, replayable: bool): bool =
+  ## Whether a request that ended with `e` may be sent again, on another h3 connection or
+  ## over h2 or h1 (`mayFallBackFromH3`). `replayable`: its body is all still there. An
+  ## error of the body's own producer says nothing about the connection, whatever its type.
+  if e.parent of BodyFailure: return false
+  let submitted = e of QuicSubmittedError or e of KeepAliveRaceError or
+                  e of UnprocessedError
+  (submitted or e of QuicError) and mayFallBackFromH3(req, submitted, e, replayable)
+
 proc raiseFailure*(pe: H3PullEnv) =
-  ## Raise what ended the request body, if anything did. If that came from another h3
-  ## request it must not pass for a failure of this one, which could then be sent again:
-  ## the producer cannot be asked a second time.
+  ## Raise what ended the request body, if anything did.
   if pe == nil or pe.failure == nil: return
   pe.failure.markBodyFailure()
-  if pe.failure of QuicError or pe.failure of UnprocessedError:
-    raise newException(QuicSubmittedError, pe.failure.msg, pe.failure.parent)
   raise pe.failure
 
 # Non-blocking step functions (exported for the asyncdispatch driver in
@@ -260,7 +268,9 @@ proc navi_h3_submit*(c: pointer, verb, path, reqHeaders: cstring, body: ptr char
   ## its body navi-side.
 proc navi_h3_stream_done*(c: pointer, sid: int64): cint {.importc, cdecl.}
 proc navi_h3_stream_reset*(c: pointer, sid: int64): cint {.importc, cdecl.}
-proc navi_h3_stream_rejected*(c: pointer, sid: int64): cint {.importc, cdecl.}
+proc navi_h3_stream_rejected(c: pointer, sid: int64): cint {.importc, cdecl.}
+proc navi_h3_stream_malformed(c: pointer, sid: int64): cint {.importc, cdecl.}
+proc navi_h3_stream_too_large(c: pointer, sid: int64): cint {.importc, cdecl.}
   ## 1 if it ended with the promise that the server did not process the request
 proc navi_h3_stream_began(c: pointer, sid: int64): cint {.importc, cdecl.}
   ## 1 once some of the response has arrived, an interim (1xx) one included
@@ -771,13 +781,35 @@ type H3ReadLimit* = object
 proc rejectedError*(): ref UnprocessedError =
   newException(UnprocessedError, "navi: http/3 request not processed: the server refused it")
 
-proc submittedError*(c: pointer, sid: int64, why: string): ref CatchableError =
-  ## For a request that was submitted on `sid`, which must still exist, and broke off. It
-  ## may be sent again over h2 or h1 (`QuicSubmittedError`), but no more once the response
-  ## has begun, as over h1 and h2.
+proc submittedError*(c: pointer, sid: int64, why: string,
+                     connection = false): ref CatchableError =
+  ## For a request that was submitted on `sid`, which must still exist, and broke off
+  ## together with the `connection` or alone. It may be sent again in some cases (see
+  ## `mayLeaveH3`), but no more once the response has begun, as over h1 and h2.
   if c != nil and navi_h3_stream_began(c, sid) != 0:
     newException(IOError, why & ", after the response had begun")
+  elif connection: newException(KeepAliveRaceError, why)
   else: newException(QuicSubmittedError, why)
+
+proc checkFields(c: pointer, sid: int64) =
+  ## Raise if a header or trailer section of the response was too large.
+  if navi_h3_stream_too_large(c, sid) == 2:
+    raise newException(HeaderTooLargeError,
+      "navi: h3 header section exceeds maxHeaderListBytes (" & $maxHeaderListBytes &
+      " bytes), or one field of it the limit of nghttp3 (64 KiB)")
+
+proc checkEnd*(c: pointer, sid: int64, what: string) =
+  ## Raise if the stream `sid`, which is over, did not bring a whole response.
+  if navi_h3_stream_rejected(c, sid) != 0: raise rejectedError()
+  if navi_h3_stream_malformed(c, sid) != 0:
+    raise newException(IOError, "navi: malformed http/3 response")
+  checkFields(c, sid)
+  if navi_h3_stream_reset(c, sid) != 0:
+    raise submittedError(c, sid, "navi: http/3 " & what & " was reset")
+  if navi_h3_stream_too_large(c, sid) != 0:
+    raise newException(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
+  if navi_h3_stream_length_mismatch(c, sid) != 0:
+    raise newException(IOError, h3BodyLengthErr)
 
 type ControlBacklog* = object
   ## The pings and pongs of a WebSocket tunnel that no send waited for. `receive` answers
@@ -844,14 +876,6 @@ proc freeStream*(c: QuicConn, sid: int64) =
   navi_h3_stream_free(c.handle, sid)
   c.sendResets()
 
-proc navi_h3_stream_too_large*(c: pointer, sid: int64): cint {.importc, cdecl.}
-
-proc checkFields*(c: pointer, sid: int64) =
-  ## Raise if a header or trailer section of the response was too large.
-  if navi_h3_stream_too_large(c, sid) == 2:
-    raise newException(HeaderTooLargeError,
-      "navi: h3 header section exceeds maxHeaderListBytes (" & $maxHeaderListBytes & " bytes)")
-
 proc givenUp(c: QuicConn, deadlineMs: int, deadline: MonoTime):
     proc() {.closure, raises: [CatchableError].} =
   result = proc() =
@@ -871,9 +895,9 @@ proc request*(c: QuicConn, verb: string, path = "/",
   ## are extra request fields (names must be lowercase, per HTTP/3, and free of
   ## connection-specific fields). The body is either buffered (`body`) or streamed
   ## from `producer` (navi's `bodyStream`, pulled chunk by chunk); `trailers` are sent
-  ## after the body as a trailing HEADERS section. Raises `QuicError` on transport
-  ## failure, and `ResponseTooLargeError` for a response body over `maxBody` (0 =
-  ## unlimited).
+  ## after the body as a trailing HEADERS section. Raises `QuicError` if it could not be
+  ## sent, otherwise what `submittedError` and `checkEnd` say, `ResponseTooLargeError` for
+  ## a response body over `maxBody` (0 = unlimited) among it.
   ##
   ## `deadlineMs` (0 = unbounded, the historical behavior) caps the whole blocking
   ## drive loop. Without it the sync backend had NO timeout at all on the buffered
@@ -942,29 +966,21 @@ proc request*(c: QuicConn, verb: string, path = "/",
       if navi_h3_stream_done(c.handle, sid) != 0:    # the answer came before the failure
         broken = true
         break
-      let e = submittedError(c.handle, sid, h3Reason("navi HTTP/3 pump failed"))
+      let e = submittedError(c.handle, sid, h3Reason("navi HTTP/3 pump failed"),
+                             connection = true)
       c.freeStream(sid)                              # (clears both)
       raise e
   if navi_h3_stream_done(c.handle, sid) == 0:      # connection drained before the response
-    let e = submittedError(c.handle, sid, "navi HTTP/3 connection closed before response")
+    let e = submittedError(c.handle, sid, "navi HTTP/3 connection closed before response",
+                           connection = true)
     c.freeStream(sid)
     raise e
-  if navi_h3_stream_reset(c.handle, sid) != 0:
-    if pe != nil and pe.failure != nil:
-      c.freeStream(sid)
-      pe.raiseFailure()
-    let rejected = navi_h3_stream_rejected(c.handle, sid) != 0
-    let e = submittedError(c.handle, sid, "navi HTTP/3 " & verb & " " & path & " was reset")
+  try:
+    pe.raiseFailure()
+    checkEnd(c.handle, sid, verb & " " & path)
+  except CatchableError:
     c.freeStream(sid)
-    if rejected: raise rejectedError()
-    raise e
-  if navi_h3_stream_too_large(c.handle, sid) != 0:
-    defer: c.freeStream(sid)
-    checkFields(c.handle, sid)
-    raise newException(ResponseTooLargeError, "navi: response exceeded maxResponseBytes")
-  if navi_h3_stream_length_mismatch(c.handle, sid) != 0:
-    c.freeStream(sid)
-    raise newException(IOError, h3BodyLengthErr)
+    raise
   var status: clong
   var blen, hlen, tlen: csize_t
   var rbody = newString(64 * 1024)
@@ -1065,7 +1081,8 @@ proc pump(c: QuicConn, sid: int64, turn: H3Turn, wait: var StreamWait) =
   ## One cycle on behalf of a read of `sid`. `readMs` bounds the wait for a silent
   ## server, so it starts again whenever the server takes some of the request body or the
   ## body producer comes up with more.
-  if wait.failure.len > 0: raise newException(QuicSubmittedError, wait.failure)
+  if wait.failure.len > 0:
+    raise submittedError(c.handle, sid, wait.failure, connection = true)
   let queued = c.uploadPending(sid)
   let turnMs = if turn == nil: -1 else: turn()
   if c.handle == nil: raise closedError()          # by the producer
@@ -1090,14 +1107,13 @@ proc awaitHeaders*(c: QuicConn, sid: int64, turn: H3Turn = nil):
   ## headers (the stream stays open for the body). Raises on reset / transport error,
   ## and `TimeoutError` past the bounds set with `limitReads`.
   ##
-  ## Only ever reached with `sid` already submitted, so EVERY failure here is
-  ## post-submit and raises `QuicSubmittedError` (issue #378): the request is on the
-  ## wire and the server may have processed it, so the caller may only fall back to
-  ## h2/h1 when `mayFallBackFromH3` allows. That includes the closed-handle check
-  ## below -- the handle was open at submit time, so finding it closed here says
-  ## nothing about whether the request was processed.
+  ## Only ever reached with `sid` already submitted, so no failure here is a bare
+  ## `QuicError` (issue #378): the request is on the wire and the server may have
+  ## processed it, so the caller may only fall back to h2/h1 when `mayLeaveH3` allows.
+  ## That includes the closed-handle check below -- the handle was open at submit time, so
+  ## finding it closed here says nothing about whether the request was processed.
   if c.handle == nil:
-    raise newException(QuicSubmittedError, "navi HTTP/3: connection is closed")
+    raise newException(KeepAliveRaceError, "navi HTTP/3: connection is closed")
   var status: clong
   var hbuf = newString(16 * 1024)
   var ready: cint
@@ -1119,33 +1135,32 @@ proc awaitHeaders*(c: QuicConn, sid: int64, turn: H3Turn = nil):
       while i + 1 < parts.len: hs.add((parts[i], parts[i + 1])); i += 2
       return (int(status), hs)
     if navi_h3_stream_done(c.handle, sid) != 0:   # ended before any headers => reset
-      checkFields(c.handle, sid)
-      if navi_h3_stream_rejected(c.handle, sid) != 0: raise rejectedError()
+      checkEnd(c.handle, sid, "stream")
       raise submittedError(c.handle, sid, "navi HTTP/3 stream ended before headers")
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully (#278)
-      raise submittedError(c.handle, sid, "navi HTTP/3 connection closed before headers")
+      raise submittedError(c.handle, sid, "navi HTTP/3 connection closed before headers",
+                           connection = true)
     c.pump(sid, turn, wait)
 
 proc readStreamBody*(c: QuicConn, sid: int64, turn: H3Turn = nil): string =
   ## The next body chunk of `sid`, or "" at end of body (driving the connection until
-  ## a chunk lands or the stream ends). Raises on a transport error. Like
-  ## `awaitHeaders`, every failure here is post-submit, so it raises
-  ## `QuicSubmittedError` (#378).
+  ## a chunk lands or the stream ends). Raises what `checkEnd` finds wrong with the end,
+  ## and an `IOError` if the connection is lost.
   if c.handle == nil:
-    raise newException(QuicSubmittedError, "navi HTTP/3: connection is closed")
+    raise newException(IOError, "navi HTTP/3: connection is closed")
   var buf = newString(64 * 1024)
   var eof: cint
   var wait = c.startWait()
   while true:
     let n = navi_h3_read_body(c.handle, sid, cast[ptr char](addr buf[0]),
                               csize_t(buf.len), addr eof)
-    if n < 0: raise newException(QuicSubmittedError, "navi HTTP/3 stream gone")
+    if n < 0: raise newException(IOError, "navi HTTP/3 stream gone")
     if n > 0: buf.setLen(int(n)); return buf
     if eof != 0:
-      checkFields(c.handle, sid)
+      checkEnd(c.handle, sid, "stream")
       return ""
     if navi_h3_draining(c.handle) != 0:           # peer closed gracefully mid-stream (#278)
-      raise newException(QuicSubmittedError, "navi HTTP/3 connection closed mid-stream")
+      raise newException(IOError, "navi HTTP/3 connection closed mid-stream")
     c.pump(sid, turn, wait)
 
 proc streamTrailers*(c: QuicConn, sid: int64): seq[(string, string)] =
@@ -1162,20 +1177,6 @@ proc streamTrailers*(c: QuicConn, sid: int64): seq[(string, string)] =
     tbuf = newString(int(tlen))
   tbuf.setLen(int(tlen))
   parseH3Fields(tbuf)
-
-proc streamWasReset*(c: QuicConn, sid: int64): bool =
-  ## Whether `sid` ended by reset/abort rather than a clean end (check at EOF).
-  c.handle != nil and navi_h3_stream_reset(c.handle, sid) != 0
-
-proc streamLengthMismatch*(c: QuicConn, sid: int64): bool =
-  ## Whether `sid` ended cleanly but its body length disagreed with Content-Length
-  ## (check at EOF, before freeStream).
-  c.handle != nil and navi_h3_stream_length_mismatch(c.handle, sid) != 0
-
-proc streamTooLarge*(c: QuicConn, sid: int64): bool =
-  ## Whether `sid`'s body exceeded maxResponseBytes (the driver stopped buffering and
-  ## flagged it; read_body then reports EOF). Check at EOF, before freeStream.
-  c.handle != nil and navi_h3_stream_too_large(c.handle, sid) == 1
 
 proc h3Get*(host: string, port: int, sni = "", path = "/", caFile = "",
             verify = true, pinnedKeys: seq[string] = @[]): Http3Response =
@@ -1467,12 +1468,15 @@ when compileOption("threads"):
       raise failure
     template failWs(msg: string) = failWs(newException(QuicError, msg))
     var ended = ""
+    var submitted = -1'i64          # the stream of the CONNECT
     var stalled = deadlineAfter(readMs)
     template pumpWs(waitingFor: string) =
       ## One cycle, within what is left of the limits. A connection that ends
       ## is reported by the next call: the server may have closed it right behind what the
       ## caller waits for, so that is looked for once more.
-      if ended.len > 0: failWs(ended)
+      if ended.len > 0:
+        if submitted < 0: failWs(ended)
+        failWs(submittedError(h, submitted, ended, connection = true))
       if limit.spent: failWs(limit.timeoutError())
       var leftMs = if limit.answerMs > 0: limit.answerMs else: maxBudgetMs
       if readMs > 0:
@@ -1497,6 +1501,7 @@ when compileOption("threads"):
     let reqHdr = encodeH3Fields(headers)
     let sid = navi_h3_open_connect(h, path.cstring, reqHdr.cstring, "websocket".cstring)
     if sid < 0: failWs(h3Reason("navi: h3 Extended CONNECT failed"))
+    submitted = sid
     stalled = deadlineAfter(readMs)
     var status: clong
     var hbuf = newString(16 * 1024)
@@ -1511,11 +1516,9 @@ when compileOption("threads"):
         hbuf = newString(int(hlen))                # it did not fit: grow and re-read
         continue
       if navi_h3_stream_done(h, sid) != 0:         # reset: no response will come
-        try: checkFields(h, sid)
-        except CatchableError:
-          navi_h3_close(h)
-          raise
-        failWs("navi: the server reset the Extended CONNECT stream")
+        try: checkEnd(h, sid, "Extended CONNECT stream")
+        except CatchableError as e: failWs(e)
+        failWs(submittedError(h, sid, "navi: the Extended CONNECT stream ended"))
       pumpWs("the CONNECT response")
     navi_h3_enable_wake(h)
     let p = cast[WsH3Pump](zeroed(sizeof(WsH3PumpObj)))

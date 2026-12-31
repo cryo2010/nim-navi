@@ -372,12 +372,11 @@ when defined(naviHttp3):
   proc h3Transport(client: Navi, req: Request, ep: AltSvcEndpoint): Response =
     ## Send `req` (any verb with a buffered body) over HTTP/3 to a discovered
     ## endpoint and build a navi Response, so the caller's policy layer (cookies,
-    ## redirects, retries, throw-on-non-2xx) is reused unchanged. Raises
-    ## `QuicError` on transport failure, which `transport` catches to fall back to
-    ## h2/h1 -- or `TimeoutError` when the client's own budget (attempt/read/total)
-    ## expires mid-request, which propagates like any other navi timeout (no
-    ## fallback: a timed-out request must not silently burn a second budget
-    ## re-running over TCP).
+    ## redirects, retries, throw-on-non-2xx) is reused unchanged. After a transport
+    ## failure `transport` may fall back to h2/h1 (`mayLeaveH3`), but not after the
+    ## `TimeoutError` when the client's own budget (attempt/read/total) expires
+    ## mid-request, which propagates like any other navi timeout: a timed-out request must
+    ## not silently burn a second budget re-running over TCP.
     let fwd = h3HeaderList(req)
     var fwdTrl: seq[(string, string)]
     for k, v in req.trailers:
@@ -429,29 +428,22 @@ when defined(naviHttp3):
         result.trailers = initHeaders(r.trailers)
         client.reportH3(conn, req.url)
         return
-      except QuicError, UnprocessedError:
-        let e = getCurrentException()
+      except CatchableError as e:
         # The connection state is unknown after any transport failure (a half-read
         # stream, a peer that is still sending), so drop it rather than hand it to the
         # next request. A pooled connection the peer had already reclaimed fails here
         # exactly like a live one that broke, so retry once on a fresh connection when
         # the request may be re-sent -- otherwise this pool would turn a recoverable
         # stale-connection race into a hard failure (the same discipline the h1/h2
-        # pool applies to a stale keep-alive socket).
-        client.reportH3(conn, req.url, (ref CatchableError)(e))
-        client.evictH3(origin, conn)
-        if reused and not retried and
-           mayFallBackFromH3(req, e of QuicSubmittedError, e of UnprocessedError):
-          retried = true
-          continue
-        raise
-      except CatchableError as e:
-        # TimeoutError / ResponseTooLargeError / a body-length mismatch: the stream is
-        # gone but the peer may still be transmitting on it, so the connection is not
-        # safe to reuse either. No retry -- these are the caller's own limits, not a
-        # transport race.
+        # pool applies to a stale keep-alive socket). No retry after a TimeoutError, a
+        # ResponseTooLargeError or a body-length mismatch, though the peer may still be
+        # transmitting on the stream then too: these are the caller's own limits, or a
+        # response, not a transport race.
         client.reportH3(conn, req.url, e)
         client.evictH3(origin, conn)
+        if reused and not retried and mayLeaveH3(req, e, isReplayable(req)):
+          retried = true
+          continue
         raise
 
 include navi/private/stream_upload
@@ -464,7 +456,7 @@ proc transport(client: Navi, req: Request, sink: BodySink,
   ## `-d:naviHttp3` build, a GET to an origin that has advertised h3 (Alt-Svc) is
   ## sent over HTTP/3; a pre-submit QUIC failure falls back to h2/h1, while one
   ## raised after the request was submitted only falls back when it is safe to
-  ## re-send (see `mayFallBackFromH3`). The h3 endpoint is
+  ## re-send (see `mayLeaveH3`). The h3 endpoint is
   ## learned from the `alt-svc` header captured on prior h2/h1 responses.
   ##
   ## `asyncStream` is accepted for signature parity with the async backends' wider
@@ -490,17 +482,15 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           result = h3Transport(client, req, ep.get)
           client.recordAltSvc(req, result)
           answered = true
-        except QuicError, UnprocessedError:
-          let e = getCurrentException()
+        except CatchableError as e:
           # Same fall-back discipline as the h1/h2 fall-through (#378): a bare
           # `QuicError` is provably pre-submit (nothing reached the server) and may
-          # fall back for any method, while a `QuicSubmittedError` (the request was
-          # already on the wire) may only be re-sent when the method is idempotent.
+          # fall back for any method, while a request that was already on the wire may
+          # only be re-sent when the method is idempotent or the error allows it.
           # A streamed body (`bodyStream`) narrows the submitted case further (#293):
           # its producer may already have been pulled, so only a replayable (buffered)
           # body may be handed to h2/h1.
-          if not mayFallBackFromH3(req, e of QuicSubmittedError,
-                                   e of UnprocessedError): raise
+          if not mayLeaveH3(req, e, isReplayable(req)): raise
           # fall through to the h2/h1 transport below, with what is left of the budget
           if budgetMs > 0: fallbackMs = max(1, remainingMs(deadline))
         if answered:

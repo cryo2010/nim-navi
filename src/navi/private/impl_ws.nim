@@ -207,9 +207,7 @@ proc ended(tr: WsTransport, e: ref CatchableError): ref CatchableError =
   case tr.kind
   of wkH1: e
   of wkH2: tr.mux.tunnelEnd(e)
-  of wkH3:
-    when defined(naviHttp3): (if e of QuicSubmittedError: nil else: e)
-    else: e
+  of wkH3: e              # `tunnelRecv` sees to it
 
 proc peerBusy(ws: WebSocket, last: var int): bool =
   ## Whether the peer is still taking what was sent, so that a ping cannot have been

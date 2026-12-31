@@ -202,6 +202,30 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **HTTP/3: a malformed response fails only its own request.** navi used to close the
+  connection, and with it every other request on it, for an uppercase field name, a second
+  `:status`, a body that is longer than its `Content-Length` and the like. Now the stream
+  is reset and its caller gets an `IOError`, as over HTTP/2 (#651).
+- **HTTP/3: errors have the documented types.** A connection that ends before a response has
+  begun raises `KeepAliveRaceError`, and one that ends later, a reset stream and a malformed
+  response an `IOError`, as over HTTP/1.1 and HTTP/2. `QuicError` is an `IOError` now. The
+  guide lists them (#652).
+- **HTTP/3: a response field with a NUL, CR or LF in its value, or with a blank in its name,
+  is an error.** It was dropped without a word. A value with another control character or
+  with blanks around it is delivered as it is, as over HTTP/2; it was dropped too (#653).
+- **HTTP/3: a server that resets its control stream or a QPACK stream ends the connection**,
+  with `H3_CLOSED_CRITICAL_STREAM`, as RFC 9114 demands. navi ignored it. For this and other
+  violations the server is now told the reason instead of `H3_NO_ERROR` (#654).
+- **asyncdispatch and chronos: `stream()` says why it failed.** The first read after an
+  HTTP/3 stream was reset raised "stream already drained or closed", and so did an upload
+  that failed after the response had been read (#655).
+- **sync: every read of a failed HTTP/3 `stream()` raises the same error.** The second one
+  raised one of another type (#656).
+- **HTTP/3: a response field of more than 64 KiB no longer closes the connection.** nghttp3
+  cannot decode it, so its request raises `HeaderTooLargeError`, and the others go on (#657).
+- **HTTP/3: a POST with an `Idempotency-Key` is sent again when the connection ends without
+  an answer**, as the guide says and as over HTTP/1.1 and HTTP/2, for `request()` and
+  `stream()` (#658).
 - **chronos: a timeout or a cancellation at the end of an HTTP/3 handshake no longer crashes
   the program.** chronos had already queued the callback of the socket when navi let go of
   the connection, and then ran it on memory that was free. navi now keeps the connection

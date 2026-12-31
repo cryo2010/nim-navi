@@ -226,7 +226,7 @@ proc testBusyProducer() =
 
 type Failing = enum
   fOwn = "IOError: the producer broke"
-  fQuic = "QuicSubmittedError: the producer broke"
+  fQuic = "QuicError: the producer broke"
   fLate = "TimeoutError: "
 
 proc failing(how: Failing): BodyProducer =
@@ -417,6 +417,169 @@ proc testRefusedBody() =
       discard now api.stream(POST, origin & "/refuse", body = stuck))
   echo "a refused body kept no request alive"
 
+template error(body: untyped): string =
+  ## The name of the exception that `body` raises, and its message.
+  block:
+    var raised = "nothing"
+    try: body
+    except CatchableError as e: raised = $e.name & ": " & e.msg
+    raised
+
+proc testMalformed() =
+  ## A response that is none is an `IOError` of its request alone, as over h2, and no part
+  ## of it is dropped behind the caller's back (#651, #653).
+  let api = client()
+  api.served("/ok")
+  for how in ["nul", "crlf", "name", "unnamed", "upper", "hop", "lengths", "long", "status",
+              "tail", "pseudo", "empty"]:
+    let path = "/bad/" & how
+    when not isSync:
+      let tardy = seen("open /tardy")
+      let other = api.post(origin & "/tardy", body = "b")
+      doAssert waitUntil(seen("open /tardy") == tardy + 1)
+    let why = error: discard now api.get(origin & path)
+    let wanted = if how == "long": "IOError: navi: response body length"
+                 else: "IOError: navi: malformed http/3 response"
+    doAssert why.startsWith(wanted), path & ": " & why
+    let streamed = error:
+      let s = now api.stream.get(origin & path)
+      while (now s.readChunk()).len > 0: discard
+    doAssert streamed.startsWith(wanted), "stream(), " & path & ": " & streamed
+    when not isSync:
+      doAssert (now other).body == "ok", path & " took another request with it"
+      doAssert seen("joined") == 1
+  var why = error: discard now api.get(origin & "/bad/open")    # it has not ended
+  doAssert why.startsWith("IOError: navi: malformed"), why
+  doAssert waitUntil(seen("gone /bad/open") == 1), "the server was not told"
+  let odd = now api.get(origin & "/odd")
+  doAssert odd.headers.getAll("x-a") == @["1", " 2\t", "\x01", "4 "], $odd.headers
+  doAssert odd.headers["x(a)"] == "3"
+  doAssert odd.trailers.getAll("x-t") == @["5 ", "6", "7 "], $odd.trailers
+  now api.close()
+  echo "a malformed response was an error of its own"
+
+proc testLargeField() =
+  ## A single field that nghttp3 has no room for ends its stream, and leaves the decoder
+  ## that all streams share as it was (#657).
+  let api = client()
+  api.served("/ok")
+  doAssert (now api.get(origin & "/field/65000")).headers["x-a"].len == 65000
+  for streamed in [false, true]:
+    when not isSync:
+      let tardy = seen("open /tardy")
+      let other = api.post(origin & "/tardy", body = "b")
+      doAssert waitUntil(seen("open /tardy") == tardy + 1)
+    let why = error:
+      if streamed: discard now api.stream.get(origin & "/field/70000")
+      else: discard now api.get(origin & "/field/70000")
+    doAssert why.startsWith("HeaderTooLargeError"), why
+    when not isSync:
+      doAssert (now other).body == "ok", "it took another request with it"
+      doAssert seen("joined") == 1
+    api.served("/ok")
+  now api.close()
+  when not isSync:             # nor does one for a request that was given up
+    let other = client(via = careless)
+    other.served("/ok")
+    let connections = seen("joined")
+    let token = newCancelToken()
+    let request = other.get(origin & "/late/70000", cancel = token)
+    doAssert waitUntil(seen("open /late/70000") == 1)
+    token.cancel()
+    doAssert request.failure of RequestCancelledError
+    let drip = now other.stream.get(origin & "/drip")
+    doAssert waitUntil(seen("sent /late/70000") == 1)
+    for _ in 1 .. 20: doAssert (now drip.readChunk()).len > 0
+    now drip.close()
+    other.served("/ok")
+    doAssert seen("joined") == connections
+    now other.close()
+  echo "a field that was too large was an error of its own"
+
+proc testCriticalStreams() =
+  ## The server may no more reset its control stream or a QPACK stream than end it, and is
+  ## told so (#654).
+  for which in ["control", "encoder", "decoder"]:
+    let api = client(read = 5000)      # there is no answer
+    api.served("/ok")
+    let told = seen("told 104")
+    let why = error: discard now api.post(origin & "/unset/" & which, body = "b")
+    doAssert why.startsWith("KeepAliveRaceError"), which & ": " & why
+    doAssert waitUntil(seen("told 104") == told + 1), which & ": not told"
+    now api.close()
+  echo "a stream that must not end was not reset without a word"
+
+proc testErrors() =
+  ## What ends a request over h3 raises what it does over h1 and h2 (#652), and what ended
+  ## a `stream()` is what every later read of it raises (#655, #656).
+  doAssert QuicError is IOError
+  for path in ["/die", "/unset/encoder"]:
+    for streamed in [false, true]:
+      let api = client(http = {H3}, read = 5000)
+      let why = error:
+        if streamed: discard now api.stream(POST, origin & path, body = "b")
+        else: discard now api.post(origin & path, body = "b")
+      doAssert why.startsWith("KeepAliveRaceError: "), path & ", " & $streamed & ": " & why
+      now api.close()
+  let api = client(http = {H3})
+  for how in ["die", "reset"]:
+    let why = error: discard now api.get(origin & "/torn/" & how)
+    doAssert why.startsWith("IOError: "), how & ": " & why
+    for uploading in [false, true]:
+      let s = if uploading: now api.stream(POST, origin & "/torn/" & how, body = "b")
+              else: now api.stream.get(origin & "/torn/" & how)
+      doAssert (now s.readChunk()) == "part"
+      var first, inside: string
+      try: discard now s.readChunk()
+      except CatchableError as e:
+        first = $e.name & ": " & e.msg
+        inside = error: discard now s.readChunk()
+      doAssert first.startsWith("IOError: ") and "drained" notin first, how & ": " & first
+      let later = error: discard now s.readChunk()
+      doAssert inside.split('\n')[0] == first.split('\n')[0], first & " / " & inside
+      doAssert later.split('\n')[0] == first.split('\n')[0], first & " / " & later
+      now s.close()
+  for (path, wanted) in [("/die", "KeepAliveRaceError: "), ("/reset/102", "QuicSubmittedError: "),
+                         ("/reset/10b", "UnprocessedError: "), ("/bad", "IOError: ")]:
+    let why = error: discard now api.websocket("wss" & origin[5 .. ^1] & path)
+    doAssert why.startsWith(wanted), "WebSocket, " & path & ": " & why
+  now api.close()
+  echo "errors were the documented ones"
+
+proc testKeyedPost() =
+  ## A POST whose connection ends without an answer goes out again if it has an
+  ## `Idempotency-Key`, and only then (#658).
+  let keyed = initHeaders({"Idempotency-Key": "1"})
+  for streamed in [false, true]:
+    proc ask(api: Navi, headers = initHeaders()): string =
+      let e = error:
+        if streamed:
+          let s = now api.stream(POST, twoWay & "/die", headers = headers, body = "b")
+          result = s.httpVersion
+          now s.close()
+        else:
+          result = (now api.post(twoWay & "/die", headers = headers, body = "b")).httpVersion
+      if e != "nothing": result = e.split(':')[0]
+    for used in [false, true]:
+      let api = client()
+      template answered() =
+        if used: doAssert (now api.get(twoWay & "/ok")).httpVersion == "HTTP/3"
+      answered()
+      let sent = seen("tcp POST /die")
+      doAssert api.ask() == "KeepAliveRaceError"
+      doAssert seen("tcp POST /die") == sent
+      now api.close()
+      let other = client()
+      if used: doAssert (now other.get(twoWay & "/ok")).httpVersion == "HTTP/3"
+      doAssert other.ask(keyed) == "HTTP/1.1"
+      doAssert seen("tcp POST /die") == sent + 1
+      now other.close()
+      let once = client()
+      once.config.retry.noReplay = true
+      doAssert once.ask(keyed) == "KeepAliveRaceError"
+      now once.close()
+  echo "a POST with a key was sent again"
+
 proc testBegun() =
   ## A GET is not sent again, over h2 or h1, once its response has begun.
   let api = client()
@@ -452,8 +615,8 @@ proc testStuck() =
   echo "an attempt that timed out left the connection to nobody else"
 
 proc testNoContent() =
-  ## Content where a response can have none. nghttp3 fails the connection for it, so the
-  ## caller gets an error, never the content, and the next request a new connection.
+  ## Content where a response can have none: the caller gets an error, never the content,
+  ## and that is the end of the stream only.
   let api = client()
   api.config.throwHttpErrors = false
   for (verb, path) in [(GET, "/early/204"), (GET, "/early/304"), (HEAD, "/early/200")]:
@@ -467,6 +630,7 @@ proc testNoContent() =
       except CatchableError: failed = true
       doAssert failed, path & ", streamed: " & $streamed
       api.served("/ok")
+  when not isSync: doAssert seen("joined") == 1
   now api.close()
   echo "content where there can be none was refused"
 
@@ -637,9 +801,10 @@ proc testLateError() =
           let part = now s.readChunk()
           if part.len == 0: break
           got.add part
-      except QuicSubmittedError as e: why = e.msg
+      except IOError as e: why = e.msg
     doAssert why.len > 0 and ms < 1000, path & ": \"" & got & "\", \"" & why & "\" in " & $ms
-    when isSync: doAssert "nghttp3 read_stream" in why, why
+    if path == "/short": doAssert "Content-Length" in why, why
+    elif isSync: doAssert "nghttp3 read_stream" in why, why
   for _ in 1 .. 3:
     let r = now api.post(origin & "/fatal/answer", body = "b")
     doAssert (r.httpVersion, r.body) == ("HTTP/3", "ok")
@@ -706,7 +871,7 @@ proc testUnanswered() =
         now s.close()
       else: result = (now api.request(POST, twoWay & path, body = "b")).httpVersion
     except naviresp.TimeoutError: result = "timeout"
-    except IOError, QuicError: result = "lost"     # after the response had begun, or before
+    except IOError: result = "lost"
   for limit in ["read", "attempt", "total"]:
     for streamed in [false, true]:
       let api = client(via = mute)
@@ -793,7 +958,7 @@ proc testUnanswered() =
       for _ in 1 .. 4: requests.add api.request(POST, twoWay & "/never", body = "b")
       doAssert waitUntil(seen("open /never") == open + requests.len)
       doAssert api.version(path = "/die") == "lost"
-      for request in requests: doAssert request.failure of QuicSubmittedError
+      for request in requests: doAssert request.failure of KeepAliveRaceError
       doAssert api.version() == "HTTP/3"
       now api.close()
     for streamed in [false, true]:             # An answer that comes later ends the backoff.
@@ -973,7 +1138,7 @@ proc testBrokenWebSocket() =
       let hello = now socket.receive()
       doAssert (hello.kind, hello.data) == (wmText, "hello")
       try: doAssert (now socket.receive()).closeCode == 1006
-      except QuicError: discard
+      except IOError: discard
     doAssert ms < 1000, $ms
     now socket.close()
   now api.close()
@@ -1204,6 +1369,11 @@ run testBusyProducer
 run testProducerFails
 run testLargeAnswer
 run testFlood
+run testMalformed
+run testLargeField
+run testCriticalStreams
+run testErrors
+run testKeyedPost
 run testBegun
 run testStuck
 run testNoContent

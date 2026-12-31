@@ -406,7 +406,7 @@ The whole `TlsConfig` applies to the HTTP/3 leg too (`-d:naviHttp3`): trust stor
 
 When the h3 leg is refused by TLS, the reason travels with the error: the QUIC driver
 records why (including the X509 verify error text) and `navi/backend/quic` raises
-`QuicTlsError` -- a `QuicError` subtype, so the automatic fallback to h2/h1 is
+`QuicTlsError` -- a `QuicError` subtype, and as such an `IOError`, so the automatic fallback to h2/h1 is
 unchanged -- whose message names the cause. The driver never writes to stderr, so a
 daemon's log stays its own. Only the `-d:naviHttp3` h3 leg has this type; the TCP
 backends report a failed handshake as `ValueError` (`IOError` on chronos), and when the

@@ -1029,7 +1029,7 @@ when defined(naviHttp3):
   proc h3Transport(client: Navi, req: Request): Future[Reply] {.async.} =
     ## Send `req` (any verb with a buffered body) over a shared HTTP/3 connection
     ## (multiplexed with concurrent requests), building a navi Response so the
-    ## policy layer is reused unchanged. Raises `QuicError`.
+    ## policy layer is reused unchanged.
     let fwd = h3HeaderList(req)
     var fwdTrl: seq[(string, string)]
     for k, v in req.trailers:
@@ -1055,7 +1055,7 @@ when defined(naviHttp3):
       client.reportH3(qc, req, since, e)
       # A connection that lives on stays for the others: its server reset this one stream,
       # or takes no more streams for now. A dead one has already cleaned up after itself.
-      if e of QuicError and not qc.alive and
+      if not qc.alive and
          client.h3conns.getOrDefault(origin, nil) == qc:
         client.h3conns.del(origin)
       raise
@@ -1107,17 +1107,15 @@ proc transport(client: Navi, req: Request, sink: BodySink,
           result = await h3Transport(client, h3rq)
           answered = true
         except CatchableError as e:
-          if not (e of QuicError or e of UnprocessedError): raise
           # A QUIC failure only falls back to h2/h1 under the same discipline the
           # h1/h2 fall-through uses (#378). A bare `QuicError` is provably pre-submit
           # (never connected / stream never opened), so nothing reached the server and
-          # any method may fall back; a `QuicSubmittedError` means the request was on
-          # the wire when it failed, so the server may have processed it and only an
-          # idempotent method may be re-sent. A streamed body narrows that further
-          # (#293): once the stream is submitted the producer may have been pulled, so
-          # only a replayable (buffered) body may go to h2/h1. Anything else propagates.
-          if not mayFallBackFromH3(rq, e of QuicSubmittedError,
-                                   e of UnprocessedError): raise
+          # any method may fall back. If the request was on the wire when it failed, the
+          # server may have processed it and only an idempotent method may be re-sent, or
+          # any if the error allows it. A streamed body narrows that further (#293): once
+          # the stream is submitted the producer may have been pulled, so only a
+          # replayable (buffered) body may go to h2/h1. Anything else propagates.
+          if not mayLeaveH3(rq, e, isReplayable(rq)): raise
           # fall through to h2/h1 below (rq is buffered by now)
         if answered:
           drainBuffered(result[], userSink, gate, client.config.wantsDecompress,

@@ -118,6 +118,7 @@ class Origin(QuicConnectionProtocol):
         elif isinstance(event, ConnectionTerminated):
             self.over.update(self.paths)
             say("left")
+            say("told %x" % event.error_code)
         if self.h3 is None:
             return
         for e in self.h3.handle_event(event):
@@ -143,10 +144,21 @@ class Origin(QuicConnectionProtocol):
         say("open", path)
         if path == "/never":
             return
+        if path == "/die":
+            self.close(0x100)
+            return
+        if path.startswith("/reset/"):
+            self._quic.reset_stream(sid, int(path[7:], 16))
+            self.transmit()
+            return
+        if path == "/bad":
+            self.raw(sid, 0x1, fields(200, [(b"x-a", b"b\0c")]))
+            return
         self.h3.send_headers(sid, [(b":status", b"200")])
         if path == "/broken":
             self.h3.send_data(sid, b"\x81\x05hello", end_stream=False)
-            self.raw(sid, 0x1, fields(200, []), True)
+            self._quic.send_stream_data(self.h3._local_encoder_stream_id, b"", True)
+            self.transmit()
         elif path == "/much":
             for _ in range(256):
                 self.h3.send_data(sid, b"\x82\x7e\x40\x00" + b"x" * 16384, end_stream=False)
@@ -208,6 +220,32 @@ class Origin(QuicConnectionProtocol):
             self._quic.send_stream_data(sid, encode_frame(0x1, fields(200, [])) +
                                         encode_frame(0x0, b"ok"), arg == "answer")
             self.transmit()
+        elif what == "bad":
+            self.bad(sid, arg)
+        elif what == "odd":
+            self.raw(sid, 0x1, fields(200, [(b"x-a", b"1"), (b"x-a", b" 2\t"), (b"x(a)", b"3"),
+                                            (b"x-a", b"\x01"), (b"x-a", b"4 ")]))
+            self.raw(sid, 0x0, b"ok")
+            self.raw(sid, 0x1, fields(None, [(b"x-t", b"5 "), (b"x-t", b"6"), (b"x-t", b"7 ")]), True)
+        elif what in ("field", "late"):
+            def answer():
+                self.raw(sid, 0x1, fields(200, [(b"x-a", b"f" * int(arg))]))
+                self.raw(sid, 0x0, b"ok", True)
+                say("sent", self.paths[sid])
+            if what == "field":
+                answer()
+            else:
+                after(0.3, answer)
+        elif what == "unset":
+            self.reset(getattr(self.h3, "_local_%s_stream_id" % arg))
+        elif what == "torn":                # a response, and then its end
+            self.h3.send_headers(sid, [(b":status", b"200")])
+            self.h3.send_data(sid, b"part", end_stream=False)
+            self.transmit()
+            if arg == "die":
+                after(0.05, self.close, 0x100)
+            else:
+                after(0.05, self.reset, sid)
         elif what == "die":
             self.close(0x100)
         elif what == "tardy":
@@ -225,6 +263,35 @@ class Origin(QuicConnectionProtocol):
             self.h3.send_headers(sid, [(b":status", b"200")])
             self.h3.send_data(sid, b"x" * int(arg), end_stream=True)
             self.transmit()
+
+    def bad(self, sid, how):
+        """What is no HTTP response (RFC 9114 4.1.2)."""
+        if how == "empty":
+            self._quic.send_stream_data(sid, b"", True)
+            self.transmit()
+            return
+        more = {
+            "nul": [(b"x-a", b"b\0c")],
+            "open": [(b"x-a", b"b\0c")],
+            "crlf": [(b"x-a", b"b\r\nx-b: c")],
+            "name": [(b"x a", b"b")],
+            "unnamed": [(b"", b"b")],
+            "upper": [(b"X-A", b"b")],
+            "hop": [(b"connection", b"close")],
+            "lengths": [(b"content-length", b"1"), (b"content-length", b"2")],
+            "long": [(b"content-length", b"1")],
+        }.get(how, [])
+        if how == "status":
+            self.raw(sid, 0x1, fields(None, [(b"x-a", b"b")]))
+        else:
+            self.raw(sid, 0x1, fields(200, [(b"x-first", b"a")] + more))
+        if how == "open":
+            return
+        self.raw(sid, 0x0, b"ok")
+        self.raw(sid, 0x1, fields(None, {
+            "tail": [(b"x-a", b"b\nc")],
+            "pseudo": [(b":status", b"200")],
+        }.get(how, [])), True)
 
     def raw(self, sid, kind, payload, end=False):
         """Send a frame that aioquic would refuse to, or cannot encode."""
