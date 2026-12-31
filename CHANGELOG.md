@@ -1008,7 +1008,7 @@ onward (pre-1.0, minor versions may include breaking changes).
 - `navi/js`: a request with a body from a producer is sent once, as on the native clients. It
   was sent again after a 503, for a 307 or 308 and for a Digest challenge; now you get that
   answer. A browser still follows a 307 by itself (#613).
-- `navi/js`: an event stream whose server sends without a pause gives timers and other
+- `navi/js`: an event stream or a WebSocket whose server sends without a pause gives timers and other
   requests their turn. They waited for up to 340 ms (#614).
 - `navi/js` in a page: `//host/path` goes to that host, and not to the page's own server, and
   `websocket()` takes a relative URL, as the other calls do (#615).
