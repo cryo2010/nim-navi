@@ -654,7 +654,11 @@ suite "h1 parse":
     expect ResponseTooLargeError: p.feed("x")
     p = initH1Parser()
     p.feed(head & "Content-Length: " & $(wireCap(1000) + 1) & "\r\n\r\n")
-    expect ResponseTooLargeError: p.limitBody(1000)
+    try:
+      p.limitBody(1000)
+      check false
+    except ResponseTooLargeError as e:         # it names the limit that the caller has set
+      check "(1000)" in e.msg
     check wireCap(int.high) == int.high
 
   test "limitBody should allow a body up to the limit, and any length without a body (#516)":

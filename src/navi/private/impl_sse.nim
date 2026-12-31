@@ -48,7 +48,7 @@ proc openConn(s: SseStream, abort: CancelToken): Future[void] {.async.} =
   ## gives it up.
   s.parser.reset()
   var h = s.headers
-  let lid = s.parser.lastEventId()
+  let lid = s.parser.resumeId()
   if lid.len > 0: h["last-event-id"] = lid
   # `idleTimeoutMs` bounds the open: the view has no total timeout.
   let handle = await s.client.openWithin(s.idleTimeoutMs, s.verb, s.target, h, s.params,
@@ -65,13 +65,24 @@ proc openConn(s: SseStream, abort: CancelToken): Future[void] {.async.} =
     await handle.close()
     raise newException(IOError, "navi: SSE got status " & $handle.status &
       " (expected 200)")
-  if not handle.headers.get("content-type").toLowerAscii.startsWith("text/event-stream"):
+  if not handle.headers.get("content-type").isEventStream:
     let ct = handle.headers.get("content-type")
     await handle.close()
     raise newException(IOError,
       "navi: SSE expected Content-Type text/event-stream, got '" & ct & "'")
   s.handle = handle
   s.silence = 0                    # a fresh connection gets a full idle window
+
+template stoppable(s: SseStream, body: untyped) =
+  ## `body` with `s.stop` tripped by the stream's `cancel` token and the client's `close`.
+  let store = s.client.config.tls.contextStore
+  let trip = proc() {.closure, gcsafe, raises: [].} = s.stop.cancel()
+  let byCaller = s.cancel.armHook(trip)
+  let byClient = onClose(store, trip)
+  try: body
+  finally:
+    forget(store, byClient)
+    s.cancel.disarmHook(byCaller)
 
 proc sse*(client: Navi, target: string, verb = GET,
           headers = initHeaders(), body = "",
@@ -159,7 +170,11 @@ proc sse*(client: Navi, target: string, verb = GET,
     retryMs: sseRetryDelay(retryMs, minRetryMs, maxRetryMs),
     minRetryMs: minRetryMs, maxRetryMs: maxRetryMs,
     idleTimeoutMs: budgetMs(idleTimeoutMs), parser: initSseParser(lastEventId))
-  await s.openConn(cancel)
+  s.stoppable:
+    try: await s.openConn(s.stop)
+    except RequestCancelledError:
+      if s.client.config.tls.contextStore.isClosed: raise closedError()
+      raise
   s.started = true
   return s
 
@@ -284,21 +299,17 @@ proc reopen(s: SseStream) {.async.} =
   ## ends it early is the stream's `close`, its `cancel` token, or the client's `close`.
   let store = s.client.config.tls.contextStore
   let woken = newFuture[void]("navi.sse")
-  proc trip() {.gcsafe, raises: [].} = s.stop.cancel()
   let wake = armCancelHook(s.stop, woken)
-  let byCaller = s.cancel.armHook(trip)
-  let byClient = onClose(store, trip)
   var final: ref CatchableError
   try:
-    let delay = max(1, sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
-    if not store.isClosed and not await settlesWithin(woken, delay):
-      await s.openConn(s.stop)
+    s.stoppable:
+      let delay = max(1, sseRetryDelay(s.retryMs, s.minRetryMs, s.maxRetryMs))
+      if not store.isClosed and not await settlesWithin(woken, delay):
+        await s.openConn(s.stop)
   except CatchableError as e:
     if e.isFinal: final = e
     s.retryMs = sseBackoff(s.retryMs, s.baseRetryMs, s.minRetryMs, s.maxRetryMs)
   finally:
-    forget(store, byClient)
-    s.cancel.disarmHook(byCaller)
     s.stop.disarmHook(wake)
     if not woken.finished: woken.complete()
   if s.handle != nil or s.closed: return
@@ -306,6 +317,14 @@ proc reopen(s: SseStream) {.async.} =
   elif s.cancel.cancelled:
     await s.giveUp(newException(RequestCancelledError, "navi: request cancelled"))
   elif final != nil: await s.giveUp(final)
+
+proc cutter(s: SseStream): proc() {.closure, gcsafe, raises: [].} =
+  ## Ends the stream under a read that is waiting for its next event, which wakes that.
+  result = proc() {.gcsafe, raises: [].} =
+    s.closed = true
+    {.cast(gcsafe).}:
+      try: (if s.handle != nil: s.handle.cutOff())
+      except Exception: discard
 
 proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ## The next event, or none once the stream ends. Reconnects transparently on a
@@ -318,9 +337,12 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
   ##
   ## On chronos a `next` that is cancelled takes no event with it: the one after it goes on
   ## where it was. Have only one `next` pending at a time. `close` ends one that is.
+  let store = s.client.config.tls.contextStore
   while true:
     if s.failed != nil: raise s.failed.again
-    if s.closed: return none(SseEvent)   # also catches a close during a parked read
+    if s.closed:                         # also catches a close during a parked read
+      if s.handle != nil: await s.handle.close()       # the client's leaves it to us
+      return none(SseEvent)
     # A server that floods events lets the read complete synchronously every time,
     # so this loop can run the whole soak without the underlying read ever parking.
     # Two things then go wrong -- both only under such a flood; a normally-paced
@@ -357,6 +379,9 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
       s.sawEvent = true                  # this connect earned a base-delay reset
       inc s.yieldCtr
       return ev
+    if store.isClosed:                   # it ends with its client
+      s.closed = true
+      continue
     if s.handle == nil:
       if not s.reconnect: return none(SseEvent)
       if s.opening == nil or s.opening.finished: s.opening = s.reopen()
@@ -379,8 +404,11 @@ proc next*(s: SseStream): Future[Option[SseEvent]] {.async.} =
     let readFut = s.reading
     var inTime = true
     if not readFut.finished:
-      if s.idleTimeoutMs > 0: inTime = await s.awaitRead(readFut)
-      else: await readFut.sharedWait()
+      let hook = onClose(store, s.cutter)
+      try:
+        if s.idleTimeoutMs > 0: inTime = await s.awaitRead(readFut)
+        else: await readFut.sharedWait()
+      finally: forget(store, hook)
     if not inTime:
       # Idle bound elapsed with the read still parked. Dispose the handle so its h2
       # stream is RST and its concurrency slot freed -- abandoning it with just

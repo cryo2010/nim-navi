@@ -338,6 +338,34 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **HTTP/3: a request no longer goes out on a connection that the server has dropped for
   being idle.** It failed after 10 s, and a POST could not be sent again. navi now looks at
   the idle timeout that both sides agreed on before it uses a connection again (#549).
+- **The headers of a decoded body no longer call it encoded.** `stream()` and sinks decode a
+  compressed body, but left the `Content-Encoding` and `Content-Length` of the encoded one in
+  the headers, so whoever passed the response on, such as a gateway, sent plain bytes as
+  gzip, and cut them. Both are now removed, as `Content-Encoding` is for buffered responses.
+  `navi/js` did it for those too, since `fetch` leaves the headers alone. With `decompress`
+  off, a sink over h2 on the async clients keeps them for the body of an `HttpError` (#661).
+- **The body of a redirect, a digest challenge or a retried status is no longer decoded or
+  collected**, with a sink or without. A few bytes could expand to any amount of memory
+  there, and a body that was corrupt or over `maxResponseBytes` failed the request, although
+  nobody gets to see it. `navi/js` does not wait for that of a retried status either (#662).
+- **chronos: an upload whose server takes nothing more is a `TimeoutError` over TLS too.** It
+  was reported as a truncated response, as if the server had closed the connection (#660).
+- **asyncdispatch, chronos: closing the client ends an event stream that waits for its next
+  event.** `next()` went on waiting, for good if there was no `idleTimeoutMs`. It now returns
+  `none`. So it does on the sync client with `reconnect` off, which raised an error. An
+  `sse()` that still waits for its answer ends at once too, with `ClientClosedError` (#663).
+- **An event id with a blank at an end no longer stops an event stream for good.** Sent back
+  as `Last-Event-ID` it made each reconnect over h2 and h3 a malformed request. The header
+  now goes without the blanks. The application still sees the id as it came (#664).
+- **A sink or body producer of the sync client can use the client.** It did not compile, as
+  its calls were declared to raise any `Exception`. `request(GET, url, sink = ...)` no longer
+  needs the headers and the body spelled out, and the first streaming example of the README
+  compiles (#665).
+- **asyncdispatch, chronos: an `sse()` that gets no answer within `idleTimeoutMs` raises
+  `TimeoutError`**, as on the other clients, and no longer an `IOError`.
+- **`sse()` no longer takes `text/event-streamx` for an event stream**, a `retry:` that no
+  `int` holds counts as the longest delay instead of being ignored, and a
+  `ResponseTooLargeError` for a compressed body names the `maxResponseBytes` that was set.
 - **The open of a WebSocket over HTTP/3 always ends.** A server that never answered it held
   the call for good on asyncdispatch and chronos if only `timeouts.connect` or
   `timeouts.read` was set, and on the sync client with only `read`. The limit is `connect`

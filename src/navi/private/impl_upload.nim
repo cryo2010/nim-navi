@@ -207,7 +207,7 @@ proc recvBounded(h: H1Side): Future[string] {.async.} =
   return checked(await recvSome(h.conn))
 
 proc recvSome(h: H1Side): Future[string] =
-  if h.up == nil or h.up.sent or h.up.stopped or h.readMs <= 0: recvSome(h.conn)
+  if h.up == nil or h.up.sent or h.readMs <= 0: recvSome(h.conn)
   else: recvBounded(h)
 
 proc decodePause(h: H1Side): Future[void] = fairYield()

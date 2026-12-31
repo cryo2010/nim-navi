@@ -14,9 +14,12 @@
 ##   long     hang, with a length of a gigabyte
 ##   small    "body", in a write of its own
 ##   slow     "body", 600 ms later
+##   bomb     14 bytes that brotli expands to 4 MiB
+##   broken   "body", which is no gzip as its Content-Encoding says
 import std/[atomics, locks, net, openssl, os, strutils, tables]
 from std/nativesockets import SocketHandle, accept, osInvalidSocket
 import navi/proto/h2/[frame, hpack]
+import ./support       # hexToBytes
 import ./support_exit
 
 var connections*, resets*: Atomic[int]    ## since they were last set
@@ -58,6 +61,11 @@ proc answerTo(path, authorization: string): Answer =
     if parts.len > 3: result.fields = @[("retry-after", "60")]
   result.status = status
   result.how = parts[1]
+  if result.how == "bomb": result.fields.add ("content-encoding", "br")
+  if result.how == "broken": result.fields.add ("content-encoding", "gzip")
+
+proc bodyOf(how: string): string =
+  if how == "bomb": hexToBytes("9bffff3ff82700e2b14020f7fe07") else: "body"
 
 proc pickAlpn(ssl: SslPtr; output: ptr cstring; outlen: cstring; input: cstring;
               inlen: cuint; arg: pointer): cint {.cdecl.} =
@@ -96,10 +104,11 @@ proc serveH1(c: Socket) =
     for (k, v) in a.fields: reply.add k & ": " & v & "\r\n"
     case a.how
     of "": c.send(reply & "Content-Length: 4\r\n\r\nfine", {})
-    of "small", "slow":
-      c.send(reply & "Content-Length: 4\r\n\r\n", {})
+    of "small", "slow", "bomb", "broken":
+      let body = bodyOf(a.how)
+      c.send(reply & "Content-Length: " & $body.len & "\r\n\r\n", {})
       if a.how == "slow": sleep(600)
-      c.send("body", {})
+      c.send(body, {})
     of "long": c.send(reply & "Content-Length: 1000000000\r\n\r\nbo", {})
     else:
       c.send(reply & "Transfer-Encoding: chunked\r\n\r\n2\r\nbo\r\n", {})
@@ -145,7 +154,7 @@ proc serveH2(c: Socket) =
       c.send(encodeHeaders(sid, enc.encode(fields), endStream = false, endHeaders = true), {})
       case a.how
       of "": body("fine", true)
-      of "small": body("body", true)
+      of "small", "bomb", "broken": body(bodyOf(a.how), true)
       of "slow":
         sleep(600)
         body("body", true)

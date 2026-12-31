@@ -599,6 +599,7 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   let eff = (if gate.wantsDelivery(snap.httpVersion, snap.status, snap.headers):
                userSink else: BodySink(nil))
   if not eff.isNil:
+    if req.settings.wantsDecompress: snap.headers.markStreamed(snap.status, req.verb)
     try:
       await mux.drainDownload(stream, eff)  # ends the stream on an error of the sink
     except SinkStopSignal:                  # the connection stays up
@@ -618,7 +619,7 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   except CatchableError as e: raiseUpload(up, e)
   snap.body = move buf
   snap.trailers = initHeaders(stream.trailers)
-  markStreamDecoded(snap)                   # readChunk already decoded content-encoding
+  if req.settings.wantsDecompress: markStreamDecoded(snap)   # (`readChunk` has decoded it)
   return reply(move snap)
 
 proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,
@@ -1429,7 +1430,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
                     cancel, trailers)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
-                 headers: Headers, body: B, sink: GatedBodySink,
+                 headers = initHeaders(), body: B = "", sink: GatedBodySink,
                  form: seq[(string, string)] = @[],
                  params: seq[(string, string)] = @[],
                  cancel: CancelToken = nil,
@@ -1451,7 +1452,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
                     cancel, trailers, nil, wrapSink(sink, gate), gate)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
-                 headers: Headers, body: B, sink: BodySink,
+                 headers = initHeaders(), body: B = "", sink: BodySink,
                  form: seq[(string, string)] = @[],
                  params: seq[(string, string)] = @[],
                  cancel: CancelToken = nil,

@@ -46,6 +46,11 @@ def events(text):
     return 200, [("content-type", "text/event-stream")], [text]
 
 
+def sized(status):
+    fields = [("content-encoding", "gzip, br"), ("content-length", str(len(STACKED)))]
+    return status, fields, [STACKED]
+
+
 FIXED = {
     "/bomb": encoded(fixture("brBomb"), "br"),
     "/large": encoded(zstd_zeros(64 << 20), "zstd"),
@@ -56,6 +61,15 @@ FIXED = {
     "/five": encoded(FIVE, "gzip, gzip, gzip, gzip, gzip"),
     "/six": encoded(FIVE, "gzip, gzip, gzip, gzip, gzip, gzip"),
     "/unknown": encoded(b"as it is", "gzip, compress"),
+    "/moved": (302, [("location", "/"), ("content-encoding", "br")], [fixture("brBomb")]),
+    "/sized": sized(200),
+    "/refused": sized(404),
+    "/events-held": (
+        200,
+        [("content-type", "Text/Event-Stream ; charset=utf-8")],
+        [b"data: one\n\n"],
+    ),
+    "/events-not": (200, [("content-type", "text/event-streamx")], [b"data: one\n\n"]),
     "/silent": None,
     "/held": (200, [], [b"one"]),
     "/slow": (200, [], [b"one", b"two"]),
@@ -66,7 +80,7 @@ hits = 0
 going = asyncio.Event()
 
 
-def answer_to(path):
+def answer_to(path, last_id):
     """Status, fields and the pieces of the body; None to stay silent."""
     global hits
     if path == "/reset":
@@ -84,6 +98,10 @@ def answer_to(path):
         return (204, [], []) if hits == 2 else events(b"data: last\n\n")
     elif path == "/events-silent":
         return None if hits == 2 else events(b"data: one\n\n")
+    elif path == "/events-padded":
+        return events(b"id:  7 \t\ndata: [%s]\n\n" % last_id)
+    elif path == "/events-blank":
+        return events(b"id:  \t\ndata: [%s]\n\n" % last_id)
     return FIXED.get(path, (200, [], [b"ok"]))
 
 
@@ -95,9 +113,13 @@ class Origin(QuicConnectionProtocol):
 
     def quic_event_received(self, event):
         for e in self.http.handle_event(event):
-            path = dict(e.headers).get(b":path") if isinstance(e, HeadersReceived) else None
-            answer = answer_to(path.decode()) if path else None
+            head = dict(e.headers) if isinstance(e, HeadersReceived) else {}
+            path = head.get(b":path")
+            last_id = head.get(b"last-event-id", b"none")
+            answer = answer_to(path.decode(), last_id) if path else None
             if answer:
+                if head[b":method"] == b"HEAD":
+                    answer = (*answer[:2], [])
                 task = asyncio.ensure_future(self.respond(e.stream_id, path, *answer))
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
@@ -109,7 +131,7 @@ class Origin(QuicConnectionProtocol):
         for i, piece in enumerate(pieces):
             if i > 0:
                 await going.wait()
-            last = i == len(pieces) - 1 and path != b"/held"
+            last = i == len(pieces) - 1 and path not in (b"/held", b"/events-held")
             self.http.send_data(stream, piece, end_stream=last)
             self.transmit()
         self.transmit()

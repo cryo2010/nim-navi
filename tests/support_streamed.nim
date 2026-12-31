@@ -46,10 +46,13 @@ var
   hits: Atomic[int]            ## requests since `/reset`, not counting the likes of it
   going: Atomic[bool]          ## `/go` was asked for
 
+let stackedSize* = stacked.len
+
 proc encoded(coding: string, pieces: varargs[string]): Answer =
   Answer(status: 200, fields: @[("content-encoding", coding)], pieces: @pieces)
 
-proc answerTo(path: string): Answer =
+proc answerTo(path, lastId: string): Answer =
+  ## `lastId` is the Last-Event-ID of the request, "none" without one.
   case path
   of "/reset":
     hits.store(0)
@@ -84,11 +87,30 @@ proc answerTo(path: string): Answer =
     if hits.load == 1: Answer()
     else: Answer(status: 200, fields: @[("content-type", "text/event-stream")],
                  pieces: @["data: one\n\n"])
+  of "/events-held":                # and the stream stays open
+    Answer(status: 200, fields: @[("content-type", "Text/Event-Stream ; charset=utf-8")],
+           pieces: @["data: one\n\n"], open: true)
+  of "/events-padded":              # an id with blanks around it
+    Answer(status: 200, fields: @[("content-type", "text/event-stream")],
+           pieces: @["id:  7 \t\ndata: [" & lastId & "]\n\n"])
+  of "/events-blank":               # an id of nothing else
+    Answer(status: 200, fields: @[("content-type", "text/event-stream")],
+           pieces: @["id:  \t\ndata: [" & lastId & "]\n\n"])
+  of "/events-not":                 # another type, which only starts like that of events
+    Answer(status: 200, fields: @[("content-type", "text/event-streamx")],
+           pieces: @["data: one\n\n"])
+  of "/sized", "/refused":
+    Answer(status: (if path == "/sized": 200 else: 404), pieces: @[stacked],
+           fields: @[("content-encoding", "gzip, br"), ("content-length", $stackedSize)])
+  of "/moved":                      # with a body that nobody gets to see
+    Answer(status: 302, pieces: @[brBomb],
+           fields: @[("location", "/"), ("content-encoding", "br")])
   of "/unknown": encoded("gzip, compress", "as it is")
   else: Answer(status: 200, pieces: @["ok"])
 
-proc take(path: string): Answer =
-  result = answerTo(path)
+proc take(path: string, lastId = "none", verb = "GET"): Answer =
+  result = answerTo(path, lastId)
+  if verb == "HEAD": result.pieces = @[]
   if path notin ["/reset", "/count", "/go"]: hits.atomicInc
 
 proc waitToGo() =
@@ -111,14 +133,20 @@ proc serveH1(c: Socket) =
       if b.len == 0: return
       head.add b
     if ' ' notin head: continue            # the chunks of a request's body
-    let a = take(head.split(' ')[1])
+    var lastId = "none"
+    for line in head.splitLines:
+      if line.toLowerAscii.startsWith("last-event-id:"):
+        lastId = line[len("last-event-id: ") .. ^1]
+    let verb = head.split(' ')[0]
+    let a = take(head.split(' ')[1], lastId, verb)
     if a.status == 0:
       while c.recv(4096).len > 0: discard
       return
     var lines = "HTTP/1.1 " & $a.status & " x\r\n"
     for (k, v) in a.fields: lines.add k & ": " & v & "\r\n"
-    let bodiless = a.status == 204
-    let bare = bodiless or a.open
+    let bodiless = a.status == 204 or verb == "HEAD"
+    var bare = bodiless or a.open
+    for (k, _) in a.fields: bare = bare or k == "content-length"
     c.send(lines & (if bare: "\r\n" else: "transfer-encoding: chunked\r\n\r\n"), {})
     for i, p in a.pieces:
       if i > 0 and a.gated: waitToGo()
@@ -126,7 +154,7 @@ proc serveH1(c: Socket) =
     if a.open:
       discard c.recv(1)
       return
-    if not bodiless: c.send("0\r\n\r\n", {})
+    if not bare: c.send("0\r\n\r\n", {})
 
 proc serveH2(c: Socket) =
   let dir = currentSourcePath.parentDir / "fixtures" / "tls"
@@ -150,10 +178,15 @@ proc serveH2(c: Socket) =
       if f.typ == uint8(ftSettings) and (f.flags and flagAck) == 0:
         c.send(encodeSettingsAck(), {})
       if f.typ != uint8(ftHeaders): continue
-      var path = ""
+      var path, verb = ""
+      var lastId = "none"
       for (k, v) in dec.decode(f.payload):
-        if k == ":path": path = v
-      let a = take(path)
+        case k
+        of ":path": path = v
+        of ":method": verb = v
+        of "last-event-id": lastId = v
+        else: discard
+      let a = take(path, lastId, verb)
       if a.status == 0: continue
       let last = a.pieces.len == 0 and not a.open
       c.send(encodeHeaders(f.streamId, enc.encode(@[(":status", $a.status)] & a.fields),

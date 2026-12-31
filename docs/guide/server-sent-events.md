@@ -59,6 +59,9 @@ A connection that closes **without delivering an event** doubles the delay, up t
 delivered an event resets it. With `minRetryMs` as the floor, a server that answers and closes at once is backed
 off from rather than hammered, and a `retry: 0` cannot turn the stream into a busy loop.
 
+The reconnect sends the id of the last event as `Last-Event-ID`, without blanks at its ends, which a header cannot
+have. The `id` of the event keeps them.
+
 ## Closing
 
 Call `close()` when you are done, so that the stream's connection is released. It does not touch the client's
@@ -80,7 +83,7 @@ or `https`.
 On the async clients `close()` also ends a `next()` that another task is waiting in, at once: it returns `none`, even
 in the middle of a reconnect delay.
 
-Closing the *client* ends its event streams instead of letting them reconnect. On `navi/js`, `events.close()` returns
+Closing the *client* ends its event streams: a `next()` that waits returns `none`, and nothing reconnects. On `navi/js`, `events.close()` returns
 nothing, so leave out the `await`.
 
 ## Limits and timeouts

@@ -19,7 +19,7 @@ import navi/proto/ws
 import navi/backend/[asyncdispatch, h2mux]
 from navi/backend/timing import deadlineAfter, remainingMs, readTimeoutMsg, writeTimeoutMsg,
   budgetMs, naviTimerSliceMs
-from navi/backend/lifetime import isClosed, onClose, forget
+from navi/backend/lifetime import isClosed, onClose, forget, closedError
 from navi/backend/unsent import ReadLimit, waitMs, QuietStep, quietInterval
 from std/strutils import startsWith, find, splitLines, contains, toLowerAscii
 from std/monotimes import getMonoTime, MonoTime, ticks, `+`, `-`, `<`  # stream whole-exchange

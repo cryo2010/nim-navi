@@ -54,6 +54,29 @@ suite "bodies of responses that are not the last (" & passedBackend & ")":
           check r.status == 200
           await api.close()
 
+    test "one is not decoded, whether a sink waits for the last or not (#662), " & $version:
+      # A few bytes could take any amount of memory, and fail the request with a body that
+      # the caller never asked for.
+      scenario:
+        let api = newApi(version)
+        api.config.maxResponseBytes = 1000
+        connections.store(0)
+        for how in ["bomb", "broken"]:
+          for status in [302, 401, 503]:
+            let path = "/" & how & "/" & $status
+            checkpoint path
+            forget()
+            check api.outcome(path) == "200 fine"
+            forget()
+            var got = ""
+            try:
+              let r = await api.request(GET, passing & path, sink = noSink)
+              got = $r.status
+            except CatchableError as e: got = $e.name
+            check got == "200"
+        check connections.load == 1            # they were read to their end
+        await api.close()
+
     test "one that ends soon leaves the connection as it is, " & $version:
       scenario:
         let api = newApi(version)

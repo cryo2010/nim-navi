@@ -16,7 +16,7 @@ proc forward(inbound: Inbound) {.async.} =
     body = proc(): Future[string] {.async.} = return await inbound.nextChunk(),
     trailersAtEnd = proc(): Headers = inbound.trailers)   # known only at the end
 
-  await inbound.reply(res.status, res.headers)
+  await inbound.reply(res.status, res.headers)     # all but Connection and Transfer-Encoding
   res.each(chunk):
     await inbound.write(chunk)
   await inbound.finish(res.trailers)
@@ -26,6 +26,10 @@ proc forward(inbound: Inbound) {.async.} =
 ```
 
 `body` takes the same types as in a [normal request](/guide/requests#bodies).
+
+A gateway must not pass on `Connection`, the fields it names, `Keep-Alive` and `Transfer-Encoding`: they are about
+the connection to the origin. `Content-Encoding` and `Content-Length` fit the
+[decoded body](/guide/responses#decompression).
 
 ## Trailers
 

@@ -10,8 +10,8 @@ when not defined(js):
   {.error: "navi/backend/js is JavaScript-only; compile with `nim js` via `import navi/js`.".}
 
 import std/[asyncjs, jsffi]
-from std/strutils import cmpIgnoreCase
-import ../core/[headers, url, request, response, sinkgate]
+from std/strutils import cmpIgnoreCase, split
+import ../core/[headers, url, request, response, sinkgate, codings]
 import ./[jserrors, jsscope]
 export jsscope.sleep
 
@@ -185,6 +185,7 @@ type Fetched* = ref object
   scope: Scope                ## what it is part of; its end aborts it
   hook: int
   controller: JsObject        ## its AbortController
+  verb: HttpVerb
   cap: int                    ## bytes the body may have after decoding; 0 = no limit
   seen: float                 ## bytes so far; an `int` has 32 bits
   reader: JsObject            ## the reader of its body, from the first `pull` on
@@ -206,7 +207,7 @@ proc open*(req: Request, upload: JsObject, scope: Scope, follow: bool, credentia
   ## more than `cap` bytes of the body (0 = no limit) raises `ResponseTooLargeError`.
   let controller = newAbortController()
   let init = buildInit(req, upload, signalOf(controller), follow, credentials)
-  let f = Fetched(scope: scope, controller: controller, cap: cap)
+  let f = Fetched(scope: scope, controller: controller, verb: req.verb, cap: cap)
   # At once if the scope has ended: `fetch` then sends nothing.
   f.hook = scope.onEnd(proc () {.gcsafe, raises: [].} = controller.abort())
   try: f.res = await fetch(cstring(req.url.absoluteTarget), init)
@@ -217,11 +218,31 @@ proc open*(req: Request, upload: JsObject, scope: Scope, follow: bool, credentia
     rethrow e
   return f
 
+proc decodesZstd(): bool {.importjs: """(() => {
+  const [major, minor] = (globalThis.process?.versions?.undici ?? '99.0').split('.').map(Number);
+  return major > 7 || major === 7 && minor >= 11;
+})(@)""".}
+  ## Node decodes it from some version on, whether it asked for it or not. Nothing but the
+  ## version tells before the body is there. Others that do not know it do not ask for it.
+
+proc isDecoded(f: Fetched, headers: Headers): bool =
+  ## Whether the runtime undoes the Content-Encoding, which it leaves in the headers. It
+  ## knows the same codings as the native clients, or none of a list that has another. For
+  ## it, "identity" in a list is another.
+  let codings =
+    try: codingsToUndo(headers.contentEncoding)
+    except ValueError: return false
+  codings.len > 0 and codings.len == headers.contentEncoding.split(',').len and
+    ("zstd" notin codings or decodesZstd())
+
 proc head*(f: Fetched): Response =
-  ## The status and the headers, with an empty body.
-  initResponse(f.res["status"].to(int), $f.res["statusText"].to(cstring),
-               "",                    # fetch does not expose the negotiated version
-               readHeaders(f.res), "")
+  ## The status and the headers, with an empty body. The headers are those of the decoded
+  ## body, as on the native clients.
+  result = initResponse(f.res["status"].to(int), $f.res["statusText"].to(cstring),
+                        "",           # fetch does not expose the negotiated version
+                        readHeaders(f.res), "")
+  if f.isDecoded(result.headers):
+    result.headers.markStreamed(result.status, f.verb)
 
 proc redirected*(f: Fetched): bool = f.res["redirected"].to(bool)
   ## Whether `fetch` has followed a redirect to get this response.
@@ -288,8 +309,11 @@ proc receive*(f: Fetched, userSink: BodySink = nil,
   ## The whole response, with its body. With `userSink` and `gate` the
   ## body streams to the sink if the gate lets this response be surfaced, and is buffered
   ## for the policy layer if not. The sink raises `SinkStopSignal` to stop early; the
-  ## response is then truncated.
+  ## response is then truncated. One that is `superseded` is dropped without its body.
   var response = f.head
+  if gate.superseded(response.status, response):
+    f.abort()
+    return passed(response)
   # httpVersion is "" here, which passes the gate as config.http is {}.
   if not userSink.isNil and
      gate.wantsDelivery("", response.status, response.headers):
@@ -304,4 +328,5 @@ proc receive*(f: Fetched, userSink: BodySink = nil,
     await f.eachChunk(proc (chunk: JsObject): Future[void] {.async.} =
       chunks.push(chunk))
     response.body = joinBytes(chunks).asString
+    if response.body.len > 0 and f.isDecoded(readHeaders(f.res)): response.markDecoded()
   return response

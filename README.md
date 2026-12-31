@@ -881,7 +881,7 @@ credentials before `cache`, which has to know them.
 
 ### Decompression
 
-Responses are decoded transparently: clients send `Accept-Encoding: gzip, deflate, br, zstd` and decode the body per `Content-Encoding`. gzip/deflate use the system zlib (present everywhere); `br` and `zstd` use `libbrotlidec` and `libzstd`, loaded lazily, so they are only required if a server actually sends those encodings. Several codings on one response, as in `Content-Encoding: gzip, br`, are all undone, in the same way for `stream()`, sinks and buffered calls. A response with a coding that navi does not know is left as it came, `Content-Encoding` header included. More than five are an error (`ValueError`). Disable all of it with `decompress: false`.
+Responses are decoded transparently: clients send `Accept-Encoding: gzip, deflate, br, zstd` and decode the body per `Content-Encoding`. gzip/deflate use the system zlib (present everywhere); `br` and `zstd` use `libbrotlidec` and `libzstd`, loaded lazily, so they are only required if a server actually sends those encodings. Several codings on one response, as in `Content-Encoding: gzip, br`, are all undone, in the same way for `stream()`, sinks and buffered calls. The headers are then those of the decoded body: `Content-Encoding` is gone, and `Content-Length` is the decoded size, or gone as well if the body is handed out piece by piece. So a gateway can pass both on, but not `Transfer-Encoding` and `Connection`, which are about the connection to the origin. A response with a coding that navi does not know is left as it came, `Content-Encoding` header included. The same holds on `navi/js`, where the runtime decodes. More than five are an error (`ValueError`). Disable all of it with `decompress: false`.
 
 ### Keep-alive
 
@@ -919,22 +919,17 @@ A value out of bounds raises `ValueError` with the next request. A change applie
 Download example:
 ```nim
 let api = newNavi()
-
-proc saveChunk(chunk: string) =
-  # INSERT file write
-
-let res = await api.get(url, sink = saveChunk)
+let file = open("out.bin", fmWrite)
+let res = api.get(url, sink = proc(chunk: string) = file.write(chunk))
+file.close()
 ```
 
 Alternatively:
 
 ```nim
-let api = newNavi()
-
-let res = await api.stream.get(url)
-
+let res = api.stream.get(url)
 res.each(chunk):
-  await saveChunk(chunk)
+  file.write(chunk)
 ```
 
 `api.stream.get(url)` returns a handle whose status and headers are available
@@ -1135,7 +1130,7 @@ proc forward(inbound: Inbound) {.async.} =
     headers = inbound.headers,
     body = proc(): Future[string] {.async.} = return await inbound.nextChunk(),
     trailersAtEnd = proc(): Headers = inbound.trailers)   # known only at the end
-  await inbound.reply(res.status, res.headers)
+  await inbound.reply(res.status, res.headers)     # all but Connection and Transfer-Encoding
   res.each(chunk):
     await inbound.write(chunk)
   await inbound.finish(res.trailers)
@@ -1240,7 +1235,7 @@ let s = await api.sse("https://example.com/events")   # sync: no await
 s.each(ev):
   echo ev.event, " #", ev.id, ": ", ev.data
   if ev.event == "done": break                        # a real loop, so break works
-s.close()
+await s.close()
 ```
 
 Because `next()` is a pull (it returns `none` at end), `each` is a real loop, so

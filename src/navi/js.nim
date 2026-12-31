@@ -25,7 +25,6 @@ when not defined(js):
            "(import `navi` for the native sync client).".}
 
 import std/[asyncjs, jsffi, options]
-from std/strutils import startsWith, toLowerAscii
 import navi/private/entryguard
 import navi/proto/sse
 from navi/proto/ws import checkHandshake
@@ -262,16 +261,17 @@ proc runCore(client: Navi, req: Request, scope: Scope,
   # A producer is drained before the request is sent, so its body could be sent again. It is
   # not, as on the native clients: code that relies on that must not send twice here (#613).
   let replayable = isReplayable(req)
-  if gate != nil:
-    # The mirrors of redirects and digest stay inert: `exchange` returns the last response
-    # of both.
-    gate.retryReplayable = replayable
-    gate.retryVerb = req.verb
-    gate.policy = policy
-    gate.wantsThrow = req.settings.wantsThrow
-    gate.http = req.settings.http
+  # The mirrors of redirects and digest stay inert: `exchange` returns the last response
+  # of both.
+  let gate = orNew(gate)
+  gate.retryReplayable = replayable
+  gate.retryVerb = req.verb
+  gate.policy = policy
+  gate.wantsThrow = req.settings.wantsThrow
+  gate.http = req.settings.http
+  gate.ends = scope.deadline
   while true:
-    if gate != nil: gate.attempt = attempt
+    gate.attempt = attempt
     var failed = false
     let trying = scope.within(req.settings.attemptMs)      # (#375)
     try:
@@ -281,7 +281,7 @@ proc runCore(client: Navi, req: Request, scope: Scope,
       # (The end of the call is no failure to retry: it cuts the backoff short.)
       # A half-delivered gated body must never be re-issued (double-feed): once the
       # sink has been fed, propagate rather than retry.
-      if gate != nil and gate.fed: rethrow e
+      if gate.fed: rethrow e
       # The same request would be refused again, and get the same response.
       if e of ValueError or e.isFinal: rethrow e
       if not shouldRetryAfterError(attempt, replayable, req.verb, policy):
@@ -481,7 +481,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
                     cancel, trailers)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
-                 headers: Headers, body: B, sink: GatedBodySink,
+                 headers = initHeaders(), body: B = "", sink: GatedBodySink,
                  form: seq[(string, string)] = @[],
                  params: seq[(string, string)] = @[],
                  cancel: CancelToken = nil,
@@ -501,7 +501,7 @@ proc request*[B](client: Navi, verb: HttpVerb, target: string,
                     cancel, trailers, nil, wrapSink(sink, gate), gate)
 
 proc request*[B](client: Navi, verb: HttpVerb, target: string,
-                 headers: Headers, body: B, sink: BodySink,
+                 headers = initHeaders(), body: B = "", sink: BodySink,
                  form: seq[(string, string)] = @[],
                  params: seq[(string, string)] = @[],
                  cancel: CancelToken = nil,
@@ -723,7 +723,7 @@ proc openConn(s: SseStream, again = false): Future[void] {.async.} =
   checkUnsupported(s.client.config)
   s.parser.reset()
   var req = s.req
-  let lid = s.parser.lastEventId()
+  let lid = s.parser.resumeId()
   if lid.len > 0: req.headers["last-event-id"] = lid
   s.connScope = s.scope.within()     # no total timeout: long-lived
   s.connScope.startTimer(s.idleTimeoutMs, "SSE connect")
@@ -737,7 +737,7 @@ proc openConn(s: SseStream, again = false): Future[void] {.async.} =
     if head.status != 200:
       fail(IOError, "navi: SSE got status " & $head.status & " (expected 200)")
     let ct = head.headers.get("content-type")
-    if not ct.toLowerAscii.startsWith("text/event-stream"):
+    if not ct.isEventStream:
       fail(IOError,
         "navi: SSE expected Content-Type text/event-stream, got '" & ct & "'")
   except CatchableError as e:
