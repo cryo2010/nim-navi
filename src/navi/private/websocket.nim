@@ -20,6 +20,8 @@ type
                     ## bounded by the stream receive window, which `h2Recv` acks only
                     ## as the application consumes (the stream is in sink mode)
     eof: bool       ## the peer half-closed the tunnel (its stream ended or was reset)
+    deaf: bool      ## a write failed. What the peer sent before it closed is still to be
+                    ## read, so that ends only the writing
     heard: int      ## how often the socket has brought something, tunnel bytes or not
     stalled: ref CatchableError   ## a write that timed out, which ends the connection
   WsTransport = object
@@ -67,6 +69,15 @@ proc takeTunnel(w: WsH2) =
   if w.h2.connError.len > 0 or w.h2.streamEnded(w.sid) or w.h2.streamReset(w.sid):
     w.eof = true
 
+proc answer(w: WsH2, frames: string) =
+  ## Send what the peer is owed: answers, room in a window, DATA it has made room for.
+  if frames.len == 0 or w.deaf or w.stalled != nil: return
+  try: w.sock.sendAll(frames)
+  except TimeoutError as e:               # part of a frame may be out
+    w.stalled = e
+    raise
+  except CatchableError: w.deaf = true
+
 proc advance(w: WsH2, chunk: string) =
   ## Take in what the socket brought ("" at its end): `feed` answers PING /
   ## SETTINGS, replenishes flow-control windows, and releases any window-blocked
@@ -76,13 +87,8 @@ proc advance(w: WsH2, chunk: string) =
     w.eof = true
     return
   let toSend = w.h2.feed(chunk)
-  if toSend.len > 0:
-    try: w.sock.sendAll(toSend)
-    except TimeoutError as e:             # part of a frame may be out
-      w.stalled = e
-      raise
-    except CatchableError: w.eof = true   # what was just read still counts
-  w.takeTunnel()
+  w.takeTunnel()                          # which counts even if the peer takes no more
+  w.answer(toSend)
 
 proc pumpH2(w: WsH2) = w.advance(w.sock.recvSome())
   ## One blocking read, so callers stay in control.
@@ -93,14 +99,16 @@ proc h2Send(w: WsH2, data: string) =
   ## deadlock. Inbound bytes read while waiting are buffered for the next `recv`. Raises
   ## if the tunnel ends before all of `data` is out: `conn` drops the rest then.
   template checkOpen =
-    if w.eof: raise newException(IOError, "navi: websocket h2 tunnel closed by peer")
+    if w.eof or w.deaf or w.stalled != nil:
+      raise newException(IOError, "navi: websocket h2 tunnel closed by peer")
   checkOpen()
   let goal = w.h2.bodySent(w.sid) + data.len       # (nothing is left of an earlier send)
   let first = w.h2.queueSend(w.sid, data)
-  if first.len > 0: w.sock.sendAll(first)
+  w.answer(first)
   while w.h2.bodySent(w.sid) < goal:
     checkOpen()
     w.pumpH2()
+  if w.deaf: checkOpen()
 
 proc takeInbuf(w: WsH2): string =
   ## What has arrived in the tunnel, "" for its end (the transport-EOF signal the frame
@@ -111,16 +119,17 @@ proc takeInbuf(w: WsH2): string =
   result = move(w.inbuf)
   w.inbuf = ""
   if consumed > 0 and not w.eof:
-    let upd = w.h2.ackRecv(w.sid, consumed)   # batched: a WINDOW_UPDATE now and then
-    if upd.len > 0:
-      # The bytes are already out of the buffer, so a failed write must not lose
-      # them: note the dead transport instead and let the next recv report EOF.
-      try: w.sock.sendAll(upd)
-      except CatchableError: w.eof = true
+    # The bytes are out of the buffer already, so a timeout is for the next recv to raise.
+    try: w.answer(w.h2.ackRecv(w.sid, consumed))   # a WINDOW_UPDATE now and then
+    except TimeoutError: discard
+
+proc checkStalled(w: WsH2) =
+  if w.stalled != nil: raise w.stalled.again
 
 proc h2Recv(w: WsH2): string =
   ## The next inbound tunnel chunk, or "" once the peer half-closes.
   while w.inbuf.len == 0 and not w.eof:
+    w.checkStalled()
     w.pumpH2()
   w.takeInbuf()
 
@@ -129,6 +138,7 @@ proc h2RecvWithin(w: WsH2, ms: int): tuple[timedOut: bool, data: string] =
   ## way (a PING, a SETTINGS): they tell nothing of the WebSocket.
   let ends = deadlineAfter(ms)
   while w.inbuf.len == 0 and not w.eof:
+    w.checkStalled()
     let (timedOut, chunk) = w.sock.recvWithin(remainingMs(ends))
     if timedOut: return (true, "")
     w.advance(chunk)
@@ -138,7 +148,7 @@ proc h2Close(w: WsH2) =
   ## Half-close the tunnel (END_STREAM) best-effort, then close the socket. A
   ## WebSocket owns its dedicated h2 connection, so tearing down the socket ends it.
   try:
-    if not w.eof and not w.h2.streamDone(w.sid):
+    if not (w.eof or w.deaf or w.stalled != nil) and not w.h2.streamDone(w.sid):
       let fin = w.h2.finishSend(w.sid)
       if fin.len > 0: w.sock.sendAll(fin)
   except CatchableError: discard

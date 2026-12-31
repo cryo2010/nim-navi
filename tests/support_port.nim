@@ -7,6 +7,8 @@ when defined(windows):
 else:
   from std/posix import SO_RCVBUF, shutdown
 
+export shutdown
+
 var published: Atomic[int]     # peers are started one at a time, from the test's thread
 
 proc listenAnywhere*(rcvBuf = 0): Socket =

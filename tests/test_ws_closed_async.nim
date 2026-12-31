@@ -1,12 +1,14 @@
 ## The asyncdispatch client after its own close: ws_closed_spec.nim.
 import unittest
-import std/[monotimes, os, sequtils, strutils]
+import std/[importutils, monotimes, nativesockets, os, sequtils, strutils]
 from std/times import inMilliseconds
 import std/asyncdispatch
 import navi/asyncdispatch
+import navi/backend/asyncdispatch as be
 from navi/core/response import nil
 from navi/proto/ws import Opcode, encodeFrame, closePayload, maxFramePayload
 import ./support_heirs
+import ./support_port
 import ./support_tls
 import ./support_ws
 import ./support_wspeer

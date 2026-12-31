@@ -48,7 +48,54 @@ template sentBy(peer: WsPeer): string =
     if f.opcode in {opText, opBinary, opContinuation} and f.fin: all.add "."
   all
 
+proc cutWrites(ws: WebSocket) =
+  ## Have every further write on the connection of `ws` fail, as once the peer has closed it.
+  ## What the peer has sent can still be read.
+  privateAccess(WebSocket)
+  privateAccess(typeof(ws[]))
+  let link = when backendName == "sync": ws else: ws.link
+  privateAccess(typeof(link))
+  privateAccess(typeof(link.tr))
+  privateAccess(be.Conn)
+  template fdOf(c: be.Conn): SocketHandle =
+    when backendName == "chronos": SocketHandle(c.transport.fd) else: SocketHandle(c.fd)
+  let fd =
+    if $link.tr.kind == "wkH1": fdOf(link.tr.conn)
+    else:
+      when backendName == "sync":
+        privateAccess(typeof(link.tr.h2c))
+        privateAccess(typeof(link.tr.h2c[]))
+        fdOf(link.tr.h2c.sock)
+      else:
+        privateAccess(typeof(link.tr.mux))
+        fdOf(link.tr.mux.transport)
+  check shutdown(fd, 1) == 0                      # SHUT_WR, SD_SEND
+
 suite "the wire of a WebSocket, " & backendName:
+  test "what has arrived should survive writes that fail":
+    # The peer sends its messages and closes, while the client is still sending.
+    const all = 12
+    for (h2, tls) in [(false, false), (false, true), (true, true)]:
+      checkpoint "h2 " & $h2 & ", tls " & $tls
+      var parts = @[WsPeerPart(say: part(opText, "hi"), ack: true)]
+      for i in 0 ..< all: parts.add says(part(opText, $i & "a".repeat(2000)))
+      let peer = startWsPeer(WsPeerPlan(h2: h2, tls: tls, parts: parts,
+                                        ends: peHangUp))
+      scenario:
+        let ws = await api(h2).websocket(peer.url)
+        check (await ws.receive()).data == "hi"
+        await ws.send("go on")
+        ws.cutWrites()
+        # Of different lengths: OpenSSL takes the second for a bad retry of the first.
+        for n in [900, 5]: discard errorOf((await ws.send("a".repeat(n)); true))
+        for i in 0 ..< all:
+          let m = await ws.receive()
+          check m.kind == wmText and m.data == $i & "a".repeat(2000)
+        check (await ws.receive()).closeCode == closeAbnormal
+        check errorOf((await ws.send("b"); true)) == "IOError"
+        await ws.close()
+      discard peer.ended
+
   test "no line break or NUL should get into the handshake, on any protocol":
     scenario:
       for http in [{H1}, {H2}, {H3}]:

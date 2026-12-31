@@ -211,12 +211,14 @@ type
     tsFailed        ## a decrypt or protocol error
 
   ReadEnd = object
-    ## How the stream ended, for all the value copies of a Conn.
+    ## How the stream ended, for all the value copies of a Conn, and what the writes have
+    ## to do with it.
     unclean: bool       ## a read has reported `tsUncleanEnd`, or a read or write in
                         ## cleartext has met a reset
     met: TlsReadStep    ## over TLS: the end, once `sslRead` has met it, which can be behind data that
                         ## it returns first; `tsData` until then. Every later read reports
                         ## it from here: OpenSSL tells a fatal error only once
+    unwritable: bool    ## (TLS) a write failed; see `sslWrite`
 
   SendGate = object
     ## Whose turn it is to write (see `Conn.gate`).
@@ -596,6 +598,10 @@ when defined(ssl):
       # well as on entry. The stream layer treats the raise as a drop.
       if not c.state.isNil and c.state[] == csClosed:
         raise newException(IOError, "navi: connection closed")
+      # Once a write has failed OpenSSL still holds its record, takes any other data for a
+      # "bad write retry", and gives up the whole session over it, with everything that the
+      # peer sent before it closed and nobody has read yet (#667).
+      if c.readEnd.unwritable: raise newException(IOError, "navi: SSL_write failed")
       # OpenSSL requires the same buffer+len when retrying after WANT_WRITE; `data`
       # is captured by this async proc, so the pointer stays valid across awaits.
       ErrClearError()   # see `sslRead`: SSL_get_error is only reliable on an empty queue
@@ -611,7 +617,9 @@ when defined(ssl):
           let parked = waitWrite(c.fd)
           if c.readMs > 0: await c.boundedSend(parked)
           else: await parked        # nothing to bound: spare the extra future
-        else: raise newException(IOError, "navi: SSL_write failed")
+        else:
+          c.readEnd.unwritable = true
+          raise newException(IOError, "navi: SSL_write failed")
 
   proc readRecord(c: Conn, buf: pointer, len: int, n: var int): TlsReadStep =
     ## One SSL_read, without waiting: at most one TLS record.

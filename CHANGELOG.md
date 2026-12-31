@@ -202,6 +202,11 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **WebSocket over TLS, sync and asyncdispatch: messages that have arrived are no longer lost
+  when a send crosses the peer's close (#667).** The first send that failed left a record in
+  OpenSSL, and the next one made it give up the session, with all that had not been read yet.
+  `receive` then reported 1006 at once. It now returns those messages first, as it did on
+  chronos and without TLS. The sync client lost them over HTTP/2 as well.
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that
