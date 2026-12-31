@@ -37,7 +37,7 @@ raise for a status, whatever this setting says. Check `ok` or `status` on what t
 | `TimeoutError` | A [timeout](/guide/timeouts) expired. |
 | `RequestCancelledError` | The request's [`CancelToken`](/guide/cancellation) was cancelled. |
 | `ResponseTooLargeError` | The body is over [`maxResponseBytes`](/guide/responses#size-limits). |
-| `HeaderTooLargeError` | The response's header section is over 128 KiB, or one field of it is over 64 KiB on HTTP/3. |
+| `HeaderTooLargeError` | The response's header section is over 128 KiB, or, on HTTP/3, a field name over 256 bytes or a value over 64 KiB. |
 | `ProtocolError` | The server does not speak a protocol that [`config.http`](/guide/http2-and-http3#choosing-protocols) allows. |
 | `UnprocessedError` | The server did not process the request, and trying again did not help. It is safe to send again. |
 | `KeepAliveRaceError` | The connection closed after the request was sent and before a response began. The server may have acted on it. An `IOError`. |
@@ -86,6 +86,6 @@ All errors of the QUIC transport are `IOError`s: `QuicError` if the request coul
 subtype `QuicSubmittedError` if the server reset the stream before it began to answer. You only see them
 when navi may not [send the request again](/guide/retries) over HTTP/2 or HTTP/1.1.
 
-The 64 KiB for a single field are a limit of nghttp3, which estimates the size of a compressed value: one
-that is sent with Huffman coding can reach it from about 47 KB on.
+The limits for a single field are those of nghttp3, which estimates the size of a compressed string: a
+value that is sent with Huffman coding can reach its limit from about 47 KB on, and a name from about 190 bytes.
 :::

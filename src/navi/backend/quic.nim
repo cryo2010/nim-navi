@@ -796,7 +796,7 @@ proc checkFields(c: pointer, sid: int64) =
   if navi_h3_stream_too_large(c, sid) == 2:
     raise newException(HeaderTooLargeError,
       "navi: h3 header section exceeds maxHeaderListBytes (" & $maxHeaderListBytes &
-      " bytes), or one field of it the limit of nghttp3 (64 KiB)")
+      " bytes), or one field of it those of nghttp3 (256 bytes for a name, 64 KiB for a value)")
 
 proc checkEnd*(c: pointer, sid: int64, what: string) =
   ## Raise if the stream `sid`, which is over, did not bring a whole response.

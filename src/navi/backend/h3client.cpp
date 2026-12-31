@@ -201,7 +201,7 @@ struct FieldScan {
   std::size_t head_len = 0;
   std::uint64_t left = 0;                // what is to come of the frame
   bool fields = false;                   // which is one of HEADERS
-  bool off = false;                      // nghttp3 is about to refuse what comes
+  bool off = false;                      // no more scan: nothing that comes is accepted
   std::unique_ptr<nghttp3_qpack_stream_context, QpackContextDeleter> section;
 };
 
@@ -570,7 +570,7 @@ struct Scanned {
 // (RFC 9114 4.2, 10.3). The others are the application's, as on http/1.1 and h2.
 //
 // This decoder may be another one than nghttp3's own, since the dynamic table that they
-// would have to share is empty (navi_h3_bind leaves its capacity at 0). It is nghttp3
+// would have to share is empty (navi_h3_bind gives it no capacity). It is nghttp3
 // that judges everything else, so an error merely ends the scan. But for one: a field that
 // is too large for nghttp3 would leave its decoder unusable for all streams, so it must
 // not get to see it.
@@ -619,13 +619,10 @@ Scanned scan_fields(H3Conn *c, std::int64_t sid, FieldScan &f, const std::uint8_
     const nghttp3_ssize took = nghttp3_qpack_decoder_read_request(
       c->fields.get(), f.section.get(), &nv, &flags, data + r.used, n, n == f.left);
     const bool emitted = took >= 0 && (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT);
-    if (took == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE) {
-      c->fields.reset();
-      r.why = NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE;
-      break;
-    }
     if (took < 0 || (flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED) || (took == 0 && !emitted)) {
+      c->fields.reset();      // it is of no use to the other streams either after an error
       f.off = true;
+      if (took == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE) r.why = NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE;
       break;
     }
     f.left -= static_cast<std::uint64_t>(took);
@@ -734,7 +731,8 @@ nghttp3_ssize feed_response(H3Conn *c, std::int64_t sid, const std::uint8_t *dat
 
 // Hand nghttp3 what came on a stream: how much of it counts as taken in, <0 = error.
 // nghttp3 overlooks the end of a unidirectional stream that comes with the stream's type,
-// and the end of the control stream or a QPACK stream is an error (RFC 9114 6.2.1).
+// and the end of the control stream or a QPACK stream is an error (RFC 9114 6.2.1). Any
+// other may end, even within its type (6.2), which nghttp3 does not allow.
 nghttp3_ssize feed_h3(H3Conn *c, std::int64_t stream_id, const std::uint8_t *data,
                       std::size_t datalen, bool fin) {
   if (ngtcp2_is_bidi_stream(stream_id)) {
@@ -747,8 +745,10 @@ nghttp3_ssize feed_h3(H3Conn *c, std::int64_t stream_id, const std::uint8_t *dat
   const bool apart = fin && datalen > 0;
   const nghttp3_ssize n =
     nghttp3_conn_read_stream(c->h3, stream_id, data, datalen, fin && !apart);
-  if (n < 0 || !apart) return n;
-  const nghttp3_ssize rv = nghttp3_conn_read_stream(c->h3, stream_id, nullptr, 0, 1);
+  const nghttp3_ssize rv =
+    n < 0 || !apart ? n : nghttp3_conn_read_stream(c->h3, stream_id, nullptr, 0, 1);
+  if (fin && rv == NGHTTP3_ERR_H3_GENERAL_PROTOCOL_ERROR)
+    return static_cast<nghttp3_ssize>(datalen);
   return rv < 0 ? rv : n;
 }
 
@@ -849,8 +849,7 @@ int on_stream_close(ngtcp2_conn *, std::uint32_t, std::int64_t stream_id,
 // The server gave up on its half of a stream. on_stream_close comes only once our half
 // is over as well, which for a tunnel or an upload may be never, so end the stream here.
 // The control stream and the QPACK streams may no more be reset than ended (RFC 9114
-// 6.2.1), of which nghttp3 hears nothing. Any other stream of the server may be, even
-// within its type (6.2).
+// 6.2.1), of which nghttp3 hears nothing.
 int on_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
                     std::uint64_t app_error_code, void *ud, void *) {
   auto *c = static_cast<H3Conn *>(ud);
@@ -864,7 +863,7 @@ int on_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
       return 0;
     }
     const nghttp3_ssize n = feed_h3(c, stream_id, nullptr, 0, true);
-    if (n >= 0 || n == NGHTTP3_ERR_H3_GENERAL_PROTOCOL_ERROR) return 0;   // within the type
+    if (n >= 0) return 0;
     refuse(c, "", n);
     return NGTCP2_ERR_CALLBACK_FAILURE;
   }
@@ -2334,6 +2333,7 @@ int navi_h3_bind(H3Conn *c) {
   nghttp3_settings settings;
   nghttp3_settings_default(&settings);
   settings.enable_connect_protocol = 1;   // allow WebSocket Extended CONNECT (RFC 9220)
+  settings.qpack_max_dtable_capacity = 0; // scan_fields() relies on it
   nghttp3_callbacks cb{};
   cb.recv_header = on_recv_header;
   cb.end_headers = on_end_headers;        // headers-ready even for a bodyless 200 (ws tunnel)

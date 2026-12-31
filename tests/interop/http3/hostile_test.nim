@@ -36,6 +36,7 @@ let mute = port + 9            # says nothing after the handshake
 let silent = port + 10         # and this not even that
 let full = port + 11           # allows no request
 let headless = port + 12       # ends its control stream with the byte that says what it is
+let vague = port + 13          # has two streams that get no further than half their type
 
 proc logged(start: string): int =
   for line in lines(getEnv("NAVI_H3_HANDLES_LOG")):
@@ -451,6 +452,14 @@ proc testMalformed() =
   var why = error: discard now api.get(origin & "/bad/open")    # it has not ended
   doAssert why.startsWith("IOError: navi: malformed"), why
   doAssert waitUntil(seen("gone /bad/open") == 1), "the server was not told"
+  for how in ["here", "later"]:      # nor is there any difference for those after it
+    why = error: discard now api.get(origin & "/spoil/" & how)
+    doAssert why.startsWith("IOError: navi: malformed"), how & ": " & why
+    why = error: discard now api.get(origin & "/bad/nul")
+    doAssert why.startsWith("IOError: navi: malformed"), "after " & how & ": " & why
+    why = error: discard now api.get(origin & "/field/70000")
+    doAssert why.startsWith("HeaderTooLargeError"), "after " & how & ": " & why
+  when not isSync: doAssert seen("joined") == 1
   let odd = now api.get(origin & "/odd")
   doAssert odd.headers.getAll("x-a") == @["1", " 2\t", "\x01", "4 "], $odd.headers
   doAssert odd.headers["x(a)"] == "3"
@@ -464,6 +473,9 @@ proc testLargeField() =
   let api = client()
   api.served("/ok")
   doAssert (now api.get(origin & "/field/65000")).headers["x-a"].len == 65000
+  api.served("/name/256")
+  let named = error: discard now api.get(origin & "/name/257")
+  doAssert named.startsWith("HeaderTooLargeError") and "256 bytes" in named, named
   for streamed in [false, true]:
     when not isSync:
       let tardy = seen("open /tardy")
@@ -507,6 +519,11 @@ proc testCriticalStreams() =
     doAssert why.startsWith("KeepAliveRaceError"), which & ": " & why
     doAssert waitUntil(seen("told 104") == told + 1), which & ": not told"
     now api.close()
+  # Any other may, even within its type (RFC 9114 6.2).
+  let api = client(read = 5000, via = vague)
+  for how in ["end", "reset"]: api.served("/stub/" & how)
+  when not isSync: doAssert seen("joined") == 4
+  now api.close()
   echo "a stream that must not end was not reset without a word"
 
 proc testErrors() =
