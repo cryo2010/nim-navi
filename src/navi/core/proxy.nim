@@ -78,6 +78,8 @@ proc parseTarget(raw, source: string): ProxyTarget =
     let close = hostport.find(']')
     if close < 0: bad(source, "the proxy URL has an unterminated IPv6 address")
     host = hostport[1 ..< close]
+    # As in any other URL (`url.isIpv6Address`): it would be ignored for the connect.
+    if '%' in host: bad(source, "the proxy URL has an IPv6 zone, which is not supported")
     port = hostport[close + 1 .. ^1]
     if port.len > 0:
       if port[0] != ':': bad(source, "the proxy URL has an invalid port")

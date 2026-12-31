@@ -234,7 +234,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   `timeouts.connect`; on `navi/js` it was an `IOError` as well. A connect timeout on the sync
   client names the configured limit, not what name lookup had left of it (#634).
 - **An IPv6 zone in a URL raises `UrlError`.** `http://[fe80::1%25en0]/` was accepted, but the
-  zone was ignored for the connect and sent to the server in the `Host` header (#635).
+  zone was ignored for the connect and sent to the server in the `Host` header. The same goes
+  for one in a proxy URL (#635).
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that
