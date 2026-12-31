@@ -127,7 +127,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
   let url0 = req0.url
   let proxy = resolveProxy(client.config, url0)
   let key = connKey(url0, proxy)
-  let alpn = if client.config.wantsH2 and url0.isTls: @["h2", "http/1.1"] else: @[]
+  client.config.enforceCleartext(url0)
   let budgetMs = totalMsFor(client.config, req0)
   let deadline = deadlineAfter(budgetMs)
   var open: seq[int]
@@ -150,9 +150,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
         # opened with, honoring navi's live-config contract (issue #360).
         rearm(pc.transport, client.config.readMs, leftMs)
       else:
-        pc = PooledConn[Conn](transport:
-          connect(url0.host, url0.port, url0.isTls, client.config.tls, proxy, alpn,
-                  client.config.connectMs, client.config.readMs, leftMs))
+        pc = PooledConn[Conn](transport: client.dial(url0, proxy, leftMs))
       connected = true
       try:
         if not pooled and pc.transport.protocol == "h2":

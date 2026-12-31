@@ -107,7 +107,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
   proc replayable(): bool = up == nil or isReplayable(req0) or not up.pulled
   let proxy = resolveProxy(client.config, rq.url)
   rq.applyProxy(proxy)
-  let alpn = if client.config.wantsH2 and rq.url.isTls: @["h2", "http/1.1"] else: @[]
+  client.config.enforceCleartext(rq.url)
   let key = connKey(rq.url, proxy)
   let decompress = client.config.wantsDecompress
   let cap = client.config.maxResponseBytes
@@ -221,9 +221,7 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
       if not (replayable() and replayableAfterError(req0, e)): raise
       totalMs = deadline.nextHopMs
 
-  let transport = connect(rq.url.host, rq.url.port, rq.url.isTls, client.config.tls,
-                          proxy, alpn, client.config.connectMs, client.config.readMs,
-                          totalMs)
+  let transport = client.dial(rq.url, proxy, totalMs)
   var npc = PooledConn[Conn](transport: transport)
   if transport.protocol == "h2":
     npc.h2 = initH2Conn(client.sharedConnCap, client.config.h2StreamWindow,

@@ -149,6 +149,7 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
   ##
   ## A produced body (`producer`, or a sync `bodyStream`) is sent once. A failed attempt
   ## moves on to another connection only if its producer was never asked for a chunk.
+  client.config.enforceCleartext(req.url)
   let origin = connKey(req.url, proxy)   # the bare origin whenever h3 is allowed
   let produced = source.producer != nil or req.bodyStream != nil or
                  source.trailersAtEnd != nil
@@ -248,8 +249,7 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
         if attempted: break          # already retried once: stop coalescing, go fresh
         attempted = true             # loop once more through resolveReusableMux
 
-  var (found, pc) = popIdle(client.pool, origin)
-  client.closeEvicted()
+  var (found, pc) = client.takeIdle(origin)
   if found:
     # A pooled connection adopts the CURRENT config's read timeout, not the one it was
     # opened with (issue #360, which fixed only the buffered path). It matters here
