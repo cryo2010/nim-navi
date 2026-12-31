@@ -164,6 +164,40 @@ suite "h2 answers (" & answerBackend & ")":
         check requests.load == 2
         await api.close()
 
+  test "so is one that was refused on the connection it opened, twice at most (#624)":
+    scenario:
+      for streamed in [false, true]:
+        for (path, noReplay, want, sent) in [
+            ("/refused-once", false, "200 fine", 2), ("/dropped-first", false, "200 fine", 2),
+            ("/refused", false, "UnprocessedError", 3),
+            ("/refused", true, "UnprocessedError", 1),
+            ("/dropped-first", true, "UnprocessedError", 1)]:
+          checkpoint path & ", streamed: " & $streamed & ", noReplay: " & $noReplay
+          let api = newApi()
+          api.config.retry.limit = 0
+          api.config.retry.noReplay = noReplay
+          connections.store(0)
+          requests.store(0)
+          check api.outcome(path, streamed) == want
+          check requests.load == sent
+          await api.close()
+
+  when answerBackend == "sync":
+    test "parallel() goes on after a connection that took nothing, twice at most (#624)":
+      let api = newApi()
+      api.config.retry.limit = 0
+      connections.store(0)
+      let all = api.parallel([answers & "/dropped-first", answers & "/ok", answers & "/dropped-first"])
+      for r in all: check r.body == "fine"
+      requests.store(0)
+      expect UnprocessedError: discard api.parallel([answers & "/refused"])
+      check requests.load == 3
+      api.config.retry.noReplay = true
+      requests.store(0)
+      expect UnprocessedError: discard api.parallel([answers & "/refused"])
+      check requests.load == 1
+      api.close()
+
   when answerBackend != "sync":
     test "those who share a connect that fails each get an error of their own (#618)":
       # With one for all every `raise` adds to its trace, through which the next has to go.

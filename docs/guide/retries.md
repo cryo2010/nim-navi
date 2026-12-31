@@ -32,7 +32,8 @@ and without telling you, if that is safe:
 - the method is idempotent, or
 - the request carries an `Idempotency-Key`, or
 - the server proved that it did not process the request: an HTTP/2 or HTTP/3 stream it refused, or one that
-  its GOAWAY leaves out. That allows it for any method, up to twice per attempt.
+  its GOAWAY leaves out. That allows it for any method, up to twice per attempt, and also for a request
+  on a connection that is new.
 
 If that does not help either, the request fails with the error of the last try, such as
 `UnprocessedError`, whose message says why. This holds for `request()` and `stream()` on every protocol.

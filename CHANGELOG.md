@@ -217,6 +217,10 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **Requests that share a connect which fails no longer stall the event loop (#618).** All got
   the same exception object, and its trace grew with each: with asyncdispatch 1000 requests
   took over 6 seconds. Each now gets an error of its own, over HTTP/3 as well.
+- **A request that the server did not process is tried again on a new connection as well
+  (#624).** If it was refused on the connection it had opened itself it failed at once,
+  although others that had joined it there were sent again. The same went for a whole
+  `parallel()` batch. It is now sent again up to twice, and never with `retry.noReplay`.
 - **HTTP/2: a complete response is no longer lost to a bad WINDOW_UPDATE behind it (#623).**
 - **HTTP/2: more protocol errors of the server are noticed (#625).** ENABLE_PUSH other than 0,
   ENABLE_CONNECT_PROTOCOL above 1 or taken back, PRIORITY on stream 0, and DATA, RST_STREAM or

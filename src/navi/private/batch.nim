@@ -119,9 +119,10 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
   ##
   ## Goes on with another connection for the requests that the last one did not take, or
   ## that the server says it did not process, for as long as each connection answers
-  ## something. After any other error a request is sent again once at most, if
-  ## `replayableAfterError` allows it, and only if the connection had served a request
-  ## before: it may have been closed while idle, as for a single request.
+  ## something, or up to `maxReplays` times if none does. After any other error a request
+  ## is sent again once at most, if `replayableAfterError` allows it, and only if the
+  ## connection had served a request before: it may have been closed while idle, as for a
+  ## single request.
   result.setLen(members.len)
   let req0 = items[members[0]].req
   let url0 = req0.url
@@ -133,6 +134,7 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
   var open: seq[int]
   for k in 0 ..< members.len: open.add k
   var firstTry = true
+  var barren = 0               # connections in a row that answered nothing
 
   while open.len > 0:
     var pc: PooledConn[Conn]
@@ -171,19 +173,24 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
 
     var answered = false
     for k in open: answered = answered or result[k].arrived
+    barren = if answered: 0 else: barren + 1
+    let goOn = barren <= maxReplays
     var again: seq[int]
     for k in open:
       if result[k].arrived: continue
       let req = items[members[k]].req
       let e = result[k].error
       if e == nil:                             # never sent
-        if answered or pooled: again.add k
-        elif not connected: result[k].error = fault
+        if answered or pooled or (goOn and connected and fault == nil and not req.noReplay):
+          again.add k
+        elif not connected or fault of TimeoutError: result[k].error = fault
         else:
           result[k].error = newException(UnprocessedError, "navi: request not sent: " &
             (if fault != nil: fault.msg else: "the server takes none on this connection"))
-      elif (answered or pooled) and isReplayable(req) and replayableAfterError(req, e) and
-           (e of UnprocessedError or not result[k].replayed):
+      elif isReplayable(req) and
+           (if e of UnprocessedError: goOn and replayableOnFresh(req, e)
+            else: (answered or pooled) and not result[k].replayed and
+                  replayableAfterError(req, e)):
         result[k].replayed = not (e of UnprocessedError)
         result[k].error = nil
         again.add k
