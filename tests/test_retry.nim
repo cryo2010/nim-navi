@@ -66,6 +66,11 @@ suite "retry backoff (Retry-After)":
         check backoffMs(1, respWith(raw), atOnce) == 0
       check backoffMs(3, respWith(""), atOnce) == 0
 
+  test "a policy built by hand has the default maxDelay (#630)":
+    let byHand = RetryPolicy(limit: 3)
+    check byHand.maxDelay == defaultRetryPolicy().maxDelay
+    check backoffMs(1, respWith(""), byHand) == 100
+
   test "a negative Retry-After falls back to exponential backoff":
     check backoffMs(1, respWith("-5"), policy) == 100        # attempt 1: 100 * 2^0
 

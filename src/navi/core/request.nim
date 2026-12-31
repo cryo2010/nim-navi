@@ -59,7 +59,7 @@ type
     limit*: int                     ## retry attempts, 0 disables (default 2)
     methods*: set[HttpVerb]         ## verbs eligible for retry (idempotent by default)
     statuses*: seq[int]             ## response statuses that trigger a retry
-    maxDelay*: int                  ## upper bound on the wait between attempts, ms;
+    maxDelay*: int = 10_000         ## upper bound on the wait between attempts, ms;
                                     ## 0 (or less) retries at once
     noReplay*: bool                 ## never re-send a request that failed without an
                                     ## answer: the error of the first try is raised,
@@ -294,8 +294,7 @@ proc defaultRetryPolicy*(): RetryPolicy =
   RetryPolicy(
     limit: 2,
     methods: {GET, HEAD, PUT, DELETE, OPTIONS},
-    statuses: @[408, 413, 429, 500, 502, 503, 504],
-    maxDelay: 10_000)
+    statuses: @[408, 413, 429, 500, 502, 503, 504])
 
 # Readers take the base by value; a derived NaviConfig slices to it cleanly.
 proc wantsDecompress*(opts: NaviConfigBase): bool = opts.decompress
