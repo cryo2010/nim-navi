@@ -172,6 +172,17 @@ suite "streamed responses (" & streamedBackend & ")":
             check api.outcome(origin & path, how) == want
             await api.close()
 
+  test "decompress should apply from the next request on, on a connection that is up too (#646)":
+    scenario:
+      for origin in origins:
+        let api = newApi()
+        for decode in [true, false, true]:
+          checkpoint origin & " " & $decode
+          api.config.decompress = decode
+          for how in How:
+            check (api.outcome(origin & "/stacked", how) == "200 {\"ok\":true}") == decode
+        await api.close()
+
   test "maxResponseBytes should count decoded bytes only (#564)":
     scenario:
       for origin in origins:
