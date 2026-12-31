@@ -6,6 +6,7 @@ import ./support_h2answer
 
 const answerBackend = "chronos"
 
+template napMs(ms: int): untyped = sleepAsync(ms.milliseconds)
 template scenario(body: untyped) =
   proc run() {.async.} =
     {.cast(gcsafe).}:                      # `check` is annotated for neither

@@ -84,6 +84,26 @@ suite "h2 answers (" & answerBackend & ")":
         check requests.load == 2
         await api.close()
 
+  when answerBackend != "sync":
+    test "those who share a connect that fails each get an error of their own (#618)":
+      # With one for all every `raise` adds to its trace, through which the next has to go.
+      scenario:
+        let api = newApi()
+        api.config.retry.limit = 0
+        api.config.timeouts.connect = 100
+        var asked: seq[Future[Response]]
+        for _ in 1 .. 40: asked.add api.get(away)
+        var errors: seq[ref TimeoutError]
+        for r in asked:
+          try: discard await r
+          except TimeoutError as e:
+            let own = e notin errors
+            check own
+            errors.add e
+        check errors.len == 40
+        check errors[^1].getStackTraceEntries.len <= errors[0].getStackTraceEntries.len + 20
+        await api.close()
+
   when answerBackend != "sync":           # which has one request on a connection
     test "after timeouts.attempt all share one new connection, the others finish (#528)":
       scenario:

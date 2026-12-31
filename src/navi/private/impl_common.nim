@@ -746,7 +746,7 @@ proc awaitConnect(client: Navi, sc: SharedConnect, origin: string, abort: Cancel
   var failure: ref CatchableError
   try:
     await sharedWait(sc.task, abort)
-    failure = sc.error
+    if sc.error != nil: failure = sc.error.share
     outcome.mux = sc.mux
     if claim and sc.unclaimed:
       sc.unclaimed = false
@@ -955,6 +955,7 @@ when defined(naviHttp3):
       if client.pendingH3.hasKey(origin):
         let shared = client.pendingH3[origin]
         await sharedWait(shared, req.abort)
+        if shared.failed: raise (ref CatchableError)(shared.error).share
         let qc = shared.read
         if qc == nil or not qc.usable:
           raise newException(QuicError, "navi: the new HTTP/3 connection takes no requests")

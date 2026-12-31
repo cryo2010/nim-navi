@@ -76,3 +76,41 @@ suite "a remembered error":
           try: other.fail()
           except IOError as e: got = e.msg
     check got == "another"
+
+suite "an error for many who wait for the same thing (#618)":
+  proc one(e: ref CatchableError): ref CatchableError =
+    result = e.share
+    for _ in 1 .. 3:                   # as it passes through the futures on its way
+      try: raise result
+      except CatchableError: discard
+
+  test "each should get one of its own, just like it":
+    let system = newException(OSError, "no route")
+    system.errorCode = 65
+    let cause = newException(ValueError, "why")
+    for kept in [(ref CatchableError)(newException(TimeoutError, "too late", cause)), system,
+                 newException(UnprocessedError, "refused"), newException(KeepAliveRaceError, "gone")]:
+      try: raise kept
+      except CatchableError: discard
+      let entries = kept.getStackTraceEntries.len
+      var seen: seq[ref CatchableError]
+      for _ in 1 .. 100:
+        let mine = kept.one
+        # (`check` prints both sides, and an error prints all that it links to.)
+        let (own, same) = (mine notin seen and mine != kept, mine.parent == kept.parent)
+        check own
+        check same
+        check $mine.name & mine.msg == $kept.name & kept.msg
+        check mine.getStackTraceEntries.len <= entries + 20
+        if mine of OSError: check (ref OSError)(mine).errorCode == 65
+        seen.add mine
+      check kept.getStackTraceEntries.len == entries
+
+  test "one of an unknown type should keep it, and its trace should not grow":
+    let kept = newException(Unknown, "mine")
+    var last = 0
+    for i in 1 .. 200:
+      let e = kept.one
+      check e of Unknown
+      if i == 2: last = e.getStackTraceEntries.len
+      elif i > 2: check e.getStackTraceEntries.len <= last + 5

@@ -202,6 +202,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   client and two and a half with the async ones, no longer four, and only as it arrives.
 
 ### Fixed
+- **Requests that share a connect which fails no longer stall the event loop (#618).** All got
+  the same exception object, and its trace grew with each: with asyncdispatch 1000 requests
+  took over 6 seconds. Each now gets an error of its own, over HTTP/3 as well.
 - **sync: an HTTP/3 connection that fails no longer hangs the next request.** An error that
   came together with a response, or a part of one, was forgotten, and the next read or
   request waited for good if there was no timeout. The server may have executed that
