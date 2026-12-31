@@ -364,7 +364,12 @@ proc openWithin(client: Navi, openMs: int, verb: HttpVerb, target: string,
   var source = source
   source.cancel = cancel
   let abort = newAbort(openMs, cancel)
-  return await guard(openMs, streamOpen(client, req, source, abort), cancel, abort)
+  let opening = streamOpen(client, req, source, abort)
+  try: return await guard(openMs, opening, cancel, abort)
+  except CatchableError as e:
+    when declared(CancelledError):         # it came just after the stream had opened
+      if e of CancelledError and opening.completed: await noCancel opening.value.close()
+    raise
 
 proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Headers,
                     params: seq[(string, string)], cancel: CancelToken,

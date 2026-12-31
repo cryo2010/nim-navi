@@ -492,8 +492,12 @@ proc websocket*(client: Navi, url: string,
   ## another interval passes with still nothing back -- so a dead peer is detected
   ## instead of awaiting forever.
   let abort = newAbort(client.config.totalMs, nil)
-  result = await guard(client.config.totalMs,
-    doWebsocket(client, url, headers, maxMessageBytes, keepAlive, abort), nil, abort)
+  let opening = doWebsocket(client, url, headers, maxMessageBytes, keepAlive, abort)
+  try: result = await guard(client.config.totalMs, opening, nil, abort)
+  except CatchableError as e:
+    when declared(CancelledError):         # it came just after the WebSocket had opened
+      if e of CancelledError and opening.completed: await noCancel opening.value.abort()
+    raise
 
 proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} =
   ## Send a text (default) or binary message. Client frames are masked. Raises
@@ -526,8 +530,8 @@ proc failClose(ws: WebSocket, e: ref CatchableError): Future[void] {.async.} =
   ## Fail the connection after the protocol error `e` (RFC 6455 7.1.7): tell the peer why
   ## (best effort), then tear the transport down. Idempotent, and it never raises
   ## over the error that triggered it, unless it is cancelled, so a caller can `raise`
-  ## straight after. Nothing
-  ## that was read after the error is of any use, so a later receive gets `e` again.
+  ## straight after. Nothing that was read after the error is of any use, so a later
+  ## receive gets `e` again.
   if ws.failure == nil: ws.failure = e
   ws.dec = default(WsDecoder)
   ws.asmb = default(WsAssembler)
