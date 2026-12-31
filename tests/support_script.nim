@@ -3,6 +3,7 @@
 
 import std/[net, strutils]
 import ./support_shared
+from ./support_port import hangUp
 export net.close
 
 type
@@ -44,7 +45,7 @@ proc serve(s: ScriptSrv) {.thread.} =
         inc served
         client.send(reply, flags = {})
     except CatchableError: discard          # the client went away
-    client.close()
+    hangUp(client.getFd, patienceMs = 1000) # there may be a body that nobody has read
     if head.len == 0: break                 # `stop`
   server.close()
 

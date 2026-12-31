@@ -78,8 +78,12 @@ proc pump(transport: StreamTransport, data: ref string, queue: ref WriteQueue,
   while off < data[].len:
     when defined(windows):
       let piece = min(stallChunk, data[].len - off)
-      # A peer that has gone makes chronos report fewer bytes, not an error.
-      if await(transport.write(addr data[][off], piece)) != piece:
+      # A peer that has gone makes chronos report fewer bytes, not an error. A close on
+      # our side is an error, but one of chronos and not the IOError it is elsewhere.
+      let sent = try: await transport.write(addr data[][off], piece)
+                 except TransportError as e:
+                   raise newException(IOError, "navi: socket write failed: " & e.msg)
+      if sent != piece:
         raise newException(IOError, "navi: connection closed by the peer")
     else:
       # Straight to the socket, so that every byte the kernel takes is counted. chronos

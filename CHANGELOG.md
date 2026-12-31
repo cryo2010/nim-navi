@@ -233,6 +233,8 @@ onward (pre-1.0, minor versions may include breaking changes).
   else navi cannot keep the runtime from ("What the runtime decides") (#617).
 
 ### Fixed
+- **On Windows a write of the chronos client that `close` cut off raises an `IOError`.** It
+  was an error type of chronos there, which nothing in navi or its docs mentions.
 - **`timeouts.attempt` bounds the opening of a `websocket()`**, on all clients, as it does that
   of a `stream()`. With only `attempt` set, a server that did not answer was waited for without
   end (#633).
