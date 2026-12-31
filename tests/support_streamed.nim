@@ -174,7 +174,21 @@ proc serveH2(c: Socket) =
   let enc = HpackEncoder()
   var dec = initHpackDecoder()
   var frames: FrameDecoder
+  var whole = 0'u32                 # the stream of a `/whole` whose body has not ended
   var preface = connectionPreface.len
+
+  proc answer(id: uint32, path, lastId, verb: string) =
+    let a = take(path, lastId, verb)
+    if a.status == 0: return
+    let last = a.pieces.len == 0 and not a.open
+    c.send(encodeHeaders(id, enc.encode(@[(":status", $a.status)] & a.fields),
+                         endStream = last, endHeaders = true), {})
+    for i, p in a.pieces:
+      if i > 0 and a.gated: waitToGo()
+      c.send(encodeData(id, p, endStream = false), {})
+    if not last and not a.open:
+      c.send(encodeData(id, "", endStream = true), {})
+
   while true:
     let data = c.recv(16384)
     if data.len == 0: return
@@ -185,6 +199,9 @@ proc serveH2(c: Socket) =
     while frames.next(f):
       if f.typ == uint8(ftSettings) and (f.flags and flagAck) == 0:
         c.send(encodeSettingsAck(), {})
+      let ends = (f.flags and flagEndStream) != 0
+      if f.typ == uint8(ftData) and ends and f.streamId == whole:
+        answer(f.streamId, "/whole", "none", "POST")
       if f.typ != uint8(ftHeaders): continue
       var path, verb = ""
       var lastId = "none"
@@ -194,16 +211,8 @@ proc serveH2(c: Socket) =
         of ":method": verb = v
         of "last-event-id": lastId = v
         else: discard
-      let a = take(path, lastId, verb)
-      if a.status == 0: continue
-      let last = a.pieces.len == 0 and not a.open
-      c.send(encodeHeaders(f.streamId, enc.encode(@[(":status", $a.status)] & a.fields),
-                           endStream = last, endHeaders = true), {})
-      for i, p in a.pieces:
-        if i > 0 and a.gated: waitToGo()
-        c.send(encodeData(f.streamId, p, endStream = false), {})
-      if not last and not a.open:
-        c.send(encodeData(f.streamId, "", endStream = true), {})
+      if path == "/whole" and not ends: whole = f.streamId
+      else: answer(f.streamId, path, lastId, verb)
 
 proc serve(arg: tuple[c: SocketHandle, h2: bool]) {.thread.} =
   {.cast(gcsafe).}:

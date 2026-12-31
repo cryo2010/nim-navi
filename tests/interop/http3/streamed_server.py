@@ -14,7 +14,7 @@ import sys
 
 from aioquic.asyncio import QuicConnectionProtocol, serve
 from aioquic.h3.connection import H3_ALPN, H3Connection
-from aioquic.h3.events import HeadersReceived
+from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 
 TWIN = pathlib.Path(__file__).parents[2] / "support_streamed.nim"
@@ -110,10 +110,16 @@ class Origin(QuicConnectionProtocol):
         super().__init__(*args, **kwargs)
         self.http = H3Connection(self._quic)
         self.tasks = set()
+        self.whole = {}  # the heads of `/whole` whose bodies have not ended, by stream
 
     def quic_event_received(self, event):
         for e in self.http.handle_event(event):
             head = dict(e.headers) if isinstance(e, HeadersReceived) else {}
+            if head.get(b":path") == b"/whole" and not e.stream_ended:
+                self.whole[e.stream_id] = head
+                continue
+            if isinstance(e, DataReceived) and e.stream_ended:
+                head = self.whole.pop(e.stream_id, {})
             path = head.get(b":path")
             last_id = head.get(b"last-event-id", b"none")
             answer = answer_to(path.decode(), last_id) if path else None
