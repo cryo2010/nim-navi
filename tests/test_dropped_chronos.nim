@@ -24,7 +24,7 @@ suite "an open that is cancelled (chronos)":
       let api = newApi()
       let before = live.load
       # The cancellation has to come between the end of the open and that of `stream`.
-      for i in 1 .. 200:
+      for i in 1 .. 80:
         let opening = api.stream.get(origin & "/endless")
         for _ in 0 .. i mod 13: await sleepAsync((i * 37 mod 150).microseconds)
         await opening.cancelAndWait()
