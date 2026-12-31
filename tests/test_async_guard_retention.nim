@@ -199,3 +199,27 @@ suite "asyncdispatch guard retention":
                " guarded chunk reads (" & $free.timers & " over " & $freeReads &
                " unguarded ones)"
     check bound.timers <= timerFloor
+
+  test "navi itself should not keep an HttpError, whose answer can be large (#675)":
+    # Up to 2.2.10 Nim never frees an exception that meets an `except` with a type in an
+    # async proc (nim-lang/Nim#23615). The caller's own do that, so this one looks at the
+    # future, but navi has none on the way of an HttpError.
+    const failures = 40
+    var port = 0
+    var th: Thread[FixedBodyCtx]
+    startFixedBody(th, port, responses = failures + 1, bodyBytes = chunkBytes, status = 404)
+    var seen, grown = 0
+    proc run() {.async.} =
+      let api = clientWithTotal(0)
+      var before = 0
+      for i in 0 .. failures:
+        if i == 1: before = settledMem()          # after the first one, which warms up
+        let fut = api.get("http://127.0.0.1:" & $port & "/")
+        yield fut
+        if fut.failed and fut.readError of HttpError: inc seen
+      grown = settledMem() - before
+      await api.close()
+    waitFor run()
+    joinThread(th)
+    check seen == failures + 1
+    check grown < failures * chunkBytes div 4

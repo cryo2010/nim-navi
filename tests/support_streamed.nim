@@ -16,6 +16,8 @@ type Answer = object
   open: bool                   ## the body does not end; the client has to. (On h1 it would
                                ## be the end of the connection that ends it.)
 
+var connected*: Atomic[int]     ## connections that have not ended
+
 const bombSize* = 4 shl 20
 const largeSize* = 64 shl 20
 
@@ -205,6 +207,7 @@ proc serve(arg: tuple[c: SocketHandle, h2: bool]) {.thread.} =
     except CatchableError: discard
     try: c.close()
     except CatchableError: discard
+    connected.atomicDec
 
 proc accepting(arg: tuple[l: SocketHandle, h2: bool]) {.thread.} =
   let l = newSocket(arg.l, buffered = false)
@@ -212,6 +215,7 @@ proc accepting(arg: tuple[l: SocketHandle, h2: bool]) {.thread.} =
     let c =
       try: l.acceptClient()
       except CatchableError: return
+    connected.atomicInc
     startServing(serve, (c.getFd(), arg.h2))
 
 proc startStreamed*(): array[2, string] =

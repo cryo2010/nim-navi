@@ -6,6 +6,7 @@
 # --- WebSocket (RFC 6455) ---
 
 type
+  WebSocket* = WebSocketRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   WsKind = enum wkH1, wkH2, wkH3
   WsTransport = object
     ## The duplex byte channel under a WebSocket: an h1 Upgrade connection, an h2
@@ -33,7 +34,7 @@ type
     pongDue, pingDue: bool    ## control frames that have still to be written
     writing: bool             ## the task is at work
     failure: ref CatchableError  ## why the task gave the connection up
-  WebSocket* = ref object
+  WebSocketRef = ref object
     link: WsLink
     guard: StreamGuard        ## closes the transport if the WebSocket is dropped
     dec: WsDecoder
@@ -794,18 +795,19 @@ proc leaveMessage(ws: WebSocket): Future[void] {.async.} =
 proc drain*(r: WsReader, sink: BodySink): Future[void] {.async.} =
   ## Deliver the message's chunks to `sink`; on a sink error close the connection (a
   ## half-read message cannot be resumed) and re-raise. Prefer the `each` template.
-  try:
-    while true:
-      let chunk = await r.readChunk()
-      if chunk.len == 0: break
-      # the sink type carries no raises annotation; discharge chronos's strict
-      # effects here (it raises at most CatchableError), as the HTTP drain does.
-      {.cast(gcsafe).}:
-        {.cast(raises: [CatchableError]).}:
-          await sink(chunk)
-  except CatchableError:
-    if r.id == r.ws.streamed: await r.ws.leaveMessage()   # (else another is under way)
-    raise
+  releasingDefects:
+    try:
+      while true:
+        let chunk = await r.readChunk()
+        if chunk.len == 0: break
+        # the sink type carries no raises annotation; discharge chronos's strict
+        # effects here (it raises at most CatchableError), as the HTTP drain does.
+        {.cast(gcsafe).}:
+          {.cast(raises: [CatchableError]).}:
+            holdingDefects: await sink(chunk)
+    except CatchableError:
+      if r.id == r.ws.streamed: await r.ws.leaveMessage()   # (else another is under way)
+      raise
 
 template each*(r: WsReader; chunk, body: untyped): untyped =
   ## Run `body` for each chunk of the streamed message. `body` runs as a proc, so

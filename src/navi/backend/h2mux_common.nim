@@ -801,11 +801,12 @@ proc upload(mux: H2Mux, st: H2Stream, bodyStream: BodyProducer,
     try:
       {.cast(gcsafe).}:
         {.cast(raises: [CatchableError]).}:
-          if asyncStream != nil:
-            let pull = asyncStream()
-            if not pull.finished and not await st.pulledInTime(pull): return
-            chunk = await pull
-          else: chunk = bodyStream()
+          holdingDefects:
+            if asyncStream != nil:
+              let pull = asyncStream()
+              if not pull.finished and not await st.pulledInTime(pull): return
+              chunk = await pull
+            else: chunk = bodyStream()
     except CatchableError as e:
       raiseCancellation(e)
       if st.over: return                       # it is the outcome that counts by now

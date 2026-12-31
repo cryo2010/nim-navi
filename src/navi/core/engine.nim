@@ -13,7 +13,7 @@
 ## attempt is retried once on a fresh connection.
 
 import std/[monotimes, times]
-import ./headers, ./url, ./request, ./response, ./decompress, ./redirect,
+import ./helddefect, ./headers, ./url, ./request, ./response, ./decompress, ./redirect,
        ./retry, ./cookies, ./h2glue, ./digest, ./cancel,
        ./sinkgate
 import ../proto/h1
@@ -705,6 +705,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         gotResp = true
       except CatchableError as e:
         raiseCancellation(e)
+        if e of HeldDefect: raise        # no other error may take its place
         throwIfCancelled(req.abort)      # nobody is waiting for another attempt
         # A half-delivered gated body must never be re-issued (it would double-feed
         # the sink), so once the sink has been fed, propagate rather than retry.

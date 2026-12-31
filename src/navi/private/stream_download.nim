@@ -5,6 +5,7 @@
 # --- Streaming downloads (pull-based handle) ---
 
 type
+  StreamResponse* = StreamResponseRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   StreamKind = enum skH1, skH2, skH3
   StreamResponseObj = object
     ## The response of a streaming request: status/headers are available
@@ -45,7 +46,7 @@ type
         encoding: string       ## the Content-Encoding, which `resp` may no longer have
         turn: H3Turn           ## one step before each wait: the upload and the bounds
       else: discard
-  StreamResponse* = ref StreamResponseObj
+  StreamResponseRef = ref StreamResponseObj
 
 proc noteSent(sr: StreamResponse) =
   ## Record whether the whole request body is out, while the transport can still tell.
@@ -365,8 +366,9 @@ proc stream*[B](client: Navi, verb: HttpVerb, target: string,
   ## The verb-named sugar `api.stream.get(target)` (and the six other verbs) forwards
   ## here; this verb-as-argument form is the full-control layer, as `request` is to
   ## the buffered verb helpers.
-  streamResolved(client, verb, target, headers, params, cancel, toBody(body), trailers,
-                 trailersAtEnd)
+  releasingDefects:
+    result = streamResolved(client, verb, target, headers, params, cancel, toBody(body),
+                            trailers, trailersAtEnd)
 
 proc unreadable(sr: StreamResponse): ref CatchableError =
   ## Why there is nothing more to read.
@@ -379,7 +381,7 @@ proc fail(sr: StreamResponse, e: ref CatchableError) =
   if sr.phase == spOpen:
     sr.noteSent()
     sr.phase = spDrained
-  if sr.phase != spClosed: sr.failed = e
+  if sr.phase != spClosed: sr.failed = afterwards(e)
   sr.endExchange()
 
 proc readChunk*(sr: StreamResponse): string =
@@ -401,6 +403,7 @@ proc readChunk*(sr: StreamResponse): string =
   defer:
     sr.reading = false
     GC_unref(sr)
+  var bug: ref Defect
   try:
     throwIfCancelled(sr.cancel)
     case sr.kind
@@ -449,8 +452,11 @@ proc readChunk*(sr: StreamResponse): string =
       else: discard
   except CatchableError as e:
     sr.fail(e)
-    if sr.phase == spClosed: return ""         # by the body producer
-    raise
+    bug = takeDefect(e)
+    if bug == nil:
+      if sr.phase == spClosed: return ""       # by the body producer
+      raise
+  if bug != nil: raise bug
 
 proc drain*(sr: StreamResponse, sink: BodySink) =
   ## Deliver the response body to `sink` as it arrives (decoded and size-capped),
@@ -469,10 +475,12 @@ proc drain*(sr: StreamResponse, sink: BodySink) =
     if c.len == 0:
       if sr.phase == spClosed: raise sr.unreadable      # by the sink
       break
-    try: sink(c)
-    except CatchableError as e:
-      sr.fail(e)
-      raise
+    releasingDefects:
+      try:
+        holdingDefects: sink(c)
+      except CatchableError as e:
+        sr.fail(e)
+        raise
 
 template each*(sr: StreamResponse; chunk, body: untyped): untyped =
   ## Drain the streaming body, running `body` for each decoded chunk with `chunk`

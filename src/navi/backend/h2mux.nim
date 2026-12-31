@@ -16,7 +16,7 @@ import ./lifetime                # closedError
 from ./timing import deadlineAfter, handoutMs, readTimeoutMsg, remainingMs, writeTimeoutMsg
 from ../core/sinkgate import maxDiscardBytes, discardMs
 from ./unsent import QuietStep, quietInterval, renew, waitMs
-import ../core/cancel            # for giving a request up
+import ../core/[cancel, helddefect]   # for giving a request up
 import ../core/decompress        # for streaming response decompression
 import ./asyncdispatch as be     # for Conn / BodySink
 import ./api as beapi            # naviReadBufSize (the mux turn budget)

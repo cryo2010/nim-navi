@@ -176,6 +176,27 @@ suite "the wire of a WebSocket, " & backendName:
           await ws.close()
         check "Bearer then" in peer.ended.request
 
+    when backendName != "chronos" and not compileOption("panics"):
+      # (chronos lets a Defect end the program)
+      test "a Defect in the sink of a drain should close the WebSocket" & over:
+        let peer = startWsPeer(WsPeerPlan(h2: h2, parts: says(
+          part(opText, "one", fin = false), part(opContinuation, "1"), part(opText, "two"))))
+        scenario:
+          let ws = await api(h2).websocket(peer.url)
+          let r = await ws.stream()
+          when backendName == "sync":
+            let bug = proc(data: string) = raise newException(FieldDefect, "a bug")
+          else:
+            let bug = proc(data: string): Future[void] {.async.} =
+              raise newException(FieldDefect, "a bug")
+          var seen = ""
+          try: await r.drain(bug)
+          except FieldDefect as e: seen = e.msg
+          check seen.startsWith("a bug")           # (asyncdispatch adds a trace)
+          check getCurrentException() == nil
+          check errorOf(await ws.receive()) == "IOError"
+          discard peer.ended                       # which waits for the end of the connection
+
     test "a message whose reader was left early should be skipped" & over:
       let peer = startWsPeer(WsPeerPlan(h2: h2, parts: says(
         part(opText, "one", fin = false), part(opContinuation, "\xe2\x82", fin = false),

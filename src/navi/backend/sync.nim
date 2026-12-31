@@ -72,7 +72,7 @@ else:
   proc sysConnect(fd: SocketHandle, sa: ptr SockAddr, sl: SockLen): cint =
     posix.connect(fd, sa, sl)
   proc sysSend(fd: SocketHandle, buf: pointer, n: int): int =
-    posix.send(fd, buf, n, 0'i32)
+    posix.send(fd, buf, n, MSG_NOSIGNAL)
   proc sysRecv(fd: SocketHandle, buf: pointer, n: int): int =
     posix.recv(fd, buf, n, 0'i32)
   proc setNoDelay(fd: SocketHandle) =
@@ -336,6 +336,7 @@ proc unixConnect(path: string, budget: EstablishBudget): SocketHandle =
                                 nativesockets.IPPROTO_IP)  # protocol 0
     if fd == osInvalidSocket:
       raise newException(IOError, "navi: could not create a Unix socket")
+    noSigPipe(fd)
     let sap = cast[ptr SockAddr](addr sa)
     let sl = SockLen(sizeof(sa))
     if budget.ms <= 0:
@@ -383,7 +384,7 @@ proc happyConnect(ips: seq[string], port: int,
     defer: freeAddrInfo(ai)   # freed even if setNoDelay/setBlocking raises
     let fd = createNativeSocket(ai.ai_family, ai.ai_socktype, ai.ai_protocol)
     if fd != osInvalidSocket:
-      setNoDelay(fd); fd.setBlocking(false)
+      setNoDelay(fd); noSigPipe(fd); fd.setBlocking(false)
       if sysConnect(fd, ai.ai_addr, SockLen(ai.ai_addrlen)) == 0'i32 or connectInProgress():
         inflight.add (fd, nextIdx)       # completes now or is in progress
       else:

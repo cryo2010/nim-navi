@@ -6,6 +6,7 @@
 # --- Server-Sent Events (text/event-stream) ---
 
 type
+  SseStream* = SseStreamRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   SseStreamObj = object
     ## A first-class SSE stream. Pulls parsed events via `next`/`each`, reconnecting
     ## transparently (Last-Event-ID + the server's retry:) unless `reconnect` is off.
@@ -41,7 +42,7 @@ type
     closed: bool
     yieldCtr: int         ## events since the last cooperative yield (see `next`)
     collectCtr: int       ## yield batches since the last flood cycle-collect (see `next`)
-  SseStream* = ref SseStreamObj
+  SseStreamRef = ref SseStreamObj
 
 proc openConn(s: SseStream, abort: CancelToken): Future[void] {.async.} =
   ## (Re)open the underlying stream and require a 200 text/event-stream response. `abort`

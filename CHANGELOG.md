@@ -1215,6 +1215,34 @@ onward (pre-1.0, minor versions may include breaking changes).
   and other requests their turn. They waited for up to 340 ms (#614).
 - `navi/js` in a page: `//host/path` goes to that host, and not to the page's own server, and
   `websocket()` takes a relative URL, as the other calls do (#615).
+- **A client, stream or WebSocket that leaves a `Table`, or is dropped with `reset`, is
+  released, also if its type was named by `type T = navi.Navi` or
+  `type T = typeof(newNavi())`.** For these Nim makes a copy of the type that `reset`, and so
+  `del` and `clear` of a `Table`, does not destroy: the connections stayed open for the life
+  of the process. (Nim still does so for a type taken from what a generic proc returns, as
+  in `typeof(some(newNavi()).get)`: write `navi.Navi`.) In compiler messages and `$T` the
+  types are called `NaviRef`, `WebSocketRef` and so on now (#659).
+- **With `--mm:arc`, `timeouts.attempt` no longer leaks on HTTP/2 and HTTP/3.** On the
+  asyncdispatch and chronos clients each request left 1 to 2 KB behind, and a client that
+  was dropped without `close()` kept its connections open (#673).
+- **A `Defect` in a sink or a body producer ends the request as any other error does.** On
+  the sync client, and for a sink on asyncdispatch, its connection stayed open for good,
+  also after `close()`. A `Defect` in a producer on asyncdispatch came out of the event
+  loop, and the request never ended. The caller now gets the `Defect` from the call. chronos
+  still ends the program with it, as it does for every `Defect`. One in the sink of a
+  WebSocket reader's `drain` closes the WebSocket (#672, #677).
+- **The thread of a sync WebSocket over HTTP/3 ends with the WebSocket.** It stayed, idle,
+  for the next one, so a program kept as many threads as it once had such WebSockets open
+  (#678).
+- **A server that hangs up while navi sends no longer raises `SIGPIPE`.** It ended a
+  program that does not ignore the signal, such as one built with `-d:noSignalHandler`.
+  navi leaves the program's signal handling alone: it sets the flag for its own sockets
+  and writes, those of OpenSSL included (#674).
+- **The docs say what a failed request costs with Nim 2.2.10 and an async client.** An
+  answer that raises `HttpError` leaks its whole body to a compiler bug
+  (nim-lang/Nim#23615), not just 1 to 3 KB. Use Nim 2.2.12, or set
+  `throwHttpErrors = false`. The guide also says to join threads that use TLS before the
+  program ends (#675).
 
 ### Changed
 - **`retry.maxDelay = 0` means no wait.** 0 or less used to mean no limit, so a server
@@ -1267,6 +1295,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   `tests/packaging/pins.py` finds pins that are missing or disagree, commands that are not
   on a list of what may fetch, and tags that upstream has moved; it also moves the pins.
   How they are kept current is in TESTING.md (#486).
+- **`navi/asyncdispatch` and `navi/chronos` no longer export `sleep`.** It clashed with the
+  one of `std/os`, so a program that called `sleep` stopped compiling once it imported navi.
+  In an async proc write `sleepAsync`, which both frameworks have (#676).
 
 ### Removed
 - **The badssl.com checks** (`tests/interop/badssl.nim`, `nimble badssl`, and the

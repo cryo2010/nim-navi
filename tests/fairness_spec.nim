@@ -49,7 +49,7 @@ proc ioLoopLag(port: int, upload: bool): Future[(int, int64, int)] {.async.} =
   proc ticker() {.async.} =
     var last = getMonoTime()
     while not done:
-      await sleep(1)
+      await sleepAsync(1)
       let now = getMonoTime()
       worstGapMs = max(worstGapMs, (now - last).inMilliseconds)
       last = now
@@ -87,7 +87,7 @@ suite "event-loop fairness (" & fairBackendName & ")":
       proc ticker() {.async.} =
         var last = getMonoTime()
         while not done:
-          await sleep(1)
+          await sleepAsync(1)
           let now = getMonoTime()
           worstGapMs = max(worstGapMs, (now - last).inMilliseconds)
           last = now
@@ -192,11 +192,11 @@ suite "event-loop fairness (" & fairBackendName & ")":
             # A slow consumer keeps the connection checked out while the requests
             # run; after that it drains at full speed (a 1 ms sleep is ~15.6 ms on
             # Windows, which made 32 MiB of chunks take most of a minute there).
-            if not reqsDone: await sleep(1)
+            if not reqsDone: await sleepAsync(1)
         except CatchableError as e: echo "the download failed: ", e.msg   # `got` tells
         downloadDone = true
       let dl = download()
-      while got == 0 and not downloadDone: await sleep(1)
+      while got == 0 and not downloadDone: await sleepAsync(1)
       # The download holds its connection now.
       var reqs: seq[Future[Response]]
       for _ in 0 ..< 20: reqs.add api.get(base & "/small")

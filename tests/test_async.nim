@@ -6,10 +6,14 @@ import navi/asyncdispatch
 import navi/core/pool      # for pool.idleCount in the streaming lifecycle tests
 import navi/core/response as naviresp  # navi's TimeoutError (std/net also defines one)
 import std/[monotimes, times]
+from std/os import sleep
 import ./support
 from navi/proto/h1 import h1CoalesceSize  # the streamed-upload write-buffer cap
 
 suite "asyncdispatch entry end to end":
+  test "the names that navi exports should leave std/os usable (#676)":
+    check compiles(sleep(1))
+
   test "the async client should return a parsed response for a GET to localhost":
     var port = 0
     var th: Thread[ServerCtx]

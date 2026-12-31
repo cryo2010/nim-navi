@@ -5,6 +5,7 @@
 # --- WebSocket (RFC 6455) ---
 
 type
+  WebSocket* = WebSocketRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   WsKind = enum wkH1, wkH2, wkH3
   WsH2 = ref object
     ## Blocking driver for a WebSocket-over-h2 tunnel (RFC 8441 Extended CONNECT).
@@ -61,7 +62,7 @@ type
                               ## is skipped: a `WsReader` with an older number is over
     failure: ref CatchableError  ## what ended the WebSocket, if it was an error: raised
                               ## by every later receive
-  WebSocket* = ref WebSocketObj
+  WebSocketRef = ref WebSocketObj
 
 include navi/private/ws_common
 
@@ -832,14 +833,15 @@ proc drain*(r: WsReader, sink: BodySink) =
   ## Deliver the message's chunks to `sink`, leaving the WebSocket ready for the next
   ## message. On a sink error the connection is closed (a half-read message cannot be
   ## resumed) and the error re-raised. Prefer the `each` template.
-  try:
-    while true:
-      let chunk = r.readChunk()
-      if chunk.len == 0: break
-      sink(chunk)
-  except CatchableError:
-    if r.id == r.ws.streamed: r.ws.leaveMessage()   # (else another message is under way)
-    raise
+  releasingDefects:
+    try:
+      while true:
+        let chunk = r.readChunk()
+        if chunk.len == 0: break
+        holdingDefects: sink(chunk)
+    except CatchableError:
+      if r.id == r.ws.streamed: r.ws.leaveMessage()   # (else another message is under way)
+      raise
 
 template each*(r: WsReader; chunk, body: untyped): untyped =
   ## Run `body` for each chunk of the streamed message, with `chunk` bound to it.

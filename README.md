@@ -107,7 +107,7 @@ nimble add navi
 
 ### System Requirements
 
-- Nim >= 2.2.10 (>= 2.2.12 for long-running programs on the async clients: older compilers leak 1 to 3 KB per failed request, [nim-lang/Nim#23615](https://github.com/nim-lang/Nim/issues/23615))
+- Nim >= 2.2.10 (>= 2.2.12 for long-running programs on the async clients: older compilers leak 1 to 3 KB per failed request, and the whole body of an answer that raises `HttpError`, [nim-lang/Nim#23615](https://github.com/nim-lang/Nim/issues/23615); with one of those set `config.throwHttpErrors = false`)
 - OpenSSL, for https. Compile your program with `-d:ssl`:
   ```
   nim c -r -d:ssl yourapp.nim
@@ -1437,8 +1437,8 @@ let ws = await api.websocket("wss://example.com/socket")
 Availability: **h2** (RFC 8441) and **h3** (RFC 9220) Extended CONNECT are both
 supported on all three native clients (`navi` sync, `navi/asyncdispatch`,
 `navi/chronos`). The sync h2 path runs over a dedicated blocking h2 connection,
-and a sync h3 WebSocket runs a background pump thread that keeps the QUIC
-connection alive between the blocking `send`/`receive` calls (the API is
+and a sync h3 WebSocket runs a background pump thread, for as long as it is open,
+that keeps the QUIC connection alive between the blocking `send`/`receive` calls (the API is
 unchanged), so it needs a `--threads:on` build (the default on navi's supported
 Nim). Over h2/h3 the handshake uses the `:protocol` pseudo-header (no
 `Sec-WebSocket-Key`/`Accept`). If `config.http` allows no usable transport (e.g.

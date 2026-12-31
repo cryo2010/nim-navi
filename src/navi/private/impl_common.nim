@@ -18,6 +18,7 @@ template onAbort(abort: CancelToken, teardown: untyped): int =
         except Exception: discard)
 
 type
+  Navi* = NaviRef  # an alias for the sake of `reset` and `Table.del`: see streamguard
   NaviContext* = ref object
     ## Carried through the middleware chain. A middleware reads and mutates it,
     ## then `await ctx.next()` runs the rest of the chain (which fills `res`).
@@ -72,7 +73,7 @@ type
     unclaimed: bool          ## ... while this is set
     error: ref CatchableError  ## outcome: why there is no connection
 
-  Navi* = ref object
+  NaviRef = ref object
     config*: NaviConfig
       ## The client's live configuration. Mutate it to reconfigure between
       ## requests, e.g. `client.config.headers["authorization"] = "Bearer " & tok`;
@@ -549,6 +550,13 @@ proc reply(r: sink Response): Reply =
   new result
   result[] = r
 
+proc retiring(mux: H2Mux): CancelHook =
+  ## For `setOnExpiry`. Made in a proc of its own: a closure of the async proc that sends
+  ## the request would hold that one's whole environment, with the request in it, which
+  ## holds the closure. `--mm:arc` never frees such a cycle, nor the client in it (#673).
+  proc() {.gcsafe, raises: [].} =
+    {.cast(raises: []).}: mux.retire()
+
 proc muxRequest(client: Navi, mux: H2Mux, req: Request,
                 sink: BodySink,
                 asyncStream: AsyncBodyProducer = nil,
@@ -569,8 +577,7 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   # shared between the client and anything that `extend`s nothing of it, and the cap
   # is live configuration the caller may change between requests (#466), so the mux
   # applies it per stream.
-  req.setOnExpiry(proc() {.gcsafe, raises: [].} =
-    {.cast(raises: []).}: mux.retire())
+  req.setOnExpiry retiring(mux)
   if userSink.isNil or gate.isNil:
     # The buffered request path: `sink` is always nil here (stream() drains via the
     # handle's own h2OpenDuplex, not muxRequest), so this buffers into r.body.
@@ -957,6 +964,11 @@ when defined(naviHttp3):
       client.h3conns.del(origin)
       client.trackOrphan(qc.retire(client.config.tls.contextStore))
 
+  proc retiringH3(client: Navi, origin: string, qc: QuicConn): CancelHook =
+    ## The h3 twin of `retiring`.
+    proc() {.gcsafe, raises: [].} =
+      {.cast(raises: []).}: client.retireH3(origin, qc)
+
   proc h3Advertised(client: Navi, url: Url): Option[AltSvcEndpoint] =
     ## Where the origin offers h3 now. A connection to where it did before is retired.
     result = client.altSvc.h3Advertised("https", url.host, url.port)
@@ -1080,8 +1092,7 @@ when defined(naviHttp3):
     let origin = originKey(req.url)
     let since = getMonoTime()
     let qc = await client.getH3Conn(origin, req)
-    req.setOnExpiry(proc() {.gcsafe, raises: [].} =
-      {.cast(raises: []).}: client.retireH3(origin, qc))
+    req.setOnExpiry retiringH3(client, origin, qc)
     var dropped = false
     try:
       let r = await qc.requestOnConn($req.verb, req.url.requestTarget, fwd, req.body,
@@ -1254,7 +1265,8 @@ proc doRequest(client: Navi, req0: Request, givenUp: GiveUp,
   ## `callEnds` is `timeouts.total` of a call that began before this: by middleware.
   var req = req0
   req.bodyStream = req.bodyStream.within(givenUp)     # maybe a middleware's own
-  return reply(performRequest(client, req, nil, asyncStream, userSink, gate, callEnds))
+  releasingDefects:
+    return reply(performRequest(client, req, nil, asyncStream, userSink, gate, callEnds))
 
 proc client*(ctx: NaviContext): Navi = ctx.clientv
   ## The client handling this request (e.g. to read `ctx.client.config`).
@@ -1331,7 +1343,7 @@ proc runChain(ctx: NaviContext): Future[Reply] {.async.} =
   # The attempts are over. One that failed has left its own token, tripped, in the gate,
   # and a middleware may answer for it.
   if ctx.gate != nil: ctx.gate.abort = ctx.abort
-  deliverRest(ctx)
+  releasingDefects: deliverRest(ctx)
   return reply(ctx.res)               # a copy: a middleware may have kept `ctx`
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
@@ -1348,7 +1360,7 @@ proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
     var keep: bool
     {.cast(gcsafe).}:
       {.cast(raises: [CatchableError]).}:
-        keep = await s(data)
+        holdingDefects: keep = await s(data)
     if not keep:
       raise newException(SinkStopSignal, "navi: sink requested early stop")
 
@@ -1361,7 +1373,7 @@ proc wrapSink(s: BodySink, gate: SinkGate): BodySink =
     gate.fed = true
     {.cast(gcsafe).}:
       {.cast(raises: [CatchableError]).}:
-        await s(data)
+        holdingDefects: await s(data)
 
 proc requestResolved(client: Navi, verb: HttpVerb, target: string,
                      headers: Headers, body: ResolvedBody,

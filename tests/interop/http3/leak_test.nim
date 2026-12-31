@@ -15,6 +15,7 @@ proc oneClientRequest(ca: string) {.async.} =
   var cfg = initNaviConfig()
   cfg.tls.caFile = ca
   cfg.http = {H1, H2, H3}
+  cfg.timeouts.attempt = 30_000        # it once left a cycle, which arc never frees (#673)
   let api = newNavi(cfg)
   discard await api.get("https://localhost:4433/")            # h2, learn Alt-Svc
   let r = await api.get("https://localhost:4433/big")         # h3

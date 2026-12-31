@@ -17,7 +17,7 @@ when not defined(naviHttp3):
   {.error: "navi/backend/quic is a -d:naviHttp3-only module.".}
 
 import std/[strutils, os, times, monotimes]
-import ../core/altsvc
+import ../core/[altsvc, helddefect]
 from ../core/headers import maxHeaderListBytes, wireCap
 import ../core/response   # ResponseTooLargeError, raised when a body exceeds maxResponseBytes
 from ../core/sinkgate import maxDiscardBytes, discardMs
@@ -185,7 +185,7 @@ proc h3PullThunk*(env: pointer, outPtr: ptr cstring): int {.cdecl.} =
   defer: GC_unref(pe)
   {.cast(gcsafe).}:               # single-threaded stress/driver; producer touches the GC
     try:
-      pe.current = pe.producer()
+      holdingDefects: pe.current = pe.producer()
       pe.givenUp()
     except CatchableError as e:
       pe.failure = e
@@ -1309,7 +1309,8 @@ when compileOption("threads"):
     initLock(q.lock)
     initCond(q.came)
 
-  proc put(q: var ChunkQueue, data: string, len = data.len) =
+  proc put(q: var ChunkQueue, data: openArray[char]) =
+    let len = data.len
     let chunk = cast[ptr Chunk](c_malloc(csize_t(sizeof(Chunk) + len)))
     if chunk == nil: raise newException(OutOfMemDefect, "navi: out of memory")
     chunk.next = nil
@@ -1342,6 +1343,8 @@ when compileOption("threads"):
 
   type
     WsH3PumpObj = object
+      ## With a thread, which runs until `wsClose`. It allocates nothing on its Nim heap:
+      ## Nim (as of 2.2.10) does not give that back when the thread ends.
       conn: pointer                  ## H3Conn*; the pump thread drives it, wsClose frees it
       sid: int64
       readMs: int                    ## per-read stall bound for wsRecv; 0 = block indefinitely
@@ -1353,18 +1356,10 @@ when compileOption("threads"):
       written: Atomic[int64]         ## how many of them are on the wire
       over: Atomic[bool]             ## no more will be: the tunnel or the pump has ended
       stop: Atomic[bool]             ## wsClose asks the pump to wind down
-      worker: ptr PumpWorker         ## the thread that runs it
-    WsH3Pump* = ptr WsH3PumpObj      ## not a GC ref: two threads touch it
-    PumpWorker = object
-      ## A pump thread. It is never ended, but serves one WebSocket after the other, since
-      ## Nim (as of 2.2.10) does not give the heap of a finished thread back: 84 KB each.
-      ## So there are as many as there were WebSockets open at one time, and those without
-      ## one sleep, which a process may end in.
-      job: WsH3Pump                  ## what it runs
-      given, done: ChunkQueue        ## an empty chunk for each job, and for each end of one
-      next: ptr PumpWorker           ## in `idleWorkers`
+      buf: array[64 * 1024, char]    ## what the pump reads into
       forks: int                     ## which process its thread is in, see `forked`
-      thr: Thread[ptr PumpWorker]
+      thr: Thread[ptr WsH3PumpObj]
+    WsH3Pump* = ptr WsH3PumpObj      ## not a GC ref: two threads touch it
 
   const wsInboundHighWater = 256
     ## Cap on frames queued to the app: past it the pump stops draining inbound and
@@ -1391,21 +1386,19 @@ when compileOption("threads"):
     if over or ended: p.over.store(true)       # after `written`, which it makes final
     navi_h3_notify(p.conn)
 
-  proc wsPumpLoop(p: ptr WsH3PumpObj) =
-    var buf = newString(64 * 1024)
+  proc runPump(p: ptr WsH3PumpObj) {.thread.} =
     var eof: cint
-    proc deliver(limit: int) =
+    template deliver(limit: int) =
       ## Hand what has arrived to the app, while fewer than `limit` chunks wait for it.
       ## `wsRecv` wakes the pump for the rest, so `full` is set before the last look.
       p.full.store(false)
       while eof == 0:
         if p.toApp.len >= limit:
-          if p.full.load(): return
+          if p.full.load(): break
           p.full.store(true)
           continue
-        let n = navi_h3_read_body(p.conn, p.sid, cast[ptr char](addr buf[0]),
-                                  csize_t(buf.len), addr eof)
-        if n > 0: p.toApp.put(buf, n.int)
+        let n = navi_h3_read_body(p.conn, p.sid, addr p.buf[0], csize_t(p.buf.len), addr eof)
+        if n > 0: p.toApp.put(p.buf.toOpenArray(0, n.int - 1))
         elif n == 0: break
         else: eof = 1
     while eof == 0 and not p.stop.load():
@@ -1429,61 +1422,15 @@ when compileOption("threads"):
     p.publish(ended = true)
     p.toApp.put("")                                # unblock a parked wsRecv with eof
 
-  var
-    idleWorkers: ptr PumpWorker                    # guarded by `idleLock`
-    idleLock: Lock
-    forks: int                                     # how many lie between this process and
-                                                   # the one that navi was started in
-  initLock(idleLock)
+  var forks: int      # how many lie between this process and the one that navi was started in
 
   when defined(posix):
     proc pthreadAtfork(prepare, parent, child: proc() {.noconv.}): cint
       {.importc: "pthread_atfork", header: "<pthread.h>".}
 
-    proc forked() {.noconv.} =
-      ## A fork copies the workers, but not their threads: the child has to start its own.
-      ## Nor does it copy the thread that may have held the lock.
-      idleWorkers = nil
-      initLock(idleLock)
-      inc forks
+    proc forked() {.noconv.} = inc forks           # which copies no thread but its own
 
     discard pthreadAtfork(nil, nil, forked)
-
-  proc runJobs(w: ptr PumpWorker) {.thread.} =
-    while true:
-      c_free(w.given.take(wait = true))
-      wsPumpLoop(w.job)
-      w.done.put("")
-
-  proc startPump(p: WsH3Pump) {.raises: [ResourceExhaustedError].} =
-    ## Have an idle worker run `p`, or a new one, which may fail.
-    {.cast(gcsafe).}:
-      withLock idleLock:
-        p.worker = idleWorkers
-        if p.worker != nil: idleWorkers = p.worker.next
-    if p.worker == nil:
-      let w = cast[ptr PumpWorker](zeroed(sizeof(PumpWorker)))
-      w.given.open()
-      w.done.open()
-      w.forks = forks
-      try: createThread(w.thr, runJobs, w)
-      except ResourceExhaustedError:
-        w.given.close()
-        w.done.close()
-        c_free(w)
-        raise
-      p.worker = w
-    p.worker.job = p
-    p.worker.given.put("")
-
-  proc awaitPump(p: WsH3Pump) =
-    ## Wait until `p` has ended, after which its worker is idle.
-    let w = p.worker
-    c_free(w.done.take(wait = true))
-    {.cast(gcsafe).}:
-      withLock idleLock:
-        w.next = idleWorkers
-        idleWorkers = w
 
   proc freePump(p: WsH3Pump) =
     ## Free the connection and the shared state of a pump that does not run.
@@ -1578,7 +1525,8 @@ when compileOption("threads"):
     p.toApp.open()
     p.toNet.open()
     p.stop.store(false)
-    try: p.startPump()                             # which now owns the connection
+    p.forks = forks
+    try: createThread(p.thr, runPump, p)           # which now owns the connection
     except CatchableError:                         # thread exhaustion: do not leak
       p.freePump()
       raise
@@ -1588,7 +1536,7 @@ when compileOption("threads"):
   proc inherited(p: WsH3Pump): bool =
     ## Whether `p` is from before a fork, and so the parent's: nothing drives it here. Its
     ## pipes are shared, so a wait would take the signals that the parent waits for.
-    p.worker.forks != forks
+    p.forks != forks
 
   proc checkOurs(p: WsH3Pump) =
     if p.inherited: raise newException(IOError, tunnelClosedErr)
@@ -1675,5 +1623,5 @@ when compileOption("threads"):
     if p == nil or p.inherited: return
     p.stop.store(true)
     navi_h3_wake(p.conn)
-    p.awaitPump()
+    joinThread(p.thr)
     p.freePump()

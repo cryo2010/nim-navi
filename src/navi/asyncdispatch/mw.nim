@@ -7,5 +7,6 @@ when defined(js):
   import navi/js
 else:
   import navi/asyncdispatch
+  from navi/backend/asyncdispatch import sleep     # which the entry does not export
   import std/asyncdispatch         # Future / newFuture for the concurrency limiter
 include navi/private/mw_async

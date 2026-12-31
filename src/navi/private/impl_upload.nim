@@ -154,11 +154,13 @@ proc nextChunk(up: StreamUpload): Future[string] {.async.} =
       # is that it raises at most CatchableError.
       {.cast(gcsafe).}:
         {.cast(raises: [CatchableError]).}:
-          up.pulling = up.producer()
-          result = await up.pulling
+          holdingDefects:
+            up.pulling = up.producer()
+            result = await up.pulling
       up.pulling = nil
     elif up.bodyStream != nil:
-      {.cast(gcsafe).}: result = up.bodyStream()
+      {.cast(gcsafe).}:
+        holdingDefects: result = up.bodyStream()
     elif up.off < up.body.len:
       # (`substr` copies in bulk, a slice byte by byte)
       result = up.body.substr(up.off, up.off + uploadSliceSize - 1)
@@ -222,7 +224,8 @@ proc lastTrailers(up: StreamUpload): Headers {.gcsafe, raises: [CatchableError].
   if up.trailersAtEnd == nil: return
   try:
     var late: Headers
-    {.cast(gcsafe).}: late = up.trailersAtEnd()
+    {.cast(gcsafe).}:
+      holdingDefects: late = up.trailersAtEnd()
     validateTrailers(late)             # CR/LF injection: `validateRequest` ran long ago
     up.checkGivenUp()                  # the body must not be ended after that
     for (k, v) in late.pairs: result.add(k, v)

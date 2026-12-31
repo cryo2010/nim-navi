@@ -3,7 +3,7 @@
 ## the client's kind without arguments) and `nap` (see
 ## test_dropped.nim), then `include`s this. Not named `t*`, so the runner does not compile it
 ## alone.
-import std/[atomics, strutils]
+import std/[atomics, strutils, tables]
 import navi/core/pool
 import ./support_idle
 when defined(ssl):
@@ -24,6 +24,11 @@ type
     api: Navi
     stream: StreamResponse
     ws: WebSocket
+  # As a program names them that does not write `Navi`. The compiler makes a copy of the type
+  # for these, which `reset` once did not destroy: see navi/private/streamguard.
+  OwnClient = typeof(newNavi())
+  OwnStream = typeof(StreamResponse)
+  OwnSocket = typeof(WebSocket)
 
 proc newApi(): Navi =
   var cfg = initNaviConfig()
@@ -98,6 +103,37 @@ proc droppedSpec(name, url: string, count: ptr Atomic[int]) =
         await pair()
         dropped(count[], all)
 
+    test "so does one with timeouts.attempt":
+      # In a proc of its own: it once left a reference cycle, which `--mm:arc` never frees
+      # (#673). So only the runs with arc would notice.
+      scenario:
+        var all: seq[Held]
+        step one:
+          let api = newApi()
+          api.config.timeouts.attempt = 8_000
+          check (await api.get(url)).status == 200
+          all.add api.held
+        for i in 0 ..< 5: await one()
+        dropped(count[], all)
+
+    test "so does one that leaves a Table, or that is dropped with reset":
+      scenario:
+        var all: seq[Held]
+        step leave:
+          var tenants: Table[string, OwnClient]
+          for name in ["a", "b", "c"]:
+            tenants[name] = newApi()
+            check (await tenants[name].get(url)).status == 200
+            all.add tenants[name].held
+          tenants.del "a"
+          tenants.clear()
+          var api: OwnClient = newApi()
+          check (await api.get(url)).status == 200
+          all.add api.held
+          reset api
+        await leave()
+        dropped(count[], all)
+
     when droppedBackend != "sync" and closesConns:
       test "the TLS state goes at once, the connections with the event loop":
         # The garbage collector may have been in the middle of a change to its tables.
@@ -159,6 +195,26 @@ droppedSpec("cleartext", startOrigin(tls = false) & "/ok", addr live)
 when defined(ssl):
   droppedSpec("TLS", startOrigin(tls = true) & "/ok", addr live)
   droppedSpec("http/2", startAnswers() & "/ok", addr support_h2answer.open)
+  when closesConns:
+    suite "streams and WebSockets that leave a Table (" & droppedBackend & ")":
+      test "their connections end":
+        scenario:
+          let (plain, h2) = (startOrigin(tls = false), startAnswers())
+          let api = newApi()
+          step leave:
+            var streams: Table[string, OwnStream]
+            var sockets: Table[string, OwnSocket]
+            streams["a"] = await api.stream(GET, plain & "/ok")
+            api.config.http = {H2}
+            sockets["a"] = await api.websocket(h2.replace("https", "wss") & "/reset-ws")
+            check live.load == 1
+            check support_h2answer.open.load == 1
+            streams.del "a"
+            sockets.del "a"
+          await leave()
+          dropped(live, newSeq[Held]())                     # while the client is still in use
+          dropped(support_h2answer.open, newSeq[Held]())
+          check api.pool.totalIdle == 0
   when collectsCycles:
     suite "dropped in reference cycles (" & droppedBackend & ")":
       test "clients, streams and WebSockets":

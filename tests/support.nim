@@ -1317,6 +1317,7 @@ type FixedBodyCtx* = object
   ready: ptr bool
   pieces: int           ## responses to answer, or body pieces to write
   bodyBytes: int        ## bytes per response (or per piece)
+  status: int           ## of the responses of `serveFixedBody`
 
 proc serveFixedBody(ctx: FixedBodyCtx) {.thread.} =
   ## Accept one connection and answer `pieces` keep-alive responses on it, each
@@ -1329,7 +1330,7 @@ proc serveFixedBody(ctx: FixedBodyCtx) {.thread.} =
   ctx.ready[] = true
   var client = acceptClient(server)
   let body = repeat('b', ctx.bodyBytes)
-  let head = "HTTP/1.1 200 OK\r\nContent-Length: " & $ctx.bodyBytes &
+  let head = "HTTP/1.1 " & $ctx.status & " x\r\nContent-Length: " & $ctx.bodyBytes &
              "\r\nConnection: keep-alive\r\n\r\n"
   try:
     for _ in 0 ..< ctx.pieces:
@@ -1343,13 +1344,13 @@ proc serveFixedBody(ctx: FixedBodyCtx) {.thread.} =
   server.close()
 
 proc startFixedBody*(th: var Thread[FixedBodyCtx], port: var int,
-                     responses, bodyBytes: int) =
+                     responses, bodyBytes: int, status = 200) =
   ## Serve one keep-alive connection on an ephemeral port (written to `port`) with
   ## `responses` replies of `bodyBytes` body bytes each.
   var ready = false
   createThread(th, serveFixedBody,
     FixedBodyCtx(portOut: addr port, ready: addr ready,
-                 pieces: responses, bodyBytes: bodyBytes))
+                 pieces: responses, bodyBytes: bodyBytes, status: status))
   waitFlag(addr ready)
 
 proc serveBigBody(ctx: FixedBodyCtx) {.thread.} =

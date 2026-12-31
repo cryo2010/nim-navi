@@ -79,7 +79,7 @@ proc late(ms: int): NaviMiddleware =
   when mwBackendName == "sync":
     result = proc(ctx: NaviContext) = (sleep(ms); ctx.next())
   else:
-    result = proc(ctx: NaviContext) {.async.} = (await sleep(ms); await ctx.next())
+    result = proc(ctx: NaviContext) {.async.} = (await sleepAsync(ms); await ctx.next())
 
 proc spoil(api: Navi) =
   ## Change every setting that something looks at after a request has begun.
