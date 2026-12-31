@@ -227,9 +227,10 @@ proc backoffWithinDeadline*(d: RetryDeadline, backoff: int): int =
 proc backoffMs*(attempt: int, resp: Response, policy: RetryPolicy): int =
   ## Wait before retry `attempt`: a `Retry-After` value takes precedence,
   ## otherwise capped exponential backoff. Either way it is bounded by
-  ## `policy.maxDelay` so a hostile `Retry-After` cannot stall the client, and by what
-  ## a timer can take: past that the clock arithmetic overflows, which is a Defect.
+  ## `policy.maxDelay` so a hostile `Retry-After` cannot stall the client (0 or less: no
+  ## wait at all), and by what a timer can take: past that the clock arithmetic overflows,
+  ## which is a Defect.
   let ra = retryAfterMs(resp)
-  let cap = if policy.maxDelay > 0: min(policy.maxDelay, maxBudgetMs) else: maxBudgetMs
+  let cap = clamp(policy.maxDelay, 0, maxBudgetMs)
   if ra >= 0: return min(cap, ra)
   min(cap, 100 * (1 shl min(attempt - 1, 6)))

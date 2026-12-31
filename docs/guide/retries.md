@@ -19,7 +19,8 @@ api.config.retry.statuses = @[429, 503]    # statuses that trigger a retry
 api.config.retry.maxDelay = 30_000         # longest wait between attempts, in ms
 ```
 
-`maxDelay` also clamps `Retry-After`, so a server cannot park the client for hours.
+`maxDelay` also clamps `Retry-After`, so a server cannot park the client for hours. With 0 there is no wait at
+all.
 
 To give up on a slow attempt and try again, set [`timeouts.attempt`](/guide/timeouts#per-attempt).
 

@@ -90,14 +90,13 @@ template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
   ## Yields whether it closed the connection instead. The reads are `recvWithin`, the
   ## one bounded read that leaves the connection usable when it expires -- a per-read
   ## timeout is terminal, so it could not be used here. The loop re-reads on a partial
-  ## head, and stops as soon as ANY response is in: `answered and not
-  ## headersReady` is exactly "a 1xx (the 100) arrived", since `finishHeaders` discards
-  ## an interim and reopens the status line.
+  ## head and on any interim response but the 100, which alone is the go-ahead (#626), and
+  ## stops at a final one.
   mixin await, recvWithin
   block:
     var closed = false
     let gateEnd = getMonoTime() + initDuration(milliseconds = gateMs)
-    while not parser.answered:
+    while not (parser.continued or parser.headersReady):
       let leftMs = int((gateEnd - getMonoTime()).inMilliseconds)
       if leftMs <= 0: break
       let got = await recvWithin(transport, leftMs)
@@ -108,6 +107,35 @@ template h1AwaitExpect*(transport, parser, gateMs: typed): bool =
         break
       parser.feed(got.data)
     closed
+
+proc refusesBody*(parser: H1Parser): bool =
+  ## After `h1AwaitExpect`: whether the server does not want the body. A final status that
+  ## comes together with the 100 is no refusal: that server may well wait for the body before
+  ## it goes on with its answer (#628). Not if the answer has ended, though.
+  parser.finished or parser.headersReady and not parser.continued
+
+template h1DiscardBody*(transport, parser: typed): bool =
+  ## Read what is left of a body that nobody wants, if that is little and comes soon, and
+  ## yield whether the connection can be used again. If not, it is of no interest how the
+  ## body goes on, or whether it does. For when the whole request has been sent.
+  mixin await, recvWithin, raiseCancellation
+  block:
+    var keep = parser.worthDraining(maxDiscardBytes)
+    try:
+      let ends = getMonoTime() + initDuration(milliseconds = discardMs)
+      var room = maxDiscardBytes
+      while keep and not parser.finished:
+        let leftMs = int((ends - getMonoTime()).inMilliseconds)
+        let got = await recvWithin(transport, leftMs)
+        room -= got.data.len
+        if got.data.len == 0 or room < 0: keep = false
+        else: parser.feed(got.data)
+      keep = keep and parser.keepAliveAfter()
+    except CatchableError as e:
+      raiseCancellation(e)
+      if e of TimeoutError: raise            # it was the time of the request that ran out
+      keep = false
+    keep
 
 template deliverChunk*(cd, sink, rawBody, encoding: typed, pause: untyped) =
   ## Feed one raw body slice through the capped decoder `cd` and `await` the
@@ -373,8 +401,8 @@ template h2AwaitHeaders*(transport, h2, sid: typed) =
       # well-typed on the (impossible) fall-through.
       raise newException(KeepAliveRaceError, "navi: http/2 connection closed")
 
-template h2Finish*(transport, h2, sid, sink, gate, decompress, cap: typed): Response =
-  ## Finish an h2 exchange whose final headers are in. The body goes to `sink` as DATA
+template h2Finish*(transport, h2, sid, head, sink, gate, decompress, cap: typed): Response =
+  ## Finish an h2 exchange whose final headers, `head`, are in. The body goes to `sink` as DATA
   ## arrives (bounded memory; a slow sink stalls the read loop and, in turn, the peer),
   ## or is buffered when there is none or when `gate` says that this response is not the
   ## one to surface. Raises on reset / oversized / unprocessed, and drops the stream.
@@ -383,7 +411,7 @@ template h2Finish*(transport, h2, sid, sink, gate, decompress, cap: typed): Resp
   ## connection is kept.
   mixin await, sendAll, recvSome, decodePause, BodySink
   block:
-    var r = toResponse(h2.respSnapshot(sid))
+    var r = head
     let eff = if gate == nil: sink
               else: effectiveSink(sink, gate, r.httpVersion, r.status, r.headers)
     var cd = initCappedDecoder(decompress, cap)
@@ -594,7 +622,7 @@ template followRedirects*(client, startReq, resp: typed; asyncStream: typed = ni
 
 template performRequest*(client, req0: typed; cancel: CancelToken = nil;
                          asyncStream: typed = nil; userSink: typed = nil;
-                         gate: typed = nil;
+                         sinkGate: typed = nil;
                          callEnds: RetryDeadline = RetryDeadline()): Response =
   ## Buffered request with the full policy layer: retries with backoff, redirect
   ## following, decompression, size cap, and throw-on-non-2xx. Middleware (which
@@ -608,7 +636,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
   ## it as non-replayable: it is sent once and never retried/redirected/digest-replayed,
   ## exactly like a sync `bodyStream`.
   ##
-  ## `userSink`/`gate` (when set) stream the FINAL response body to the caller's gated
+  ## `userSink`/`sinkGate` (when set) stream the FINAL response body to the caller's gated
   ## sink. The gate is filled once here with the retry/surfacing mirror (and its
   ## `attempt` updated per iteration); the streaming drain site is a best-effort
   ## optimization. The delivery RULE is enforced in ONE place: the fallback below.
@@ -616,19 +644,20 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
   ## the body was not already streamed to it (bodyTruncated) and a buffered body
   ## remains, the whole (already decoded) body is delivered in one sink call and the
   ## body cleared. So a gate miss (retry-budget-exhausted final, unsupported digest
-  ## algorithm) still delivers the final body exactly once.
+  ## algorithm) still delivers the final body exactly once. There is a gate without a sink
+  ## as well, which tells the transport what bodies it need not wait for (`superseded`).
   mixin sleep, BodySink, guardedAttempt
   block:
     var req = req0
     var resp: Response
     var attempt = 0
     let policy = client.config.retry
-    if gate != nil:
-      gate.retryReplayable = isReplayable(req)
-      gate.retryVerb = req.verb
-      gate.policy = policy
-      gate.wantsThrow = client.config.wantsThrow
-      gate.http = client.config.http
+    let gate = orNew(sinkGate)
+    gate.retryReplayable = isReplayable(req)
+    gate.retryVerb = req.verb
+    gate.policy = policy
+    gate.wantsThrow = client.config.wantsThrow
+    gate.http = client.config.http
     # `config.timeouts.total` covers the whole request including retries/redirects
     # and their backoff sleeps. The async backends enforce that with an outer `guard`
     # that aborts in-flight IO; the sync/batch paths have no such guard, so they carry
@@ -641,6 +670,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
     # the guard would preempt anyway, so behavior there is unchanged.
     let deadline = if callEnds.isActive: callEnds
                    else: initRetryDeadline(client.config.totalMs)
+    gate.ends = deadline
     # A streamed request body (`bodyStream`) can't be rewound once its producer has
     # advanced, so replaying it would send a truncated body. Such a request is never
     # retried -- not even a provably-unprocessed one, since the producer may already
@@ -659,7 +689,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
       # the loop via `backoffWithinDeadline`.
       let attemptMs = effectiveAttemptMs(deadline.attemptBudgetMs, client.config.attemptMs)
       req.deadlineMs = attemptMs
-      if gate != nil: gate.attempt = attempt
+      gate.attempt = attempt
       var gotResp = false
       try:
         guardedAttempt(client, req, resp, attemptMs, cancel, asyncStream, userSink, gate)
@@ -669,7 +699,7 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
         throwIfCancelled(req.abort)      # nobody is waiting for another attempt
         # A half-delivered gated body must never be re-issued (it would double-feed
         # the sink), so once the sink has been fed, propagate rather than retry.
-        if gate != nil and gate.fed: raise
+        if gate.fed: raise
         if e.isFinal: raise
         # An idempotent verb retries via the policy (`isRetryableVerb`); a non-idempotent
         # one only when `replayableAnyMethod` holds -- a proven-unprocessed error, or an
@@ -686,9 +716,10 @@ template performRequest*(client, req0: typed; cancel: CancelToken = nil;
       let backoff = backoffWithinDeadline(deadline, backoffMs(attempt, resp, policy))
       # Budget exhausted (or a backoff sleep would overrun it): stop retrying and
       # surface what we have -- the last response if one arrived, else the timeout
-      # matching the async guard's expiry (same TimeoutError/message).
+      # matching the async guard's expiry (same TimeoutError/message). So is a response
+      # whose body was given up for a retry that there is no time for after all.
       if backoff < 0:
-        if gotResp: break
+        if gotResp and not resp.bodyTruncated: break
         raiseTotalTimeout(client.config)
       await sleep(backoff)
     enforceMaxResponse(resp, client.config.maxResponseBytes)

@@ -98,7 +98,7 @@ template total(body: untyped) =
 suite "hostile text reaches no Defect":
   test "every parser of a response survives 10 000 mutated values":
     var rng = initRand(530)
-    let policy = RetryPolicy(limit: 3)
+    let policy = RetryPolicy(limit: 3, maxDelay: high(int))
     let store = newCacheStore()
     var jar = newCookieJar()
     let base = parseUrl("https://a.test/x/y?z")

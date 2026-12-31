@@ -1083,6 +1083,10 @@ proc respSnapshot*(c: H2Conn, streamId: uint32): H2Response =
     result.status = s.resp.status
     result.headers = s.resp.headers
 
+proc peekResponse*(c: H2Conn, streamId: uint32): lent H2Response =
+  ## What is there of the response of a stream that exists, not copied.
+  c.streams[streamId].resp
+
 proc setStreamMaxBody*(c: H2Conn, streamId: uint32, maxBody: int) =
   ## Cap THIS stream's response body at `maxBody` bytes (0 = uncapped), overriding
   ## the connection-wide `maxBodyBytes` it was opened with. A shared connection serves
@@ -1093,6 +1097,16 @@ proc setStreamMaxBody*(c: H2Conn, streamId: uint32, maxBody: int) =
   ## after `openStream`, before any DATA can arrive.
   let s = c.streams.getOrDefault(streamId)
   if s != nil: s.bodyCap = max(0, maxBody)
+
+proc skim*(c: H2Conn, streamId: uint32, most: int): bool =
+  ## Nobody wants the body of this response any more. Whether it is worth waiting for its
+  ## end all the same, which spares the peer a reset: not if it is known to have more than
+  ## `most` bytes, and it is reset as soon as it turns out to.
+  let s = c.streams.getOrDefault(streamId)
+  if s == nil or max(s.contentLength, s.bodyTotal) > most: return false
+  s.bodyCap = most
+  s.encoded = false                    # of what is on the wire
+  true
 
 proc setSinkMode*(c: H2Conn, streamId: uint32) =
   ## Defer this stream's receive-window replenishment to `ackRecv`, so the stream

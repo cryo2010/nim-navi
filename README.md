@@ -304,7 +304,7 @@ let api = newNavi(config)
 | `prefixUrl` | `string` | `""` | Base URL that relative request targets are appended to. A query in it goes with every request. |
 | `proxy` | `string` | `""` | Proxy URL (`http://`, `https://`, or `socks5://`/`socks5h://`, with optional `user:pass@`); `""` falls back to `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`. Anything else raises `ValueError` in `newNavi`, as does any value on `navi/js`. |
 | `retry.limit` | `int` | `2` | Retry attempts; `0` disables. |
-| `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms. |
+| `retry.maxDelay` | `int` | `10000` | Upper bound on the wait between attempts, in ms; `0` retries at once. |
 | `retry.methods` | `set[HttpVerb]` | `{GET, HEAD, PUT, DELETE, OPTIONS}` | Verbs eligible for retry. |
 | `retry.noReplay` | `bool` | `false` | Never re-send a request that failed without an answer, whatever `retry.limit` is; the error is raised instead. See [Retries](#retries). |
 | `retry.statuses` | `seq[int]` | `@[408, 413, 429, 500, 502, 503, 504]` | Response statuses that trigger a retry. |
@@ -652,6 +652,8 @@ api.config.retry.limit = 0         # and no status is retried either
 `noReplay` rules out every re-send after an error, those of `limit` and after a `timeouts.attempt` included, since the server may have acted on the request. A status that `retry.statuses` lists is an answer, and is still retried up to `limit` times. With both settings each request is sent at most once.
 
 Redirects and digest challenges are still answered with a new request, and a request that finds no HTTP/3 connection still goes to HTTP/2 or HTTP/1.1, since nothing has been sent then.
+
+navi does not wait for the end of a response that it retries, follows or answers with a new request, as nobody gets to see its body: it reads on for a quarter of a second and 32 KiB at most, which spares the connection, then drops the connection (HTTP/1.1) or the stream (HTTP/2, HTTP/3).
 
 ### Timeouts
 
@@ -1066,6 +1068,10 @@ discard api.request(POST, "https://example.com/upload",
       inc i)
 ```
 
+Each chunk is on its way before the next is asked for, so a producer may take its time.
+On HTTP/1.1 each is a write of its own: return chunks of 16 KiB or more when throughput
+matters.
+
 A closure `BodyIterator` streams the same way but ends at `finished(it)` rather than
 a `""` yield, so an empty chunk in the middle of the stream cannot truncate the
 upload (it is skipped):
@@ -1187,7 +1193,9 @@ let res = api.request(POST, "https://example.com/upload",
 
 What happens in each case:
 
-- **`100 Continue` arrives** - the body is sent and the exchange continues normally.
+- **`100 Continue` arrives** - the body is sent and the exchange continues normally, also
+  if a final status comes right behind it. Any other interim response, such as a `103
+  Early Hints`, is no go-ahead: navi goes on waiting, within the same timeout.
 - **A final status arrives instead** (413, 401, 403, ...) - the body is **never
   sent** and the producer is **never pulled**; you get that response. The connection
   is not pooled afterwards, since a server that neither closed it nor discarded the

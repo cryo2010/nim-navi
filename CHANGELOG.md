@@ -989,8 +989,31 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **`mw.cache` leaves alone what it cannot answer.** A GET with a body got the answer to an
   earlier one with another body, and a request with its own condition (`If-None-Match` and
   the like) got one that ignored it. Both go to the server now.
+- **An interim response other than `100 Continue` no longer releases a body that waits for
+  it.** With `expectContinueMs` a `103 Early Hints` or a 102 sent the whole body to a server
+  that was about to refuse it (#626).
+- **A final status that comes right behind the `100 Continue` no longer withholds the
+  body.** The server went on waiting for it, and the request hung (#628).
+- **http/1.1: what a producer returns is sent before it is asked for more.** `request()`
+  collected up to 16 KiB first, so with a slow producer the server got nothing for minutes,
+  timed out, or was not heard when it refused the upload. That applied to the sync client,
+  and to a sync producer on the others. Each chunk of such a producer is a write of its own
+  now: return 16 KiB or more at a time when throughput matters (#627).
+- **http/1.1: a response with both `Transfer-Encoding: identity` and a `Content-Length`
+  ends its connection.** It is still read, by its length, but others may read it to the
+  close, so nothing else is sent on that connection. `chunked, identity` is refused, like
+  every coding that comes after `chunked` (#629).
+- **A redirect, a digest challenge or a status that is retried no longer holds the request
+  until its body has ended.** One that never did used up `timeouts.total`, or hung without
+  one, on the sync, asyncdispatch and chronos clients, over http/1.1, h2 and HTTP/3, also in
+  `parallel`; `stream()` and `navi/js` did not wait. The body, which nobody gets to see, is
+  now read for 250 ms and 32 KiB at most, so that the connection can be used again. Then
+  the connection (http/1.1) or the stream is dropped (#631).
 
 ### Changed
+- **`retry.maxDelay = 0` means no wait.** 0 or less used to mean no limit, so a server
+  could hold the client for 24 days with `Retry-After`. The default is still 10 s, now
+  also for a `RetryPolicy` built by hand without a `maxDelay` (#630).
 - **A closed native client opens no new connection.** A later request used to connect as
   if nothing had happened, on contexts that nobody freed. Now it raises
   `ClientClosedError` (an `IOError`, never retried), and on asyncdispatch and chronos so

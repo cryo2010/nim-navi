@@ -5,13 +5,15 @@
 import std/[asyncdispatch, deques, monotimes, sequtils, tables]
 from std/times import inMilliseconds
 import ../proto/h2/conn
+export conn.H2Response
 import ./fairness                # sliceRestart after a real park (#462)
 from ../proto/h2/frame import encodePing   # keepalive PING (a non-stream control frame)
 from ../core/headers import contentEncoding
 import ../core/response          # for ResponseTooLargeError
 import ../core/request           # for BodyProducer
 import ./lifetime                # closedError
-from ./timing import deadlineAfter, handoutMs
+from ./timing import deadlineAfter, handoutMs, remainingMs
+from ../core/sinkgate import maxDiscardBytes, discardMs
 from ./unsent import QuietStep, quietInterval
 import ../core/cancel            # for giving a request up
 import ../core/decompress        # for streaming response decompression

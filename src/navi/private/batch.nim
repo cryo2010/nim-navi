@@ -36,15 +36,50 @@ proc settle(h2: H2Conn, sid: uint32, outcome: var BatchOutcome) =
     outcome.arrived = true
   except CatchableError as e: outcome.error = e
 
+type H2Turn = object
+  ## A stream of `runH2`.
+  k: int             ## index into `members`
+  asked: bool        ## whether the response is `superseded`
+  passing: bool      ## it is, and has its outcome. Only the end of the stream is waited
+                     ## for, until `ends`
+  ends: MonoTime
+
+proc gateOf(client: Navi, item: BatchItem, ends: RetryDeadline): SinkGate =
+  ## What `performRequest` and `followRedirects` tell the transport, for one of a batch.
+  ##
+  ## With a deadline it depends on the others as well whether there is time for a retry, and
+  ## if not, the caller gets the response after all. So a body that does end soon is kept.
+  SinkGate(attempt: item.attempt, policy: client.config.retry, ends: ends,
+           retryReplayable: isReplayable(item.req), retryVerb: item.req.verb,
+           hops: item.hops, redirectLimit: client.config.redirectLimit,
+           hopReplayable: isReplayable(item.req), hopVerb: item.req.verb,
+           digestReady: client.config.auth.kind == akDigest and
+             not item.req.headers.contains("authorization") and
+             originKey(item.req.url) == item.origin)
+
+proc hasPassed(h2: H2Conn, sid: uint32, t: var H2Turn, gate: SinkGate,
+               outcome: var BatchOutcome): bool =
+  ## For a stream that has not ended: whether it is done with all the same.
+  if not t.asked and h2.headersReady(sid):
+    t.asked = true
+    let head = toResponse(h2.respSnapshot(sid))
+    if gate.superseded(head.status, head):
+      outcome.resp = passed(head)
+      outcome.arrived = true
+      t.passing = h2.skim(sid, maxDiscardBytes)
+      if not t.passing: return true
+      t.ends = deadlineAfter(discardMs)
+  t.passing and remainingMs(t.ends) <= 0
+
 proc runH2(client: Navi, pc: PooledConn[Conn], fresh: bool, items: seq[BatchItem],
-           members, open: seq[int], outcomes: var seq[BatchOutcome]):
+           members, open: seq[int], gates: seq[SinkGate], outcomes: var seq[BatchOutcome]):
            tuple[reusable: bool, fault: ref CatchableError] =
   ## Send the requests `open` (indices into `members`) over one h2 connection, as many at
   ## a time as the server allows. Returns when each of them has an outcome or the
   ## connection takes no more; `fault` is what it broke down with, if anything was raised.
   let (conn, h2) = (pc.transport, pc.h2)
   var
-    inFlight: Table[uint32, int]   ## stream id -> index into `members`
+    inFlight: Table[uint32, H2Turn]
     next = 0                       ## the first of `open` that has no stream yet
     ended, deaf = false            ## the peer has closed, or takes nothing any more
 
@@ -57,9 +92,13 @@ proc runH2(client: Navi, pc: PooledConn[Conn], fresh: bool, items: seq[BatchItem
     except IOError, OSError: deaf = true
 
   proc receive() =
-    let chunk = conn.recvSome()
-    if chunk.len == 0: ended = true
-    else: put(h2.feed(chunk))
+    var waitMs = high(int)
+    for t in inFlight.values:
+      if t.passing: waitMs = min(waitMs, remainingMs(t.ends))
+    let got = if waitMs < high(int): conn.recvWithin(waitMs) else: (false, conn.recvSome())
+    if got.timedOut: discard
+    elif got.data.len == 0: ended = true
+    else: put(h2.feed(got.data))
 
   try:
     # The server's SETTINGS come first, and with them the number of streams it allows:
@@ -71,26 +110,35 @@ proc runH2(client: Navi, pc: PooledConn[Conn], fresh: bool, items: seq[BatchItem
         template req: Request = items[members[open[next]]].req
         let sid = h2.openStream()
         h2.setStreamMaxBody(sid, max(client.config.maxResponseBytes, 0))
-        inFlight[sid] = open[next]
+        inFlight[sid] = H2Turn(k: open[next])
         put(h2.encodeRequest(sid, h2HeaderList(req), req.body))
         inc next
       if inFlight.len == 0 and (next == open.len or deaf or not h2.canReuse): break
       receive()
       var finished: seq[uint32]
-      for sid, k in inFlight:
+      for sid, t in inFlight.mpairs:
         if h2.streamDone(sid):
-          h2.settle(sid, outcomes[k])
+          if t.passing:
+            var whole: BatchOutcome
+            h2.settle(sid, whole)
+            if whole.arrived: outcomes[t.k].resp = move whole.resp
+          else: h2.settle(sid, outcomes[t.k])
+          finished.add sid
+        elif h2.hasPassed(sid, t, gates[t.k], outcomes[t.k]):
+          put(h2.resetStream(sid))
           finished.add sid
       for sid in finished: inFlight.del(sid)
     result.reusable = not ended and not deaf and h2.canReuse
   except CatchableError as e:
     result.fault = e
-    for k in inFlight.values: outcomes[k].error = e
+    for t in inFlight.values:
+      if not t.passing: outcomes[t.k].error = e
     inFlight.clear()
-  for sid, k in inFlight: h2.settle(sid, outcomes[k])      # cut off
+  for sid, t in inFlight:
+    if not t.passing: h2.settle(sid, outcomes[t.k])        # cut off
 
 proc runH1(client: Navi, conn: Conn, items: seq[BatchItem], members, open: seq[int],
-           outcomes: var seq[BatchOutcome]):
+           gates: seq[SinkGate], outcomes: var seq[BatchOutcome]):
            tuple[reusable: bool, fault: ref CatchableError] =
   ## `runH2` for http/1.1: one request after the other, up to the first that fails or
   ## whose answer leaves the connection unfit for another.
@@ -99,20 +147,26 @@ proc runH1(client: Navi, conn: Conn, items: seq[BatchItem], members, open: seq[i
     var parser: H1Parser
     try:
       let d = h1OpenDuplex(conn, req, newUpload(req), streaming = false, parser)
-      h1DrainBody(d, parser, BodySink(nil), result.reusable, client.config.wantsDecompress,
-                  client.config.maxResponseBytes)
+      var dropped = gates[k].superseded(parser.status, parser.toResponse())
+      if dropped:
+        result.reusable = d.h1Discard(parser)
+        dropped = not parser.finished
+      else:
+        h1DrainBody(d, parser, BodySink(nil), result.reusable,
+                    client.config.wantsDecompress, client.config.maxResponseBytes)
       result.reusable = d.finish() and d.sent and result.reusable
+      outcomes[k].resp = if dropped: passed(parser.toResponse())
+                         else: parser.takeResponse()
     except CatchableError as e:
       outcomes[k].error = e
       return (false, e)
-    outcomes[k].resp = parser.takeResponse()
     outcomes[k].arrived = true
     if i < open.high and not (result.reusable and conn.quiet()):
       result.reusable = false
       return
 
 proc transportGroup(client: Navi, items: seq[BatchItem],
-                    members: seq[int]): seq[BatchOutcome] =
+                    members: seq[int], ends: RetryDeadline): seq[BatchOutcome] =
   ## Raw transport for one origin's requests (no policy). Multiplexes over a single h2
   ## connection when negotiated, else runs them one after the other on a kept http/1.1
   ## connection. Every request ends with a response or an error.
@@ -132,6 +186,8 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
   let deadline = deadlineAfter(budgetMs)
   var open: seq[int]
   for k in 0 ..< members.len: open.add k
+  var gates: seq[SinkGate]
+  for m in members: gates.add client.gateOf(items[m], ends)
   var firstTry = true
 
   while open.len > 0:
@@ -163,8 +219,8 @@ proc transportGroup(client: Navi, items: seq[BatchItem],
                              client.config.h2ConnWindow)
           pc.transport.sendAll(pc.h2.preamble())
         (reusable, fault) =
-          if pc.h2 != nil: client.runH2(pc, not pooled, items, members, open, result)
-          else: client.runH1(pc.transport, items, members, open, result)
+          if pc.h2 != nil: client.runH2(pc, not pooled, items, members, open, gates, result)
+          else: client.runH1(pc.transport, items, members, open, gates, result)
       finally:
         if not (reusable and pushIdle(client.pool, key, pc)): pc.transport.close()
     except CatchableError as e: fault = e
@@ -256,7 +312,7 @@ proc parallel*(client: Navi, targets: openArray[string]): seq[Response] =
       for m in members:
         pending[m].req.deadlineMs =
           effectiveAttemptMs(deadline.attemptBudgetMs, attemptEnds.attemptBudgetMs)
-      var raw = client.transportGroup(pending, members)
+      var raw = client.transportGroup(pending, members, deadline)
       for m in members: pending[m].attemptMs = attemptEnds.attemptBudgetMs
       for k in 0 ..< members.len:
         var item = pending[members[k]]

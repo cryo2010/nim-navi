@@ -39,6 +39,7 @@ CHRONOS = "src/navi/backend/quic_chronos.nim"
 LIFETIME = "src/navi/backend/lifetime.nim"
 TIMING = "src/navi/backend/timing.nim"
 ALTSVC = "src/navi/core/altsvc.nim"
+GATE = "src/navi/core/sinkgate.nim"
 SYNC_CLIENT = "src/navi.nim"
 ASYNC_WS = "src/navi/private/impl_ws.nim"
 SYNC_STREAM = "src/navi/private/stream_download.nim"
@@ -301,6 +302,8 @@ HOSTILE = [
      "  if (s.fields <= kMaxFields) return true;\n", "  return true;\n", ["testFatFields"]),
     ("a response that is too large is read to its end", CPP,
      "{ return s.done || s.too_large; }", "{ return s.done; }", ["testCappedDrip", "testCapChanges"]),
+    ("the body of a response that is not the last is read to its end", GATE,
+     "  mayRepeat(g, status) and supersedes(g, head)\n", "  false\n", ["testPassedBodies"]),
     ("a connection without a stream left is kept", CPP,
      "|| used_up(c) ||\n         c->idled", "||\n         c->idled",
      where(["testUsedUp"], backends=("asyncdispatch", "chronos"))),

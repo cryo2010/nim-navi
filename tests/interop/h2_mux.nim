@@ -19,6 +19,14 @@ proc newClient(): Navi =
 
 proc logged(line: string): int = readFile(getEnv("NAVI_H2_LOG")).splitLines.countIt(it == line)
 
+template comesTrue(what: untyped): bool =
+  ## Whether `what` holds before long, however slow the machine is.
+  var tries = 0
+  while tries < 1000 and not what:
+    await pause(10)
+    inc tries
+  what
+
 proc outcome(asked: Future[Response]): Future[string] {.async.} =
   try: result = $(await asked).status
   except CatchableError as e: result = $e.name
@@ -37,42 +45,41 @@ proc closing(path: string) {.async.} =
   ## Two requests are under way on a connection that takes no new ones, because the server
   ## refused one on it or sent a GOAWAY. `close` ends them as well.
   let api = newClient()
+  let begun = logged("processed /hold")
   let held = [outcome(api.get("https://" & address("/hold"))),
               outcome(api.get("https://" & address("/hold")))]
-  await pause(300)
+  doAssert comesTrue(logged("processed /hold") == begun + 2)
   doAssert (await api.get("https://" & address(path))).status == 200
   await pause(50)
   doAssert (await api.get("https://" & address("/refuse"))).status == 200
   let before = logged("closed")
   await api.close()
   for h in held:
-    await pause(50)
-    doAssert h.finished, path & ": a request outlived the client"
+    doAssert comesTrue(h.finished), path & ": a request outlived the client"
     doAssert (await h) == "ClientClosedError"
-  await pause(200)
-  doAssert logged("closed") == before + 2, path & ": " & $(logged("closed") - before)
+  doAssert comesTrue(logged("closed") == before + 2), path & ": " & $(logged("closed") - before)
   echo "ok: close ends the connections that ", path, " left behind"
 
 when defined(useChronos):
   proc cancelledClose() {.async.} =
-    ## The peer reads nothing at first, so `close` would wait for its goodbye when it is cancelled.
+    ## The peer reads nothing until it is told to, so `close` waits for its goodbye when it
+    ## is cancelled.
     let api = newClient()
+    let reads = getEnv("NAVI_H2_LOG") & ".reads"
+    removeFile(reads)
     let before = logged("closed")
     for _ in 1 .. 5:
       let ws = await api.websocket("wss://" & address("/ws"))
       let sending = ws.send(repeat('x', 24 shl 20))
       await pause(100)
       let closing = ws.close()
-      await pause(20)
       doAssert not closing.finished
-      for _ in 1 .. 2:                       # it may have several things to wait for
-        closing.cancelSoon()
-        await pause(20)
-      doAssert closing.finished
+      closing.cancelSoon()
+      doAssert comesTrue(closing.finished)
       try: await sending
       except CatchableError: discard
-    await pause(2500)
-    doAssert logged("closed") == before + 5, $(logged("closed") - before)
+    writeFile(reads, "")
+    doAssert comesTrue(logged("closed") == before + 5), $(logged("closed") - before)
     await api.close()
     echo "ok: a cancelled close still closes the connection"
 

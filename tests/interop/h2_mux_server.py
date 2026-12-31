@@ -5,9 +5,10 @@ POST /early    answers in full while the body is still coming, stops reading, an
 /refuse        refuses the stream on the first connection that asks, else 200.
 /last          200, with a GOAWAY that lets the streams under way finish.
 /hold          is never answered.
-CONNECT        accepts a WebSocket (RFC 8441) and reads nothing for a second.
+CONNECT        accepts a WebSocket (RFC 8441) and reads nothing until the file <log>.reads exists.
 Appends one line to the log for each request it processes, and for each closed connection.
 """
+import os
 import socket
 import ssl
 import struct
@@ -97,7 +98,8 @@ def serve(raw):
                     early = sid
                 elif path == "websocket":
                     conn.sendall(frame(HEADERS, END_HEADERS, sid, STATUS_200))
-                    time.sleep(1)
+                    while not os.path.exists(log + ".reads"):
+                        time.sleep(0.01)
                     while conn.recv(1 << 16):
                         pass
                     raise EOFError

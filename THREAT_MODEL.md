@@ -259,6 +259,9 @@ indefinitely, or spin.
 - **`Retry-After` tarpit.** A `Retry-After` value is honored but clamped to
   `retry.maxDelay` (10 s default), so a server cannot park the client for hours
   (`src/navi/core/retry.nim`).
+- **A redirect without an end.** The body of a response that another request follows (a
+  redirect, a digest challenge, a status that is retried) is read for 250 ms and 32 KiB at
+  most, then its connection or stream is dropped (`src/navi/core/sinkgate.nim`).
 - **Stalls.** Per-phase `connect` / `read` / `total` timeouts bound
   establishment, a stall in either direction (no response bytes, or a peer that stops
   taking what is sent), and the whole request. These are

@@ -583,8 +583,29 @@ suite "h1 parse":
         "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n" & chunks)
     check parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n" &
       "Content-Length: 5\r\n\r\nhello").body == "hello"
+    # Nor may anything follow the chunks, not even a coding that changes nothing (#629).
+    for te in ["chunked, identity", "chunked\r\nTransfer-Encoding: identity"]:
+      checkpoint escape(te)
+      expect ValueError:
+        discard parseAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: " & te & "\r\n" & chunks)
     # A response without content is not framed at all.
     check parseAll("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip\r\n\r\n").status == 304
+
+  test "a length next to a Transfer-Encoding does not keep the connection (#629)":
+    for te in ["identity", "", " , Identity"]:
+      checkpoint escape(te)
+      for fields in ["Transfer-Encoding: " & te & "\r\nContent-Length: 5",
+                     "Content-Length: 5\r\nTransfer-Encoding: " & te]:
+        var p = initH1Parser()
+        p.feed("HTTP/1.1 200 OK\r\n" & fields & "\r\n\r\nhello")
+        check p.finished and p.takeResponse().body == "hello"
+        check not p.keepAliveAfter()
+      var p = initH1Parser()               # without a length it ends with the connection
+      p.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: " & te & "\r\n\r\nhello")
+      check not p.finished and p.untilCloseBody
+    var p = initH1Parser()
+    p.feed("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    check p.keepAliveAfter()
 
   test "a response should count as begun from its first byte on (#526)":
     var p = initH1Parser()
