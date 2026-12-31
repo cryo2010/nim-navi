@@ -70,6 +70,62 @@ suite "h2 answers (" & answerBackend & ")":
           check api.outcome("/ok", streamed) == "200 fine"
           await api.close()
 
+  test "a server that stays silent for timeouts.read is a TimeoutError, and not asked again (#619)":
+    scenario:
+      let api = newApi()
+      api.config.retry.limit = 0
+      api.config.timeouts.read = 300
+      for path in ["/silent", "/open"]:          # before the answer, and in the middle of it
+        for streamed in [false, true]:
+          for verb in [GET, POST]:
+            checkpoint path & ", streamed: " & $streamed & " " & $verb
+            check api.outcome("/ok", streamed) == "200 fine"     # a connection in use
+            requests.store(0)
+            var got = ""
+            try:
+              if streamed:
+                let sr = await api.stream(verb, answers & path)
+                try:
+                  while (await sr.readChunk()).len > 0: discard
+                finally: await sr.close()
+              else: discard await api.request(verb, answers & path)
+            except TimeoutError as e: got = e.msg
+            check "read timed out" in got
+            check requests.load == 1
+      requests.store(0)
+      api.config.retry.limit = 1
+      api.config.retry.maxDelay = 1
+      expect TimeoutError: discard await api.get(answers & "/silent")
+      check requests.load == 2                   # `limit` is what allows another attempt
+      await api.close()
+
+  test "a WebSocket send that the peer stalls for timeouts.read is a TimeoutError (#619)":
+    scenario:
+      let api = newApi()
+      api.config.timeouts.read = 300
+      let ws = await api.websocket(answers.replace("https", "wss") & "/deaf-ws")
+      expect TimeoutError: await ws.send('x'.repeat(200_000))
+      await ws.close()
+      await api.close()
+
+  test "timeouts.read does not run while nobody waits for the server":
+    scenario:
+      let api = newApi()
+      api.config.timeouts.read = 500
+      let ws = await api.websocket(answers.replace("https", "wss") & "/echo-ws")
+      connections.store(0)
+      let sr = await api.stream(GET, answers & "/begun")
+      await napMs(1200)
+      when answerBackend != "sync":              # the same connection, and all its time
+        check (await api.get(answers & "/ok")).body == "fine"
+        check connections.load == 1
+        check (await sr.readChunk()) == "fi"
+      await sr.close()
+      await ws.send("still here")
+      check (await ws.receive()).data == "still here"
+      await ws.close()
+      await api.close()
+
   test "content where there can be none is ignored, and the connection stays (#529)":
     scenario:
       for path in ["/204", "/304", "/204-on"]:             # the last one does not end it

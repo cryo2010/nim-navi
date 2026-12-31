@@ -3,6 +3,7 @@
 ## written per backend. See `h2mux_common.nim` for the design.
 
 import std/[deques, monotimes, sequtils, tables]
+from std/strutils import find
 from std/times import inMilliseconds
 import pkg/chronos
 import ../proto/h2/conn
@@ -12,8 +13,8 @@ from ../core/headers import contentEncoding
 import ../core/response          # for ResponseTooLargeError
 import ../core/request           # for BodyProducer
 import ./lifetime                # closedError
-from ./timing import deadlineAfter, handoutMs
-from ./unsent import QuietStep, quietInterval
+from ./timing import deadlineAfter, handoutMs, readTimeoutMsg, remainingMs
+from ./unsent import QuietStep, quietInterval, renew, waitMs
 import ../core/cancel            # for giving a request up
 import ../core/decompress        # for streaming response decompression
 import ./chronos as be           # for Conn / BodySink
@@ -35,7 +36,7 @@ proc yieldTurn(): Future[void] {.async: (raw: true, raises: [CancelledError]).} 
 template detach(task: untyped) = asyncSpawn task
   ## Leave `task` to itself. It has to handle its errors.
 
-proc settles(fut: Future[void], ms: int): Future[bool] =
+proc settles[T](fut: Future[T], ms: int): Future[bool] =
   ## Whether `fut` finishes within `ms`. It is left running if not.
   withinMs(fut, ms)
 
@@ -48,10 +49,8 @@ proc firstOf(ms: int, fut: Future[void]) {.async.} =
   discard await race(timer, fut)
   if not timer.finished: await timer.cancelAndWait()
 
-proc readInGrace(conn: be.Conn, read: Future[string], ms: int): Future[bool] {.async.} =
-  ## Whether `read` finishes within `ms`. If not, the connection is over.
-  result = await withinMs(read, ms)
-  if not result: await read.cancelAndWait()
+proc dropRead(conn: be.Conn, read: Future[string]): Future[void] = read.cancelAndWait()
+  ## Give up a pending read; the connection is over.
 
 template hangUp(mux: untyped) =
   ## End the reader's parked read by closing the transport, which sends what is still

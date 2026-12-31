@@ -207,6 +207,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   request on the connection. It now raises `HeaderTooLargeError`, as over HTTP/1.1 and
   HTTP/3, and the connection goes on. One of more than 1 MiB still ends the connection, and
   so does an endless run of empty CONTINUATION frames, which had no limit.
+- **HTTP/2, async clients: an expired `timeouts.read` is a `TimeoutError` (#619).** It was a
+  `KeepAliveRaceError`, or an `IOError` once the response had begun, and with
+  `retry.limit = 0` an idempotent request was silently sent again. As over HTTP/1.1, only
+  `retry.limit` now allows another attempt. A WebSocket send that it ends raises
+  `TimeoutError` too. The limit runs only while somebody waits for the server: it no longer
+  ends a WebSocket or a download that nobody reads from just now, nor cuts short a request
+  that starts on a connection which had been silent for a while.
 - **Requests that share a connect which fails no longer stall the event loop (#618).** All got
   the same exception object, and its trace grew with each: with asyncdispatch 1000 requests
   took over 6 seconds. Each now gets an error of its own, over HTTP/3 as well.

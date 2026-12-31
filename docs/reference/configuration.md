@@ -65,7 +65,7 @@ In milliseconds; `0` disables one. See [Timeouts](/guide/timeouts).
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `timeouts.connect` | `int` | `0` | Name lookup, TCP connect and TLS handshake. |
-| `timeouts.read` | `int` | `0` | Waiting for data, or for the peer to take some. On HTTP/2 it bounds the whole connection. |
+| `timeouts.read` | `int` | `0` | Waiting for data, or for the peer to take some. On HTTP/2 the expiry ends the whole connection. |
 | `timeouts.attempt` | `int` | `0` | One attempt. Retryable. |
 | `timeouts.total` | `int` | `0` | The whole request, with retries and redirects. |
 | `timeouts.h2KeepAlive` | `int` | `20000` | [PING interval](/guide/connection-pool#http-2-keepalive) of an HTTP/2 connection with running requests. asyncdispatch and chronos only. |
