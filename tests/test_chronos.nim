@@ -5,9 +5,13 @@ import std/[strutils, json]
 import pkg/chronos
 import navi/chronos
 import navi/core/pool      # for pool.idleCount in the streaming lifecycle tests
+from std/os import sleep
 import ./support
 
 suite "chronos entry end to end":
+  test "the names that navi exports should leave std/os usable (#676)":
+    check compiles(sleep(1))
+
   test "the chronos client should return a parsed response for a GET to localhost":
     var port = 0
     var th: Thread[ServerCtx]

@@ -30,7 +30,8 @@ when defined(naviHttp3):
   from navi/backend/timing import readTimeoutMsg, writeTimeoutMsg
 
 claimEntry("navi/chronos")
-export public, chronos
+export public
+export chronos except sleep     # which would clash with that of std/os (#676)
 
 # --- per-backend prelude (provides what the shared body below relies on) ---
 

@@ -21,7 +21,7 @@ proc slow(running, peak: ref int): NaviMiddleware =
   result = proc(ctx: NaviContext): Future[void] {.async.} =
     inc running[]
     peak[] = max(peak[], running[])
-    await sleep(5)
+    await sleepAsync(5)
     dec running[]
     await ctx.next()
 
@@ -121,7 +121,7 @@ suite "waiting middleware (" & mwBackendName & ")":
       var all = @[await second]
       for _ in 0 ..< 100:
         if left[] > 0: break
-        await sleep(10)
+        await sleepAsync(10)
       all.add "left " & $left[]
       gate.complete()
       all.add await first

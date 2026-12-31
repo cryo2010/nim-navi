@@ -79,7 +79,7 @@ proc late(ms: int): NaviMiddleware =
   when mwBackendName == "sync":
     result = proc(ctx: NaviContext) = (sleep(ms); ctx.next())
   else:
-    result = proc(ctx: NaviContext) {.async.} = (await sleep(ms); await ctx.next())
+    result = proc(ctx: NaviContext) {.async.} = (await sleepAsync(ms); await ctx.next())
 
 suite "next (" & mwBackendName & ")":
   test "a second call runs the same middleware again":

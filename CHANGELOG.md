@@ -1043,6 +1043,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   `tests/packaging/pins.py` finds pins that are missing or disagree, commands that are not
   on a list of what may fetch, and tags that upstream has moved; it also moves the pins.
   How they are kept current is in TESTING.md (#486).
+- **`navi/asyncdispatch` and `navi/chronos` no longer export `sleep`.** It clashed with the
+  one of `std/os`, so a program that called `sleep` stopped compiling once it imported navi.
+  In an async proc write `sleepAsync`, which both frameworks have (#676).
 
 ### Removed
 - **The badssl.com checks** (`tests/interop/badssl.nim`, `nimble badssl`, and the
