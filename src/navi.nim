@@ -551,7 +551,7 @@ proc runRest(ctx: NaviContext) =
     inc ctx.idx
     ctx.told = false
     try: ctx.chain[at](ctx)
-    except CallEnded: raise ctx.ended
+    except CallEnded: raise ctx.ended.again
     finally: ctx.idx = at
 
 proc next*(ctx: NaviContext) =
@@ -581,9 +581,8 @@ proc next*(ctx: NaviContext) =
           newException(RequestCancelledError, "navi: request cancelled")
         else: newException(TimeoutError, "navi: request timed out after " &
                                          $ctx.settings[].totalMs & " ms")
-    if told: {.cast(raises: [CatchableError]).}:
-      raise newException(CallEnded, "navi: the call is over")
-    raise ctx.ended
+    if told: raise newException(CallEnded, "navi: the call is over")
+    raise ctx.ended.again          # the middleware may be handling it
   finally: ctx.told = ctx.ended != nil
 
 proc run(ctx: NaviContext) =
@@ -591,7 +590,7 @@ proc run(ctx: NaviContext) =
   try: ctx.next()
   except CatchableError:
     if ctx.ended == nil: raise
-  if ctx.ended != nil: raise ctx.ended
+  if ctx.ended != nil: raise ctx.ended.again
 
 proc wrapSink(s: GatedBodySink, gate: SinkGate): BodySink =
   ## Adapt a caller's gated sink into the internal `BodySink` the engine drains into:
