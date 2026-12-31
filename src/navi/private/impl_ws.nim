@@ -425,7 +425,7 @@ when defined(naviHttp3):
         "allow H1 or H2 in config.http")
     # WS frames stream via read_body, so no buffered body cap.
     let limit = initWsH3Limit(client.config.connectMs, client.config.readMs,
-                              client.config.totalMs)
+                              client.config.streamMs)
     let qc = try: await openQuicConn(u.host, u.port, u.host, client.config.tls,
                                      limit.budgetMs, 0, u.authority)
              except QuicError as e: raise limit.openFailure(e)
@@ -475,24 +475,26 @@ proc websocket*(client: Navi, url: string,
   ## `wss` uses TLS. The transport follows `config.http`: h1 Upgrade (RFC 6455) is
   ## used whenever H1 is allowed (the universal path); to tunnel over Extended
   ## CONNECT instead, exclude H1 -- `config.http = {H2}` for h2 (RFC 8441) or
-  ## `{H3}` for h3 (RFC 9220, needs `-d:naviHttp3`). The whole open is bounded by
-  ## `timeout`. Use `send`, `receive`, and `close`.
+  ## `{H3}` for h3 (RFC 9220, needs `-d:naviHttp3`). Use `send`, `receive`, and
+  ## `close`.
   ##
   ## `maxMessageBytes` caps a reassembled message: as soon as a frame's header goes past it
   ## `receive` closes with 1009 and raises `WsMessageTooLarge`. Set it for untrusted
   ## servers, since a peer can otherwise grow one message without bound via continuation
   ## frames: with 0 only a single frame is limited, to 64 MiB. `stream()` has no limit.
   ##
-  ## `config.timeouts.total` bounds the open, then each send; `timeouts.read` bounds a
-  ## wait for data, and a send the peer takes nothing of. A send that times out raises
-  ## `TimeoutError` and ends the WebSocket.
+  ## `config.timeouts.total` and `timeouts.attempt` bound the open, whichever is shorter,
+  ## and `total` then each send; `timeouts.read` bounds a wait for data, and a send the
+  ## peer takes nothing of. A send that times out raises `TimeoutError` and ends the
+  ## WebSocket.
   ##
   ## `keepAlive` (ms, 0 = off) sends a ping after that long with no data *while a
   ## `receive` is in progress*, and raises `TimeoutError` (closing the connection) if
   ## another interval passes with still nothing back -- so a dead peer is detected
   ## instead of awaiting forever.
-  let abort = newAbort(client.config.totalMs, nil)
-  result = await guard(client.config.totalMs,
+  let openMs = client.config.streamMs
+  let abort = newAbort(openMs, nil)
+  result = await guard(openMs,
     doWebsocket(client, url, headers, maxMessageBytes, keepAlive, abort), nil, abort)
 
 proc send*(ws: WebSocket, data: string, binary = false): Future[void] {.async.} =

@@ -1,6 +1,7 @@
 ## Failing connects on asyncdispatch; see dead_address_spec.nim.
 import unittest
-import std/[nativesockets, net, strutils]
+import std/[monotimes, nativesockets, net, strutils]
+from std/times import inMilliseconds
 import navi/asyncdispatch
 
 const backendName = "asyncdispatch"

@@ -687,8 +687,8 @@ api.config.timeouts.total   = 30_000  # whole request, including retries/redirec
 - **read** on a WebSocket ends a `receive` when nothing has arrived for that long, however much you send in the meantime. Nothing is lost by that, and the WebSocket stays open: the next `receive` goes on where this one stopped. (Over h2 on the async clients the bound is the connection's, which ends.)
 - Every timeout is cut to about 24 days, so a very large number means "practically never"; a negative one is `0`, no limit.
 - **read** is one bound per *connection* on HTTP/2, taken from the config that opened it: a whole `read` with no inbound bytes means the peer has gone dark, so the connection is retired and its in-flight requests are replayed on a fresh one, or raise `TimeoutError` on the sync client, where a connection has one request at a time (which is also why an `sse()` stream, which runs with no read bound, gets its own h2 connection rather than riding your requests' -- see [Server-Sent Events](#server-sent-events)). A peer that answers HTTP/2 PINGs but never the request is caught by **total** or **attempt**.
-- Over HTTP/3, **connect** bounds the QUIC handshake. Without it the handshake may take half of what **attempt** and **total** leave, so that a request on a network that drops UDP can still fall back to h2/h1 in time, and 30 seconds if neither is set. **read** does not bound a handshake, on TCP or QUIC. The open of a WebSocket over HTTP/3, with the server's answer, gets **connect** or **total**, whichever is less, and **read** bounds each wait for the server after the handshake.
-- **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal).
+- Over HTTP/3, **connect** bounds the QUIC handshake. Without it the handshake may take half of what **attempt** and **total** leave, so that a request on a network that drops UDP can still fall back to h2/h1 in time, and 30 seconds if neither is set. **read** does not bound a handshake, on TCP or QUIC. The open of a WebSocket over HTTP/3, with the server's answer, gets the least of **connect**, **attempt** and **total**, and **read** bounds each wait for the server after the handshake.
+- **total** and **attempt** are enforced on all four clients (an **attempt** timeout is retryable; a **total** timeout is terminal). Both also bound the opening of a `websocket()`, which is a single attempt.
 - On `navi/js` only **total** and **attempt** apply, since `fetch` hides the connect/read phases. **total** covers all of a call there too: middleware, a producer that is drained first, retries with their backoff, and the opening of a `websocket()`.
 
 All raise `TimeoutError`. A timed-out phase on the async clients ends the in-flight operation: its HTTP/1.1 connection is closed, its HTTP/2 stream is reset, and nothing more of the request is sent. After an **attempt** timeout, new requests, the retry included, no longer use that HTTP/2 or HTTP/3 connection, since its server may be stuck; what others have under way on it can finish. What the server had received by then it may still act on. A connect that several requests to one origin are waiting for goes on for the others.
@@ -1253,6 +1253,8 @@ config values do not apply, since an SSE stream is long-lived: `maxResponseBytes
 `timeouts.total` and `timeouts.attempt` are off on every client, and `timeouts.read` goes to 0 on the
 async clients (on the **sync** client it is instead set *from* `idleTimeoutMs`, since
 a blocking read needs a socket-level bound to come back from a wedged server).
+`timeouts.connect` applies, and so does `idleTimeoutMs` to the whole opening: `sse()`
+raises a `TimeoutError` when either expires.
 
 **HTTP/2 is the exception to the sharing.** An h2 connection carries a single read
 bound for every stream on it, and `timeouts.read` is how navi notices a peer that has

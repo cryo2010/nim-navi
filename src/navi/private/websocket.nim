@@ -270,7 +270,7 @@ proc websocketH1(client: Navi, u: Url, headers: Headers,
   ## WebSocket over an HTTP/1.1 Upgrade (RFC 6455): the universal transport.
   var conn = connect(u.host, u.port, u.isTls, client.config.tls,
                      tunnelProxy(client.config, u), @[],
-                     client.config.connectMs, client.config.readMs, client.config.totalMs)
+                     client.config.connectMs, client.config.readMs, client.config.streamMs)
   # Close the connection unless the handshake completes -- a send/recv error mid
   # handshake would otherwise leak the socket (and its SSL_CTX for wss).
   var handshakeOk = false
@@ -323,7 +323,7 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   client.config.checkH2Windows()
   var conn = connect(u.host, u.port, u.isTls, client.config.tls,
                      tunnelProxy(client.config, u), @["h2", "http/1.1"],
-                     client.config.connectMs, client.config.readMs, client.config.totalMs)
+                     client.config.connectMs, client.config.readMs, client.config.streamMs)
   var handshakeOk = false
   defer:
     if not handshakeOk:
@@ -418,7 +418,7 @@ when defined(naviHttp3):
       let (pump, status, fields) = openWsH3(u.host, u.port, u.host, client.config.tls,
                                     u.requestTarget,
                                     wsExtraFields(headers), client.config.connectMs,
-                                    client.config.readMs, client.config.totalMs,
+                                    client.config.readMs, client.config.streamMs,
                                     u.authority)
       try:
         if status < 200 or status >= 300:  # RFC 9220 / 8441 5: any 2xx accepts it
@@ -448,9 +448,10 @@ proc websocket*(client: Navi, url: string, headers = initHeaders(),
   ## servers, since a peer can otherwise grow one message without bound via continuation
   ## frames: with 0 only a single frame is limited, to 64 MiB. `stream()` has no limit.
   ##
-  ## `config.timeouts.total` bounds the open, then each send; `timeouts.read` bounds a
-  ## `receive` with nothing arriving and a send the peer takes nothing of. A send that
-  ## times out raises `TimeoutError` and ends the WebSocket.
+  ## `config.timeouts.total` and `timeouts.attempt` bound the open, whichever is shorter,
+  ## and `total` then each send; `timeouts.read` bounds a `receive` with nothing arriving
+  ## and a send the peer takes nothing of. A send that times out raises `TimeoutError` and
+  ## ends the WebSocket.
   ##
   ## `keepAlive` (ms, 0 = off) sends a ping after that long with no data *while a
   ## `receive` is in progress*, and raises `TimeoutError` (closing the connection) if

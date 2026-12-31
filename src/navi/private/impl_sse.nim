@@ -51,12 +51,8 @@ proc openConn(s: SseStream, abort: CancelToken): Future[void] {.async.} =
   let lid = s.parser.lastEventId()
   if lid.len > 0: h["last-event-id"] = lid
   # `idleTimeoutMs` bounds the open: the view has no total timeout.
-  let handle =
-    try: await s.client.openWithin(s.idleTimeoutMs, s.verb, s.target, h, s.params,
-                                   abort, toBody(s.body))
-    except TimeoutError:
-      raise newException(IOError, "navi: SSE connect timed out after " &
-                         $s.idleTimeoutMs & " ms")
+  let handle = await s.client.openWithin(s.idleTimeoutMs, s.verb, s.target, h, s.params,
+                                         abort, toBody(s.body))
   handle.cancel = s.cancel         # what ends the reads
   if s.closed:                     # while it was opening
     await handle.close()
@@ -128,8 +124,8 @@ proc sse*(client: Navi, target: string, verb = GET,
   ##   what that connection was opened with.
   ## * `decompress` is likewise fixed per shared h2/h3 connection, so a stream riding
   ##   one another stream opened decodes (or does not) as that connection was opened.
-  ## * `timeouts.connect` is NOT overridden; the whole (re)open is instead bounded by
-  ##   `idleTimeoutMs` below, which is the smaller bound in practice.
+  ## * `timeouts.connect` is NOT overridden, and applies beside `idleTimeoutMs` below, which
+  ##   bounds the whole (re)open. Either raises a `TimeoutError` from the first open.
   ##
   ## `idleTimeoutMs` bounds how long a single read or (re)open may block before the
   ## stream is treated as wedged and reconnected (resending Last-Event-ID), so a

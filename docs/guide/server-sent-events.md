@@ -83,7 +83,8 @@ nothing, so leave out the `await`.
 ## Limits and timeouts
 
 An event stream is open-ended, so four settings of the client do not apply to it: `maxResponseBytes`,
-`timeouts.total`, `timeouts.attempt` and `timeouts.read`. `idleTimeoutMs` takes over from the last one. A single event is capped at
+`timeouts.total`, `timeouts.attempt` and `timeouts.read`. `idleTimeoutMs` takes over from the last one, and also
+bounds the opening, beside `timeouts.connect`: when either expires, `sse()` raises a `TimeoutError`. A single event is capped at
 16 MiB. To bound a whole stream, count in your loop.
 
 The rest of the client's live configuration does apply.

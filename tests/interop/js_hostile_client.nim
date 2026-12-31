@@ -257,6 +257,12 @@ proc endings() {.async.} =                   # #580, #581
       api.close()
       discard failure(ClientClosedError): discard await pending
     else: discard failure(TimeoutError): discard await pending
+  block:                                     # `attempt` bounds that as well (#633)
+    let api = newNavi()
+    api.config.timeouts.attempt = 40
+    api.config.timeouts.total = 20_000
+    let why = failure(TimeoutError): discard await api.websocket("ws://" & Host & "/silent")
+    doAssert " 40 ms" in why, why
   await closed("waiting")
   let sr = await newNavi().stream.get(Base & "/endless?connection:%20close")
   await sr.close()
@@ -270,7 +276,7 @@ proc endings() {.async.} =                   # #580, #581
 
 proc eventStreams() {.async.} =              # #585
   let api = newNavi()
-  let why = failure(IOError):
+  let why = failure(TimeoutError):
     discard await api.sse(Base & "/silent", idleTimeoutMs = 50)
   doAssert "timed out" in why, why
   block:                                     # silence: raise, or connect again
