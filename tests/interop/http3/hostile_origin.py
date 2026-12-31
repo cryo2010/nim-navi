@@ -468,6 +468,7 @@ class Relay(asyncio.DatagramProtocol):
         self.origin, self.share = origin, share
         self.random = random.Random(483)
         self.clients = {}
+        self.turn = asyncio.Lock()
 
     def connection_made(self, transport):
         self.transport = transport
@@ -484,8 +485,16 @@ class Relay(asyncio.DatagramProtocol):
                 asyncio.get_running_loop().create_datagram_endpoint(
                     lambda: self.Back(self, client), remote_addr=self.origin))
         back, _ = await asyncio.shield(self.clients[client])
-        if asyncio.get_running_loop().time() >= lossless_again and not self.loses():
-            back.sendto(data)
+        if self.share:
+            if not self.loses():
+                back.sendto(data)
+            return
+        # One after the other: the origin has read a datagram, and may have asked for what
+        # follows to be lost, before the next one gets to it.
+        async with self.turn:
+            if asyncio.get_running_loop().time() >= lossless_again:
+                back.sendto(data)
+                await asyncio.sleep(0.001)
 
 
 async def answer_tcp(port, reader, writer):
