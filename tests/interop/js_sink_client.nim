@@ -8,7 +8,10 @@
 ##   4. delivery rule: a 503-then-200 (retry) delivers only the final 200 body.
 ##   5. throw + non-2xx: a 404 never calls the sink and raises HttpError.
 ##   6. stream() cancelled while its body producer runs sends nothing.
+##   7. the headers are those of the body handed out: fetch decodes it, but leaves the
+##      Content-Encoding and the Content-Length of the encoded one in them.
 
+import std/strutils
 import navi/js
 
 const base = "http://127.0.0.1:9522"
@@ -90,6 +93,48 @@ proc cancelledProducer(): Future[void] {.async.} =
   doAssert cancelled, "the request went out in spite of the cancellation"
   echo "OK: a cancelled producer sends nothing"
 
+proc headersFitBody(): Future[void] {.async.} =
+  const plain = """{"ok":true}"""
+  let api = newNavi()
+  proc shown(h: Headers): string =
+    h.get("content-encoding", "none") & " " & h.get("content-length", "none")
+  proc get(verb: HttpVerb, codings, how: string): Future[(string, string)] {.async.} =
+    let url = base & "/coded/200/" & codings
+    var got = ""
+    let sink = proc(data: seq[byte]): Future[bool] {.async.} =
+      got.add bytesToStr(data); return true
+    case how
+    of "buffered":
+      let res = await api.request(verb, url)
+      return (res.headers.shown, res.body)
+    of "sunk":
+      let res = await api.request(verb, url, sink = sink)
+      return (res.headers.shown, got)
+    else:
+      let sr = await api.stream(verb, url)
+      let headers = sr.headers.shown
+      sr.each(chunk): got.add bytesToStr(chunk)
+      return (headers, got)
+  for how in ["buffered", "sunk", "streamed"]:
+    let size = if how == "buffered": $plain.len else: "none"
+    for codings in ["gzip", "gzip,br"]:
+      let got = await get(GET, codings, how)
+      doAssert got == ("none " & size, plain), how & " " & codings & ": " & got[0]
+    # What fetch does not know it leaves as it is. Whether it knows zstd depends on the
+    # runtime, so only this is certain: a body with the label is encoded, one without is not.
+    let unknown = await get(GET, "gzip,foo", how)
+    doAssert unknown[0] == "gzip,foo 11", how & " unknown: " & unknown[0]
+    let zstd = await get(GET, "zstd", how)
+    doAssert (zstd[1] == plain) == zstd[0].startsWith("none"), how & " zstd: " & zstd[0]
+    let head = await get(HEAD, "gzip", how)
+    doAssert head[0].startsWith("gzip ") and head[1] == "", how & " HEAD: " & head[0]
+  try:
+    discard await api.get(base & "/coded/404/gzip")
+    doAssert false, "expected HttpError"
+  except HttpError as e:
+    doAssert e.response.headers.shown == "none 11" and e.response.body == plain
+  echo "OK: the headers are those of the body that is handed out"
+
 proc main() {.async.} =
   await chunkedDelivery()
   await earlyStop()
@@ -97,6 +142,7 @@ proc main() {.async.} =
   await retryDeliversFinalOnly()
   await throwNeverCallsSink()
   await cancelledProducer()
+  await headersFitBody()
   echo "ALL OK: navi/js response sink"
 
 discard main()

@@ -595,6 +595,7 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   let eff = (if gate.wantsDelivery(snap.httpVersion, snap.status, snap.headers):
                userSink else: BodySink(nil))
   if not eff.isNil:
+    if mux.decodes: snap.headers.markStreamed(snap.status, req.verb)
     try:
       await mux.drainDownload(stream, eff)  # ends the stream on an error of the sink
     except SinkStopSignal:                  # the connection stays up
@@ -614,7 +615,7 @@ proc muxRequest(client: Navi, mux: H2Mux, req: Request,
   except CatchableError as e: raiseUpload(up, e)
   snap.body = move buf
   snap.trailers = initHeaders(stream.trailers)
-  markStreamDecoded(snap)                   # readChunk already decoded content-encoding
+  if mux.decodes: markStreamDecoded(snap)   # readChunk already decoded content-encoding
   return reply(move snap)
 
 proc h1OnConn(client: Navi, conn: Conn, origin: string, req: Request,

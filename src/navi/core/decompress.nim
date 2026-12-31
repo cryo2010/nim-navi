@@ -7,8 +7,9 @@
 ## are loaded lazily, so `br`/`zstd` decoding requires libbrotlidec/libzstd at
 ## runtime (advertised in Accept-Encoding regardless).
 
-import std/[algorithm, strutils, dynlib]
-import ./headers, ./request, ./response
+import std/[strutils, dynlib]
+import ./headers, ./request, ./response, ./codings
+export markStreamed
 
 when defined(windows):
   const zlibDll = "zlib1.dll"
@@ -398,23 +399,6 @@ proc newStreamDecoder(encoding: string): StreamDecoder =
   else:
     nil
 
-const maxCodings = 5
-  ## Most codings to undo for one body, as in curl. More are an attack: each multiplies the
-  ## work that a few bytes can cause.
-
-proc codingsToUndo(encoding: string): seq[string] =
-  ## The codings that a Content-Encoding names, the last one applied first (RFC 9110 8.4).
-  ## None if there is nothing to undo, or if any is one we cannot decode.
-  for part in encoding.split(','):
-    let e = part.strip.toLowerAscii
-    if e.len == 0 or e == "identity": continue
-    if e notin ["gzip", "x-gzip", "deflate", "br", "zstd"]: return @[]
-    result.add e
-  if result.len > maxCodings:
-    raise newException(ValueError,
-      "navi: more than " & $maxCodings & " content codings on one response")
-  result.reverse()
-
 type CappedDecoder* = object
   ## The decode-and-size-cap dance the engine repeats at every streamed-body read:
   ## pick the decoder once the content-encoding is known, decode each raw chunk step by
@@ -497,10 +481,6 @@ proc streamComplete*(cd: CappedDecoder): bool =
   for layer in cd.layers:
     if layer.state == dsMidMember: return false
   true
-
-proc markDecoded*(resp: var Response) =
-  resp.headers.del("content-encoding")
-  resp.headers["content-length"] = $resp.body.len
 
 proc markStreamDecoded*(resp: var Response) =
   ## Mark a response whose body was ALREADY decoded downstream (the async h2 mux

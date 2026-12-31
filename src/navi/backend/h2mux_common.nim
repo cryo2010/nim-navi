@@ -851,6 +851,9 @@ proc awaitHeaders*(mux: H2Mux, st: H2Stream, abort: CancelToken = nil) {.async.}
   mux.whileWanted(st, abort): awaitHead(st)
   if st.error != nil and not st.headersIn: raise st.error
 
+proc decodes*(mux: H2Mux): bool = mux.decompress
+  ## Whether `readChunk` undoes the content codings.
+
 proc respSnapshot*(st: H2Stream): H2Response = st.resp
   ## Status and headers of a stream once they are in.
 

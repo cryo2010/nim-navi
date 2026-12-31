@@ -436,7 +436,9 @@ template h2Finish*(transport, h2, sid, head, sink, gate, decompress, cap: typed)
       let terminal = h2Terminal(h2, sid, eff.isNil or cd.streamComplete)
       r = toResponse(h2.takeResponse(sid))
       raiseH2Terminal(terminal)
-    if not eff.isNil: r.body = ""        # delivered to the sink
+    if not eff.isNil:
+      r.body = ""                        # delivered to the sink
+      if decompress and gate != nil: r.headers.markStreamed(r.status, gate.hopVerb)
     move r
 
 template h1GatedFinish*(transport, parser, sink, gate, keep,
@@ -466,7 +468,9 @@ template h1GatedFinish*(transport, parser, sink, gate, keep,
         truncated = true
         keep = false                    # a stopped h1 body left bytes on the wire
     var r = parser.takeResponse()
-    if not eff.isNil: r.body = ""        # delivered (or partly delivered) to the sink
+    if not eff.isNil:
+      r.body = ""                        # delivered (or partly delivered) to the sink
+      if decompress: r.headers.markStreamed(r.status, gate.hopVerb)
     if truncated:
       r.trailers = initHeaders()         # trailers are absent on an early stop, even
                                          # when they had already been parsed off the wire
@@ -546,6 +550,7 @@ template drainBuffered*(resp, sink, gate, decompress, cap: typed, pause: untyped
         resp.bodyTruncated = true
         resp.trailers = initHeaders()
       resp.body = ""
+      if decompress: resp.headers.markStreamed(resp.status, gate.hopVerb)
 
 template followRedirects*(client, startReq, resp: typed; asyncStream: typed = nil;
                          userSink: typed = nil; gate: typed = nil;

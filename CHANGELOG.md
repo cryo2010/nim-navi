@@ -211,6 +211,12 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **HTTP/3: a request no longer goes out on a connection that the server has dropped for
   being idle.** It failed after 10 s, and a POST could not be sent again. navi now looks at
   the idle timeout that both sides agreed on before it uses a connection again (#549).
+- **The headers of a decoded body no longer call it encoded.** `stream()` and sinks decode a
+  compressed body, but left the `Content-Encoding` and `Content-Length` of the encoded one in
+  the headers, so whoever passed the response on, such as a gateway, sent plain bytes as
+  gzip, and cut them. Both are now removed, as `Content-Encoding` is for buffered responses.
+  `navi/js` did it for those too, since `fetch` leaves the headers alone. With `decompress`
+  off, a sink over h2 on the async clients keeps them for the body of an `HttpError` (#661).
 - **A sink or body producer of the sync client can use the client.** It did not compile, as
   its calls were declared to raise any `Exception`. `request(GET, url, sink = ...)` no longer
   needs the headers and the body spelled out, and the first streaming example of the README

@@ -172,6 +172,62 @@ suite "streamed responses (" & streamedBackend & ")":
             check api.outcome(origin & path, how) == want
             await api.close()
 
+  test "the headers should be those of the body that is handed out (#661)":
+    # One that passes on both would else call plain bytes gzip, and cut them.
+    proc shown(h: Headers): string =
+      h.get("content-encoding", "none") & " " & h.get("content-length", "none")
+    proc shown(h: Headers, body: string): string =
+      h.shown & (if body == "{\"ok\":true}": " plain" elif body.len > 0: " encoded" else: "")
+    template sent(api: Navi, verb: HttpVerb, url: string, how: How): string =
+      block:
+        var headers: Headers
+        var body = ""
+        try:
+          case how
+          of buffered:
+            let res = await api.request(verb, url)
+            headers = res.headers
+            body = res.body
+          of sunk:
+            headers = (await api.request(verb, url, sink = sinkOf(proc(data: string): bool =
+              body.add data
+              true))).headers
+          of streamed:
+            let sr = await api.stream(verb, url)
+            headers = sr.headers
+            while true:
+              let piece = await sr.readChunk()
+              if piece.len == 0: break
+              body.add piece
+            check sr.headers.shown == headers.shown
+            await sr.close()
+        except HttpError as e:
+          headers = e.response.headers
+          body = e.response.body
+        headers.shown(body)
+    scenario:
+      for origin in origins:
+        let api = newApi()
+        let raw = newApi()           # another client, as an h2 connection keeps to one way
+        raw.config.decompress = false
+        let coded = "gzip, br " & $stackedSize
+        for how in How:
+          checkpoint origin & " " & $how
+          let size = if how == buffered: "11" else: "none"     # of what is yet to come
+          for path in ["/sized", "/stacked", "/stacked-lines"]:
+            check api.sent(GET, origin & path, how) == "none " & size & " plain"
+          check api.sent(GET, origin & "/unknown", how) in
+            ["gzip, compress none encoded", "gzip, compress 8 encoded"]
+          check api.sent(HEAD, origin & "/sized", how) == coded
+          # An error has the whole body, however it was asked for.
+          if how != streamed:
+            check api.sent(GET, origin & "/refused", how) == "none 11 plain"
+          check raw.sent(GET, origin & "/sized", how) == coded & " encoded"
+          if how != streamed:
+            check raw.sent(GET, origin & "/refused", how) == coded & " encoded"
+        await api.close()
+        await raw.close()
+
   test "maxResponseBytes should count decoded bytes only (#564)":
     scenario:
       for origin in origins:

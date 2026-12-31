@@ -11,7 +11,7 @@ when not defined(js):
 
 import std/[asyncjs, jsffi]
 from std/strutils import cmpIgnoreCase
-import ../core/[headers, url, request, response, sinkgate]
+import ../core/[headers, url, request, response, sinkgate, codings]
 import ./[jserrors, jsscope]
 export jsscope.sleep
 
@@ -166,6 +166,7 @@ type Fetched* = ref object
   scope: Scope                ## what it is part of; its end aborts it
   hook: int
   controller: JsObject        ## its AbortController
+  verb: HttpVerb
   cap: int                    ## bytes the body may have after decoding; 0 = no limit
   seen: float                 ## bytes so far; an `int` has 32 bits
   reader: JsObject            ## the reader of its body, from the first `pull` on
@@ -183,7 +184,7 @@ proc open*(req: Request, scope: Scope, follow: bool, cap: int): Future[Fetched] 
   ## more than `cap` bytes of the body (0 = no limit) raises `ResponseTooLargeError`.
   let controller = newAbortController()
   let init = buildInit(req, signalOf(controller), follow)
-  let f = Fetched(scope: scope, controller: controller, cap: cap)
+  let f = Fetched(scope: scope, controller: controller, verb: req.verb, cap: cap)
   # At once if the scope has ended: `fetch` then sends nothing.
   f.hook = scope.onEnd(proc () {.gcsafe, raises: [].} = controller.abort())
   try: f.res = await fetch(cstring(req.url.absoluteTarget), init)
@@ -194,11 +195,29 @@ proc open*(req: Request, scope: Scope, follow: bool, cap: int): Future[Fetched] 
     rethrow e
   return f
 
+proc decodesZstd(): bool {.importjs: """(() => {
+  const [major, minor] = (globalThis.process?.versions?.undici ?? '99.0').split('.').map(Number);
+  return major > 7 || major === 7 && minor >= 16;
+})(@)""".}
+  ## Node decodes it from some version on, whether it asked for it or not. Others that
+  ## do not know it do not ask for it.
+
+proc isDecoded(f: Fetched, headers: Headers): bool =
+  ## Whether the runtime undoes the Content-Encoding, which it leaves in the headers. It
+  ## knows the same codings as the native clients, or none of a list that has another.
+  let codings =
+    try: codingsToUndo(headers.contentEncoding)
+    except ValueError: return false
+  codings.len > 0 and ("zstd" notin codings or decodesZstd())
+
 proc head*(f: Fetched): Response =
-  ## The status and the headers, with an empty body.
-  initResponse(f.res["status"].to(int), $f.res["statusText"].to(cstring),
-               "",                    # fetch does not expose the negotiated version
-               readHeaders(f.res), "")
+  ## The status and the headers, with an empty body. The headers are those of the decoded
+  ## body, as on the native clients.
+  result = initResponse(f.res["status"].to(int), $f.res["statusText"].to(cstring),
+                        "",           # fetch does not expose the negotiated version
+                        readHeaders(f.res), "")
+  if f.isDecoded(result.headers):
+    result.headers.markStreamed(result.status, f.verb)
 
 proc redirected*(f: Fetched): bool = f.res["redirected"].to(bool)
   ## Whether `fetch` has followed a redirect to get this response.
@@ -280,4 +299,5 @@ proc receive*(f: Fetched, userSink: BodySink = nil,
     await f.eachChunk(proc (chunk: JsObject): Future[void] {.async.} =
       chunks.push(chunk))
     response.body = joinBytes(chunks).asString
+    if response.body.len > 0 and f.isDecoded(readHeaders(f.res)): response.markDecoded()
   return response

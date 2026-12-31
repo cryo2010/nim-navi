@@ -44,6 +44,7 @@ type
       when defined(naviHttp3):
         qc: QuicConn      ## the shared h3 connection (stays live for reuse)
         h3sid: int64           ## our QUIC stream on it
+        encoding: string       ## the Content-Encoding, which `resp` may no longer have
       else: discard
   StreamResponse* = ref StreamResponseObj
 
@@ -137,7 +138,7 @@ proc openH2(client: Navi, mux: H2Mux, req: Request, up: StreamUpload,
   return StreamResponse(kind: skH2, mux: mux, stream: stream,
     guard: muxGuard(mux, stream, up),
     resp: toResponse(stream.respSnapshot), client: client, key: origin, up: up,
-    decompress: decompress, cap: cap, capped: initCappedDecoder(decompress, cap))
+    decompress: mux.decodes, cap: cap, capped: initCappedDecoder(decompress, cap))
 
 proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
                     source: StreamSource): Future[StreamResponse] {.async.} =
@@ -194,9 +195,11 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
             try:
               let (status, hdrs) = await qc.awaitHeaders(sid)
               client.reportH3(qc, req, since)
+              let headers = initHeaders(hdrs)
               return StreamResponse(kind: skH3, qc: qc, h3sid: sid,
+                encoding: headers.contentEncoding,
                 guard: quicGuard(qc, sid, up),
-                resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
+                resp: initResponse(status, "", "HTTP/3", headers, ""),
                 client: client, key: origin, up: up,
                 decompress: client.config.wantsDecompress,
                 cap: client.config.maxResponseBytes,
@@ -346,6 +349,7 @@ proc streamOpen(client: Navi, req: Request, source: StreamSource,
       answered = false
       inc hops
     else:
+      if handle.decompress: handle.resp.headers.markStreamed(handle.status, rreq.verb)
       return handle
 
 proc openWithin(client: Navi, openMs: int, verb: HttpVerb, target: string,
@@ -579,7 +583,7 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
               raise newException(IOError, truncatedBodyErr)
             sr.resp.trailers = initHeaders(trailers)
             return ""
-          sr.capped.feed(raw, sr.resp.headers.contentEncoding)
+          sr.capped.feed(raw, sr.encoding)
       else: discard
   except CatchableError as e:
     raiseCancellation(e)

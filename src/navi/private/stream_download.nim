@@ -42,6 +42,7 @@ type
       when defined(naviHttp3):
         qc: QuicConn           ## the per-stream h3 connection (no sync h3 pooling)
         h3sid: int64           ## its h3 stream id
+        encoding: string       ## the Content-Encoding, which `resp` may no longer have
         turn: H3Turn           ## one step before each wait: the upload and the bounds
       else: discard
   StreamResponse* = ref StreamResponseObj
@@ -156,8 +157,10 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
             let turn = conn.h3Turn(sid, up, cancel, deadline, bounded)
             let (status, hdrs) = conn.awaitHeaders(sid, turn)
             client.reportH3(conn, rq.url)
+            let headers = initHeaders(hdrs)
             return StreamResponse(kind: skH3, qc: conn, h3sid: sid, turn: turn, up: up,
-              resp: initResponse(status, "", "HTTP/3", initHeaders(hdrs), ""),
+              encoding: headers.contentEncoding,
+              resp: initResponse(status, "", "HTTP/3", headers, ""),
               client: client, key: key, decompress: decompress, cap: cap,
               capped: initCappedDecoder(decompress, cap))
           except CatchableError as e:
@@ -319,6 +322,7 @@ proc streamResolved(client: Navi, verb: HttpVerb, target: string, headers: Heade
       answered = false
       inc hops
     else:
+      if handle.decompress: handle.resp.headers.markStreamed(handle.status, rreq.verb)
       return handle
 
 proc stream*[B](client: Navi, verb: HttpVerb, target: string,
@@ -449,7 +453,7 @@ proc readChunk*(sr: StreamResponse): string =
               raise newException(IOError, truncatedBodyErr)
             sr.resp.trailers = initHeaders(trailers)
             return ""
-          sr.capped.feed(raw, sr.resp.headers.contentEncoding)
+          sr.capped.feed(raw, sr.encoding)
       else: discard
   except CatchableError as e:
     sr.fail(e)
