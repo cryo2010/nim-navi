@@ -21,7 +21,9 @@
 ## When chaos is off, every entry point returns before allocating anything, so an
 ## off run is byte-identical.
 
-import std/[times, strutils, hashes]
+import std/[times, strutils, hashes, importutils]
+when defined(naviHttp3):
+  import navi/core/altsvc
 # config/reporter/leakcheck are imported by the including client already; chaos.nim
 # is included after them, so their symbols are in scope. We rely on: Config,
 # ChaosConfig, ChaosCounter, LeakBaseline, fdCount, drainMs, assertNoLeak.
@@ -285,6 +287,16 @@ proc mkChaosClient(cfg: Config): Navi =
   c.idleConnTimeout = 1
   c.maxRedirects = chaosMaxRedirects
   newNavi(c)
+
+proc forgetAltSvc(api: Navi) =
+  ## Called before each interaction. navi leaves an h3 endpoint alone for a minute or more
+  ## once it has ended connections without an answer, and to do that is what most h3 modes
+  ## are for. All data modes share a port, so without this the first of them would send the
+  ## rest to the TCP leg, where no mode runs: `redirectloop` fails, and the tolerant modes
+  ## pass without having been tried.
+  when defined(naviHttp3):
+    privateAccess(typeof(api[]))
+    api.altSvc.clear()
 
 proc chaosFail(cfg: Config, kind, msg: string) =
   {.cast(gcsafe).}:

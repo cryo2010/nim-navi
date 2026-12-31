@@ -10,6 +10,7 @@ proc runOne(plan: ptr ChaosPlan, api: Navi, r: ptr ChaosRng): Future[void] {.asy
     case e.port
     of cpVanishAccept, cpStallAccept: chaosBase(plan[].cfg, e.port) & "/chaos/accept"
     of cpData: chaosBase(plan[].cfg, cpData) & e.build(r[])
+  api.forgetAltSvc()
   try:
     let res = await api.request(GET, target)
     plan[].classifyResponse(e, res)

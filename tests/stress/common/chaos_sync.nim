@@ -32,6 +32,7 @@ proc syncChaosStep*(sc: var SyncChaos) =
     case e.port
     of cpVanishAccept, cpStallAccept: chaosBase(sc.plan.cfg, e.port) & "/chaos/accept"
     of cpData: chaosBase(sc.plan.cfg, cpData) & e.build(sc.rng)
+  sc.api.forgetAltSvc()
   try:
     let res = sc.api.request(GET, url)
     sc.plan.classifyResponse(e, res)

@@ -397,7 +397,9 @@ redirect to the same target carrying `Alt-Svc: h3=":<port>"`. navi follows the
 redirect, caches the endpoint, and the next hop lands on QUIC where the real mode
 runs. `redirectloop` is the mode that exercises this leg end-to-end; the tolerant
 modes would otherwise launder the connection-refused into their error tallies and
-hide the vacuity.
+hide the vacuity. For the same reason the chaos client forgets the endpoint before
+each interaction: navi stops using an h3 endpoint that ends connections without an
+answer, for a minute or more, and would never get to the modes that come next.
 
 **close() stabilizing sweep.** Because asyncdispatch has no true cancellation, a
 request whose per-attempt timeout fired leaves its connect frame *abandoned* but
