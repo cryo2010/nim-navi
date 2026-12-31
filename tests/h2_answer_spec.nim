@@ -126,6 +126,28 @@ suite "h2 answers (" & answerBackend & ")":
       await ws.close()
       await api.close()
 
+  test "a WebSocket waits while the server allows no stream (#621)":
+    scenario:
+      noSlots.store(true)
+      early.store(0)
+      let ws = newApi()
+      let tunnel = await ws.websocket(answers.replace("https", "wss") & "/echo-ws")
+      await tunnel.send("now")
+      check (await tunnel.receive()).data == "now"
+      await tunnel.close()
+      await ws.close()
+      noSlots.store(false)
+      check early.load == 0
+
+  test "a WebSocket that the server refuses is an UnprocessedError (#622)":
+    scenario:
+      for path in ["/refused", "/dropped-first"]:
+        connections.store(0)
+        let api = newApi()
+        expect UnprocessedError:
+          discard await api.websocket(answers.replace("https", "wss") & path)
+        await api.close()
+
   test "content where there can be none is ignored, and the connection stays (#529)":
     scenario:
       for path in ["/204", "/304", "/204-on"]:             # the last one does not end it

@@ -362,6 +362,15 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   # the h1-only handshake fields and the hop-by-hop ones, and adds
   # sec-websocket-version. h2ConnectHeaderList then applies the h2 rules.
   let extra = initHeaders(wsExtraFields(headers))
+  # No stream is opened beyond what the server allows, which may be none for now.
+  while h2.maxConcurrentStreams < 1:
+    let chunk = conn.recvSome()
+    if chunk.len > 0:
+      let toSend = h2.feed(chunk)
+      if toSend.len > 0: conn.sendAll(toSend)
+    if chunk.len == 0 or not h2.canReuse:
+      raise newException(UnprocessedError, "navi: http/2 request not processed: " &
+        "the connection was closing before it could be sent")
   # openTunnelStream gates the receive window (sink mode): without it `feed`
   # replenishes per DATA frame, so a peer flooding the tunnel while a send is blocked
   # on the send window grows `inbuf` without bound (#407). h2Recv acks what the
@@ -371,17 +380,15 @@ proc websocketH2(client: Navi, u: Url, headers: Headers,
   while not h2.headersReady(sid):        # await the CONNECT response headers
     let chunk = conn.recvSome()
     if chunk.len == 0:
-      raise newException(IOError, "navi: websocket h2 handshake closed by peer")
+      raiseH2Terminal(h2Terminal(h2, sid))     # (as for any other request)
+      break
     let toSend = h2.feed(chunk)
     if toSend.len > 0:
       try: conn.sendAll(toSend)
       except CatchableError:
         if not h2.headersReady(sid): raise
     if h2.headersReady(sid): break       # a refusal may end the stream along with it
-    if h2.streamReset(sid):
-      raise newException(IOError, "navi: websocket h2 tunnel reset before it opened")
-    if h2.streamDone(sid):               # fatal conn error or GOAWAY before the 2xx
-      raise newException(IOError, "navi: websocket h2 tunnel closed before it opened")
+    if h2.streamDone(sid): raiseH2Terminal(h2Terminal(h2, sid))
   let answer = h2.respSnapshot(sid)
   if answer.status < 200 or answer.status >= 300:   # RFC 8441 5: any 2xx accepts
     raise rejected(answer.status, initHeaders(answer.headers),

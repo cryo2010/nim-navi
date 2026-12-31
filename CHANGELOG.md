@@ -221,6 +221,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   (#624).** If it was refused on the connection it had opened itself it failed at once,
   although others that had joined it there were sent again. The same went for a whole
   `parallel()` batch. It is now sent again up to twice, and never with `retry.noReplay`.
+- **WebSocket over HTTP/2, sync client: it waits until the server allows a stream (#621)**, like
+  the async clients, instead of opening one against a limit of 0. One that the server
+  refuses is an `UnprocessedError` on every client; here it was an `IOError` (#622).
 - **HTTP/2: a complete response is no longer lost to a bad WINDOW_UPDATE behind it (#623).**
 - **HTTP/2: more protocol errors of the server are noticed (#625).** ENABLE_PUSH other than 0,
   ENABLE_CONNECT_PROTOCOL above 1 or taken back, PRIORITY on stream 0, and DATA, RST_STREAM or
