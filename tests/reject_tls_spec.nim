@@ -104,6 +104,45 @@ suite "certificate rejection, " & backendName:
       check e.isCertRejection
       peer.stop()                       # fails if the connection was left open
 
+  test "a server that the pins or the callback refuse should not learn who the client is":
+    # Refused after the handshake, it would have the client's certificate already (#637).
+    let pki = testPki()
+    for how in ["pin", "callback", "raise"]:
+      for skip in [false, true]:
+        for version in [tls12, tlsDefault]:
+          checkpoint how & ", insecureSkipVerify " & $skip & ", at most " & $version
+          let peer = startPeer(pkAskCert, if skip: "untrusted" else: "valid")
+          var cfg = trusting()
+          cfg.insecureSkipVerify = skip
+          cfg.maxVersion = version
+          cfg.certFile = pki.path("valid")
+          cfg.keyFile = pki.dir / "leaf.key"
+          case how
+          of "pin": cfg.pinnedKeys = @["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+          of "raise":
+            cfg.verifyCallback = proc(leafDer: string): bool =
+              raise newException(KeyError, "no such key")
+          else: cfg.verifyCallback = proc(leafDer: string): bool = false
+          let e = failure("127.0.0.1", peer.port, cfg)
+          check e.isCertRejection
+          case how
+          of "pin": check e of ValueError and "does not match any pin for 127.0.0.1" in e.msg
+          of "raise": check e of KeyError and "no such key" in e.msg
+          else: check e of ValueError and "verify callback rejected" in e.msg
+          # The same server gets the certificate from a client that accepts it, whose
+          # callback runs once.
+          var calls = 0
+          cfg.pinnedKeys = @[]
+          cfg.verifyCallback = proc(leafDer: string): bool =
+            inc calls
+            leafDer.len > 0
+          let refusedOnly = not peer.sawClientCert
+          check refusedOnly
+          check failure("127.0.0.1", peer.port, cfg).isNil
+          check calls == 1
+          peer.stop()
+          check peer.sawClientCert
+
   test "a peer that hangs up should not be reported as a certificate problem":
     let peer = startPeer(pkDrop)
     let e = failure("127.0.0.1", peer.port, trusting())
@@ -151,6 +190,23 @@ suite "a session cached with verification off, " & backendName:
     check failure("127.0.0.1", peer.port, resuming(true, cache)).isNil
     peer.stop()
     cache.close()
+
+  test "a resumed session should not get past the pins or the callback":
+    let peer = startPeer(pkTls, "valid")
+    for how in ["pin", "callback"]:
+      checkpoint how
+      let cache = newTlsSessionCache()
+      let origin = "127.0.0.1:" & $peer.port
+      var cfg = resuming(true, cache)
+      cfg.verifyCallback = proc(leafDer: string): bool = true
+      check failure("127.0.0.1", peer.port, cfg).isNil
+      check cache.hasSession(origin)
+      if how == "callback": cfg.verifyCallback = proc(leafDer: string): bool = false
+      else: cfg.pinnedKeys = @["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+      check failure("127.0.0.1", peer.port, cfg).isCertRejection
+      check not cache.hasSession(origin)
+      cache.close()
+    peer.stop()
 
   test "its verdict should not be blamed for an unrelated failure":
     # Presenting the session copies its verify result into the new connection, which

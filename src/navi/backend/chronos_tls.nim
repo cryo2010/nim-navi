@@ -18,7 +18,7 @@ when defined(ssl):
     from pkg/chronos/osdefs import recv
   import std/openssl
   from std/nativesockets import SocketHandle
-  import ./openssl_ctx, ./chronos_write, ./unsent, ./chronos_idle
+  import ./openssl_ctx, ./chronos_write, ./unsent, ./chronos_idle, ./fairness
 
   export openssl_ctx
 
@@ -217,11 +217,26 @@ when defined(ssl):
     discard bioWrite(t.rbio, cast[cstring](addr t.inBuf[0]), n.cint)
     return true
 
+  proc moreInput(t: ChronosTls): Future[bool] {.async.} =
+    ## Get an SSL call that wants to read what it needs to go on; false at the end of the
+    ## stream. A peer that sends faster than its records are processed would otherwise
+    ## never let the event loop have a turn, as each of these reads completes at once.
+    if not takeCut(t.sslp, t.hop):           # else the read-BIO is not empty yet
+      let feeding = t.feedIn()
+      let parks = not feeding.finished
+      if not await feeding: return false
+      if parks: sliceRestart()               # the loop just ran
+    if sliceSpent():
+      await sleepAsync(ZeroDuration)
+      sliceRestart()
+    return true
+
   proc handshake*(t: ChronosTls) {.async.} =
     ## Drive the TLS handshake to completion. Raises on failure (a truncated
     ## exchange or a protocol/verification error); the caller runs `verifyPeer`
     ## afterwards. Wrap the whole call in a timeout at the connect site.
     while true:
+      t.checkOpen()
       ErrClearError()   # see `readSome`: SSL_get_error needs an empty error queue
       let rc = sslDoHandshake(t.sslp)
       if rc == 1:
@@ -231,12 +246,12 @@ when defined(ssl):
       case err
       of SSL_ERROR_WANT_READ:
         await t.flushOut()          # send what we have (ClientHello) first
-        if not await t.feedIn():
+        if not await t.moreInput():
           raise newException(IOError, "navi: TLS peer closed during handshake")
       of SSL_ERROR_WANT_WRITE:
         await t.flushOut()
       else:
-        raise tlsHandshakeError(IOError, t.sslp, t.host, t.verify)
+        raise tlsHandshakeError(IOError, t.sslp, t.host, t.verify, t.slot)
 
   proc encryptAndSend(t: ChronosTls, data: ref string) {.async.} =
     ## The write itself. Never cancelled, and it owns `writeLock`, which it releases.
@@ -325,7 +340,7 @@ when defined(ssl):
       case err
       of SSL_ERROR_WANT_READ:
         await t.tryFlushOut()                # rare post-handshake output, never waiting
-        if not await t.feedIn(): return ""   # peer closed: EOF for the parser
+        if not await t.moreInput(): return ""   # peer closed: EOF for the parser
       of SSL_ERROR_WANT_WRITE:
         # Unreachable with a memory write-BIO, which grows instead of filling up.
         # `flushOut` (which may wait for the lock) rather than `tryFlushOut`: this
@@ -344,7 +359,7 @@ when defined(ssl):
     ## has arrived is processed first, as it may be a session ticket. What only a turn
     ## of the event loop could deliver is not waited for and counts as data.
     if t.sslp.isNil or t.uncleanEof or t.writers > 0: return false
-    while true:
+    for _ in 1 .. 4:                 # who sends more than this meanwhile is not quiet
       if not tlsQuiet(t.sslp, t.hop): return false
       var n = 0
       case t.transport.waiting()

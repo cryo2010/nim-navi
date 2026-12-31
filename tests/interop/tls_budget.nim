@@ -64,11 +64,9 @@ block:
   let o = attempt(cfg, deafUrl)
   echo "deaf peer, timeouts.connect=300 -> ", o.kind, " (", o.ms, " ms): ", o.msg
   want(o.kind == "timeout", "a handshake that outlives timeouts.connect raises TimeoutError")
-  # The wording, not the exact figure: `connect` opens the budget and hands
-  # `connectAcross` what is LEFT of it, so the phase names its own remainder (299
-  # ms here). What matters is that this is navi's connect timeout rather than the
+  # Not what was left of the budget when the handshake began, nor the
   # ValueError("TLS handshake timed out for ...") the readiness wait used to report.
-  want("connect timed out after" in o.msg, "it carries the connect-timeout wording")
+  want("connect timed out after 300 ms" in o.msg, "it names the limit that was set")
   want(o.ms < 2000, "and it fires at the budget, not per address or per syscall")
 
 block:

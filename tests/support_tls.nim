@@ -6,7 +6,7 @@
 ## the past and future go through `openssl ca`, because `x509 -not_before` needs
 ## OpenSSL 3.4, and every subject comes from a config file, because an MSYS shell
 ## rewrites a `/CN=...` argument into a path.
-import std/[atomics, exitprocs, nativesockets, net, os, osproc, streams, strutils,
+import std/[atomics, dynlib, exitprocs, nativesockets, net, openssl, os, osproc, streams, strutils,
             tempfiles, monotimes, times]
 
 type
@@ -19,13 +19,20 @@ type
     pkTlsOnce      ## `pkTls` for the first client, `pkDrop` for the rest
     pkDrop         ## accepts TCP, then hangs up without speaking TLS
     pkStall        ## accepts TCP and never answers
+    pkHttp         ## answers every http/1.1 request, all on one connection
+    pkAskCert      ## `pkTls`, and asks for a client certificate, which it takes on trust
+    # Those that send more records without application data than one call into OpenSSL
+    # should take, until the client leaves:
+    pkHelloFlood   ## HelloRequests instead of a ServerHello, for which it needs no key
+    pkHopFlood     ## the same inside the session of an https:// proxy
+    pkKeyFlood     ## KeyUpdates after a TLS 1.3 handshake, `keyFloodBytes` of them
 
   PeerCtx = object
     fd: SocketHandle
     domain: Domain
     kind: PeerKind
     cert, key: string
-    accepts, served, abandoned, fault: ptr Atomic[int]
+    accepts, served, abandoned, requests, certs, drained, fault: ptr Atomic[int]
     stop: ptr Atomic[bool]
 
   TlsPeer* = ref object
@@ -33,15 +40,17 @@ type
     domain: Domain
     beside: seq[Socket]      ## keeps the port on the other family ours; see `startPeer`
     accepted, served, abandoned: Atomic[int]
+    requests, certs, drained: Atomic[int]
     fault: Atomic[int]       ## why the thread gave up: an OS error, or `badCert`
     stop: Atomic[bool]
     thread: Thread[PeerCtx]
 
 when defined(windows):
-  from std/winlean import accept, select, TFdSet, Timeval, FD_SET, FD_ZERO, FD_ISSET,
+  from std/winlean import accept, recv, select, send, TFdSet, Timeval, FD_SET, FD_ZERO, FD_ISSET,
                           WSAEWOULDBLOCK
   # winlean lacks these two.
   var SO_RCVTIMEO {.importc, header: "winsock2.h".}: cint
+  var SO_SNDTIMEO {.importc, header: "winsock2.h".}: cint
   var SO_CONDITIONAL_ACCEPT {.importc, header: "winsock2.h".}: cint
 else:
   import std/posix
@@ -134,15 +143,70 @@ const clientPatienceMs = 20_000
   ## a connection that long, so a client that does has leaked it.
 
 proc limitReads(client: Socket) =
-  ## Bound every blocking read on `client`, those inside OpenSSL included.
-  when defined(windows):
-    setSockOptInt(client.getFd, SOL_SOCKET.int, SO_RCVTIMEO.int, clientPatienceMs)
-  else:
-    var limit = Timeval(tv_sec: posix.Time(clientPatienceMs div 1000))
-    if setsockopt(client.getFd, SOL_SOCKET, SO_RCVTIMEO, addr limit,
-                  SockLen(sizeof(limit))) != 0: raiseOSError(osLastError())
+  ## Bound every blocking read and write on `client`, those inside OpenSSL included.
+  for option in [SO_RCVTIMEO, SO_SNDTIMEO]:
+    when defined(windows):
+      setSockOptInt(client.getFd, SOL_SOCKET.int, option.int, clientPatienceMs)
+    else:
+      var limit = Timeval(tv_sec: posix.Time(clientPatienceMs div 1000))
+      if setsockopt(client.getFd, SOL_SOCKET, option, addr limit,
+                    SockLen(sizeof(limit))) != 0: raiseOSError(osLastError())
 
-proc serveTls(ctx: SslContext, client: Socket): tuple[shook, left: bool] =
+# --- floods ----------------------------------------------------------------
+
+type KeyFloodApi = object
+  ## OpenSSL 1.1.1 has these; LibreSSL, which macOS loads by default, does not.
+  keyUpdate: proc(ssl: SslPtr, kind: cint): cint {.cdecl, gcsafe, raises: [].}
+  setWbio: proc(ssl: SslPtr, bio: BIO) {.cdecl, gcsafe, raises: [].}
+  padTo: proc(ctx: SslCtx, size: csize_t): cint {.cdecl, gcsafe, raises: [].}
+
+proc keyFloodApi(): KeyFloodApi =
+  let lib = loadLibPattern(DLLSSLName)
+  if lib.isNil: return
+  result.keyUpdate = cast[typeof(result.keyUpdate)](lib.symAddr("SSL_key_update"))
+  result.setWbio = cast[typeof(result.setWbio)](lib.symAddr("SSL_set0_wbio"))
+  result.padTo = cast[typeof(result.padTo)](lib.symAddr("SSL_CTX_set_block_padding"))
+
+proc canFloodKeys*(): bool =
+  ## Whether the loaded library lets a server do what `pkKeyFlood` does.
+  let api = keyFloodApi()
+  not (api.keyUpdate.isNil or api.setWbio.isNil or api.padTo.isNil)
+
+proc keyUpdates*(ssl: SslPtr, count: int): string =
+  ## The records of `count` KeyUpdates of the server `ssl`, whose handshake is over. What
+  ## it writes goes nowhere from now on.
+  let api = keyFloodApi()
+  let sink = bioNew(bioSMem())
+  api.setWbio(ssl, sink)
+  var chunk = newString(1 shl 20)
+  for i in 1 .. count:
+    doAssert api.keyUpdate(ssl, 0) == 1 and sslDoHandshake(ssl) == 1
+    if i mod 256 == 0 or i == count:
+      while (let n = bioRead(sink, cast[cstring](addr chunk[0]), chunk.len.cint); n > 0):
+        result.add chunk[0 ..< n]
+
+const
+  keyFloodRecords = 20_000
+  keyFloodRecordBytes = 2048     ## mostly padding, so that they do not fit in any buffer
+  helloRequests = "\x16\x03\x03\x00\x04\x00\x00\x00\x00".repeat(20_000)
+    ## more in one go than a client reads at once, so that there is always more for it
+
+proc sendAll(client: Socket, data: string): bool =
+  ## Whether the client took all of `data`. Not `Socket.send`, which knows no partial
+  ## write.
+  var off = 0
+  while off < data.len:
+    let n = send(client.getFd, cast[cstring](data[off].addr), (data.len - off).cint, 0'i32)
+    if n <= 0: return false
+    off += n.int
+  true
+
+proc floods(client: Socket, start: MonoTime) =
+  ## HelloRequests until the client has left, or should have.
+  while (getMonoTime() - start).inMilliseconds < clientPatienceMs and
+        client.sendAll(helloRequests): discard
+
+proc serveTls(ctx: SslContext, client: Socket, peer: PeerCtx): tuple[shook, left: bool] =
   ## Answer one client: handshake, then hold the connection until it hangs up. Tells
   ## whether the handshake completed and whether the client ever left. A failure is the
   ## client's verdict on the certificate, which the client side of the test asserts.
@@ -150,10 +214,29 @@ proc serveTls(ctx: SslContext, client: Socket): tuple[shook, left: bool] =
   let start = getMonoTime()
   try:
     client.limitReads()
-    ctx.wrapConnectedSocket(client, handshakeAsServer)
-    result.shook = true
-    discard client.send(addr byte, 1)
-    while client.recv(addr byte, 1) > 0: discard
+    if peer.kind == pkHelloFlood: client.floods(start)
+    else:
+      ctx.wrapConnectedSocket(client, handshakeAsServer)
+      result.shook = true
+      case peer.kind
+      of pkHttp:
+        while (let line = client.recvLine(); line.len > 0):
+          if line == "\r\n":
+            discard peer.requests[].fetchAdd(1)
+            client.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", flags = {})
+      of pkHopFlood:
+        while client.recvLine() notin ["\r\n", ""]: discard
+        client.send("HTTP/1.1 200 OK\r\n\r\n", flags = {})
+        discard client.recv(addr byte, 1)      # anything sooner is no part of the tunnel
+        while (getMonoTime() - start).inMilliseconds < clientPatienceMs:
+          client.send(helloRequests, flags = {})   # or it goes on without the client
+      of pkKeyFlood:
+        if client.sendAll(client.sslHandle.keyUpdates(keyFloodRecords)):
+          discard peer.drained[].fetchAdd(1)
+        while recv(client.getFd, cast[cstring](addr byte), 1, 0'i32) > 0: discard
+      else:
+        discard client.send(addr byte, 1)
+        while client.recv(addr byte, 1) > 0: discard
   except CatchableError:
     discard
   result.left = (getMonoTime() - start).inMilliseconds < clientPatienceMs
@@ -172,6 +255,14 @@ proc acceptFrom(listener: Socket, domain: Domain): Socket =
 
 const badCert = -1
 
+var certsSeen {.threadvar.}: ptr Atomic[int]
+
+proc takeAnyCert(preverified: int, store: pointer): int {.cdecl.} =
+  ## Runs only if the client has sent a certificate, for each problem with it and once if
+  ## there is none.
+  discard certsSeen[].fetchAdd(1)
+  1
+
 proc servePeer(ctx: PeerCtx) {.thread.} =
   ## Serve clients until told to stop. Nothing may escape: an exception that leaves a
   ## thread ends the whole test process.
@@ -181,9 +272,14 @@ proc servePeer(ctx: PeerCtx) {.thread.} =
     var held: seq[Socket]
     var shaken = false
     try:
-      if ctx.kind in {pkTls, pkTlsOnce}:
+      if ctx.cert.len > 0:
         tls = newContext(verifyMode = CVerifyNone, certFile = ctx.cert,
                          keyFile = ctx.key)
+        if ctx.kind == pkAskCert:
+          certsSeen = ctx.certs
+          SSL_CTX_set_verify(tls.context, SSL_VERIFY_PEER, takeAnyCert)
+        elif ctx.kind == pkKeyFlood:
+          discard keyFloodApi().padTo(tls.context, csize_t(keyFloodRecordBytes))
       while true:
         let client = server.acceptFrom(ctx.domain)
         if ctx.stop[].load:              # the connection `stop` unblocks us with
@@ -193,7 +289,7 @@ proc servePeer(ctx: PeerCtx) {.thread.} =
         if ctx.kind == pkStall: held.add client
         elif ctx.kind == pkDrop or (ctx.kind == pkTlsOnce and shaken): client.close()
         else:
-          let (shook, left) = serveTls(tls, client)
+          let (shook, left) = serveTls(tls, client, ctx)
           shaken = shaken or shook
           if not left: discard ctx.abandoned[].fetchAdd(1)
           # The close_notify can fail on a client that is already gone; the fd is
@@ -293,7 +389,8 @@ proc start(listener: Socket, domain: Domain, port: int, kind: PeerKind,
   createThread(result.thread, servePeer, PeerCtx(fd: listener.getFd, domain: domain,
     kind: kind, cert: (if cert.len > 0: pki.path(cert) else: ""),
     key: pki.dir / "leaf.key", accepts: addr result.accepted, served: addr result.served,
-    abandoned: addr result.abandoned, fault: addr result.fault, stop: addr result.stop))
+    abandoned: addr result.abandoned, requests: addr result.requests,
+    certs: addr result.certs, drained: addr result.drained, fault: addr result.fault, stop: addr result.stop))
 
 proc startPeer*(kind: PeerKind, cert = "", domain = Domain.AF_INET): TlsPeer =
   ## A peer on `domain`'s loopback. The same port on the other family refuses clients.
@@ -358,6 +455,15 @@ proc accepts*(peer: TlsPeer): int = peer.accepted.load
 proc served*(peer: TlsPeer): int =
   ## Clients a `pkTls` peer is done with: each hung up, or refused the certificate.
   peer.served.load
+
+proc requests*(peer: TlsPeer): int = peer.requests.load
+  ## What a `pkHttp` peer has answered.
+
+proc sawClientCert*(peer: TlsPeer): bool = peer.certs.load > 0
+  ## Whether a client has shown a `pkAskCert` peer its certificate.
+
+proc floodTaken*(peer: TlsPeer): bool = peer.drained.load > 0
+  ## Whether a client has read all that a `pkKeyFlood` peer sends.
 
 proc join(peer: TlsPeer) =
   ## End the peer's thread and only then let go of what it was using.

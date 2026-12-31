@@ -19,7 +19,7 @@ proc timeConnect(ips: seq[string], connectMs: int): int =
   ## Milliseconds to connect + read the status line (200), or -1 on failure.
   let t0 = getMonoTime()
   try:
-    var c = connectAcross(ctx, ips, "127.0.0.1", port, false, nil, connectMs)
+    var c = connectAcross(ctx, ips, "127.0.0.1", port, false, nil, startBudget(connectMs))
     sendAll(c, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
     let line = recvSome(c).splitLines()[0]
     c.close()

@@ -8,6 +8,16 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Security
+- **A flood of TLS records without data no longer switches the timeouts off.** OpenSSL works
+  through any number of HelloRequests, session tickets or KeyUpdates in one call. A server
+  that sent them fast enough kept a request, a WebSocket or an https:// proxy's handshake
+  from ever timing out, and stopped the whole event loop on asyncdispatch and chronos, even
+  from an idle pooled connection. During the handshake no key is needed for that, so anyone
+  on the network path could do it. All native clients now interrupt OpenSSL after a while,
+  look at the timeouts, and let other tasks run (#632).
+- **A server refused by `pinnedKeys` or `verifyCallback` no longer gets the client
+  certificate.** Over HTTP/1.1 and HTTP/2 both ran after the handshake, when it had been sent
+  already. They now run inside it, as they did over HTTP/3 (#637).
 - **A damaged certificate is an error wherever it is.** One behind a good one in `caBundle`,
   `certPem` or `certFile` was dropped silently, sometimes with the good one that followed.
   `clearTlsSecrets` raises for one in the client's own chain too (#638).
