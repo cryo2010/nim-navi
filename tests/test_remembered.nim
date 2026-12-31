@@ -35,6 +35,17 @@ suite "a remembered error":
     check kept.up == nil
     check getCurrentException() == nil
 
+  test "a documented type should stay what it is while it is handled (#656)":
+    for kept in [(ref CatchableError)(newException(KeepAliveRaceError, "lost")),
+                 newException(UnprocessedError, "refused"),
+                 newException(HeaderTooLargeError, "large"),
+                 newException(ResponseTooLargeError, "larger")]:
+      let name = $kept.name
+      try: kept.fail()
+      except CatchableError:
+        try: kept.fail()
+        except CatchableError as e: check $e.name == name
+
   test "an error of the caller's own type should keep it, but be linked in no cycle":
     # One that is raised while it is handled, with another between them, was its own
     # grandparent. It stayed the current exception, and the next look never ended.

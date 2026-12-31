@@ -175,8 +175,8 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
     # return a handle whose readChunk pulls the body incrementally. A QUIC failure
     # falls through to h2/h1 under the same discipline as the buffered leg (#378):
     # a bare `QuicError` is provably pre-submit and may fall back for any method,
-    # while a `QuicSubmittedError` (raised by `awaitHeaders` once the stream is on
-    # the wire) only falls back when the request is replayable and idempotent --
+    # while one that `awaitHeaders` raises, once the stream is on the wire, only
+    # allows it when the request is replayable, and idempotent or keyed (`mayLeaveH3`) --
     # otherwise a submitted-then-reset POST would be silently re-sent over h2/h1.
     if req.settings.wantsH3 and req.url.isTls and client.config.tls.h3TlsUsable and
        req.settings.allowsH3(req.url):
@@ -217,17 +217,15 @@ proc openStreamConn(client: Navi, req: Request, proxy: ProxyTarget,
             client.reportH3(qc, req, since,
               newException(QuicError, "navi HTTP/3: the server allows no stream"))
         except CatchableError as e:
-          if not (e of QuicError or e of UnprocessedError): raise
-          throwIfCancelled(req.abort)
           if client.h3conns.getOrDefault(origin, nil) != nil and
              not client.h3conns[origin].alive:
             client.h3conns.del(origin)     # drop a dead connection either way
           # Only then decide whether this request may be replayed on h2/h1: the
           # eviction above is connection hygiene and has to happen even when the
           # error propagates.
-          if not replayable(up): raise
-          if not (if e of UnprocessedError: replayableAfterError(req, e)
-                  else: mayFallBackFromH3(req, e of QuicSubmittedError)): raise
+          let leave = replayable(up) and mayLeaveH3(req, e, true)
+          if leave: throwIfCancelled(req.abort)
+          else: raise
 
   var replays = 0                  # how often `req` was given another connection
   if wantH2:
@@ -580,29 +578,22 @@ proc readChunkRaw(sr: StreamResponse): Future[string] {.async.} =
           let raw = await sr.qc.readStreamBody(sr.h3sid)
           if raw.len == 0:                # EOF
             sr.requireOpen()
+            if not sr.capped.streamComplete:   # compressed stream cut short mid-decode
+              raise newException(IOError, truncatedBodyErr)
             sr.phase = spDrained
             if sr.up != nil and sr.qc.uploadSent(sr.h3sid): sr.up.sent = true
             stop(sr.up)
             disarm(sr.guard)
-            let wasReset = sr.qc.streamWasReset(sr.h3sid)
-            let tooLarge = sr.qc.streamTooLarge(sr.h3sid)          # before freeStream
-            let lengthBad = sr.qc.streamLengthMismatch(sr.h3sid)  # before freeStream
-            let trailers = sr.qc.streamTrailers(sr.h3sid)         # before freeStream
+            sr.resp.trailers = initHeaders(sr.qc.streamTrailers(sr.h3sid))
             sr.qc.freeStream(sr.h3sid)
-            if tooLarge:
-              raise newException(ResponseTooLargeError,
-                "navi: response exceeded maxResponseBytes")
-            if wasReset: raise newException(IOError, "navi: http/3 stream reset")
-            if lengthBad: raise newException(IOError, h3BodyLengthErr)
-            if not sr.capped.streamComplete:   # compressed stream cut short mid-decode
-              raise newException(IOError, truncatedBodyErr)
-            sr.resp.trailers = initHeaders(trailers)
             return ""
           sr.capped.feed(raw, sr.encoding)
       else: discard
   except CatchableError as e:
     raiseCancellation(e)
-    sr.requireOpen()       # what `close` does to a read is not an error of the exchange
+    # What `close` does to a read is not an error of the exchange. An upload that failed
+    # is, even if the response was read to its end by then.
+    if sr.phase == spClosed or sr.failed != nil: raise sr.unreadable
     await sr.fail(e)
     raiseUpload(sr.up, e)
 

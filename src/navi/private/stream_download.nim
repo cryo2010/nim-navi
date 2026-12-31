@@ -122,10 +122,10 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
     # per-stream (no sync h3 pooling, matching the buffered path) and closed at EOF /
     # by the guard. A QUIC failure falls through to the h2/h1 pool below under the
     # same discipline as the buffered leg (#378): a bare `QuicError` is provably
-    # pre-submit and may fall back for any method, while a `QuicSubmittedError`
-    # (raised by `awaitHeaders` once the stream is on the wire) only falls back when
-    # the request is replayable and idempotent; otherwise a submitted-then-reset POST
-    # would be silently re-sent.
+    # pre-submit and may fall back for any method, while one that `awaitHeaders`
+    # raises, once the stream is on the wire, only allows it when the request is
+    # replayable, and idempotent or keyed (`mayLeaveH3`); otherwise a
+    # submitted-then-reset POST would be silently re-sent.
     if rq.settings.wantsH3 and rq.url.isTls and client.altSvc != nil and
        client.config.tls.h3TlsUsable and not proxy.isSet:   # see `allowsH3`
       let ep = client.altSvc.h3Endpoint("https", rq.url.host, rq.url.port)
@@ -166,14 +166,10 @@ proc openStream(client: Navi, req0: Request, trailersAtEnd: TrailerProducer,
           except CatchableError as e:
             client.reportH3(conn, rq.url, e)
             conn.freeStream(sid); conn.close(); raise
-        except QuicError, UnprocessedError:
-          let e = getCurrentException()
+        except CatchableError as e:
           # The inner handler above already freed the stream and closed the
           # connection; all that is left is whether this request may be replayed.
-          if not replayable() or
-             not (if e of UnprocessedError: replayableAfterError(rq, e)
-                  else: mayFallBackFromH3(rq, e of QuicSubmittedError)):
-            {.cast(raises: [CatchableError]).}: raise      # (see h3Transport)
+          if not (replayable() and mayLeaveH3(rq, e, true)): raise
           # otherwise fall back to the h2/h1 transport below
           if totalMs > 0: totalMs = max(1, remainingMs(deadline))
 
@@ -442,21 +438,12 @@ proc readChunk*(sr: StreamResponse): string =
             continue
           let raw = sr.qc.readStreamBody(sr.h3sid, sr.turn)
           if raw.len == 0:                       # EOF
-            sr.noteSent()
-            sr.phase = spDrained
-            let wasReset = sr.qc.streamWasReset(sr.h3sid)
-            let tooLarge = sr.qc.streamTooLarge(sr.h3sid)         # before the guard frees it
-            let lengthBad = sr.qc.streamLengthMismatch(sr.h3sid)  # before the guard frees it
-            let trailers = sr.qc.streamTrailers(sr.h3sid)         # before the guard frees it
-            closeNow(sr.guard)
-            if tooLarge:
-              raise newException(ResponseTooLargeError,
-                "navi: response exceeded maxResponseBytes")
-            if wasReset: raise newException(IOError, "navi: http/3 stream reset")
-            if lengthBad: raise newException(IOError, h3BodyLengthErr)
             if not sr.capped.streamComplete:       # compressed stream cut short mid-decode
               raise newException(IOError, truncatedBodyErr)
-            sr.resp.trailers = initHeaders(trailers)
+            sr.noteSent()
+            sr.phase = spDrained
+            sr.resp.trailers = initHeaders(sr.qc.streamTrailers(sr.h3sid))
+            closeNow(sr.guard)
             return ""
           sr.capped.feed(raw, sr.encoding)
       else: discard

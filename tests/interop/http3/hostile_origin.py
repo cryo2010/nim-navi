@@ -23,6 +23,15 @@ not, and logs what it gets.
     /hang/<status> the first time, as soon as the head is in: a redirect to /ok, a Digest
                   challenge or just the status, with a body that never ends. Then "ok"
     /later/<status> the same, but the body ends after 20 ms
+    /bad/<how>    what is no HTTP response, see `bad`
+    /spoil/<when> the same, and "here" or "later" what is no QPACK either
+    /odd          fields and trailers that nghttp3 would drop, though they are not wrong
+    /field/<n>    answers with a field value of <n> bytes, and /late/<n> does 300 ms later
+    /name/<n>     answers with a field name of <n> bytes
+    /unset/<which>  resets its "control", "encoder" or "decoder" stream, and never answers
+    /stub/<how>   ends a stream of its own ("end" or "reset"), and answers 50 ms later
+    /torn/<how>   answers with a part of the body, and 50 ms later resets the stream ("reset")
+                  or closes the connection ("die")
     /much         accepts a WebSocket and sends 4 MB of messages on it
     /where        answers with its port
     /clear        answers "ok" and withdraws h3 (Alt-Svc)
@@ -45,7 +54,8 @@ ignore that the client gives a request up. The first allows five on a connection
 the other as many as one likes. The one on <port> + 8 drops a connection that was idle for a
 second, and the one on <port> + 9 says nothing after the handshake. Nothing at all comes
 from <port> + 10. The origin on <port> + 11 allows no request, and that on <port> + 12 ends
-its control stream with the byte that says what it is. <port> + 1 is http/1.1 over TCP, which
+its control stream with the byte that says what it is. The one on <port> + 13 has two streams
+that get no further than half their type. <port> + 1 is http/1.1 over TCP, which
 answers "tcp", but to /busy that it is, and that h3 is on <port> + 9.
 Usage: hostile_origin.py <port> <cert> <key>"""
 import asyncio
@@ -121,6 +131,7 @@ class Origin(QuicConnectionProtocol):
         elif isinstance(event, ConnectionTerminated):
             self.over.update(self.paths)
             say("left")
+            say("told %x" % event.error_code)
         if self.h3 is None:
             return
         for e in self.h3.handle_event(event):
@@ -146,10 +157,21 @@ class Origin(QuicConnectionProtocol):
         say("open", path)
         if path == "/never":
             return
+        if path == "/die":
+            self.close(0x100)
+            return
+        if path.startswith("/reset/"):
+            self._quic.reset_stream(sid, int(path[7:], 16))
+            self.transmit()
+            return
+        if path == "/bad":
+            self.raw(sid, 0x1, fields(200, [(b"x-a", b"b\0c")]))
+            return
         self.h3.send_headers(sid, [(b":status", b"200")])
         if path == "/broken":
             self.h3.send_data(sid, b"\x81\x05hello", end_stream=False)
-            self.raw(sid, 0x1, fields(200, []), True)
+            self._quic.send_stream_data(self.h3._local_encoder_stream_id, b"", True)
+            self.transmit()
         elif path == "/much":
             for _ in range(256):
                 self.h3.send_data(sid, b"\x82\x7e\x40\x00" + b"x" * 16384, end_stream=False)
@@ -211,6 +233,47 @@ class Origin(QuicConnectionProtocol):
             self._quic.send_stream_data(sid, encode_frame(0x1, fields(200, [])) +
                                         encode_frame(0x0, b"ok"), arg == "answer")
             self.transmit()
+        elif what == "bad":
+            self.bad(sid, arg)
+        elif what == "spoil":       # not HTTP, and then no QPACK either: a dynamic reference
+            if arg == "later":
+                self.raw(sid, 0x1, fields(200, [(b"x-a", b"b\0c")]))
+                self.raw(sid, 0x1, b"\0\0\x80")
+            else:
+                self.raw(sid, 0x1, fields(200, [(b"connection", b"close")]) + b"\x80")
+        elif what == "odd":
+            self.raw(sid, 0x1, fields(200, [(b"x-a", b"1"), (b"x-a", b" 2\t"), (b"x(a)", b"3"),
+                                            (b"x-a", b"\x01"), (b"x-a", b"4 ")]))
+            self.raw(sid, 0x0, b"ok")
+            self.raw(sid, 0x1, fields(None, [(b"x-t", b"5 "), (b"x-t", b"6"), (b"x-t", b"7 ")]), True)
+        elif what in ("field", "late", "name"):
+            def answer():
+                field = (b"n" * int(arg), b"") if what == "name" else (b"x-a", b"f" * int(arg))
+                self.raw(sid, 0x1, fields(200, [field]))
+                self.raw(sid, 0x0, b"ok", True)
+                say("sent", self.paths[sid])
+            if what == "late":
+                after(0.3, answer)
+            else:
+                answer()
+        elif what == "unset":
+            self.reset(getattr(self.h3, "_local_%s_stream_id" % arg))
+        elif what == "stub":
+            if arg == "reset":
+                self.reset(self.h3._local_decoder_stream_id)
+            else:
+                self._quic.send_stream_data(self.h3._local_encoder_stream_id, b"", True)
+                self.transmit()
+            after(0.05, self.raw, sid, 0x1, fields(200, []))    # aioquic would not any more
+            after(0.06, self.raw, sid, 0x0, b"ok", True)
+        elif what == "torn":                # a response, and then its end
+            self.h3.send_headers(sid, [(b":status", b"200")])
+            self.h3.send_data(sid, b"part", end_stream=False)
+            self.transmit()
+            if arg == "die":
+                after(0.05, self.close, 0x100)
+            else:
+                after(0.05, self.reset, sid)
         elif what == "die":
             self.close(0x100)
         elif what == "tardy":
@@ -240,6 +303,35 @@ class Origin(QuicConnectionProtocol):
             self.h3.send_headers(sid, [(b":status", b"200")])
             self.h3.send_data(sid, b"x" * int(arg), end_stream=True)
             self.transmit()
+
+    def bad(self, sid, how):
+        """What is no HTTP response (RFC 9114 4.1.2)."""
+        if how == "empty":
+            self._quic.send_stream_data(sid, b"", True)
+            self.transmit()
+            return
+        more = {
+            "nul": [(b"x-a", b"b\0c")],
+            "open": [(b"x-a", b"b\0c")],
+            "crlf": [(b"x-a", b"b\r\nx-b: c")],
+            "name": [(b"x a", b"b")],
+            "unnamed": [(b"", b"b")],
+            "upper": [(b"X-A", b"b")],
+            "hop": [(b"connection", b"close")],
+            "lengths": [(b"content-length", b"1"), (b"content-length", b"2")],
+            "long": [(b"content-length", b"1")],
+        }.get(how, [])
+        if how == "status":
+            self.raw(sid, 0x1, fields(None, [(b"x-a", b"b")]))
+        else:
+            self.raw(sid, 0x1, fields(200, [(b"x-first", b"a")] + more))
+        if how == "open":
+            return
+        self.raw(sid, 0x0, b"ok")
+        self.raw(sid, 0x1, fields(None, {
+            "tail": [(b"x-a", b"b\nc")],
+            "pseudo": [(b":status", b"200")],
+        }.get(how, [])), True)
 
     def raw(self, sid, kind, payload, end=False):
         """Send a frame that aioquic would refuse to, or cannot encode."""
@@ -305,6 +397,18 @@ class Headless(Origin):
             self._quic.send_stream_data(control, b"", True)
             self._local_encoder_stream_id = self._create_uni_stream(2)
             self._local_decoder_stream_id = self._create_uni_stream(3)
+
+
+class Vague(Origin):
+    """Never says what its encoder and decoder streams are, only the start of it."""
+
+    class http(H3Connection):
+        def _create_uni_stream(self, stream_type):
+            if stream_type == 0:
+                return super()._create_uni_stream(stream_type)
+            stream_id = self._quic.get_next_available_stream_id(is_unidirectional=True)
+            self._quic.send_stream_data(stream_id, b"\x40")
+            return stream_id
 
 
 class Careless(Stingy):
@@ -421,6 +525,7 @@ async def main(port, cert, key):
                                         local_addr=("127.0.0.1", port + 10))
     await serve("127.0.0.1", port + 11, configuration=config, create_protocol=Full)
     await serve("127.0.0.1", port + 12, configuration=config, create_protocol=Headless)
+    await serve("127.0.0.1", port + 13, configuration=config, create_protocol=Vague)
     await loop.create_datagram_endpoint(lambda: SlowRelay(("127.0.0.1", port)),
                                         local_addr=("127.0.0.1", port + 5))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

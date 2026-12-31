@@ -190,9 +190,9 @@ when not isSync:
     let uploading = api.stream(POST, origin & "/300/ok", body = endless(), cancel = token)
     pause(50)
     discard failure(api.post(origin & "/0/die", body = "x"))
-    failure(posting).must(QuicSubmittedError, "POST")
-    failure(opening).must(QuicSubmittedError, "stream()")
-    failure(uploading).must(QuicSubmittedError, "stream() with a body")
+    failure(posting).must(KeepAliveRaceError, "POST")
+    failure(opening).must(KeepAliveRaceError, "stream()")
+    failure(uploading).must(KeepAliveRaceError, "stream() with a body")
     assertNotAsked("a dead connection")
     doAssert seen("POST /300/ok") == posts + 3
     api.served("/0/ok")                               # opens the next connection
@@ -479,7 +479,8 @@ proc testNotProcessed() =
   try:
     discard now api.post(twoWay & "/0/belie", body = "x")
     doAssert false, "it succeeded"
-  except IOError: discard       # not `QuicSubmittedError`, which may be sent again
+  except IOError as e:          # and none after which it may be sent again
+    doAssert not (e of QuicError or e of KeepAliveRaceError), $e.name
   doAssert seen("tcp POST /0/belie") == 0
   now api.close()
   echo "a request that was not processed was sent again"

@@ -79,29 +79,28 @@ proc replayableOnFresh*(req: Request, e: ref Exception): bool =
   ## not processed is as good here as on any other (#624).
   e of UnprocessedError and replayableAfterError(req, e)
 
-proc mayFallBackFromH3*(req: Request, submitted: bool, unprocessed = false): bool =
-  ## Whether an HTTP/3 attempt that failed with a `QuicError` may be re-sent over
+proc mayFallBackFromH3*(req: Request, submitted: bool, e: ref Exception,
+                        replayable: bool): bool =
+  ## Whether an HTTP/3 attempt that failed with `e` may be re-sent over
   ## h2/h1. `submitted` is false when the failure is provably pre-submit (the QUIC
   ## connection was never established or was found closed, or the stream could not be
   ## opened): nothing reached the server, so any method may fall back. Once the stream
-  ## has been submitted (`QuicSubmittedError`) the outcome is indeterminate -- the
+  ## has been submitted the outcome is indeterminate -- the
   ## server may have processed the request before the stream or connection died -- so
-  ## only an idempotent method may be re-sent, the same discipline the h1/h2
-  ## fall-through applies via `replayableAfterError` (RFC 9110 9.2.2, issue #378).
+  ## only an idempotent method may be re-sent, or any if `replayableAnyMethod` says so:
+  ## the same discipline the h1/h2 fall-through applies via `replayableAfterError`
+  ## (RFC 9110 9.2.2, issue #378).
   ##
   ## A streamed body is bound to the same split (issue #293): the h3 leg pulls
   ## `bodyStream` from the C data reader as soon as the stream is submitted, so a
   ## submitted-then-failed attempt may have spent the producer and replaying it over
-  ## h2/h1 would upload a truncated body. `isReplayable` therefore gates the submitted
-  ## case, exactly as it does in the retry loop, `maybeDigest` and `followRedirects`;
+  ## h2/h1 would upload a truncated body. `replayable` (`isReplayable`, or that the
+  ## producer was not asked for anything yet) therefore gates the submitted case;
   ## a pre-submit failure never invoked the producer, so it still falls back freely.
   ## `retry.noReplay` rules out the submitted case only: before it nothing was sent.
-  ##
-  ## `unprocessed` is a submitted request that the server refused with the promise not to
-  ## have processed it (an `UnprocessedError`): the method does not matter then.
-  if unprocessed: return not req.noReplay and isReplayable(req)
   if not submitted: return true
-  not req.noReplay and isReplayable(req) and isIdempotent(req.verb)
+  not req.noReplay and replayable and
+    (isIdempotent(req.verb) or replayableAnyMethod(req, e))
 
 proc isFinal*(e: ref CatchableError): bool =
   ## Whether no later attempt can do better than the one that ended with `e`: the client

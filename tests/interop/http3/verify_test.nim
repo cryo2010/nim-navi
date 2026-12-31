@@ -737,7 +737,7 @@ proc runWebSocket(ca: string) =
       let (ms, outcome) = open("mute", 2000)
       doAssert "timed out" in outcome, outcome
       doAssert ms in 1900 .. 2300, "took " & $ms & " ms"
-    for (name, why) in {"ws-reset": "reset the Extended CONNECT stream",
+    for (name, why) in {"ws-reset": "UnprocessedError",        # H3_REQUEST_REJECTED
                         "ws-hangup": "closed before the CONNECT response"}:
       check name & ": the WebSocket open fails, at once":
         let (ms, outcome) = open(name, budgetMs)
