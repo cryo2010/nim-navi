@@ -365,10 +365,16 @@ struct Request {
   std::string body;                 // all that the client has supplied for it
   bool whole = false;               // and there is no more
   std::string trailers;
+  Fields head_fields;               // those of the request
   std::unique_ptr<Producer> producer;
   std::string got;                  // the part of the response's body that was read
   // The response as it has to come out, as long as `known`.
   bool known = true, ended = false, encoded = false;
+  bool bad = false;                 // a section of it breaks the rules
+  bool answered = false;            // a section has been sent
+  bool cut = false, refused = false;   // it was reset before its end, and as unprocessed
+  std::size_t cap = 0;              // the most of its body that may be kept, 0 = no limit
+  std::optional<std::pair<long, std::string>> first;   // the head, as first shown
   Sent sent = Sent::start;
   long status = 0;
   Fields fields, end_fields;
@@ -391,6 +397,8 @@ struct Session {
   bool control_open = false, settings_sent = false;
   std::set<std::uint64_t> critical;
   std::int64_t goaway = std::numeric_limits<std::int64_t>::max();
+  bool must_fail = false;           // in a way that the client has to notice
+  std::optional<bool> connects;     // what its SETTINGS say about Extended CONNECT
   int oddities = 0;                 // nghttp3 ends a connection with too many of them
   // What has not been delivered yet: whatever goes to one stream at a time is one piece,
   // unless `split`.
@@ -419,6 +427,16 @@ struct Session {
       return;
     }
     if (!bound) return;
+    const bool settled = network.events.empty() && pending.empty();
+    FUZZ_CHECK(!settled || !must_fail, "a critical stream has ended, and the connection goes on");
+    if (settled && connects)
+      FUZZ_CHECK(navi_h3_peer_allows_connect(c) == *connects, "another SETTINGS_ENABLE_CONNECT_PROTOCOL");
+    if (settled && goaway != std::numeric_limits<std::int64_t>::max()) {
+      FUZZ_CHECK(!navi_h3_accepts(c), "a request may start after a GOAWAY");
+      for (const Request &r : requests)
+        FUZZ_CHECK(r.sid < goaway || !find_stream(c, r.sid) || navi_h3_stream_done(c, r.sid),
+                   "a request that the GOAWAY has refused goes on");
+    }
     FUZZ_CHECK(network.credited == network.received, "credit of the connection leaked");
     FUZZ_CHECK(!settings_sent || !network.events.empty() || !pending.empty() ||
                  navi_h3_peer_settings_seen(c), "the SETTINGS of the server were overlooked");
@@ -429,7 +447,9 @@ struct Session {
                  "fields over the cap");
       if (r.buffered)
         FUZZ_CHECK(s->body.size() <= (r.encoded || !r.known ? kEncodedCap : kBodyCap), "body over the cap");
+      FUZZ_CHECK(!r.cap || s->body.size() <= r.cap, "a body that nobody wants is kept");
       const Quic *q = network.find(r.sid);
+      FUZZ_CHECK(!q || !q->stop_received || s->write_shut, "the refusal of a body was overlooked");
       if (q && !q->stop_sent && !s->too_large)
         FUZZ_CHECK(q->credited + (r.buffered ? 0 : s->body.size()) == q->received,
                    "credit of a stream leaked");
@@ -438,9 +458,31 @@ struct Session {
 
   // Let the client take what has come, in cycles of its own.
   void service() {
+    if (split) {                    // look at the client after every piece
+      std::deque<Event> all = std::exchange(network.events, {});
+      for (; !all.empty() && !c->failed; all.pop_front()) {
+        network.events.push_back(std::move(all.front()));
+        navi_h3_service(c);
+        for (Request &r : requests) glance(r);
+      }
+    }
     while (!network.events.empty() && !c->failed) navi_h3_service(c);
     network.events.clear();
     check();
+  }
+
+  // The head of a response does not change any more once the client shows it.
+  void glance(Request &r) {
+    const Stream *s = find_stream(c, r.sid);
+    long status = 0;
+    int ready = 0;
+    std::size_t len = 0;
+    char none;
+    if (!s || navi_h3_response_headers(c, r.sid, &status, &none, 0, &len, &ready) != 0 || !ready)
+      return;
+    if (!r.first) r.first.emplace(status, s->resp_headers);
+    FUZZ_CHECK(r.first->first == status && r.first->second == s->resp_headers,
+               "a part of the header section passes for the whole");
   }
 
   // Before there is a session, navi keeps what comes, up to a limit.
@@ -523,6 +565,38 @@ struct Session {
     service();
   }
 
+  // The server takes and acknowledges everything: all that the client was given is out then,
+  // and it keeps no copy.
+  void settle() {
+    deliver();
+    for (const Request &r : requests)
+      event({Event::window, r.sid, {}, false, 1 << 20});
+    flush();
+    if (c->failed) return;
+    for (const Request &r : requests) {
+      const Stream *s = find_stream(c, r.sid);
+      const Quic *q = network.find(r.sid);
+      if (!s || !q || q->reset || q->stop_received) continue;
+      FUZZ_CHECK(check_request(r) == r.body || (r.producer && over(*s)), "an upload stalls");
+      if (r.whole && !(r.producer && over(*s)))
+        FUZZ_CHECK(q->fin_sent, "the end of a request stays behind");
+      FUZZ_CHECK(!r.producer || r.whole || over(*s), "a producer is asked no more");
+      if (std::uint64_t queued = 0, written = 0;
+          r.tunnel && navi_h3_tunnel_progress(c, r.sid, &queued, &written) == 0)
+        FUZZ_CHECK(written == r.body.size() && queued == written, "a send never counts as written");
+    }
+    // First all but one byte, which has to stay readable.
+    for (const Request &r : requests)
+      if (const Quic *q = network.find(r.sid); q && q->acked + 1 < q->sent.size())
+        event({Event::ack, r.sid, {}, false, q->sent.size() - q->acked - 1});
+    for (const auto &[sid, q] : network.streams)
+      if (!q.closed) network.still_readable(q);
+    for (const Request &r : requests) event({Event::ack, r.sid, {}, false, UINT64_MAX});
+    for (const Request &r : requests)
+      if (const Stream *s = find_stream(c, r.sid); s && !c->failed && !network.streams[r.sid].reset)
+        FUZZ_CHECK(s->out.empty(), "a body is kept though it was acknowledged");
+  }
+
   void free(Request &r) {
     navi_h3_stream_free(c, r.sid);
     r.freed = true;
@@ -534,6 +608,8 @@ struct Session {
   void headers(Request &r, Fields fields, bool trailers) {
     if (r.ended) return;
     if (r.sent == Sent::trailers) may_fail = true;
+    const bool was_known = r.known;
+    if (was_known && r.sid < goaway) r.answered = true;
     // Which of them break the rules (RFC 9114 4.2, 4.3) on their own.
     Fields plain;
     std::size_t size = 0;
@@ -552,6 +628,7 @@ struct Session {
         malformed = true;
       plain.emplace_back(name, value);
     }
+    if (malformed && was_known) r.bad = true;
     if (malformed || size > kFieldCap) r.known = false;
     if (trailers) {
       if (r.sent == Sent::start) r.known = false;        // no :status
@@ -566,6 +643,7 @@ struct Session {
     } else {
       const std::string &status = fields[0].second;
       if (status.size() != 3 || status[0] < '1' || status.find_first_not_of("0123456789") != std::string::npos) {
+        r.bad = r.bad || was_known;
         r.known = false;
         return;
       }
@@ -595,6 +673,9 @@ struct Session {
 
   // --- the client
 
+  // Whether the client has seen a GOAWAY in bytes of which the model knows nothing.
+  bool raw_goaway() const { return c->goaway && std::ranges::count(unis, Uni::raw) > 0; }
+
   // Whether how much of the body is there has nothing to do with the split. nghttp3 refuses
   // the piece with which there is more than was declared, whatever size that piece has.
   bool comparable(const Request &r) {
@@ -621,7 +702,17 @@ struct Session {
     const std::string body = r.got + s->body;
     if (!large && comparable(r)) note("body", s->status, body);
     FUZZ_CHECK(!r.known || large || r.data.starts_with(body), "a body that was not sent");
-    if (c->failed || !r.known || !r.ended || r.tunnel || r.sid >= goaway) return;
+    const bool rejected = navi_h3_stream_rejected(c, r.sid);
+    FUZZ_CHECK(!rejected || !r.answered || raw_goaway(), "a request that was answered counts as unprocessed");
+    FUZZ_CHECK(!rejected || r.refused || r.sid >= goaway || raw_goaway(), "a request counts as unprocessed");
+    if (!c->failed && r.bad)
+      FUZZ_CHECK(large || mismatch || s->malformed || s->reset, "a malformed response is accepted");
+    if (!c->failed && r.cut)
+      FUZZ_CHECK(navi_h3_stream_done(c, r.sid) && (large || mismatch || s->malformed || s->reset),
+                 "a response that was cut off passes for whole");
+    if (!c->failed && r.known && !large && !mismatch && (!r.tunnel || !r.length) && comparable(r))
+      FUZZ_CHECK(body == r.data, "a part of the body is missing");
+    if (c->failed || !r.known || !r.ended || r.cut || raw_goaway() || r.tunnel || r.sid >= goaway) return;
     const bool bodyless = r.head || r.status == 204 || r.status == 304;
     FUZZ_CHECK(navi_h3_stream_done(c, r.sid), "the response has not ended");
     if (r.sent == Sent::start) {
@@ -646,6 +737,8 @@ struct Session {
   }
 
   void submit(Cursor &cur) {
+    if (network.streams_left == 0 && std::ranges::all_of(requests, &Request::freed))
+      FUZZ_CHECK(!navi_h3_accepts(c), "a request may start though the server takes no more streams");
     if (requests.size() >= 12 || !navi_h3_accepts(c)) return;
     const unsigned how = cur.byte();
     Request r;
@@ -676,6 +769,12 @@ struct Session {
                              r.producer ? produce : nullptr, r.producer.get(),
                              r.trailers.c_str(), r.buffered, cap * kBodyCap, cap * kEncodedCap);
     }
+    r.head_fields = {{":method", r.tunnel ? "CONNECT" : method}};
+    if (r.tunnel) r.head_fields.emplace_back(":protocol", "websocket");
+    for (const auto &f : Fields{{":scheme", "https"}, {":authority", "a.test"},
+                                {":path", r.tunnel ? "/ws" : upload ? "/up" : "/"}})
+      r.head_fields.push_back(f);
+    if (fields) for (const auto &f : Fields{{"x-a", "b"}, {"x-c", ""}}) r.head_fields.push_back(f);
     note("open", r.sid);
     if (r.sid >= 0) requests.push_back(std::move(r));
   }
@@ -770,8 +869,34 @@ struct Session {
     FUZZ_CHECK(!find_stream(c, r.sid), "a response that was taken is still there");
   }
 
-  // What the server got of a request.
-  void check_request(const Request &r) {
+  // The fields of a section that the client has sent, unless it refers to the dynamic table.
+  static std::optional<Fields> decode(std::string_view section) {
+    if (section.empty() || section[0] != 0) return {};
+    nghttp3_qpack_decoder *d = nullptr;
+    nghttp3_qpack_stream_context *sc = nullptr;
+    nghttp3_qpack_decoder_new(&d, 0, 0, nghttp3_mem_default());
+    nghttp3_qpack_stream_context_new(&sc, 0, nghttp3_mem_default());
+    const std::unique_ptr<nghttp3_qpack_decoder, QpackDecoderDeleter> own_d{d};
+    const std::unique_ptr<nghttp3_qpack_stream_context, QpackContextDeleter> own_sc{sc};
+    Fields out;
+    for (;;) {
+      nghttp3_qpack_nv nv{};
+      std::uint8_t flags = 0;
+      const nghttp3_ssize n = nghttp3_qpack_decoder_read_request(
+        d, sc, &nv, &flags, reinterpret_cast<const std::uint8_t *>(section.data()), section.size(), 1);
+      FUZZ_CHECK(n >= 0, "a field section that cannot be read was sent");
+      section.remove_prefix(static_cast<std::size_t>(n));
+      if (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) {
+        out.emplace_back(view(nv.name), view(nv.value));
+        nghttp3_rcbuf_decref(nv.name);
+        nghttp3_rcbuf_decref(nv.value);
+      }
+      if (flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) return out;
+    }
+  }
+
+  // What the server got of a request; returns the body.
+  std::string check_request(const Request &r) {
     const Quic &q = network.streams[r.sid];
     std::string_view sent = q.sent;
     std::string body;
@@ -792,14 +917,21 @@ struct Session {
       sent.remove_prefix(used);
       const std::size_t n = std::min<std::uint64_t>(head[1], sent.size());
       if (head[0] == 0) body += sent.substr(0, n);
-      else if (head[0] == 1) ++sections;
+      else if (head[0] == 1) {
+        if (n == head[1])
+          if (const auto got = decode(sent.substr(0, n)))
+            FUZZ_CHECK(*got == (sections == 0 ? r.head_fields : Fields{{"x-t", "u"}}),
+                       "other fields than those of the request were sent");
+        ++sections;
+      }
       sent.remove_prefix(n);
       if (n < head[1]) { FUZZ_CHECK(!q.fin_sent, "the request ends within a frame"); break; }
     }
     FUZZ_CHECK(r.body.starts_with(body), "a request body that nobody supplied");
-    if (!q.fin_sent) return;
+    if (!q.fin_sent) return body;
     FUZZ_CHECK(r.whole && body == r.body, "a request is ended with a part missing");
     FUZZ_CHECK(sections == (r.trailers.empty() ? 1 : 2), "the trailers of a request are missing");
+    return body;
   }
 
   // As long as the connection has not failed, the next request works.
@@ -894,6 +1026,7 @@ void Session::run(Cursor cur) {
   if (start & 64) {                                            // as any real server does
     unis[0] = Uni::control;
     control_open = settings_sent = true;
+    connects = (start & 128) != 0;
     serve(3, varint(0) + frame(4, (start & 128) ? varint(8) + varint(1) : ""));
   }
   const auto request = [&]() -> Request * {
@@ -921,6 +1054,7 @@ void Session::run(Cursor cur) {
         const std::string bytes = cur.bytes(cur.byte());
         if (network.streams[3 + 4 * i].read_shut || !room(3 + 4 * i, bytes.size())) break;
         may_fail = true;
+        if (unis[i] == Uni::control) connects.reset();
         unis[i] = Uni::raw;
         serve(3 + 4 * i, bytes);
         break;
@@ -965,8 +1099,13 @@ void Session::run(Cursor cur) {
         break;
       case 6:
         if (Request *r = request()) {
-          r->known = false;
-          event({Event::reset, r->sid, {}, false, 0x100 + cur.byte() % 20});
+          const unsigned code = 0x100 + cur.byte() % 20;
+          if (const Quic &q = network.streams[r->sid]; !q.closed && !q.reset_received) {
+            r->refused = code == NGHTTP3_H3_REQUEST_REJECTED;
+            r->cut = r->cut || !r->ended;
+          }
+          r->ended = true;
+          event({Event::reset, r->sid, {}, false, code});
         }
         break;
       case 7:
@@ -976,6 +1115,7 @@ void Session::run(Cursor cur) {
         const unsigned i = cur.byte() % 3, pairs = cur.byte() % 8;
         std::string payload;
         std::set<unsigned> ids;
+        bool connect = false;
         for (unsigned k = 0; k < pairs; ++k) {
           const unsigned id = cur.byte() % 64;
           // (2 to 5 are those of HTTP/2, which are forbidden here, and none may come twice.
@@ -984,6 +1124,7 @@ void Session::run(Cursor cur) {
                                       : std::uint64_t{cur.byte()} << (cur.byte() % 48);
           if ((id >= 2 && id <= 5) || !ids.insert(id).second) may_fail = true;
           payload += varint(id) + varint(value);
+          if (id == 8) connect = value != 0;
         }
         const std::int64_t sid = 3 + 4 * i;
         if (network.streams[sid].read_shut || !room(sid, 200)) break;
@@ -995,6 +1136,7 @@ void Session::run(Cursor cur) {
           wire = varint(0);
         } else may_fail = may_fail || unis[i] != Uni::other;
         serve(sid, wire + frame(4, payload));
+        if (unis[i] == Uni::control && !settings_sent) connects = connect;
         if (unis[i] == Uni::control) settings_sent = true;
         break;
       }
@@ -1011,6 +1153,7 @@ void Session::run(Cursor cur) {
         ++oddities;
         const std::int64_t last = (flags & 1) ? id : 4 * (id % 16);
         if (last % 4 != 0 || last > goaway) may_fail = true;
+        if (pending_sid != 3 + 4 * i) deliver();    // what came before it
         goaway = std::min(goaway, last);
         serve(3 + 4 * i, frame(7, varint(last)));
         break;
@@ -1026,6 +1169,8 @@ void Session::run(Cursor cur) {
             event({Event::reset, sid, {}, false, 0x100});
             network.streams[sid].read_shut = true;
           } else fin(sid);
+          must_fail = unis[i] == Uni::control || unis[i] == Uni::critical;
+          check();
           break;
         }
         if (!room(sid, bytes.size() + 8)) break;
@@ -1040,6 +1185,7 @@ void Session::run(Cursor cur) {
           serve(sid, varint(type) + bytes);
         } else {
           if (unis[i] != Uni::other) may_fail = true;
+          if (unis[i] == Uni::control && !bytes.empty()) unis[i] = Uni::raw;
           serve(sid, bytes);
         }
         break;
@@ -1077,7 +1223,8 @@ void Session::run(Cursor cur) {
       default: {                                               // the client acts
         deliver();
         if (op == 15 || op == 29) { submit(cur); break; }
-        if (op == 16 || op == 30) { flush(); break; }
+        if (op == 16) { flush(); break; }
+        if (op == 30) { settle(); break; }
         Request *r = request();
         if (op == 31) {                                        // a packet is lost, time passes
           for (const auto &[sid, q] : network.streams)
@@ -1097,8 +1244,10 @@ void Session::run(Cursor cur) {
           case 23: event({Event::ack, r->sid, {}, false, (flags & 1) ? UINT64_MAX : n * 8ull}); break;
           case 24: event({Event::window, r->sid, {}, false, n * 64ull}); break;
           case 25:                                             // nobody wants the body any more
-            if (r->buffered && !r->freed && navi_h3_stream_skim(c, r->sid, 1 + n * 8ull) == 0)
+            if (r->buffered && !r->freed && navi_h3_stream_skim(c, r->sid, 1 + n * 8ull) == 0) {
               r->known = false;
+              r->cap = 1 + n * 8ull;
+            }
             break;
           case 26: if (!r->freed) { look(*r); note("pending", navi_h3_upload_pending(c, r->sid)); } break;
         }

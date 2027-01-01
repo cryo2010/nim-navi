@@ -68,6 +68,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   return 0;
 }
 #else
+#ifdef __SANITIZE_ADDRESS__
+#include <sanitizer/lsan_interface.h>
+#endif
+
 // run.sh reads from NAVI_FUZZ_CURRENT which input was the last one.
 inline void fuzz_replay(const std::filesystem::path &path) {
   if (const char *current = std::getenv("NAVI_FUZZ_CURRENT")) std::ofstream(current) << path.string();
@@ -76,6 +80,9 @@ inline void fuzz_replay(const std::filesystem::path &path) {
   alarm(30);                                 // libFuzzer's -timeout is not there to help
   fuzz_one(input);
   alarm(0);
+#ifdef __SANITIZE_ADDRESS__
+  if (__lsan_do_recoverable_leak_check()) std::abort();      // at the end, it would be the last input's
+#endif
 }
 
 int main(int argc, char **argv) {

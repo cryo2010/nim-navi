@@ -34,9 +34,11 @@ has them all.
 `targets.txt` is the list that the runner, `nimble` and CI use.
 
 `h3` is C++, and leaves out QUIC itself, since a fuzzer cannot get through the encryption:
-functions of its own take the place of ngtcp2's. It has LeakSanitizer as well, and an image of its
-own, the `fuzz` stage of `tests/interop/http3/Dockerfile`. `nimble fuzz` runs the targets of each
-image in turn.
+functions of its own take the place of ngtcp2's. So a full congestion or connection window, the
+server closing the connection, socket errors and timeouts do not occur there; for those there are
+the tests in `tests/interop/http3`. It has LeakSanitizer as well, and an image of its own, the
+`fuzz` stage of `tests/interop/http3/Dockerfile`. `nimble fuzz` runs the targets of each image in
+turn.
 
 Not covered here: the parsers inside OpenSSL, ngtcp2 and nghttp3, which are fuzzed upstream, and
 load, timing and leaks over hours, which are the job of `tests/stress`.

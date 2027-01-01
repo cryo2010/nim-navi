@@ -51,7 +51,10 @@ select_targets() {
         case "$picked" in *" $name "*) ;; *) picked="$picked$name " ;; esac
       fi
     done < "$here/targets.txt"
-    [ "$want" = selftest ] && { found=1; picked="${picked}selftest "; }
+    if [ "$want" = selftest ]; then                # of the base image, and not in the list
+      found=1
+      [ -n "$only" ] && [ "$only" != base ] || picked="${picked}selftest "
+    fi
     [ $found = 1 ] || die "no such target or group: '$want' (see tests/fuzz/targets.txt)"
   done
   echo $picked
@@ -108,22 +111,23 @@ fuzzer="-DNAVI_LIBFUZZER"                        # fuzzlib.h's name for -d:libfu
 
 # compile <target> <binary> <gcc, clang or "" for any> <compiler flags> <linker flags>
 #         <nim options...>
-# A target is fuzz_<target>.nim (a module's name cannot have a dash), or fuzz_<target>.cpp for
-# the HTTP/3 client, whose half that parses is C++.
+# A target is fuzz_<target>.nim, or fuzz_<target>.cpp for the HTTP/3 client, whose half that
+# parses is C++. (With an underscore for a dash, which a Nim module's name cannot have.)
 compile() {
   local target="$1" bin="$2" cc="$3" cflags="$4" lflags="$5"; shift 5
-  if [ -f "$here/fuzz_$target.cpp" ]; then
+  local source="$here/fuzz_${target//-/_}"
+  if [ -f "$source.cpp" ]; then
     local cxx=g++ libs="libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl libcrypto"
     [ "$cc" = clang ] && cxx=clang++
     mkdir -p "$bin.cache"
     # shellcheck disable=SC2046,SC2086
-    "$cxx" -std=c++20 -O1 -D_GLIBCXX_ASSERTIONS -I"$root/src/navi/backend" $cflags \
-      $(pkg-config --cflags $libs) -c "$here/fuzz_$target.cpp" -o "$bin.cache/$target.o" &&
+    "$cxx" -std=c++20 -O2 -D_GLIBCXX_ASSERTIONS -I"$root/src/navi/backend" $cflags \
+      $(pkg-config --cflags $libs) -c "$source.cpp" -o "$bin.cache/$target.o" &&
       "$cxx" "$bin.cache/$target.o" $lflags $(pkg-config --libs $libs) -o "$bin"
   else
     nim c --mm:orc -d:useMalloc --panics:on --hints:off --path:"$root/src" ${cc:+--cc:"$cc"} \
       --nimcache:"$bin.cache" --passC:"$cflags" --passL:"$lflags" "$@" \
-      -o:"$bin" "$here/fuzz_${target//-/_}.nim"
+      -o:"$bin" "$source.nim"
   fi
 }
 
@@ -147,7 +151,7 @@ build_fuzzer() {
 
 # Without the sanitizers, only with the checks of the language: many more inputs per second.
 build_fast() {
-  compile "$1" "$2" clang "-fsanitize=fuzzer -g -O2 $fuzzer" "-fsanitize=fuzzer" \
+  compile "$1" "$2" clang "-fsanitize=fuzzer -g $fuzzer" "-fsanitize=fuzzer" \
     --noMain:on -d:libfuzzer -d:release
 }
 
@@ -292,7 +296,7 @@ for target in $targets; do
   # libFuzzer's own: the process that starts the workers does not free them.
   echo "leak:fuzzer::FuzzWithFork" > "$work/leaks"
   # Not for Nim, whose runtime keeps some memory to the end.
-  leaks=0; [ ! -f "$here/fuzz_$target.cpp" ] || leaks=1
+  leaks=0; [ ! -f "$here/fuzz_${target//-/_}.cpp" ] || leaks=1
   export ASAN_OPTIONS="detect_leaks=$leaks:abort_on_error=1"
   verdict=ERROR
   echo "== fuzz $target: $mode =="

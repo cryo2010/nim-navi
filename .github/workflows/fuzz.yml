@@ -90,7 +90,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           KEY: fuzz-corpus-${{ matrix.target }}-
         run: |
-          known="$(gh cache list --key "$KEY" --ref refs/heads/main --json key --jq length)"
+          # (`--key` is a prefix, and that of `client` is also one of `client-chronos`.)
+          known="$(gh cache list --key "$KEY" --ref refs/heads/main --limit 1000 --json key \
+                     --jq '[.[].key | select(ltrimstr(env.KEY) | test("^[0-9]"))] | length')"
           echo "known=$known" >> "$GITHUB_OUTPUT"
           [ "$known" = 0 ] || echo "::warning::the corpus was not restored; this run saves none"
 
