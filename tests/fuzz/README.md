@@ -7,12 +7,12 @@ for example that a response does not depend on how TCP cut it into pieces.
 
 | group | target | code under test | what must hold |
 | --- | --- | --- | --- |
-| `http1` | `h1` | HTTP/1.1 response parser | in one piece, in many and streamed give the same response; body cap; no control characters in fields |
+| `http1` | `h1` | HTTP/1.1 response parser | in one piece, in many and streamed give the same response; one framing, and the length that it declares; reuse only when nothing is in doubt or left over; body cap; no control characters in fields |
 | `http2` | `frame` | frame decoder | the split does not matter; frames encode back to the input |
 | | `hpack` | HPACK decoder, over several blocks | size limits; a skipped block leaves the same table; round trip |
 | | `huffman` | HPACK Huffman coding | round trip; one coding per string |
 | | `h2conn` | `H2Conn`, valid responses only | the exact response comes out, whatever the padding, interim responses and splits |
-| | `h2raw` | `H2Conn` against a hostile server, with several streams, uploads and cancels | see the top of `fuzz_h2raw.nim`: among others, credit is conserved and the next request still works |
+| | `h2raw` | `H2Conn` against a hostile server, with several streams, uploads and cancels | what the books of a strict server say, see the top of `fuzz_h2raw.nim`: among others credit both ways, whose bytes go where, what must fail the connection, and that the next request still works |
 
 Besides, every target fails on a `Defect`, an ASan or UBSan report, 10 seconds without an end, 2 GB
 of memory, and an exception of a type that navi does not document for bad input.
@@ -38,7 +38,7 @@ NAVI_FUZZ_TARGET=h1,hpack NAVI_FUZZ_SECONDS=3600 NAVI_FUZZ_JOBS=4 nimble fuzz
 | `NAVI_FUZZ_JOBS` | worker processes per target | `1` |
 | `NAVI_FUZZ_INTENSITY` | `light`, `normal`, `deep` | `normal` |
 | `NAVI_FUZZ_MODE` | `run`, `replay`, `merge`, `coverage`, `minimize` | `run` |
-| `NAVI_FUZZ_SEED` | libFuzzer's random seed; repeats a run with one worker exactly | random |
+| `NAVI_FUZZ_SEED` | libFuzzer's random seed. One worker, the same seed and the same corpus make the same inputs, as far as the time goes; to repeat a finding, replay its file | random |
 | `NAVI_FUZZ_INPUT` | the file for `minimize`, or the only one for `replay` | |
 | `NAVI_RUN_ID` | tells runs at the same time apart | the process id |
 
@@ -74,7 +74,7 @@ Each target ends with one line, and the run with another:
 ```
 
 `NO RUNS` and `ERROR` mean that the run itself is broken, a target that does not compile for
-example. All is well only with `== fuzz: all targets ok ==`. **Do not use the exit code of
+example, or that `minimize` got an input that does not fail. All is well only with `== fuzz: all targets ok ==`. **Do not use the exit code of
 `nimble fuzz`**: nimble drops it (nim-lang/nimble#1802). That of the container is right:
 
 ```
@@ -100,12 +100,12 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
 
 ## CI
 
-- **Every PR** (`ci.yml`): `replay <target>` runs the seeds under ASan and UBSan with GCC, and
+- **Every PR** (`ci.yml`): `replay <target>` runs the seeds and the nightly corpus under ASan and UBSan with GCC, and
   `fuzz <target>` fuzzes for 120 s at `light`, from the corpus of the nightly runs.
 - **Every night** (`fuzz.yml`, also by hand): an hour per target with 4 workers at `normal`. The
   corpus is kept in the Actions cache; if GitHub drops it, the next run starts from the seeds. Each
   job uploads its findings and a coverage report.
-- `selftest.sh` shows every night that the runner reports a planted bug.
+- `selftest.sh`, in both, plants one bug of each kind and shows that the runner reports it.
 
 ## Add a target
 
