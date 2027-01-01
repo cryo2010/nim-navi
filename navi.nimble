@@ -75,27 +75,42 @@ task valgrind, "Valgrind leak check of the TLS client path (Docker; Linux valgri
   exec "docker build -f tests/valgrind/Dockerfile -t navi-valgrind ."
   exec "docker run --rm -e NAVI_MM=" & mm & " navi-valgrind"
 
-task fuzz, "Coverage-guided libFuzzer run of a sans-io fuzz target (Docker; Linux libFuzzer)":
-  # libFuzzer's runtime ships with clang on Linux but not macOS, so the Docker
-  # image gives a reproducible run from any host. NAVI_FUZZ_TARGET picks the
-  # target (hpack|h1|frame|huffman|h2conn, default h2conn); NAVI_FUZZ_TIME is a
-  # duration in seconds or "replay" for the portable ASan seed replay (default
-  # 60). The corpus is mounted, so coverage and any crash reproducer persist on
-  # the host under tests/fuzz/corpus/<target>/.
-  let target = getEnv("NAVI_FUZZ_TARGET", "h2conn")
-  let mode = getEnv("NAVI_FUZZ_TIME", "60")
-  mkDir "tests/fuzz/corpus/" & target
-  # NB: nimble does not propagate a task's exit code (nim-lang/nimble#1802) -- not
-  # even an explicit quit -- so `nimble fuzz` exits 0 even on a crash. To tell a
-  # run apart programmatically, check for a written crash artifact (a finding):
-  #   ls tests/fuzz/corpus/<target>/crash-*
-  # or run the docker command directly (its exit code IS reliable). See the fuzz
-  # README. Interactively, a crash prints a stack trace + "SUMMARY: libFuzzer".
-  exec "docker build -f tests/fuzz/Dockerfile -t navi-fuzz ."
-  exec "docker run --rm " &
-       "-v \"$(pwd)/tests/fuzz/corpus:/navi/tests/fuzz/corpus\" " &
-       "-w /navi/tests/fuzz/corpus/" & target & " " &
-       "navi-fuzz " & target & " " & mode
+proc fuzzRunId(): string =
+  ## See runStress, which explains NAVI_RUN_ID.
+  result = getEnv("NAVI_RUN_ID").strip()
+  if result.len == 0: result = gorgeEx("echo $PPID").output.strip()
+  if result.len > 64 or result[0] notin {'a'..'z', 'A'..'Z', '0'..'9'} or
+     not result.allCharsInSet({'a'..'z', 'A'..'Z', '0'..'9', '_', '.', '-'}):
+    quit("NAVI_RUN_ID must be 1-64 characters of [A-Za-z0-9_.-] starting with " &
+         "a letter or digit (got '" & result & "')")
+
+proc runFuzz(selection: string) =
+  # Build the fuzz image and run targets in it (Docker, because libFuzzer's runtime ships
+  # with clang on Linux but not on macOS). tests/fuzz/run.sh does the work and explains the
+  # NAVI_FUZZ_* settings; the targets and their groups are in tests/fuzz/targets.txt. The
+  # corpus, the findings and the coverage reports stay on the host, under tests/fuzz/.
+  #
+  # NB: nimble does not propagate a task's exit code (nim-lang/nimble#1802), so this exits 0
+  # even on a finding. Read the last line, `== fuzz: all targets ok ==` or `== fuzz:
+  # FAILURES in ... ==`, or run the container directly: its exit code is right.
+  let image = "navi-fuzz:" & fuzzRunId()
+  exec "docker build -f tests/fuzz/Dockerfile -t navi-fuzz -t " & image & " ."
+  var mounts = ""
+  for dir in ["corpus", "findings", "coverage"]:
+    mkDir "tests/fuzz/" & dir
+    mounts &= " -v \"$(pwd)/tests/fuzz/" & dir & ":/navi/tests/fuzz/" & dir & "\""
+  putEnv("NAVI_FUZZ_TARGET", selection)        # by name, so that no shell sees the value
+  exec "docker run --rm --name navi-fuzz-" & fuzzRunId() & mounts &
+       " -e NAVI_FUZZ_TARGET -e NAVI_FUZZ_MODE -e NAVI_FUZZ_SECONDS -e NAVI_FUZZ_JOBS" &
+       " -e NAVI_FUZZ_INTENSITY -e NAVI_FUZZ_SEED -e NAVI_FUZZ_INPUT " & image &
+       "; rc=$?; docker rmi " & image & " >/dev/null 2>&1; exit $rc"
+
+task fuzz, "Fuzz every target, or those in NAVI_FUZZ_TARGET, 60 s each (Docker libFuzzer)":
+  runFuzz(getEnv("NAVI_FUZZ_TARGET", "all"))
+task fuzzHttp1, "Fuzz the HTTP/1.1 response parser":
+  runFuzz("http1")
+task fuzzHttp2, "Fuzz HTTP/2: frames, HPACK, Huffman, and the connection against a hostile server":
+  runFuzz("http2")
 
 proc runStress(workload: string) =
   # Build the stress image and run one workload, passing every NAVI_* knob

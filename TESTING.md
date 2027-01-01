@@ -15,10 +15,10 @@ fall into six groups:
 
 The **CI** column says which check runs it on every PR (see
 `.github/workflows/`). "local" means it is not wired into per-PR CI and is run on
-demand; "nightly" runs on a schedule. A green PR is **106 checks** from
-`ci.yml` (66 of them the leak-check matrix and its image build, 10 fuzz, 6
+demand; "nightly" runs on a schedule. A green PR is **109 checks** from
+`ci.yml` (66 of them the leak-check matrix and its image build, 13 fuzz, 6
 distro images, 1 TLS conformance, 1 HTTP/3, 1 packaging, 1 macOS) plus the 15
-from `windows.yml`; `nightly.yml` and
+from `windows.yml`; `nightly.yml`, `fuzz.yml` and
 `stress-chaos.yml` run on a schedule only.
 
 The Linux unit test jobs run every test three times in one process, to notice tests that
@@ -86,7 +86,7 @@ nimble valgrind           # Valgrind memcheck of the TLS client path (Docker)
 nimble leakSanitize       # codec-FFI (zlib/brotli/zstd) leaks under LeakSanitizer
 
 # Fuzzing (Docker libFuzzer), benchmarks, and stress soaks:
-nimble fuzz               # coverage-guided libFuzzer over a sans-io target
+nimble fuzz               # coverage-guided libFuzzer over every target, 60 s each
 nimble bench              # client benchmark: navi vs std/httpclient, Go, Rust
 nimble stressRequests     # soak: buffered request/response (verbs, compression, mw, pool/mux)
 nimble stressWs           # soak: persistent WebSocket, text+binary
@@ -697,15 +697,16 @@ copy `src/`, and two of them compile OpenSSL.
 
 ## Fuzzing
 
-Coverage-guided libFuzzer over navi's sans-io decoders. `ci.yml` runs two fuzz jobs
-per PR, each a matrix over five targets (`hpack`, `h1`, `frame`, `huffman`,
-`h2conn`) — 10 checks total. Targets live in `tests/fuzz/`.
+Coverage-guided libFuzzer over the code that reads what a server sends. Each target states
+what must hold for any input, for example that a response does not depend on how TCP cut it.
+The targets, the settings and what to do with a finding: [tests/fuzz/README.md](tests/fuzz/README.md).
 
 | Task | CI | Verifies |
 |------|----|----------|
-| `tests/fuzz/run.sh <target> replay` | **yes** (`replay <target>`, ×5) | Replays the committed seed corpus (`tests/fuzz/seeds/`) under ASan/UBSan — fast, portable, deterministic, any compiler; a regression on a known input fails |
-| `tests/fuzz/run.sh <target> 120` | **yes** (`fuzz <target>`, ×5) | 120s coverage-guided libFuzzer run over each target (HTTP/1.1 parser, HPACK, h2 frame, Huffman, h2 connection); a crash uploads a reproducer and exits non-zero |
-| `nimble fuzz` | local | The same targets via Docker libFuzzer for on-demand local runs |
+| `replay <target>` | **yes** (one per target) | The committed seeds under ASan/UBSan with GCC: fast and deterministic, so a regression on a known input fails |
+| `fuzz <target>` | **yes** (one per target) | 120 s of fuzzing, from the corpus of the nightly runs; a finding is uploaded |
+| `fuzz.yml` | nightly | An hour per target with 4 workers, the corpus kept from night to night, and a coverage report; and that the runner reports a planted bug |
+| `nimble fuzz`, `nimble fuzzHttp1`, `nimble fuzzHttp2` | local | The same in Docker, with the time, the workers and the intensity of your choice |
 
 ---
 

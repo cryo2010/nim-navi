@@ -24,18 +24,6 @@ import std/strutils
 import navi/proto/h2/[conn, frame, hpack]
 include ./fuzzlib
 
-type Cursor = object
-  data: string
-  pos: int
-
-proc nextByte(c: var Cursor): int =
-  ## Next input byte, or 0 once exhausted, so even a short input builds a
-  ## complete, valid sequence (libFuzzer grows it to reach new structure).
-  if c.pos < c.data.len:
-    result = int(uint8(c.data[c.pos])); inc c.pos
-
-proc chance(c: var Cursor, oneIn: int): bool = (c.nextByte mod oneIn) == 0
-
 proc padded(typ: FrameType, flags: uint8, id: uint32, payload: string,
             pad: int): string =
   ## A frame with `pad` bytes of padding: [pad length][payload][zero padding].
@@ -104,24 +92,18 @@ fuzzMain:
                          enc.encode(@[("x-trailer", "t")]))
 
   # The sequence above is valid, so feeding must not raise and the reassembly must
-  # match. Any CatchableError here is a finding -- but under libFuzzer an escaping
-  # CatchableError does NOT abort the process (it unwinds silently across the C
-  # callback), so convert it to a fatal assertion. A failed reassembly doAssert
-  # raises a Defect, which aborts on its own and is not caught here.
-  try:
-    var i = 0
-    while i < wire.len:
-      let n = min(wire.len - i, 1 + (cur.nextByte * 5) mod 4096)
-      discard c.feed(wire[i ..< i + n])   # input-driven slices: split-across-feeds
-      i += n
-    doAssert c.streamDone(id), "stream did not complete"
-    let resp = c.takeResponse(id)
-    doAssert resp.status == parseInt(status),
-      "status " & $resp.status & " != " & status
-    # A 204 has no content (RFC 9110 15.3.5): what the server sends as such is dropped.
-    let content = if status == "204": "" else: body
-    doAssert resp.body == content,
-      "body mismatch: got " & $resp.body.len & " bytes, want " & $content.len
-    doAssert resp.headers == finalHeaders, "final headers mismatch"
-  except CatchableError as e:
-    doAssert false, "valid frames raised " & $e.name & ": " & e.msg
+  # match: an error here is a finding, which `fuzzMain` reports.
+  var i = 0
+  while i < wire.len:
+    let n = min(wire.len - i, 1 + (cur.nextByte * 5) mod 4096)
+    discard c.feed(wire[i ..< i + n])   # input-driven slices: split-across-feeds
+    i += n
+  doAssert c.streamDone(id), "stream did not complete"
+  let resp = c.takeResponse(id)
+  doAssert resp.status == parseInt(status),
+    "status " & $resp.status & " != " & status
+  # A 204 has no content (RFC 9110 15.3.5): what the server sends as such is dropped.
+  let content = if status == "204": "" else: body
+  doAssert resp.body == content,
+    "body mismatch: got " & $resp.body.len & " bytes, want " & $content.len
+  doAssert resp.headers == finalHeaders, "final headers mismatch"

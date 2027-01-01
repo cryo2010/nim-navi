@@ -4,8 +4,9 @@
 # context as a trivial success, which is GitHub's documented pattern for
 # skipped-but-required checks.
 #
-# Job names here must match the required contexts (all ci.yml jobs) exactly. One stub is
-# ahead of the ruleset: "pinned inputs and workflow lint" can be made required. Add a
+# Job names here must match the required contexts (all ci.yml jobs) exactly. Four stubs are
+# ahead of the ruleset: "pinned inputs and workflow lint", "fuzz h2conn", "fuzz h2raw" and
+# "list fuzz targets" can be made required. Add a
 # new stub here BEFORE its context becomes required in the ruleset, and remove one
 # only after: a required context nobody reports blocks every PR.
 #
@@ -95,6 +96,9 @@ jobs:
           - "fuzz hpack"
           - "fuzz huffman"
           - "fuzz h1"
+          - "fuzz h2conn"
+          - "fuzz h2raw"
+          - "list fuzz targets"
           - "TLS conformance"
           - "HTTP/3 interop (Caddy h3 origin)"
     name: ${{ matrix.check }}
