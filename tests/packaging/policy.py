@@ -54,7 +54,7 @@ CI_FORMS = SYSTEM_PACKAGES + (
     r"docker compose -f (?P<compose>\S+) (up|down)( --[\w-]+| client)*",
     r"docker save navi-[\w-]+",
     r"docker load < /tmp/[\w.-]+",
-    r"gh cache list --key \$KEY --ref refs/heads/main --json key --jq length",
+    r"gh cache list --key \$KEY --ref refs/heads/main --limit 1000 --json key --jq \.\[\]\.key",
     r"gh api( --paginate)? repos/\$REPO/pulls/\$PR(/files\?per_page=100)? --jq '[^']*'( > ignored\.txt)?",
 )
 
