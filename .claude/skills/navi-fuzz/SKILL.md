@@ -42,7 +42,12 @@ Print it with `bash tests/fuzz/run.sh --list [selection]`. A prompt that names n
 | sse, event stream, streaming events | `sse` |
 | url, redirect, cookies, headers, fields, injection | `fields` |
 | decompression, gzip, brotli, zstd, body | `decode` |
-| proxy, socks, cache | `client` |
+| proxy, socks | `proxy` |
+| cache | `cache` |
+| multiplexing, the mux, concurrent requests, GOAWAY | `h2mux` |
+| chronos | `client-chronos` |
+| asyncdispatch | `client` |
+| the client, the whole client, connection pool, retries | `clients` |
 | everything, all, the client, navi | `all` |
 
 **Settings** (only those that the prompt names; the defaults are right otherwise):
@@ -98,7 +103,8 @@ one worker the line has no colon after the number). How to read it:
 - `cov` has not grown for a quarter of the run: **saturated**. That is a result, not a failure. Say
   so, and suggest `deep`, or work on the target, rather than more hours.
 - `exec/s` under 100: the target is slow or an input is close to a hang. Look at
-  `stat::slowest_unit_time_sec`.
+  `stat::slowest_unit_time_sec`. `h2mux` and the `clients` run an event loop with real timeouts
+  and do 100 to 300 per worker.
 
 ## 4. On PASS → report and finish
 

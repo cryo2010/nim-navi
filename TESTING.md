@@ -15,8 +15,8 @@ fall into six groups:
 
 The **CI** column says which check runs it on every PR (see
 `.github/workflows/`). "local" means it is not wired into per-PR CI and is run on
-demand; "nightly" runs on a schedule. A green PR is **128 checks** from
-`ci.yml` (66 of them the leak-check matrix and its image build, 32 fuzz, 6
+demand; "nightly" runs on a schedule. A green PR is **134 checks** from
+`ci.yml` (66 of them the leak-check matrix and its image build, 38 fuzz, 6
 distro images, 1 TLS conformance, 1 HTTP/3, 1 packaging, 1 macOS) plus the 15
 from `windows.yml`; `nightly.yml`, `fuzz.yml` and
 `stress-chaos.yml` run on a schedule only.

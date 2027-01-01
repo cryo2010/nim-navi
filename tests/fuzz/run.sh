@@ -88,11 +88,11 @@ export ASAN_OPTIONS="detect_leaks=0:abort_on_error=1"
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
 sanitize="-fsanitize=address,undefined -g -fno-omit-frame-pointer"
 
-# compile <target> <binary> <nim options...>
+# compile <target> <binary> <nim options...>. A module's name cannot have a dash.
 compile() {
   local target="$1" bin="$2"; shift 2
   nim c --mm:orc -d:useMalloc --panics:on --hints:off --path:"$root/src" \
-    --nimcache:"$bin.cache" "$@" -o:"$bin" "$here/fuzz_$target.nim"
+    --nimcache:"$bin.cache" "$@" -o:"$bin" "$here/fuzz_${target//-/_}.nim"
 }
 
 # Not -O3: with both sanitizers, GCC 15 then takes the address of a thread-local for null.
@@ -101,8 +101,16 @@ build_replay() {
 }
 
 build_fuzzer() {
+  local without="function"
+  # Each of these is a branch at every access: with an event loop that takes half of the
+  # time, and hides the branches of navi among them. ASan and Nim's own checks find most of
+  # what they do, but not a misaligned access or pointer arithmetic that overflows. For
+  # those there is only the replay, which has every check.
+  if grep -qs eventloop.nims "$here/fuzz_${1//-/_}.nims"; then
+    without="$without,null,alignment,object-size,pointer-overflow"
+  fi
   compile "$1" "$2" --cc:clang --opt:speed --noMain:on -d:libfuzzer \
-    --passC:"-fsanitize=fuzzer $sanitize -fno-sanitize=function" \
+    --passC:"-fsanitize=fuzzer $sanitize -fno-sanitize=$without" \
     --passL:"-fsanitize=fuzzer,address,undefined"
 }
 

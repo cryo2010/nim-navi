@@ -13,6 +13,7 @@ for example that a response does not depend on how TCP cut it into pieces.
 | | `huffman` | HPACK Huffman coding | round trip; one coding per string |
 | | `h2conn` | `H2Conn`, valid responses only | the exact response comes out, whatever the padding, interim responses and splits |
 | | `h2raw` | `H2Conn` against a hostile server, with several streams, uploads and cancels | what the books of a strict server say, see the top of `fuzz_h2raw.nim`: among others credit both ways, whose bytes go where, what must fail the connection, and that the next request still works |
+| | `h2mux` | the shared HTTP/2 connection of asyncdispatch, over a local socket, with concurrent requests, uploads, downloads, tunnels and cancels | see the top of `fuzz_h2mux.nim`: every call ends, nothing stays registered, no descriptor stays open |
 | `ws` | `ws` | WebSocket frames, messages and the handshake response | the split does not matter; read whole or in pieces gives the same messages; what RFC 6455 forbids is refused; `maxMessageBytes`; text is UTF-8 |
 | `sse` | `sse` | event-stream parser | the split does not matter; the events of the WHATWG algorithm; a reconnect keeps the id and the delay only |
 | `fields` | `url` | URLs and redirects | what is sent has no blank or control character and reads back as the same; redirects lead where RFC 3986 says; no credentials to another origin |
@@ -20,11 +21,15 @@ for example that a response does not depend on how TCP cut it into pieces.
 | | `values` | single field values: Alt-Svc, digest challenges, dates, seconds, charsets, codings | results in range; the digest answer, computed again; valid UTF-8 |
 | | `request` | requests, handshakes and multipart bodies made of hostile values | a strict reader sees one request with the fields that were given, or navi refuses |
 | `decode` | `decode` | gzip, deflate, br, zstd, also stacked | the split does not matter; `maxResponseBytes`; what the real compressors make comes back, also in several members, and a cut body does not pass |
-| `client` | `proxy` | CONNECT and SOCKS5 replies | the proxy gets exactly the bytes of the RFCs; the tunnel starts at exactly the right byte; no injection |
+| `clients` | `client` | the whole navi/asyncdispatch client against a scripted HTTP/1.1 server: requests, streams, event streams, WebSockets, redirects, cookies, retries, the pool | see the top of `clientscript.nim`: every call ends with an answer or a documented error, nobody gets the bytes of another request, no credentials go to another host |
+| | `client-chronos` | the same for navi/chronos | the same |
+| | `proxy` | CONNECT and SOCKS5 replies | the proxy gets exactly the bytes of the RFCs; the tunnel starts at exactly the right byte; no injection |
 | | `cache` | the response cache | no answer for another URL, other credentials or another `Vary`; none that is stale or was changed; limits |
 
 Besides, every target fails on a `Defect`, an ASan or UBSan report, 10 seconds without an end, 2 GB
-of memory, and an exception of a type that navi does not document for bad input.
+of memory, and an exception of a type that navi does not document for bad input. `h2mux` and the
+clients are fuzzed without four checks of UBSan, which are too slow there (see `run.sh`); a replay
+has them all.
 `targets.txt` is the list that the runner, `nimble` and CI use.
 
 Not covered here: the parsers inside OpenSSL, ngtcp2 and nghttp3, which are fuzzed upstream, and
@@ -39,7 +44,7 @@ Docker is needed, because the fuzzer's runtime does not come with macOS's clang.
 
 ```
 nimble fuzz                                      # every target, 60 s each
-nimble fuzzHttp2                                 # one group
+nimble fuzzHttp2                                 # one group; also fuzzHttp1 and fuzzClient
 NAVI_FUZZ_TARGET=h1,hpack NAVI_FUZZ_SECONDS=3600 NAVI_FUZZ_JOBS=4 nimble fuzz
 ```
 
@@ -124,7 +129,9 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
 
 1. Write `fuzz_<name>.nim`: `include ./fuzzlib`, then `fuzzMain:` with a body that uses `input`.
    Catch only the exception types that are documented for bad input. `Cursor` reads the input as a
-   script, `slices` cuts data into pieces.
+   script, `slices` cuts data into pieces. A dash in the name is an underscore in that of the file.
+   A target with an event loop has its server in `localpeer.nim`, and a `fuzz_<name>.nims` that
+   includes `eventloop.nims`, which makes it several times faster.
 2. Add a line to `targets.txt`, a few inputs in `seeds/<name>/`, and for a text format its keywords
    in `dict/<name>.dict`.
 3. Show that it can fail: break the code under test in a copy, and see that the target reports it.
@@ -141,3 +148,8 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
 - `hpack` found an `IndexDefect` and an `OverflowDefect` on truncated and oversized integer and
   string fields, with which a hostile peer could crash the client. Regression tests:
   `tests/test_h2_hpack.nim`.
+- `client` found that the cookie jar kept a cookie with a control character, with which a server
+  could make the other hosts of its domain refuse the client. Regression test:
+  `tests/test_cookies.nim`.
+- `client-chronos`, built without `-d:ssl`, found that a redirect to https over a Unix socket left
+  the connection open. Regression test: `tests/test_no_ssl_chronos.nim`.
