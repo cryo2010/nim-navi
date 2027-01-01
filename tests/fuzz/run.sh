@@ -190,6 +190,10 @@ merge() {
   # -use_value_profile as in the runs, or it would drop what only that kept.
   "$bin" -merge=1 -use_value_profile=1 -timeout=10 -rss_limit_mb=2048 \
     -artifact_prefix="$work/found/" "$work/merged" "$corpus" "$seeds" || return 1
+  # An input that fails is not in the merged corpus. Keep the old one: after one bad change
+  # to navi, most of it could be gone.
+  name="$(ls "$work/found" | head -1)"
+  if [ -n "$name" ]; then finding "$bin" "$name"; return 1; fi
   # The old corpus goes only once the new one is complete.
   rm -rf "$new" || return 1
   cp -R "$work/merged" "$new" || return 1
@@ -199,9 +203,6 @@ merge() {
   mv "$corpus" "$corpus.old" || return 1
   mv "$new" "$corpus" || { mv "$corpus.old" "$corpus"; return 1; }
   rm -rf "$corpus.old"
-  # An input that fails is not in the new corpus.
-  name="$(ls "$work/found" | head -1)"
-  if [ -n "$name" ]; then finding "$bin" "$name"; return 1; fi
   verdict=ok
 }
 

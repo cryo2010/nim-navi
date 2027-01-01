@@ -54,12 +54,14 @@ expect 1 "$file/crash-" "a bug for the last round of deep" \
   NAVI_FUZZ_SELFTEST=fast NAVI_FUZZ_INTENSITY=deep
 expect 0 ok "seconds with a leading zero" NAVI_FUZZ_SECONDS=08 NAVI_FUZZ_INTENSITY=deep
 
-# The other modes, with a corpus that has the bug in it.
+# The other modes, with a corpus that has the bug in it, and nothing from the runs above.
+rm -rf "$corpus"
 mkdir -p "$corpus"
 cp "$harmless" "$bug" "$corpus"/
 expect 1 "$file/crash-" "merge meets a planted defect" \
   NAVI_FUZZ_MODE=merge NAVI_FUZZ_SELFTEST=defect
-[ -n "$(ls -A "$corpus")" ] || { echo "selftest: merge has lost the corpus"; exit 1; }
+[ -f "$corpus/bug" ] && [ -f "$corpus/harmless" ] ||
+  { echo "selftest: merge has lost the corpus"; exit 1; }
 cp "$bug" "$corpus"/
 expect 1 "FINDING tests/fuzz/corpus/selftest/bug ==" "coverage meets a planted defect" \
   NAVI_FUZZ_MODE=coverage NAVI_FUZZ_SELFTEST=defect
