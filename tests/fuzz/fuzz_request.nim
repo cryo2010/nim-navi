@@ -110,7 +110,7 @@ proc checkNominated(given: Headers, pairs: seq[(string, string)]) =
   for option in given.getAll("connection").join(",").split(','):
     let name = option.strip(chars = {' ', '\t'}).toLowerAscii
     # (navi adds these itself, and a pseudo-header is no field that an option can name.)
-    if name in ["content-length", "host", "upgrade"] or name.startsWith("sec-websocket-") or
+    if name in ["connection", "content-length", "host", "upgrade"] or name.startsWith("sec-websocket-") or
        name.startsWith(':'): continue
     for (k, v) in pairs: doAssert k != name, "nominated " & k
 
