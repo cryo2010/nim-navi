@@ -377,6 +377,15 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **HTTP/3: a response field with a value over 64 KiB or a name over 256 bytes no longer
   closes the connection.** nghttp3 cannot decode it, so its request raises
   `HeaderTooLargeError`, and the others go on (#657).
+- **HTTP/3: a response over `maxResponseBytes` always raises `ResponseTooLargeError`**, also
+  if the server resets the stream at the same moment, which raised `IOError`. Nor is a request
+  sent again any more if its response had too large a head and a GOAWAY followed (#694).
+- **HTTP/3: a request no longer waits behind a body that has nothing to send.** When the
+  server had refused the rest of a body, a request that was sent at the same moment on the
+  same connection could stay behind for up to 100 ms (#693).
+- **HTTP/3: a response field that is too large no longer takes along what came before it.**
+  If the head and the body of a response were in the same packet as a trailer over 64 KiB,
+  `stream()` raised `HeaderTooLargeError` at once, without the status and the body (#692).
 - **HTTP/3: a POST with an `Idempotency-Key` is sent again when the connection ends without
   an answer**, as the guide says and as over HTTP/1.1 and HTTP/2, for `request()` and
   `stream()` (#658).

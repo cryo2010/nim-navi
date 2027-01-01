@@ -2,7 +2,7 @@ name: fuzz
 
 # An hour of coverage-guided fuzzing per target, every night and on demand. Each run goes on
 # from the corpus of the last one, which is what makes the time add up; ci.yml runs the same
-# targets for 120 s on every PR. A finding fails its job and is uploaded as an artifact.
+# targets for 120 s on every PR (of HTTP/3 only the seeds). A finding fails its job and is uploaded as an artifact.
 # How to reproduce one: tests/fuzz/README.md.
 on:
   schedule:
@@ -90,12 +90,21 @@ jobs:
           GH_REPO: ${{ github.repository }}
           KEY: fuzz-corpus-${{ matrix.target }}-
         run: |
-          known="$(gh cache list --key "$KEY" --ref refs/heads/main --json key --jq length)"
+          # (`--key` is a prefix, and that of `client` is also one of `client-chronos`.)
+          keys="$(gh cache list --key "$KEY" --ref refs/heads/main --limit 1000 --json key --jq .[].key)"
+          known="$(grep -c "^${KEY}[0-9]" <<< "$keys" || true)"
           echo "known=$known" >> "$GITHUB_OUTPUT"
           [ "$known" = 0 ] || echo "::warning::the corpus was not restored; this run saves none"
 
       - name: Build the image
-        run: docker build -f tests/fuzz/Dockerfile -t navi-fuzz .
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$(bash tests/fuzz/run.sh --images "$TARGET")" = h3 ]; then
+            docker build --target fuzz -f tests/interop/http3/Dockerfile -t navi-fuzz .
+          else
+            docker build -f tests/fuzz/Dockerfile -t navi-fuzz .
+          fi
 
       - name: Fuzz
         id: fuzz

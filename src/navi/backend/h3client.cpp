@@ -352,6 +352,7 @@ struct H3Conn {
   bool writing = false;     // in send_step, where a body producer may call back into navi
   bool reset_waiting = false;   // a reset has not been written yet
   bool paused = false;          // some stream is
+  bool asked = false;           // nghttp3 has just asked a stream for its body
   std::uint64_t pulling_since = 0;   // when the first body producer of this cycle was asked
   // Self-pipe (RAII: closed with the connection) so another thread can interrupt the
   // pump's poll() to flush an outbound frame promptly -- the sync WebSocket's pump
@@ -558,7 +559,7 @@ struct Field {
 
 // What scan_fields() came to.
 struct Scanned {
-  std::size_t used = 0;      // how much it has read
+  std::size_t used = 0;      // how much it has read, without a field that is too large
   int why = 0;               // the error of nghttp3's that ends the stream there, if any
   bool dropped = false;      // `field` ends there, which nghttp3 will not deliver
   Field field;
@@ -570,7 +571,7 @@ struct Scanned {
 // (RFC 9114 4.2, 10.3). The others are the application's, as on http/1.1 and h2.
 //
 // This decoder may be another one than nghttp3's own, since the dynamic table that they
-// would have to share is empty (navi_h3_bind gives it no capacity). It is nghttp3
+// would have to share is empty (start_session gives it no capacity). It is nghttp3
 // that judges everything else, so an error merely ends the scan. But for one: a field that
 // is too large for nghttp3 would leave its decoder unusable for all streams, so it must
 // not get to see it.
@@ -647,7 +648,7 @@ Scanned scan_fields(H3Conn *c, std::int64_t sid, FieldScan &f, const std::uint8_
     r.dropped = r.why == 0;
     break;
   }
-  if (f.off) r.used = datalen;
+  if (f.off && r.why == 0) r.used = datalen;
   return r;
 }
 
@@ -704,10 +705,10 @@ nghttp3_ssize feed_response(H3Conn *c, std::int64_t sid, const std::uint8_t *dat
     const Scanned got = scan_fields(c, sid, s->scan, data + seen, datalen - seen);
     seen += got.used;
     if (!got.dropped && got.why == 0) break;
-    if ((n = got.why) == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE) break;
     // Up to within this field: those before it have been delivered then, and the section
-    // is not over.
-    n = feed(std::max(seen - 1, fed));
+    // is not over. Or up to it, if nghttp3 must not see it.
+    const bool unseen = got.why == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE;
+    n = feed(std::max(unseen ? seen : seen - 1, fed));
     if (n < 0) break;
     if (got.why != 0) n = got.why;
     else if (!over(*s)) add_field(*s, got.field.name, got.field.value);
@@ -814,7 +815,7 @@ int on_extend_max_stream_data(ngtcp2_conn *, std::int64_t stream_id, std::uint64
 // End a stream whose response is not complete. H3_REQUEST_REJECTED promises that nothing
 // was done for the request (RFC 9114 4.1.1), which a response that has begun belies.
 void end_stream(Stream &s, std::uint64_t app_error_code) {
-  if (s.done) return;
+  if (over(s)) return;        // too large, for one: that is what the caller is to hear
   s.reset = true;
   s.done = true;
   s.rejected = app_error_code == NGHTTP3_H3_REQUEST_REJECTED && !s.began;
@@ -1131,6 +1132,7 @@ nghttp3_ssize read_body(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec
 nghttp3_ssize read_body_stream(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec,
                                std::size_t, std::uint32_t *pflags, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
+  c->asked = true;
   Stream *sp = find_stream(c, stream_id);
   if (!sp || over(*sp) || sp->write_shut || sp->abort) return NGHTTP3_ERR_WOULDBLOCK;
   Stream &s = *sp;
@@ -1222,6 +1224,7 @@ void count_written(Stream &s, std::span<const nghttp3_vec> vec, std::size_t n) {
 nghttp3_ssize read_tunnel(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec,
                           std::size_t, std::uint32_t *pflags, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
+  c->asked = true;
   Stream *sp = find_stream(c, stream_id);
   if (!sp || sp->abort || sp->write_shut) return NGHTTP3_ERR_WOULDBLOCK;
   Stream &s = *sp;
@@ -1387,6 +1390,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
     std::array<nghttp3_vec, 16> vec{};
     nghttp3_ssize sveccnt = 0;
     if (c->h3) {
+      c->asked = false;
       sveccnt = nghttp3_conn_writev_stream(c->h3, &stream_id, &fin, vec.data(), vec.size());
       if (sveccnt < 0) {
         set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 writev_stream: %s",
@@ -1394,6 +1398,9 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
         return fail(c);
       }
       flush_aborts(c);   // a producer has just raised: its reset goes out right here
+      // A stream with nothing to offer makes nghttp3 offer nothing at all, though others
+      // wait behind it. It is asked no more until it is resumed, so this comes to an end.
+      if (sveccnt == 0 && stream_id < 0 && c->asked) continue;
     }
     ngtcp2_ssize ndatalen = 0;
     std::uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
@@ -2322,6 +2329,8 @@ void navi_h3_await(H3Conn *c, int max_ms) {
   while (::read(p.fd, b.data(), b.size()) > 0) {}
 }
 
+static int start_session(H3Conn *c);
+
 // Create the nghttp3 client session and bind the control + QPACK streams. Called by
 // both drivers once the handshake has completed, so it is also where the post-
 // handshake certificate verification runs (see navi_h3_new): reject an untrusted or
@@ -2380,6 +2389,13 @@ int navi_h3_bind(H3Conn *c) {
       return -1;
     }
   }
+  return start_session(c);
+}
+
+// The part of navi_h3_bind that follows the checks: the nghttp3 session, its streams, and
+// what the server has sent by then. tests/fuzz/fuzz_h3.cpp, which has no handshake, starts
+// here.
+static int start_session(H3Conn *c) {
   nghttp3_settings settings;
   nghttp3_settings_default(&settings);
   settings.enable_connect_protocol = 1;   // allow WebSocket Extended CONNECT (RFC 9220)

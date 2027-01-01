@@ -25,12 +25,20 @@ for example that a response does not depend on how TCP cut it into pieces.
 | | `client-chronos` | the same for navi/chronos | the same |
 | | `proxy` | CONNECT and SOCKS5 replies | the proxy gets exactly the bytes of the RFCs; the tunnel starts at exactly the right byte; no injection |
 | | `cache` | the response cache | no answer for another URL, other credentials or another `Vary`; none that is stale or was changed; limits |
+| `http3` | `h3` | `h3client.cpp` with the real nghttp3, against a hostile server: streams, uploads, tunnels and cancels | see the top of `fuzz_h3.cpp`: among others, the split does not matter, credit is conserved, and the error of one response leaves the others alone |
 
 Besides, every target fails on a `Defect`, an ASan or UBSan report, 10 seconds without an end, 2 GB
 of memory, and an exception of a type that navi does not document for bad input. `h2mux` and the
 clients are fuzzed without four checks of UBSan, which are too slow there (see `run.sh`); a replay
 has them all.
 `targets.txt` is the list that the runner, `nimble` and CI use.
+
+`h3` is C++, and leaves out QUIC itself, since a fuzzer cannot get through the encryption:
+functions of its own take the place of ngtcp2's. So a full congestion or connection window, the
+server closing the connection, socket errors and timeouts do not occur there; for those there are
+the tests in `tests/interop/http3`. It has LeakSanitizer as well, and an image of its own, the
+`fuzz` stage of `tests/interop/http3/Dockerfile`. `nimble fuzz` runs the targets of each image in
+turn.
 
 Not covered here: the parsers inside OpenSSL, ngtcp2 and nghttp3, which are fuzzed upstream, and
 load, timing and leaks over hours, which are the job of `tests/stress`.
@@ -74,7 +82,7 @@ help much. The intensity stands for the technical settings:
 The modes:
 
 - `replay` runs the seeds and the corpus once, with any C compiler. No Docker needed on Linux:
-  `NAVI_FUZZ_MODE=replay tests/fuzz/run.sh`.
+  `NAVI_FUZZ_MODE=replay tests/fuzz/run.sh base`. (`h3` needs its image, for the libraries.)
 - `merge` shrinks the corpus to the inputs that matter.
 - `coverage` writes a report to `tests/fuzz/coverage/<target>/index.html`. Code that no input
   reaches is where the target, its seeds or its dictionary need work.
@@ -91,12 +99,17 @@ Each target ends with one line, and the run with another:
 ```
 
 `NO RUNS` and `ERROR` mean that the run itself is broken, a target that does not compile for
-example, or that `minimize` got an input that does not fail. All is well only with `== fuzz: all targets ok ==`. **Do not use the exit code of
+example, or that `minimize` got an input that does not fail. All is well only with
+`== fuzz: all targets ok ==`; with two images, each has a line like it before
+(`== fuzz h3: all targets ok ==`). **Do not use the exit code of
 `nimble fuzz`**: nimble drops it (nim-lang/nimble#1802). That of the container is right:
 
 ```
 docker build -f tests/fuzz/Dockerfile -t navi-fuzz .
 docker run --rm -e NAVI_FUZZ_SECONDS=60 navi-fuzz h2raw
+
+docker build --target fuzz -f tests/interop/http3/Dockerfile -t navi-fuzz:h3 .
+docker run --rm -e NAVI_FUZZ_SECONDS=60 navi-fuzz:h3 h3
 ```
 
 ## When something is found
@@ -119,6 +132,7 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
 
 - **Every PR** (`ci.yml`): `replay <target>` runs the seeds and the nightly corpus under ASan and UBSan with GCC, and
   `fuzz <target>` fuzzes for 120 s at `light`, from the corpus of the nightly runs.
+  Of `h3` only the seeds are replayed, in the HTTP/3 job, which has the libraries.
 - **Every night** (`fuzz.yml`, also by hand): an hour per target with 4 workers at `normal`. The
   corpus is kept in the Actions cache; if GitHub drops it, the next run starts from the seeds. Each
   job uploads its findings and a coverage report.
@@ -132,11 +146,12 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
    script, `slices` cuts data into pieces. A dash in the name is an underscore in that of the file.
    A target with an event loop has its server in `localpeer.nim`, and a `fuzz_<name>.nims` that
    includes `eventloop.nims`, which makes it several times faster.
+   In C++ it is `fuzz_<name>.cpp` with `fuzzlib.h` and `fuzz_one`.
 2. Add a line to `targets.txt`, a few inputs in `seeds/<name>/`, and for a text format its keywords
    in `dict/<name>.dict`.
 3. Show that it can fail: break the code under test in a copy, and see that the target reports it.
 4. Look at the coverage report.
-5. Add the target to the table above, and its `fuzz <name>` check to `.github/workflows/skip-ci.yml`
+5. Add the target to the table above, and for the base image its `fuzz <name>` check to `.github/workflows/skip-ci.yml`
    and then to the required checks.
 
 ## History
@@ -145,6 +160,11 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
   a WebSocket over HTTP/2 or HTTP/3 sent header fields that those forbid (#684).
 - `request` found that `Connection: content-length` went out with a form feed behind it (#690).
 - `url` found that an IPv6 host could have a leading zero in its IPv4 part (#686).
+- `h3` found that a field too large for nghttp3 took with it what had come before it in the same
+  packet, such as the whole head and body of a response (#692); that a request stayed behind
+  when a body before it had nothing to send (#693); and that a reset could hide that the response
+  was too large (#694). Regression tests: `testLargeField`, `testRefusedBody` and `testErrors` in
+  `tests/interop/http3/hostile_test.nim`.
 - `hpack` found an `IndexDefect` and an `OverflowDefect` on truncated and oversized integer and
   string fields, with which a hostile peer could crash the client. Regression tests:
   `tests/test_h2_hpack.nim`.

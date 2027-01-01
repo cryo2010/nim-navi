@@ -28,10 +28,12 @@ not, and logs what it gets.
     /odd          fields and trailers that nghttp3 would drop, though they are not wrong
     /field/<n>    answers with a field value of <n> bytes, and /late/<n> does 300 ms later
     /name/<n>     answers with a field name of <n> bytes
+    /tail/<n>     answers "ok" with a trailer of <n> bytes, all at once
     /unset/<which>  resets its "control", "encoder" or "decoder" stream, and never answers
     /stub/<how>   ends a stream of its own ("end" or "reset"), and answers 50 ms later
     /torn/<how>   answers with a part of the body, and 50 ms later resets the stream ("reset")
                   or closes the connection ("die")
+    /glut         does the same 200 ms later, and without the 50 ms
     /much         accepts a WebSocket and sends 4 MB of messages on it
     /where        answers with its port
     /clear        answers "ok" and withdraws h3 (Alt-Svc)
@@ -256,6 +258,12 @@ class Origin(QuicConnectionProtocol):
                 after(0.3, answer)
             else:
                 answer()
+        elif what == "tail":
+            self._quic.send_stream_data(sid, b"".join(
+                encode_frame(kind, payload) for kind, payload in [
+                    (0x1, fields(200, [])), (0x0, b"ok"),
+                    (0x1, fields(None, [(b"x-t", b"f" * int(arg))]))]), True)
+            self.transmit()
         elif what == "unset":
             self.reset(getattr(self.h3, "_local_%s_stream_id" % arg))
         elif what == "stub":
@@ -274,6 +282,12 @@ class Origin(QuicConnectionProtocol):
                 after(0.05, self.close, 0x100)
             else:
                 after(0.05, self.reset, sid)
+        elif what == "glut":
+            def glut():
+                self.raw(sid, 0x1, fields(200, []))
+                self.raw(sid, 0x0, b"part")
+                self.reset(sid)
+            after(0.2, glut)
         elif what == "die":
             self.close(0x100)
         elif what == "tardy":

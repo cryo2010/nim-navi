@@ -23,4 +23,5 @@ COPY tests/packaging/nimble_deps.sh tests/packaging/
 RUN sh tests/packaging/nimble_deps.sh checksums chronos
 COPY . .
 
+ENV NAVI_FUZZ_IMAGE=base
 ENTRYPOINT ["bash", "/navi/tests/fuzz/run.sh"]

@@ -7,13 +7,16 @@
 #   docker build -f tests/interop/http3/Dockerfile -t navi-h3 .
 #   docker run --rm navi-h3            # starts Caddy (h3) and runs the probe
 #
+# A stage of its own (`--target fuzz`) is the image of the HTTP/3 fuzz target, which needs
+# the same libraries and clang: tests/fuzz/README.md.
+#
 # Every input is pinned, because the job that runs this image gates merges: base images
 # by digest, the C libraries and Nim packages by commit, the Python ones by hash. How each
 # is moved: "Pinned inputs" in TESTING.md. (Debian's own packages are not pinned; within a
 # stable release they only take fixes.)
 FROM caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7 AS caddy
 
-FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e
+FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad93128681d70c47a60e AS toolchain
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential git ca-certificates pkg-config curl \
@@ -59,6 +62,23 @@ RUN git init -q /src/ngtcp2 && cd /src/ngtcp2 \
  && make -j"$(nproc)" && make install \
  && rm -rf /src/ngtcp2
 
+ENV PKG_CONFIG_PATH=$OSSL/lib/pkgconfig:$NGHTTP3/lib/pkgconfig:$NGTCP2/lib/pkgconfig
+ENV LD_LIBRARY_PATH=$OSSL/lib:$NGHTTP3/lib:$NGTCP2/lib
+
+WORKDIR /navi
+
+# The fuzz target. Its runtime is clang's (see tests/fuzz/Dockerfile); lcov and llvm are for
+# the coverage reports and the symbols in a stack trace.
+FROM toolchain AS fuzz
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      clang libclang-rt-dev llvm lcov \
+    && rm -rf /var/lib/apt/lists/*
+COPY . .
+ENV NAVI_FUZZ_IMAGE=h3
+ENTRYPOINT ["bash", "/navi/tests/fuzz/run.sh"]
+
+# The interop image: the last stage, so that it is the one a plain build makes.
+FROM toolchain
 # A zero-config HTTP/3 origin for the probe to dial.
 COPY --from=caddy /usr/bin/caddy /usr/bin/caddy
 
@@ -71,10 +91,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
  && pip3 install --no-cache-dir --break-system-packages -r /tmp/requirements.txt \
  && rm -rf /var/lib/apt/lists/*
 
-ENV PKG_CONFIG_PATH=$OSSL/lib/pkgconfig:$NGHTTP3/lib/pkgconfig:$NGTCP2/lib/pkgconfig
-ENV LD_LIBRARY_PATH=$OSSL/lib:$NGHTTP3/lib:$NGTCP2/lib
-
-WORKDIR /navi
 COPY . .
 RUN sh tests/packaging/nimble_deps.sh checksums chronos
 
