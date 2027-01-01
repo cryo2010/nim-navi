@@ -135,7 +135,8 @@ Once every target has passed in the same round, run `NAVI_FUZZ_MODE=merge` and t
 5. **Dispatch an opus Agent** (`subagent_type: claude`, `model: opus`) per root cause, with the
    minimized input, the stack trace and the verdict of step 3. Several findings often have one
    cause: compare the traces first. The agent has to:
-   - open an issue with what a server can do with it, without attribution of any kind
+   - open an issue with what a server can do with it, without attribution of any kind (and have
+     the fix close `Nightly fuzz: <target>` too, if that is the same finding)
    - fix the cause in navi, not the symptom at the place of the crash, and look for the same
      mistake in the sibling code (the other protocols, the other backends)
    - add a unit test that fails without the fix

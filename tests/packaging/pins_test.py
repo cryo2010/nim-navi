@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for pins.py, nimble_deps.sh, installed_build.sh and pins_issue.sh. No network:
+"""Tests for pins.py, nimble_deps.sh, installed_build.sh, pins_issue.sh and fuzz/issues.sh. No network:
 lookups are faked, and git, nimble and gh are stubs.
 
     python3 tests/packaging/pins_test.py
@@ -551,6 +551,68 @@ fi""")
             closed = json.dumps({"number": 7, "state": "CLOSED", "body": (self.dir / "body").read_text()})
             self.assertEqual(self.issue("", closed), "")
             self.assertEqual(self.issue("| nim |\n", closed), "create --title\n")
+
+    # --- tests/fuzz/issues.sh
+
+    def fuzz_issues(self, jobs, logs, existing=()):
+        """What the script does with these jobs: [(the gh command, the body of the issue)]."""
+        for name, data in (("jobs", {"jobs": jobs}), ("issues", list(existing))):
+            (self.dir / name).write_text(json.dumps(data))
+        for job, log in logs.items():
+            (self.dir / f"log{job}").write_bytes(log)
+        for old in self.dir.glob("did*"):
+            old.unlink()
+        # As gh does, this one applies the filter that comes last.
+        self.stub("gh", f"""cd "{self.dir}"
+for last; do :; done
+case "$1 $2 $3" in
+  "api --paginate "*) exec jq -c "$last" jobs ;;
+  "api repos/"*/logs*) id="${{2%/logs}}"; exec cat "log${{id##*/}}" ;;
+  "issue list "*) exec jq -r "$last" issues ;;
+esac
+n=$(ls did* 2>/dev/null | wc -l | tr -d ' ')
+{{ if [ "$2" = create ]; then echo "create $4"; else echo "$2 $3"; fi; cat "$last"; }} > did$n""")
+        result = self.script("bash", "tests/fuzz/issues.sh", GH_REPO="o/r", RUN_ID="5", RUN_ATTEMPT="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [path.read_text().split("\n", 1) for path in sorted(self.dir.glob("did*"))]
+
+    @staticmethod
+    def job(number, name, conclusion, step=None):
+        return {"id": number, "name": name, "conclusion": conclusion, "html_url": f"https://x/{number}",
+                "steps": [{"name": "Set up job", "conclusion": "success"}] +
+                         ([{"name": step, "conclusion": "failure"}] if step else [])}
+
+    def test_an_issue_for_each_failed_fuzz_job(self):
+        found = (b"Z boom \xff `$(touch pwned)` @someone\n"
+                 b"Z == fuzz client-chronos: FINDING tests/fuzz/findings/client-chronos/crash-1a ==\n"
+                 b"Z == fuzz client-chronos: FINDING tests/fuzz/findings/client-chronos/crash-2b ==\n")
+        jobs = [self.job(1, "fuzz h1 (long)", "success"), self.job(2, "fuzz ws (long)", "skipped"),
+                self.job(3, "fuzz client-chronos (long)", "failure", "Fuzz"),
+                self.job(4, "fuzz h3 (long)", "failure", "Build the image"),
+                self.job(5, "fuzz sse (long)", "cancelled"),           # and GitHub has no log of it
+                self.job(6, "the runner reports a planted bug", "failure", "Run the self-test"),
+                self.job(7, "open issues", None)]
+        logs = {3: found, 4: b"Z no space left\n", 6: b"Z FINDING\n"}
+        did = self.fuzz_issues(jobs, logs)
+        self.assertEqual([command for command, _ in did],
+                         ["create Nightly fuzz: client-chronos", "create Nightly fuzz: h3", "create Nightly fuzz: sse",
+                          "create Nightly fuzz: the runner reports a planted bug"])
+        bodies = [body for _, body in did]
+        self.assertIn("gh run download 5 -n fuzz-client-chronos-finding -D tests/fuzz/findings\n", bodies[0])
+        self.assertIn("NAVI_FUZZ_INPUT=tests/fuzz/findings/client-chronos/crash-1a nimble fuzz\n", bodies[0])
+        self.assertIn("https://x/3", bodies[0])
+        self.assertNotIn("boom", bodies[0])            # what it does stays in the log
+        self.assertIn("Failed step: Build the image.", bodies[1])
+        self.assertIn("lost the machine", bodies[2])
+        self.assertIn("Run the self-test", bodies[3])
+
+    def test_a_failure_with_an_open_issue_becomes_a_comment(self):
+        jobs = [self.job(3, "fuzz client (long)", "failure", "Fuzz")]
+        other = {"number": 8, "title": "Nightly fuzz: client-chronos"}
+        self.assertEqual(self.fuzz_issues(jobs, {3: b""}, [other])[0][0], "create Nightly fuzz: client")
+        same = {"number": 9, "title": "Nightly fuzz: client"}
+        self.assertEqual(self.fuzz_issues(jobs, {3: b""}, [other, same])[0][0], "comment 9")
+        self.assertEqual(self.fuzz_issues([self.job(1, "fuzz h1 (long)", "success")], {}), [])
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@ name: fuzz
 
 # An hour of coverage-guided fuzzing per target, every night and on demand. Each run goes on
 # from the corpus of the last one, which is what makes the time add up; ci.yml runs the same
-# targets for 120 s on every PR (of HTTP/3 only the seeds). A finding fails its job and is uploaded as an artifact.
+# targets for 120 s on every PR (of HTTP/3 only the seeds). A finding fails its job, is
+# uploaded as an artifact, and gets an issue if the run was one of main.
 # How to reproduce one: tests/fuzz/README.md.
 on:
   schedule:
@@ -186,3 +187,30 @@ jobs:
         run: docker build -f tests/fuzz/Dockerfile -t navi-fuzz .
       - name: Run the self-test
         run: docker run --rm --entrypoint bash navi-fuzz tests/fuzz/selftest.sh
+
+  # In a job of its own, which reads how the others ended: so it also learns of one whose
+  # machine was lost, and only this one may write issues.
+  issues:
+    needs: [targets, fuzz, selftest]
+    # (A job that takes too long counts as cancelled. `cancelled()` is for the whole run.)
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+          (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    runs-on: ubuntu-latest
+    name: open issues
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read        # the jobs of this run, and their logs
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Open an issue for each failed job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: bash tests/fuzz/issues.sh

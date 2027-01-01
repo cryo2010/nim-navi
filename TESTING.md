@@ -706,7 +706,7 @@ The targets, the settings and what to do with a finding: [tests/fuzz/README.md](
 | `replay <target>` | **yes** (one per target; HTTP/3 in the h3 job) | The committed seeds and the nightly corpus under ASan/UBSan with GCC: fast and deterministic, so a regression on a known input fails |
 | `fuzz <target>` | **yes** (one per target, not HTTP/3) | 120 s of fuzzing, from the corpus of the nightly runs; a finding is uploaded |
 | `fuzz runner self-test` | **yes** | That the runner reports planted bugs of every kind, and a broken run as broken |
-| `fuzz.yml` | nightly | An hour per target with 4 workers, the corpus kept from night to night, and a coverage report; and that the runner reports a planted bug |
+| `fuzz.yml` | nightly | An hour per target with 4 workers, the corpus kept from night to night, a coverage report, and an issue for each failure; and that the runner reports a planted bug |
 | `nimble fuzz`, and `fuzzHttp1`, `fuzzHttp2`, `fuzzHttp3`, `fuzzWs`, `fuzzSse`, `fuzzFields`, `fuzzDecode`, `fuzzClient` | local | The same in Docker, with the time, the workers and the intensity of your choice |
 
 ---

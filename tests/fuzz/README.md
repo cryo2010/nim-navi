@@ -135,7 +135,8 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
   Of `h3` only the seeds are replayed, in the HTTP/3 job, which has the libraries.
 - **Every night** (`fuzz.yml`, also by hand): an hour per target with 4 workers at `normal`. The
   corpus is kept in the Actions cache; if GitHub drops it, the next run starts from the seeds. Each
-  job uploads its findings and a coverage report.
+  job uploads its findings and a coverage report. For a failed job of `main`, `issues.sh` opens the
+  issue `Nightly fuzz: <target>`, or comments on it while it is open. Close it with the fix.
 - `selftest.sh`, in both, plants one bug of each kind and shows that the runner reports it.
 - `node.sh` replays under Node: the seeds on every PR, the whole corpus every night.
 
