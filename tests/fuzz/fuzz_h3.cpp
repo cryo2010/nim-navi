@@ -698,7 +698,9 @@ struct Session {
     if (comparable(r)) {
       note("mismatch", mismatch);
       note("large", large);
-    } else note("refused", mismatch || large);    // it can be both: the first to show counts
+    } else if (large == 2 || !navi_h3_stream_reset(c, r.sid)) {   // else navi says "reset"
+      note("refused", mismatch || large);          // it can be both: the first to show counts
+    }
     const std::string body = r.got + s->body;
     if (!large && comparable(r)) note("body", s->status, body);
     FUZZ_CHECK(!r.known || large || r.data.starts_with(body), "a body that was not sent");
