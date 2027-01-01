@@ -558,7 +558,7 @@ struct Field {
 
 // What scan_fields() came to.
 struct Scanned {
-  std::size_t used = 0;      // how much it has read
+  std::size_t used = 0;      // how much it has read, without a field that is too large
   int why = 0;               // the error of nghttp3's that ends the stream there, if any
   bool dropped = false;      // `field` ends there, which nghttp3 will not deliver
   Field field;
@@ -647,7 +647,7 @@ Scanned scan_fields(H3Conn *c, std::int64_t sid, FieldScan &f, const std::uint8_
     r.dropped = r.why == 0;
     break;
   }
-  if (f.off) r.used = datalen;
+  if (f.off && r.why == 0) r.used = datalen;
   return r;
 }
 
@@ -704,10 +704,10 @@ nghttp3_ssize feed_response(H3Conn *c, std::int64_t sid, const std::uint8_t *dat
     const Scanned got = scan_fields(c, sid, s->scan, data + seen, datalen - seen);
     seen += got.used;
     if (!got.dropped && got.why == 0) break;
-    if ((n = got.why) == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE) break;
     // Up to within this field: those before it have been delivered then, and the section
-    // is not over.
-    n = feed(std::max(seen - 1, fed));
+    // is not over. Or up to it, if nghttp3 must not see it.
+    const bool unseen = got.why == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE;
+    n = feed(std::max(unseen ? seen : seen - 1, fed));
     if (n < 0) break;
     if (got.why != 0) n = got.why;
     else if (!over(*s)) add_field(*s, got.field.name, got.field.value);

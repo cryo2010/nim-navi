@@ -522,6 +522,14 @@ proc testLargeField() =
       doAssert (now other).body == "ok", "it took another request with it"
       doAssert seen("joined") == 1
     api.served("/ok")
+  # What came before it counts, even in the same packet.
+  let s = now api.stream.get(origin & "/tail/70000")
+  doAssert s.status == 200
+  doAssert (now s.readChunk()) == "ok"
+  let late = error: discard now s.readChunk()
+  doAssert late.startsWith("HeaderTooLargeError"), late
+  api.served("/ok")
+  when not isSync: doAssert seen("joined") == 1
   now api.close()
   when not isSync:             # nor does one for a request that was given up
     let other = client(via = careless)
