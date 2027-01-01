@@ -443,14 +443,19 @@ struct Session {
     check();
   }
 
+  // Before there is a session, navi keeps what comes, up to a limit.
+  std::string take_pending() {
+    if (!bound && network.received + pending.size() > kPreBindMaxBytes) may_fail = true;
+    return std::exchange(pending, {});
+  }
+
   void deliver() {
     if (pending_sid < 0 || pending.empty()) return;
     Quic &q = network.streams[pending_sid];
     if (pending_sid & 2) {          // opened by the server: navi never writes on it
       q.uni = q.write_shut = q.fin_acked = true;
     }
-    const std::string all = std::exchange(pending, {});
-    if (!bound && network.received + all.size() > kPreBindMaxBytes) may_fail = true;
+    const std::string all = take_pending();
     for (std::size_t at = 0; at < all.size();) {
       const std::size_t n = split ? slices.next(all.size() - at) : all.size();
       const auto from = all.begin() + static_cast<std::ptrdiff_t>(at);
@@ -485,7 +490,7 @@ struct Session {
     if (sid == pending_sid && !pending.empty() && !split) {
       Quic &q = network.streams[sid];
       if (sid & 2) q.uni = q.write_shut = q.fin_acked = true;
-      const std::string all = std::exchange(pending, {});
+      const std::string all = take_pending();
       network.events.push_back({Event::data, sid, Bytes(all.begin(), all.end()), true});
       service();
       return;
