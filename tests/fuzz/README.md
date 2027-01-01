@@ -159,8 +159,8 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
 - `request` found that `Connection: content-length` went out with a form feed behind it (#690).
 - `url` found that an IPv6 host could have a leading zero in its IPv4 part (#686).
 - `h3` found that a field too large for nghttp3 took with it what had come before it in the same
-  packet, such as the whole head and body of a response; and that a request stayed behind when a
-  body before it had nothing to send. Regression tests: `testLargeField` and `testRefusedBody` in
+  packet, such as the whole head and body of a response (#692); and that a request stayed behind
+  when a body before it had nothing to send (#693). Regression tests: `testLargeField` and `testRefusedBody` in
   `tests/interop/http3/hostile_test.nim`.
 - `hpack` found an `IndexDefect` and an `OverflowDefect` on truncated and oversized integer and
   string fields, with which a hostile peer could crash the client. Regression tests:
