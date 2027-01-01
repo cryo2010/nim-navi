@@ -33,9 +33,13 @@ select_targets() {
   local want name group image picked=" "
   local -a wanted
   IFS=', ' read -ra wanted <<< "$1"
+  # `fields` must not mean one target here and four there.
+  group="$(awk '$1 !~ /^#/ && NF { name[$1] = $2; size[$2]++ }
+                END { for (n in name) if (size[n] > 1) print n }' "$here/targets.txt")"
+  [ -z "$group" ] || die "both a target and a group of several: $group"
   for want in "${wanted[@]}"; do
     local found=0
-    while read -r name group image; do
+    while read -r name group image _; do
       case "$name" in ''|'#'*) continue ;; esac
       if [ "$want" = all ] || [ "$want" = "$name" ] || [ "$want" = "$group" ] ||
          [ "$want" = "$image" ]; then

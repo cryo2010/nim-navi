@@ -77,4 +77,11 @@ before="$(ls "$corpus")"
 expect 1 ERROR "merge without cp" NAVI_FUZZ_MODE=merge PATH="$work/bin:$PATH"
 [ "$(ls "$corpus")" = "$before" ] || { echo "selftest: merge has lost the corpus"; exit 1; }
 expect 1 ERROR "coverage without genhtml" NAVI_FUZZ_MODE=coverage PATH="$work/bin:$PATH"
+
+# node.sh, with a node that fails as it does for a failed doAssert.
+printf '#!/bin/sh\necho "Error: planted"\nexit 1\n' > "$work/bin/node"
+chmod +x "$work/bin/node"
+if PATH="$work/bin:$PATH" bash "$here/node.sh" sse > "$work/log" 2>&1; then
+  echo "selftest: node.sh passes although node fails"; exit 1
+fi
 echo "selftest: ok"

@@ -13,12 +13,7 @@ proc appendMappedHeaders(result: var seq[HeaderPair], headers: Headers) =
   ## makes the message malformed (RFC 9113 8.2.1).
   ##
   ## A caller's `content-length` is dropped too: `appendRequestFields` adds the right one.
-  var nominated: seq[string]
-  for (name, value) in headers.pairs:
-    if name.toLowerAscii == "connection":
-      for tok in value.split(','):
-        let t = tok.strip(chars = blanks).toLowerAscii
-        if t.len > 0: nominated.add t
+  let nominated = headers.nominated
   for (name, value) in headers.pairs:
     let lower = name.toLowerAscii
     if lower.len == 0 or lower[0] == ':': continue

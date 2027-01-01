@@ -13,6 +13,15 @@ for example that a response does not depend on how TCP cut it into pieces.
 | | `huffman` | HPACK Huffman coding | round trip; one coding per string |
 | | `h2conn` | `H2Conn`, valid responses only | the exact response comes out, whatever the padding, interim responses and splits |
 | | `h2raw` | `H2Conn` against a hostile server, with several streams, uploads and cancels | what the books of a strict server say, see the top of `fuzz_h2raw.nim`: among others credit both ways, whose bytes go where, what must fail the connection, and that the next request still works |
+| `ws` | `ws` | WebSocket frames, messages and the handshake response | the split does not matter; read whole or in pieces gives the same messages; what RFC 6455 forbids is refused; `maxMessageBytes`; text is UTF-8 |
+| `sse` | `sse` | event-stream parser | the split does not matter; the events of the WHATWG algorithm; a reconnect keeps the id and the delay only |
+| `fields` | `url` | URLs and redirects | what is sent has no blank or control character and reads back as the same; redirects lead where RFC 3986 says; no credentials to another origin |
+| | `cookies` | the cookie jar | a cookie goes to its host and path, and to nobody else; `Secure` and the name prefixes; what ends is gone; limits |
+| | `values` | single field values: Alt-Svc, digest challenges, dates, seconds, charsets, codings | results in range; the digest answer, computed again; valid UTF-8 |
+| | `request` | requests, handshakes and multipart bodies made of hostile values | a strict reader sees one request with the fields that were given, or navi refuses |
+| `decode` | `decode` | gzip, deflate, br, zstd, also stacked | the split does not matter; `maxResponseBytes`; what the real compressors make comes back, also in several members, and a cut body does not pass |
+| `client` | `proxy` | CONNECT and SOCKS5 replies | the proxy gets exactly the bytes of the RFCs; the tunnel starts at exactly the right byte; no injection |
+| | `cache` | the response cache | no answer for another URL, other credentials or another `Vary`; none that is stale or was changed; limits |
 
 Besides, every target fails on a `Defect`, an ASan or UBSan report, 10 seconds without an end, 2 GB
 of memory, and an exception of a type that navi does not document for bad input.
@@ -20,6 +29,9 @@ of memory, and an exception of a type that navi does not document for bad input.
 
 Not covered here: the parsers inside OpenSSL, ngtcp2 and nghttp3, which are fuzzed upstream, and
 load, timing and leaks over hours, which are the job of `tests/stress`.
+
+navi/js shares `ws`, `sse`, `url`, `cookies` and `values` (`js` in `targets.txt`), but its `int` has 32 bits:
+`tests/fuzz/node.sh` replays their seeds and corpus under Node.
 
 ## Run
 
@@ -106,6 +118,7 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
   corpus is kept in the Actions cache; if GitHub drops it, the next run starts from the seeds. Each
   job uploads its findings and a coverage report.
 - `selftest.sh`, in both, plants one bug of each kind and shows that the runner reports it.
+- `node.sh` replays under Node: the seeds on every PR, the whole corpus every night.
 
 ## Add a target
 
@@ -121,6 +134,9 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
 
 ## History
 
+- `request` found that an empty `Transfer-Encoding` made a streamed upload unframed (#685), and that
+  a WebSocket over HTTP/2 or HTTP/3 sent header fields that those forbid (#684).
+- `url` found that an IPv6 host could have a leading zero in its IPv4 part (#686).
 - `hpack` found an `IndexDefect` and an `OverflowDefect` on truncated and oversized integer and
   string fields, with which a hostile peer could crash the client. Regression tests:
   `tests/test_h2_hpack.nim`.

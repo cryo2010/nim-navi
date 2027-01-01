@@ -224,6 +224,14 @@ const connectionFields* = ["connection", "keep-alive", "proxy-connection",
   ## The fields of one HTTP/1.1 connection, which h2 and h3 forbid (RFC 9113 8.2.2, RFC
   ## 9114 4.2).
 
+proc nominated*(h: Headers): seq[string] =
+  ## The fields, in lower case, that a `Connection` header makes fields of the connection as
+  ## well.
+  for value in h.getAll("connection"):
+    for option in value.split(','):
+      let name = option.strip(chars = blanks).toLowerAscii
+      if name.len > 0: result.add name
+
 const forbiddenTrailerNames* = ["connection", "content-length", "host", "keep-alive",
                                 "proxy-authorization", "proxy-connection", "te", "trailer",
                                 "transfer-encoding", "upgrade"]

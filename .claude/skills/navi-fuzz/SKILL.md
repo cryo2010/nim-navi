@@ -3,7 +3,7 @@ name: navi-fuzz
 description: >-
   Start and monitor a navi fuzzing run from a plain-English prompt, and fix what it finds.
   prompt (string): fuzzing details. Understood hints:
-  targets = http/1|http/2|hpack|a target of tests/fuzz/targets.txt|all;
+  targets = http/1|http/2|websocket|sse|fields|decompression|client|a target of tests/fuzz/targets.txt|all;
   duration = e.g. "8 hours", "30m", "90s", per target; intensity = light|normal|deep;
   plus optional workers, seed.
   Example: "/navi-fuzz Fuzz http/2 for 2 hours, deep".
@@ -38,6 +38,11 @@ Print it with `bash tests/fuzz/run.sh --list [selection]`. A prompt that names n
 | the name of a target (`h1`, `hpack`, `h2raw`, …) | that target |
 | http/1, http/1.1, response parser | `http1` |
 | http/2, h2, frames, flow control | `http2` |
+| websocket, ws | `ws` |
+| sse, event stream, streaming events | `sse` |
+| url, redirect, cookies, headers, fields, injection | `fields` |
+| decompression, gzip, brotli, zstd, body | `decode` |
+| proxy, socks, cache | `client` |
 | everything, all, the client, navi | `all` |
 
 **Settings** (only those that the prompt names; the defaults are right otherwise):

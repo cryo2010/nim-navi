@@ -8,6 +8,11 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Security
+- **An empty `Transfer-Encoding` header no longer makes a streamed HTTP/1.1 upload unframed.**
+  It was sent as it was, and `chunked` was not added, so that a server took the body for the
+  next request on the connection. An application that passes on header fields of its users let
+  them send requests of their own. navi now raises `ValueError`, as it did for any other value
+  that does not end in `chunked`, and for a list with an empty element (#685).
 - **A flood of TLS records without data no longer switches the timeouts off.** OpenSSL works
   through any number of HelloRequests, session tickets or KeyUpdates in one call. A server
   that sent them fast enough kept a request, a WebSocket or an https:// proxy's handshake
@@ -233,6 +238,13 @@ onward (pre-1.0, minor versions may include breaking changes).
   else navi cannot keep the runtime from ("What the runtime decides") (#617).
 
 ### Fixed
+- **An IPv6 host whose IPv4 part has a leading zero is refused**, as in
+  `http://[::ffff:00.2.3.4]/`. Some software reads such a number as octal (#686).
+- **A WebSocket handshake no longer sends header fields that are for the next hop only**: one
+  that the caller's `Connection` header names and, over HTTP/1.1, `TE`, `Keep-Alive`,
+  `Proxy-Connection` and `HTTP2-Settings`. navi replaces the `Connection` header there, so that
+  a proxy could not tell. Over HTTP/3 a `TE` other than `trailers` is gone as well, for which a
+  strict server resets the stream, so that the WebSocket did not open (#684).
 - **On Windows a write of the chronos client that `close` cut off raises an `IOError`.** It
   was an error type of chronos there, which nothing in navi or its docs mentions.
 - **`timeouts.attempt` bounds the opening of a `websocket()`**, on all clients, as it does that
