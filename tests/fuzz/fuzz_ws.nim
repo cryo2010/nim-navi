@@ -146,9 +146,9 @@ proc strictError(wire: string, client: bool): bool =
     i += more
     if (b and 128) != 0: i += 4
     if i > wire.len or n > uint64(wire.len - i): return false
-    if op == 8 and (b and 128) == 0:
+    if op == 8:                                  # nothing after it counts
       if n == 1: return true
-      if n >= 2:
+      if n >= 2 and (b and 128) == 0:
         let code = int(uint8(wire[i])) * 256 + int(uint8(wire[i + 1]))
         if not (code in 1000 .. 1003 or code in 1007 .. 1014 or code in 3000 .. 4999): return true
       return false
