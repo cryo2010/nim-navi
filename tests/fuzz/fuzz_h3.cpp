@@ -399,6 +399,7 @@ struct Session {
   std::int64_t goaway = std::numeric_limits<std::int64_t>::max();
   bool must_fail = false;           // in a way that the client has to notice
   std::optional<bool> connects;     // what its SETTINGS say about Extended CONNECT
+  int settlings = 0;
   int oddities = 0;                 // nghttp3 ends a connection with too many of them
   // What has not been delivered yet: whatever goes to one stream at a time is one piece,
   // unless `split`.
@@ -569,6 +570,7 @@ struct Session {
   // and it keeps no copy.
   void settle() {
     deliver();
+    if (++settlings > 30) return;     // each reads all that was sent: a long script would take minutes
     for (const Request &r : requests)
       event({Event::window, r.sid, {}, false, 1 << 20});
     flush();
