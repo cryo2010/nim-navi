@@ -1243,8 +1243,9 @@ void Session::run(Cursor cur) {
           case 22: if (!r->freed) free(*r); break;
           case 23: event({Event::ack, r->sid, {}, false, (flags & 1) ? UINT64_MAX : n * 8ull}); break;
           case 24: event({Event::window, r->sid, {}, false, n * 64ull}); break;
-          case 25:                                             // nobody wants the body any more
-            if (r->buffered && !r->freed && navi_h3_stream_skim(c, r->sid, 1 + n * 8ull) == 0) {
+          case 25:                      // nobody wants the body any more, says the head
+            if (const Stream *s = find_stream(c, r->sid); s && s->headers_done && r->buffered &&
+                navi_h3_stream_skim(c, r->sid, 1 + n * 8ull) == 0) {
               r->known = false;
               r->cap = 1 + n * 8ull;
             }
