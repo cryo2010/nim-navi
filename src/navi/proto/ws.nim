@@ -140,13 +140,20 @@ proc wsExtraFields*(headers: Headers): seq[(string, string)] =
   ## sec-websocket-version is appended below, so a caller's copy is dropped rather
   ## than emitted twice: duplicate fields are concatenated into "13, 8" by the
   ## receiver (RFC 9110 5.2) and fail version negotiation.
+  ##
+  ## So do a field that a `Connection` header names, which is for the next hop only (RFC 9110
+  ## 7.6.1) and which nobody can tell once that header is gone, and a `TE` other than
+  ## "trailers", which h2 and h3 forbid (RFC 9113 8.2.2, RFC 9114 4.2).
+  let nominated = headers.nominated
   for (k, v) in headers.pairs:
     let lk = k.toLowerAscii
+    let v = v.strip(chars = blanks)                 # as for a request
+    if lk in nominated or (lk == "te" and v.toLowerAscii != "trailers"): continue
     if lk in connectionFields or
        lk in ["host", "proxy-authorization", "content-length", "http2-settings",
               "sec-websocket-key", "sec-websocket-accept",
               "sec-websocket-version"]: continue
-    result.add((lk, v.strip(chars = blanks)))       # as for a request
+    result.add((lk, v))
   result.add(("sec-websocket-version", wsVersion))
 
 proc checkHandshake*(u: Url, headers: Headers) =
@@ -636,8 +643,13 @@ proc upgradeRequest*(u: Url, key: string, extra: Headers): string =
              "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
              "Sec-WebSocket-Key: " & key & "\r\n" &
              "Sec-WebSocket-Version: " & wsVersion & "\r\n"
+  # With the caller's `Connection` field goes what it names, and what needs one: a proxy
+  # could not tell that they are not for the server.
+  let nominated = extra.nominated
   for (k, v) in extra.pairs:
-    if k.toLowerAscii in wsHandshakeFields: continue
+    let name = k.toLowerAscii
+    if name in wsHandshakeFields or name in connectionFields or name in nominated or
+       name in ["te", "http2-settings"]: continue
     head.add(k & ": " & v & "\r\n")
   head.add("\r\n")
   head

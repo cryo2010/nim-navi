@@ -298,6 +298,10 @@ jobs:
           nim js --path:src --hints:off -o:js_url.js tests/js_url.nim
           node js_url.js
 
+      # The seeds of the fuzz targets whose code navi/js shares; fuzz.yml replays the corpus.
+      - name: Fuzz seeds under Node (32-bit int target)
+        run: bash tests/fuzz/node.sh
+
       # Run the script directly (not `nimble wsjs`): nimble does not propagate a
       # task's exit code (nim-lang/nimble#1802). jsws.sh uses `set -e`.
       - name: navi/js WebSocket runtime test
@@ -1027,6 +1031,9 @@ jobs:
           path: tests/fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-none
           restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Install the codecs
+        if: matrix.target == 'decode'
+        run: sudo apt-get update && sudo apt-get install -y libbrotli1 libzstd1
       - run: bash tests/fuzz/run.sh
         env:
           NAVI_FUZZ_TARGET: ${{ matrix.target }}
@@ -1067,7 +1074,7 @@ jobs:
         with:
           packages: checksums
       - name: Install clang (libFuzzer runtime)
-        run: sudo apt-get update && sudo apt-get install -y clang llvm
+        run: sudo apt-get update && sudo apt-get install -y clang llvm libbrotli1 libzstd1
       - *restore-corpus
       - name: Fuzz ${{ matrix.target }} for 120s
         run: bash tests/fuzz/run.sh

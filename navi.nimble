@@ -119,6 +119,16 @@ task fuzzHttp1, "Fuzz the HTTP/1.1 response parser":
   runFuzz("http1")
 task fuzzHttp2, "Fuzz HTTP/2: frames, HPACK, Huffman, and the connection against a hostile server":
   runFuzz("http2")
+task fuzzWs, "Fuzz the WebSocket frames, messages and handshake":
+  runFuzz("ws")
+task fuzzSse, "Fuzz the event-stream parser":
+  runFuzz("sse")
+task fuzzFields, "Fuzz URLs, redirects, cookies, header fields and the building of requests":
+  runFuzz("fields")
+task fuzzDecode, "Fuzz the decompression of bodies":
+  runFuzz("decode")
+task fuzzClient, "Fuzz the proxy handshakes and the response cache":
+  runFuzz("client")
 
 proc runStress(workload: string) =
   # Build the stress image and run one workload, passing every NAVI_* knob

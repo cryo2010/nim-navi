@@ -164,7 +164,7 @@ violations, padding that meets or exceeds the payload, and other protocol errors
 with a connection error (`src/navi/proto/h2/conn.nim`, `frame.nim`).
 
 **Verified by:** `test_h2_conn.nim`, `test_h2_frame.nim`, and the `h1`,
-`frame`, `hpack`, `huffman`, `h2conn` and `h2raw` fuzz targets.
+`frame`, `hpack`, `huffman`, `h2conn`, `h2raw`, `ws`, `sse` and `decode` fuzz targets.
 
 ### Repudiation
 

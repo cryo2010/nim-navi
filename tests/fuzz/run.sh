@@ -33,9 +33,13 @@ select_targets() {
   local want name group image picked=" "
   local -a wanted
   IFS=', ' read -ra wanted <<< "$1"
+  # `fields` must not mean one target here and four there.
+  group="$(awk '$1 !~ /^#/ && NF { name[$1] = $2; size[$2]++ }
+                END { for (n in name) if (size[n] > 1) print n }' "$here/targets.txt")"
+  [ -z "$group" ] || die "both a target and a group of several: $group"
   for want in "${wanted[@]}"; do
     local found=0
-    while read -r name group image; do
+    while read -r name group image _; do
       case "$name" in ''|'#'*) continue ;; esac
       if [ "$want" = all ] || [ "$want" = "$name" ] || [ "$want" = "$group" ] ||
          [ "$want" = "$image" ]; then
@@ -186,6 +190,10 @@ merge() {
   # -use_value_profile as in the runs, or it would drop what only that kept.
   "$bin" -merge=1 -use_value_profile=1 -timeout=10 -rss_limit_mb=2048 \
     -artifact_prefix="$work/found/" "$work/merged" "$corpus" "$seeds" || return 1
+  # An input that fails is not in the merged corpus. Keep the old one: after one bad change
+  # to navi, most of it could be gone.
+  name="$(ls "$work/found" | head -1)"
+  if [ -n "$name" ]; then finding "$bin" "$name"; return 1; fi
   # The old corpus goes only once the new one is complete.
   rm -rf "$new" || return 1
   cp -R "$work/merged" "$new" || return 1
@@ -195,9 +203,6 @@ merge() {
   mv "$corpus" "$corpus.old" || return 1
   mv "$new" "$corpus" || { mv "$corpus.old" "$corpus"; return 1; }
   rm -rf "$corpus.old"
-  # An input that fails is not in the new corpus.
-  name="$(ls "$work/found" | head -1)"
-  if [ -n "$name" ]; then finding "$bin" "$name"; return 1; fi
   verdict=ok
 }
 

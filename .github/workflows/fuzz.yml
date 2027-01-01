@@ -135,6 +135,17 @@ jobs:
           path: tests/fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+      # navi/js shares some parsers, and there `int` has 32 bits. (For the others this does nothing.)
+      - uses: ./.github/actions/setup-nim
+        if: ${{ !cancelled() }}
+        with:
+          packages: checksums
+      - name: Replay the corpus under Node
+        if: ${{ !cancelled() }}
+        env:
+          NAVI_FUZZ_TARGET: ${{ matrix.target }}
+        run: bash tests/fuzz/node.sh "$NAVI_FUZZ_TARGET"
+
       # What no input reaches is where the target or its seeds need work.
       - name: Measure the coverage
         if: ${{ !cancelled() && steps.fuzz.outcome != 'skipped' }}

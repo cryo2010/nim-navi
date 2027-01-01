@@ -1,0 +1,10 @@
+id: 1
+event: tick
+data: a
+data: b
+retry: 2500
+
+: ping
+
+data
+

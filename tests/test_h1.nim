@@ -36,6 +36,16 @@ suite "h1 serialize":
     check "Transfer-Encoding: chunked\r\n" in head
     check "content-length" notin head.toLowerAscii
 
+  test "a streamed body should be refused unless Transfer-Encoding ends in chunked (#685)":
+    # An empty one went out as it was: the server then took the chunks for the next request.
+    for (value, good) in {"": false, " ": false, "gzip": false, "chunked, gzip": false,
+                          "chunked,": false, ",chunked": false, "chunked": true, "gzip, Chunked": true}:
+      var req = Request(verb: POST, url: parseUrl("http://h/"))
+      req.headers = initHeaders({"Transfer-Encoding": value})
+      if good: check serializeHead(req, chunked = true).count("Transfer-Encoding") == 1
+      else:
+        expect ValueError: discard serializeHead(req, chunked = true)
+
   test "expectContinue should add the field without copying the request (#392)":
     # The gate asks the serializer for the field instead of setting it on a clone of
     # the Request (which would clone a buffered body too, the copy #244 removed).
@@ -88,6 +98,7 @@ suite "h1 serialize":
   test "the request serializer should not let Connection name the framing fields":
     # A proxy removes what it names, and the body would be the next request.
     for (value, sent) in {"Content-Length": "", "transfer-encoding ,\tHOST": "",
+                          "content-length\f,\vhost": "",
                           "close": "close", "X-A, content-length, X-B": "X-A, X-B",
                           "Content-Length, keep-alive": "keep-alive"}:
       checkpoint value

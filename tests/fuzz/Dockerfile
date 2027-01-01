@@ -13,7 +13,7 @@ FROM nimlang/nim:2.2.10@sha256:4018f7a1d6a54d735412678b7a29c02eb453dd9f8a9dad931
 # Ubuntu's does, so install it explicitly or the fuzzer link fails. lcov is for the
 # coverage reports, llvm for the symbols in a stack trace.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      clang libclang-rt-dev llvm ca-certificates lcov \
+      clang libclang-rt-dev llvm ca-certificates lcov libbrotli1 libzstd1 zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /navi

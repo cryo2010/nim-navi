@@ -15,8 +15,8 @@ fall into six groups:
 
 The **CI** column says which check runs it on every PR (see
 `.github/workflows/`). "local" means it is not wired into per-PR CI and is run on
-demand; "nightly" runs on a schedule. A green PR is **110 checks** from
-`ci.yml` (66 of them the leak-check matrix and its image build, 14 fuzz, 6
+demand; "nightly" runs on a schedule. A green PR is **128 checks** from
+`ci.yml` (66 of them the leak-check matrix and its image build, 32 fuzz, 6
 distro images, 1 TLS conformance, 1 HTTP/3, 1 packaging, 1 macOS) plus the 15
 from `windows.yml`; `nightly.yml`, `fuzz.yml` and
 `stress-chaos.yml` run on a schedule only.
@@ -707,7 +707,7 @@ The targets, the settings and what to do with a finding: [tests/fuzz/README.md](
 | `fuzz <target>` | **yes** (one per target) | 120 s of fuzzing, from the corpus of the nightly runs; a finding is uploaded |
 | `fuzz runner self-test` | **yes** | That the runner reports planted bugs of every kind, and a broken run as broken |
 | `fuzz.yml` | nightly | An hour per target with 4 workers, the corpus kept from night to night, and a coverage report; and that the runner reports a planted bug |
-| `nimble fuzz`, `nimble fuzzHttp1`, `nimble fuzzHttp2` | local | The same in Docker, with the time, the workers and the intensity of your choice |
+| `nimble fuzz`, and `fuzzHttp1`, `fuzzHttp2`, `fuzzWs`, `fuzzSse`, `fuzzFields`, `fuzzDecode`, `fuzzClient` | local | The same in Docker, with the time, the workers and the intensity of your choice |
 
 ---
 
