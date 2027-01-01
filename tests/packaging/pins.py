@@ -157,6 +157,7 @@ def repeated_pins():
 READ_ONLY = ({}, {"contents": "read"})
 JOB_PERMISSIONS = {
     (".github/workflows/docs.yml", "deploy"): {"pages": "write", "id-token": "write"},
+    (".github/workflows/fuzz.yml", "fuzz"): {"contents": "read", "actions": "read"},
     (".github/workflows/pins.yml", "report"): {"contents": "read", "issues": "write"},
     (".github/workflows/pins.yml", "verify"): {"contents": "read", "issues": "write"},
     (".github/workflows/skip-ci.yml", "scope"): {"pull-requests": "read"},

@@ -1226,7 +1226,8 @@ proc testManyWebSockets() =
   when defined(linux):
     let before = threads()
     for _ in 1 .. 5: open(4)
-    doAssert waitUntil(threads() == before), $before & " threads became " & $threads()
+    # (Fewer, if one of the case before was still ending.)
+    doAssert waitUntil(threads() <= before), $before & " threads became " & $threads()
     let kept = dataKb()
     for _ in 1 .. 25: open(4)
     when not defined(useMalloc):                # which AddressSanitizer runs with

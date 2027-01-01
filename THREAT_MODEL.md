@@ -163,8 +163,8 @@ the chunk size (`src/navi/proto/h1.nim`), and the HTTP/2 layer rejects frame-siz
 violations, padding that meets or exceeds the payload, and other protocol errors
 with a connection error (`src/navi/proto/h2/conn.nim`, `frame.nim`).
 
-**Verified by:** `test_h2_conn.nim`, `test_h2_frame.nim`, and the `fuzz_h1`,
-`fuzz_frame` libFuzzer harnesses.
+**Verified by:** `test_h2_conn.nim`, `test_h2_frame.nim`, and the `h1`,
+`frame`, `hpack`, `huffman`, `h2conn` and `h2raw` fuzz targets.
 
 ### Repudiation
 
@@ -334,10 +334,9 @@ These are documented boundaries, not open holes:
   bounded regardless of this setting.
 - **Revocation** is left to OpenSSL's defaults; navi does not add OCSP/CRL
   checking on top.
-- **Fuzz corpus.** The sans-io decoders that consume untrusted bytes have
-  coverage-guided libFuzzer harnesses in `tests/fuzz/` (`fuzz_h1`, `fuzz_hpack`,
-  `fuzz_frame`, `fuzz_huffman`, `fuzz_h2conn`) run per PR from a committed seed
-  corpus; there is no OSS-Fuzz-style growing corpus yet, so each run starts cold.
+- **Fuzzing.** The targets in `tests/fuzz/` run per PR for two minutes each and nightly for
+  an hour each, from a corpus that is kept between the nights. They do not cover the parsers
+  inside OpenSSL, ngtcp2 and nghttp3, which their projects fuzz.
 
 ## Backend differences
 

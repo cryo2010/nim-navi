@@ -1,90 +1,126 @@
-# Fuzzing the sans-io decoders
+# Fuzzing navi
 
-The protocol cores are pure byte-in / event-out state machines, which makes them
-ideal fuzz targets: feed arbitrary bytes, assert nothing crashes. Targets:
+A fuzzer feeds a piece of code with mutated inputs and keeps each one that reaches something new.
+Most of what navi reads comes from a server that may be hostile or broken, so each parser has a
+target here. A target does more than wait for a crash: it states what must hold for *any* input,
+for example that a response does not depend on how TCP cut it into pieces.
 
-| target    | code under test                             |
-| --------- | ------------------------------------------- |
-| `hpack`   | HPACK header-block decoder                  |
-| `h1`      | HTTP/1.1 response parser                    |
-| `frame`   | HTTP/2 frame decoder                        |
-| `huffman` | HPACK Huffman string decoder                |
-| `h2conn`  | HTTP/2 connection state machine (`H2Conn`)  |
+| group | target | code under test | what must hold |
+| --- | --- | --- | --- |
+| `http1` | `h1` | HTTP/1.1 response parser | in one piece, in many and streamed give the same response; one framing, and the length that it declares; reuse only when nothing is in doubt or left over; body cap; no control characters in fields |
+| `http2` | `frame` | frame decoder | the split does not matter; frames encode back to the input |
+| | `hpack` | HPACK decoder, over several blocks | size limits; a skipped block leaves the same table; round trip |
+| | `huffman` | HPACK Huffman coding | round trip; one coding per string |
+| | `h2conn` | `H2Conn`, valid responses only | the exact response comes out, whatever the padding, interim responses and splits |
+| | `h2raw` | `H2Conn` against a hostile server, with several streams, uploads and cancels | what the books of a strict server say, see the top of `fuzz_h2raw.nim`: among others credit both ways, whose bytes go where, what must fail the connection, and that the next request still works |
 
-The first four feed the input into a decoder. Malformed input must raise a
-`CatchableError` (the target swallows it); a `Defect`, out-of-bounds read, hang,
-or ASan/UBSan report is a real bug. The build enables Nim's runtime checks
-(`--panics:on`) plus ASan/UBSan.
+Besides, every target fails on a `Defect`, an ASan or UBSan report, 10 seconds without an end, 2 GB
+of memory, and an exception of a type that navi does not document for bad input.
+`targets.txt` is the list that the runner, `nimble` and CI use.
 
-`h2conn` is different: **structure-aware and differential.** The frame decoder
-already survives arbitrary bytes, but the padding / interim-1xx / trailers /
-flow-control bugs lived in `H2Conn`'s *semantics* -- it parsed frames fine, then
-mishandled them. So this target reads the input as a script to build a *valid*
-server response on one stream -- randomizing DATA/HEADERS padding, a HEADERS
-priority prefix, interim 1xx blocks, trailers, how the body is chunked, and how
-the wire is split across `feed()` calls -- then asserts `H2Conn` reassembles the
-exact status, headers, and body. Any mismatch (padding leaking in, an interim
-block polluting the final headers, a trailer surfacing) crashes the target and
-is a finding.
+Not covered here: the parsers inside OpenSSL, ngtcp2 and nghttp3, which are fuzzed upstream, and
+load, timing and leaks over hours, which are the job of `tests/stress`.
 
 ## Run
 
-```
-# coverage-guided libFuzzer run (needs clang + the fuzzer runtime), 60 seconds:
-tests/fuzz/run.sh hpack 60
-
-# portable ASan replay of the committed seed corpus (what PR CI runs):
-tests/fuzz/run.sh hpack replay
-```
-
-libFuzzer writes discovered inputs to `tests/fuzz/corpus/<target>/` (gitignored)
-and any crash to `crash-*` in the working directory. `tests/fuzz/seeds/<target>/`
-holds the small committed starting corpus.
-
-### From any host (Docker)
-
-libFuzzer's runtime ships with clang on Linux but not with macOS's clang, so on
-macOS use the Docker image via `nimble fuzz`:
+Docker is needed, because the fuzzer's runtime does not come with macOS's clang.
 
 ```
-nimble fuzz                                  # 60s libFuzzer run of h2conn
-NAVI_FUZZ_TARGET=frame NAVI_FUZZ_TIME=120 nimble fuzz
-NAVI_FUZZ_TIME=replay nimble fuzz            # portable ASan seed replay
+nimble fuzz                                      # every target, 60 s each
+nimble fuzzHttp2                                 # one group
+NAVI_FUZZ_TARGET=h1,hpack NAVI_FUZZ_SECONDS=3600 NAVI_FUZZ_JOBS=4 nimble fuzz
 ```
 
-`NAVI_FUZZ_TARGET` (default `h2conn`) and `NAVI_FUZZ_TIME` (seconds, or `replay`;
-default `60`) select the target and mode. The corpus is bind-mounted, so coverage
-and any crash reproducer persist on the host under `tests/fuzz/corpus/<target>/`.
+| setting | values | default |
+| --- | --- | --- |
+| `NAVI_FUZZ_TARGET` | targets, groups, comma-separated, or `all` | `all` |
+| `NAVI_FUZZ_SECONDS` | per target | `60` |
+| `NAVI_FUZZ_JOBS` | worker processes per target | `1` |
+| `NAVI_FUZZ_INTENSITY` | `light`, `normal`, `deep` | `normal` |
+| `NAVI_FUZZ_MODE` | `run`, `replay`, `merge`, `coverage`, `minimize` | `run` |
+| `NAVI_FUZZ_SEED` | libFuzzer's random seed. One worker, the same seed and the same corpus make the same inputs, as far as the time goes; to repeat a finding, replay its file | random |
+| `NAVI_FUZZ_INPUT` | the file for `minimize`, or the only one for `replay` | |
+| `NAVI_RUN_ID` | tells runs at the same time apart | the process id |
 
-### Telling a run apart
+**How long, and how hard?** What counts is time x workers, but with diminishing returns: the
+corpus is kept in `tests/fuzz/corpus/`, and the next run goes on from there, so an hour a day
+finds more than one long run. When `cov:` in the output has stopped growing, more time will not
+help much. The intensity stands for the technical settings:
 
-`nimble` does not propagate a task's exit code (nim-lang/nimble#1802), so
-**`nimble fuzz` exits 0 even on a crash** -- do not trust `$?` from it. To decide
-pass/fail programmatically, either:
+- `light`: inputs up to 1 KiB. A quick look, and what PRs get.
+- `normal`: up to 4 KiB, and the fuzzer also follows comparisons ("value profile"), which gets it
+  past magic numbers and lengths.
+- `deep`: three rounds of a third of the time each. As `normal`, then inputs up to 64 KiB, then a
+  build without sanitizers, which has only Nim's own checks but runs many more inputs. For a soak
+  before a release.
 
-- Check for a crash artifact (the reproducer libFuzzer writes on a finding):
-  ```
-  ls tests/fuzz/corpus/<target>/crash-* 2>/dev/null && echo "FUZZ FOUND A CRASH"
-  ```
-- Or run the container directly -- its exit code *is* reliable (0 clean, non-zero
-  on a crash):
-  ```
-  docker run --rm -v "$PWD/tests/fuzz/corpus:/navi/tests/fuzz/corpus" \
-    -w /navi/tests/fuzz/corpus/<target> navi-fuzz <target> 60
-  ```
+The modes:
 
-Interactively: a clean run ends with `Done <N> runs in <T> second(s)` (or
-`replay ok: <target>`); a crash ends with a Nim stack trace and
-`SUMMARY: libFuzzer: fuzz target exited`, naming the written `crash-*` file.
+- `replay` runs the seeds and the corpus once, with any C compiler. No Docker needed on Linux:
+  `NAVI_FUZZ_MODE=replay tests/fuzz/run.sh`.
+- `merge` shrinks the corpus to the inputs that matter.
+- `coverage` writes a report to `tests/fuzz/coverage/<target>/index.html`. Code that no input
+  reaches is where the target, its seeds or its dictionary need work.
+- `minimize` makes a failing input as small as it can.
+
+## Results
+
+Each target ends with one line, and the run with another:
+
+```
+== fuzz h1: ok ==
+== fuzz h2raw: FINDING tests/fuzz/findings/h2raw/crash-981f94b7... ==
+== fuzz: FAILURES in h2raw ==
+```
+
+`NO RUNS` and `ERROR` mean that the run itself is broken, a target that does not compile for
+example, or that `minimize` got an input that does not fail. All is well only with `== fuzz: all targets ok ==`. **Do not use the exit code of
+`nimble fuzz`**: nimble drops it (nim-lang/nimble#1802). That of the container is right:
+
+```
+docker build -f tests/fuzz/Dockerfile -t navi-fuzz .
+docker run --rm -e NAVI_FUZZ_SECONDS=60 navi-fuzz h2raw
+```
+
+## When something is found
+
+The stack trace is in the output above the verdict. From CI, unpack the artifact into
+`tests/fuzz/findings/` first. Then:
+
+```
+NAVI_FUZZ_TARGET=h2raw NAVI_FUZZ_MODE=replay   NAVI_FUZZ_INPUT=tests/fuzz/findings/h2raw/crash-981f... nimble fuzz
+NAVI_FUZZ_TARGET=h2raw NAVI_FUZZ_MODE=minimize NAVI_FUZZ_INPUT=tests/fuzz/findings/h2raw/crash-981f... nimble fuzz
+```
+
+Decide first whether navi is wrong or the target asks for something that navi never promised. For
+a bug in navi, add a unit test, and commit the minimized input to `tests/fuzz/seeds/<target>/` under
+a name that says what it shows: every PR replays it from then on.
+
+In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fixes included.
 
 ## CI
 
-`.github/workflows/ci.yml` replays the seed corpus on every PR (portable, fast)
-and runs each target under libFuzzer for 120s, uploading any crash as an artifact.
+- **Every PR** (`ci.yml`): `replay <target>` runs the seeds and the nightly corpus under ASan and UBSan with GCC, and
+  `fuzz <target>` fuzzes for 120 s at `light`, from the corpus of the nightly runs.
+- **Every night** (`fuzz.yml`, also by hand): an hour per target with 4 workers at `normal`. The
+  corpus is kept in the Actions cache; if GitHub drops it, the next run starts from the seeds. Each
+  job uploads its findings and a coverage report.
+- `selftest.sh`, in both, plants one bug of each kind and shows that the runner reports it.
+
+## Add a target
+
+1. Write `fuzz_<name>.nim`: `include ./fuzzlib`, then `fuzzMain:` with a body that uses `input`.
+   Catch only the exception types that are documented for bad input. `Cursor` reads the input as a
+   script, `slices` cuts data into pieces.
+2. Add a line to `targets.txt`, a few inputs in `seeds/<name>/`, and for a text format its keywords
+   in `dict/<name>.dict`.
+3. Show that it can fail: break the code under test in a copy, and see that the target reports it.
+4. Look at the coverage report.
+5. Add the target to the table above, and its `fuzz <name>` check to `.github/workflows/skip-ci.yml`
+   and then to the required checks.
 
 ## History
 
-The `hpack` target found an `IndexDefect`/`OverflowDefect` on truncated and
-oversized integer/string fields (a hostile peer could crash the client); fixed
-by bounds-guarding the HPACK integer and string decoders. Regression coverage
-lives in `tests/test_h2_hpack.nim`.
+- `hpack` found an `IndexDefect` and an `OverflowDefect` on truncated and oversized integer and
+  string fields, with which a hostile peer could crash the client. Regression tests:
+  `tests/test_h2_hpack.nim`.

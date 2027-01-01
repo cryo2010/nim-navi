@@ -1,0 +1,168 @@
+name: fuzz
+
+# An hour of coverage-guided fuzzing per target, every night and on demand. Each run goes on
+# from the corpus of the last one, which is what makes the time add up; ci.yml runs the same
+# targets for 120 s on every PR. A finding fails its job and is uploaded as an artifact.
+# How to reproduce one: tests/fuzz/README.md.
+on:
+  schedule:
+    - cron: "0 2 * * *"      # 02:00 UTC nightly
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: Targets or groups of tests/fuzz/targets.txt, comma-separated, or all
+        default: all
+      seconds:
+        description: Seconds per target (up to 18000)
+        default: "3600"
+      jobs:
+        description: Worker processes per target
+        default: "4"
+      intensity:
+        description: How hard to try
+        type: choice
+        options: [normal, light, deep]
+
+permissions:
+  contents: read
+
+# Two runs at once would each save a corpus without what the other found.
+concurrency:
+  group: fuzz-${{ github.ref }}
+
+env:
+  NAVI_FUZZ_SECONDS: ${{ inputs.seconds || '3600' }}
+  NAVI_FUZZ_JOBS: ${{ inputs.jobs || '4' }}
+  NAVI_FUZZ_INTENSITY: ${{ inputs.intensity || 'normal' }}
+
+jobs:
+  targets:
+    runs-on: ubuntu-latest
+    name: list targets
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        env:
+          SELECTION: ${{ inputs.targets || 'all' }}
+        run: |
+          # A job has to end by itself, with time left to save what it found.
+          [ "$NAVI_FUZZ_SECONDS" -le 18000 ]
+          targets="$(bash tests/fuzz/run.sh --json "$SELECTION")"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    needs: targets
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 6        # leaves runners for pull requests
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.targets) }}
+    name: fuzz ${{ matrix.target }} (long)
+    permissions:
+      contents: read
+      actions: read        # to see whether there is a corpus to restore
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the corpus
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      # The newest corpus is the one that the next night starts from. One that grew from the
+      # seeds alone, because the cache did not answer, must not take that place.
+      - name: Is there a corpus that was not restored?
+        id: lost
+        if: ${{ steps.restore.outputs.cache-matched-key == '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEY: fuzz-corpus-${{ matrix.target }}-
+        run: |
+          known="$(gh cache list --key "$KEY" --ref refs/heads/main --json key --jq length)"
+          echo "known=$known" >> "$GITHUB_OUTPUT"
+          [ "$known" = 0 ] || echo "::warning::the corpus was not restored; this run saves none"
+
+      - name: Build the image
+        run: docker build -f tests/fuzz/Dockerfile -t navi-fuzz .
+
+      - name: Fuzz
+        id: fuzz
+        env:
+          NAVI_FUZZ_TARGET: ${{ matrix.target }}
+        run: &run |
+          docker run --rm -v "$PWD/tests/fuzz/corpus:/navi/tests/fuzz/corpus" \
+            -v "$PWD/tests/fuzz/findings:/navi/tests/fuzz/findings" \
+            -v "$PWD/tests/fuzz/coverage:/navi/tests/fuzz/coverage" \
+            -e NAVI_FUZZ_MODE -e NAVI_FUZZ_SECONDS -e NAVI_FUZZ_JOBS -e NAVI_FUZZ_INTENSITY \
+            -e NAVI_FUZZ_TARGET navi-fuzz
+
+      - name: Upload any finding
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}-finding
+          path: tests/fuzz/findings/
+          if-no-files-found: ignore
+
+      # A finding does not spoil the corpus: the input that fails is not in it.
+      - name: Shrink the corpus
+        if: ${{ !cancelled() && steps.fuzz.outcome != 'skipped' }}
+        timeout-minutes: 20
+        env:
+          NAVI_FUZZ_TARGET: ${{ matrix.target }}
+          NAVI_FUZZ_MODE: merge
+        run: *run
+
+      - name: Save the corpus
+        if: >-
+          ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+              steps.fuzz.outcome != 'skipped' &&
+              (steps.restore.outputs.cache-matched-key != '' || steps.lost.outputs.known == '0') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # What no input reaches is where the target or its seeds need work.
+      - name: Measure the coverage
+        if: ${{ !cancelled() && steps.fuzz.outcome != 'skipped' }}
+        timeout-minutes: 20
+        env:
+          NAVI_FUZZ_TARGET: ${{ matrix.target }}
+          NAVI_FUZZ_MODE: coverage
+        run: *run
+
+      - name: Upload the coverage report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}-coverage
+          path: tests/fuzz/coverage/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # A runner that has gone blind would be green every night.
+  selftest:
+    runs-on: ubuntu-latest
+    name: the runner reports a planted bug
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build -f tests/fuzz/Dockerfile -t navi-fuzz .
+      - name: Run the self-test
+        run: docker run --rm --entrypoint bash navi-fuzz tests/fuzz/selftest.sh
