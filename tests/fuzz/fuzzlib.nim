@@ -42,7 +42,7 @@ proc sliceLen(seed: var uint32): int =
   of 0: 1
   of 1: 1 + (r shr 2) mod 4
   of 2: 1 + (r shr 2) mod 32
-  else: 1 + (r shr 2) mod 4096
+  else: 1 + r shr 2             # up to 16 KiB, what one read brings
 
 iterator slices*(data: string, seed: int): string =
   ## `data` in pieces, whose sizes follow from `seed`.

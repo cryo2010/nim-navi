@@ -75,14 +75,22 @@ task valgrind, "Valgrind leak check of the TLS client path (Docker; Linux valgri
   exec "docker build -f tests/valgrind/Dockerfile -t navi-valgrind ."
   exec "docker run --rm -e NAVI_MM=" & mm & " navi-valgrind"
 
-proc fuzzRunId(): string =
-  ## See runStress, which explains NAVI_RUN_ID.
+proc runId(): string =
+  # NAVI_RUN_ID isolates concurrent runs (vortex's VORTEX_RUN_ID): it suffixes the
+  # image tag and names the container, so two `nimble stress*` or `nimble fuzz*`
+  # launched at once neither re-tag each other's image out from under a running
+  # container nor leave a watcher with no name to `docker ps --filter` on. Defaults to
+  # the PID of the nim process running this task, which lives for the whole run, so the
+  # six workloads of one `nimble stress` share an id. The id lands in a docker tag and a
+  # container name, so it is held to the characters both accept ([A-Za-z0-9_.-], leading
+  # alphanumeric) and refused loudly otherwise, before any build is paid for.
   result = getEnv("NAVI_RUN_ID").strip()
   if result.len == 0: result = gorgeEx("echo $PPID").output.strip()
   if result.len > 64 or result[0] notin {'a'..'z', 'A'..'Z', '0'..'9'} or
      not result.allCharsInSet({'a'..'z', 'A'..'Z', '0'..'9', '_', '.', '-'}):
     quit("NAVI_RUN_ID must be 1-64 characters of [A-Za-z0-9_.-] starting with " &
-         "a letter or digit (got '" & result & "')")
+         "a letter or digit (got '" & result & "'); it names a docker image tag " &
+         "and container")
 
 proc runFuzz(selection: string) =
   # Build the fuzz image and run targets in it (Docker, because libFuzzer's runtime ships
@@ -93,14 +101,14 @@ proc runFuzz(selection: string) =
   # NB: nimble does not propagate a task's exit code (nim-lang/nimble#1802), so this exits 0
   # even on a finding. Read the last line, `== fuzz: all targets ok ==` or `== fuzz:
   # FAILURES in ... ==`, or run the container directly: its exit code is right.
-  let image = "navi-fuzz:" & fuzzRunId()
+  let image = "navi-fuzz:" & runId()
   exec "docker build -f tests/fuzz/Dockerfile -t navi-fuzz -t " & image & " ."
   var mounts = ""
   for dir in ["corpus", "findings", "coverage"]:
     mkDir "tests/fuzz/" & dir
     mounts &= " -v \"$(pwd)/tests/fuzz/" & dir & ":/navi/tests/fuzz/" & dir & "\""
   putEnv("NAVI_FUZZ_TARGET", selection)        # by name, so that no shell sees the value
-  exec "docker run --rm --name navi-fuzz-" & fuzzRunId() & mounts &
+  exec "docker run --rm --name navi-fuzz-" & runId() & mounts &
        " -e NAVI_FUZZ_TARGET -e NAVI_FUZZ_MODE -e NAVI_FUZZ_SECONDS -e NAVI_FUZZ_JOBS" &
        " -e NAVI_FUZZ_INTENSITY -e NAVI_FUZZ_SEED -e NAVI_FUZZ_INPUT " & image &
        "; rc=$?; docker rmi " & image & " >/dev/null 2>&1; exit $rc"
@@ -133,24 +141,9 @@ proc runStress(workload: string) =
   let server = getEnv("NAVI_SERVER", "hypercorn")
   let h3 = proto == "h3" or proto == "all" or server == "vortex"
   let dockerfile = if h3: "tests/stress/Dockerfile.h3" else: "tests/stress/Dockerfile"
-  # NAVI_RUN_ID isolates concurrent runs (vortex's VORTEX_RUN_ID): it suffixes the
-  # image tag and names the container, so two `nimble stress*` launched at once
-  # neither re-tag each other's image out from under a running container nor
-  # leave a watcher with no name to `docker ps --filter` on. Defaults to the PID
-  # of the nim process running this task, which lives for the whole run, so the
-  # six workloads of one `nimble stress` share an id; the default is put in the
-  # environment for exactly that reason, and forwarded to the container so the
-  # id is in its env too. The id lands in a docker tag and a container name, so
-  # it is held to the characters both accept ([A-Za-z0-9_.-], leading
-  # alphanumeric) and refused loudly otherwise, before any build is paid for.
-  if getEnv("NAVI_RUN_ID").strip().len == 0:
-    putEnv("NAVI_RUN_ID", gorgeEx("echo $PPID").output.strip())
-  let runId = getEnv("NAVI_RUN_ID").strip()
-  if runId.len > 64 or runId[0] notin {'a'..'z', 'A'..'Z', '0'..'9'} or
-     not runId.allCharsInSet({'a'..'z', 'A'..'Z', '0'..'9', '_', '.', '-'}):
-    quit("NAVI_RUN_ID must be 1-64 characters of [A-Za-z0-9_.-] starting with " &
-         "a letter or digit (got '" & runId & "'); it names a docker image tag " &
-         "and container")
+  # The id goes into the container's environment too (see `runId`).
+  let runId = runId()
+  putEnv("NAVI_RUN_ID", runId)
   let repo = if h3: "navi-stress-h3" else: "navi-stress"
   let image = repo & ":" & runId
   let container = repo & "-" & workload & "-" & runId

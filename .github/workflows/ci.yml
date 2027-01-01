@@ -998,9 +998,12 @@ jobs:
         with:
           persist-credentials: false
       - id: list
-        run: echo "targets=$(bash tests/fuzz/run.sh --json base)" >> "$GITHUB_OUTPUT"
+        run: |
+          targets="$(bash tests/fuzz/run.sh --json base)"     # (echo would hide a failure)
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
-  # Fast, portable, deterministic: replay the committed seeds under ASan with GCC.
+  # Fast, portable, deterministic: replay the committed seeds and the corpus that fuzz.yml
+  # collects every night under ASan with GCC.
   # Catches regressions and keeps the harnesses building.
   fuzz-replay:
     needs: fuzz-targets
@@ -1017,10 +1020,34 @@ jobs:
       - uses: ./.github/actions/setup-nim
         with:
           packages: checksums
+      - &restore-corpus
+        name: Restore the nightly corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-none
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
       - run: bash tests/fuzz/run.sh
         env:
           NAVI_FUZZ_TARGET: ${{ matrix.target }}
           NAVI_FUZZ_MODE: replay
+
+  # A runner that has gone blind would let everything pass.
+  fuzz-selftest:
+    runs-on: ubuntu-latest
+    name: fuzz runner self-test
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nim
+        with:
+          packages: checksums
+      - name: Install clang and lcov
+        run: sudo apt-get update && sudo apt-get install -y clang llvm lcov
+      - name: Plant bugs, and see them reported
+        run: bash tests/fuzz/selftest.sh
 
   # Coverage-guided libFuzzer, 120 s per target, from the corpus that fuzz.yml collects
   # every night. Only that workflow saves it, so a pull request cannot change it.
@@ -1041,12 +1068,7 @@ jobs:
           packages: checksums
       - name: Install clang (libFuzzer runtime)
         run: sudo apt-get update && sudo apt-get install -y clang llvm
-      - name: Restore the nightly corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: tests/fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-none
-          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - *restore-corpus
       - name: Fuzz ${{ matrix.target }} for 120s
         run: bash tests/fuzz/run.sh
         env:

@@ -13,7 +13,8 @@
 #   NAVI_FUZZ_SECONDS    per target (default 60)
 #   NAVI_FUZZ_JOBS       worker processes per target (default 1)
 #   NAVI_FUZZ_INTENSITY  light | normal | deep (default normal), see README.md
-#   NAVI_FUZZ_SEED       repeat a run: libFuzzer's random seed (exact with one worker only)
+#   NAVI_FUZZ_SEED       libFuzzer's random seed: with one worker, the same seed and the same
+#                        corpus make the same inputs (see README.md)
 #   NAVI_FUZZ_INPUT      replay/minimize this file or directory instead
 #
 # Each target ends with one line, `== fuzz <target>: ok ==`, `== fuzz <target>: FINDING
@@ -31,7 +32,7 @@ die() { echo "run.sh: $*" >&2; exit 2; }
 select_targets() {
   local want name group image picked=" "
   local -a wanted
-  IFS=, read -ra wanted <<< "$1"
+  IFS=', ' read -ra wanted <<< "$1"
   for want in "${wanted[@]}"; do
     local found=0
     while read -r name group image; do
@@ -66,11 +67,15 @@ only="${NAVI_FUZZ_INPUT:-}"
 for n in "$seconds" "$jobs" "$seed"; do
   case "$n" in ''|*[!0-9]*) die "not a number: '$n'" ;; esac
 done
+seconds=$((10#$seconds)) jobs=$((10#$jobs)) seed=$((10#$seed))      # 08 is not octal
 [ "$seconds" -gt 0 ] && [ "$jobs" -gt 0 ] || die "seconds and jobs must be at least 1"
 case "$mode" in run|replay|merge|coverage|minimize) ;; *) die "no such mode: '$mode'" ;; esac
 case "$intensity" in light|normal|deep) ;; *) die "no such intensity: '$intensity'" ;; esac
 [ "$mode" != minimize ] || [ -f "$only" ] || die "minimize needs NAVI_FUZZ_INPUT, a file"
-[ -z "$only" ] || [ -e "$only" ] || die "no such input: '$only'"
+if [ -n "$only" ]; then
+  case "$mode" in replay|minimize) ;; *) die "NAVI_FUZZ_INPUT is for replay and minimize" ;; esac
+  [ -e "$only" ] || die "no such input: '$only'"
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -86,10 +91,10 @@ compile() {
     --nimcache:"$bin.cache" "$@" -o:"$bin" "$here/fuzz_$target.nim"
 }
 
-build_replay() { compile "$1" "$2" --passC:"$sanitize" --passL:"-fsanitize=address,undefined"; }
+build_replay() { compile "$1" "$2" --opt:speed --passC:"$sanitize" --passL:"-fsanitize=address,undefined"; }
 
 build_fuzzer() {
-  compile "$1" "$2" --cc:clang --noMain:on -d:libfuzzer \
+  compile "$1" "$2" --cc:clang --opt:speed --noMain:on -d:libfuzzer \
     --passC:"-fsanitize=fuzzer $sanitize -fno-sanitize=function" \
     --passL:"-fsanitize=fuzzer,address,undefined"
 }
@@ -100,9 +105,25 @@ build_fast() {
     --passC:"-fsanitize=fuzzer -g" --passL:"-fsanitize=fuzzer"
 }
 
-# round <target> <binary> <seconds> <libFuzzer options...>: one libFuzzer run. Sets `runs`.
+# Each mode below sets `verdict` at its very end. Until then it is ERROR, so that whatever
+# goes wrong on the way, `set -e` or not, cannot pass for a success.
+
+# finding <binary> <file>: the verdict for the input that libFuzzer left in $work/found. Fork
+# mode loses the report of a crash in its last seconds, so the input runs once more.
+finding() {
+  local bin="$1" name="$2"
+  mkdir -p "$found"
+  cp "$work/found"/* "$found"/ || return 1
+  echo "== the finding once more =="
+  if "$bin" -timeout=10 -rss_limit_mb=2048 "$work/found/$name" 2>&1; then
+    echo "It did not fail this time: it may depend on the machine, or on earlier inputs."
+  fi
+  verdict="FINDING tests/fuzz/findings/$target/$name"
+}
+
+# round <binary> <seconds> <libFuzzer options...>: one libFuzzer run. Adds to `runs`.
 round() {
-  local target="$1" bin="$2" secs="$3" rc=0; shift 3
+  local bin="$1" secs="$2" rc=0 n name; shift 2
   local log="$work/log"
   local -a opts=(-max_total_time="$secs" -timeout=10 -rss_limit_mb=2048 -seed="$seed"
                  -print_final_stats=1 -artifact_prefix="$work/found/")
@@ -110,84 +131,107 @@ round() {
   # Fork mode goes on after a hang or an out-of-memory unless told otherwise.
   [ "$jobs" -gt 1 ] && opts+=(-fork="$jobs" -ignore_crashes=0 -ignore_timeouts=0 -ignore_ooms=0)
   "$bin" "${opts[@]}" "$@" "$corpus" "$seeds" 2>&1 | tee "$log" || rc=$?
-  local n
   n="$(sed -nE 's/^stat::number_of_executed_units: *([0-9]+).*/\1/p; s/^#([0-9]+): cov:.*/\1/p' \
        "$log" | tail -1)"
   runs=$((runs + ${n:-0}))
+  name="$(ls "$work/found" | head -1)"
+  if [ -n "$name" ]; then finding "$bin" "$name"; return 1; fi      # no further rounds
   return $rc
 }
 
-fuzz() {
-  local target="$1"
-  build_fuzzer "$target" "$work/$target" || return 3
+run() {
+  local bin="$work/$target" runs=0
+  build_fuzzer "$target" "$bin" || return 1
   case "$intensity" in
-    light) round "$target" "$work/$target" "$seconds" -max_len=1024 ;;
-    normal) round "$target" "$work/$target" "$seconds" -max_len=4096 -use_value_profile=1 ;;
+    light) round "$bin" "$seconds" -max_len=1024 || return 1 ;;
+    normal) round "$bin" "$seconds" -max_len=4096 -use_value_profile=1 || return 1 ;;
     deep)
-      build_fast "$target" "$work/$target.fast" || return 3
+      build_fast "$target" "$bin.fast" || return 1
       local third=$(( (seconds + 2) / 3 ))
-      round "$target" "$work/$target" "$third" -max_len=4096 -use_value_profile=1 &&
-        round "$target" "$work/$target" "$third" -max_len=65536 -len_control=0 &&
-        round "$target" "$work/$target.fast" "$third" -max_len=4096 ;;
+      round "$bin" "$third" -max_len=4096 -use_value_profile=1 || return 1
+      round "$bin" "$third" -max_len=65536 -len_control=0 || return 1
+      round "$bin.fast" "$third" -max_len=4096 || return 1 ;;
   esac
+  if [ "$runs" -gt 0 ]; then verdict=ok; else verdict="NO RUNS"; fi
 }
 
-replay() {
-  local target="$1" log="$work/log"
-  build_replay "$target" "$work/$target" || return 3
+# replay_with <binary>: run the seeds and the corpus, or only NAVI_FUZZ_INPUT, once each.
+replay_with() {
+  local input
   local -a inputs=("$seeds")
   if [ -n "$only" ]; then inputs=("$only")
   elif [ -n "$(ls -A "$corpus")" ]; then inputs+=("$corpus"); fi
-  local rc=0
-  NAVI_FUZZ_CURRENT="$work/current" "$work/$target" "${inputs[@]}" 2>&1 | tee "$log" || rc=$?
-  runs="$(sed -nE 's/^replayed ([0-9]+) inputs/\1/p' "$log")"
-  return $rc
+  if NAVI_FUZZ_CURRENT="$work/current" "$1" "${inputs[@]}" 2>&1 | tee "$work/log"; then return 0
+  elif grep -q '^replayed 0 inputs' "$work/log"; then verdict="NO RUNS"
+  elif [ -f "$work/current" ]; then
+    input="$(cat "$work/current")"
+    verdict="FINDING ${input#"$root"/}"
+  fi
+  return 1
+}
+
+replay() {
+  build_replay "$target" "$work/$target" || return 1
+  replay_with "$work/$target" || return 1
+  verdict=ok
 }
 
 merge() {
-  local target="$1" rc=0
-  build_fuzzer "$target" "$work/$target" || return 3
-  mkdir "$work/merged"
-  # -use_value_profile as in the runs, or it would drop what only that kept. An input that
-  # fails is left out.
-  "$work/$target" -merge=1 -use_value_profile=1 -timeout=10 -artifact_prefix="$work/" \
-    "$work/merged" "$corpus" "$seeds" || rc=$?
-  if [ $rc = 0 ] && [ -n "$(ls -A "$work/merged")" ]; then
-    echo "merge: $(ls "$corpus" | wc -l) inputs, now $(ls "$work/merged" | wc -l)"
-    find "$corpus" -type f -delete
-    cp "$work/merged"/* "$corpus"/
-    runs=1
-  fi
-  rm -rf "$work/merged"
-  return $rc
+  local bin="$work/$target" new="$corpus.new" name
+  build_fuzzer "$target" "$bin" || return 1
+  mkdir "$work/merged" || return 1
+  # -use_value_profile as in the runs, or it would drop what only that kept.
+  "$bin" -merge=1 -use_value_profile=1 -timeout=10 -rss_limit_mb=2048 \
+    -artifact_prefix="$work/found/" "$work/merged" "$corpus" "$seeds" || return 1
+  # The old corpus goes only once the new one is complete.
+  rm -rf "$new" || return 1
+  cp -R "$work/merged" "$new" || return 1
+  [ -n "$(ls -A "$new")" ] || return 1
+  [ "$(ls "$new" | wc -l)" -eq "$(ls "$work/merged" | wc -l)" ] || return 1
+  echo "merge: $(ls "$corpus" | wc -l) inputs, now $(ls "$new" | wc -l)"
+  mv "$corpus" "$corpus.old" || return 1
+  mv "$new" "$corpus" || { mv "$corpus.old" "$corpus"; return 1; }
+  rm -rf "$corpus.old"
+  # An input that fails is not in the new corpus.
+  name="$(ls "$work/found" | head -1)"
+  if [ -n "$name" ]; then finding "$bin" "$name"; return 1; fi
+  verdict=ok
 }
 
 coverage() {
-  local target="$1" out="$here/coverage/$1"
-  command -v lcov > /dev/null || die "coverage needs lcov"
+  local out="$here/coverage/$target"
   # gcov follows Nim's #line directives, clang's own coverage does not.
   compile "$target" "$work/$target" --cc:gcc --debugger:native \
-    --passC:"--coverage" --passL:"--coverage" || return 3
-  "$work/$target" "$seeds" "$corpus" | tee "$work/log" || return $?
-  runs="$(sed -nE 's/^replayed ([0-9]+) inputs/\1/p' "$work/log")"
-  mkdir -p "$out"
+    --passC:"--coverage" --passL:"--coverage" || return 1
+  replay_with "$work/$target" || return 1
+  mkdir -p "$out" || return 1
   lcov --quiet --capture --directory "$work/$target.cache" --output-file "$work/all.info" \
-    --ignore-errors source,gcov,negative,unused,range,mismatch,inconsistent
+    --ignore-errors source,gcov,negative,unused,range,mismatch,inconsistent || return 1
   lcov --quiet --extract "$work/all.info" "$root/src/*" --output-file "$out/coverage.info" \
-    --ignore-errors unused,inconsistent,negative
+    --ignore-errors unused,inconsistent,negative || return 1
   genhtml --quiet "$out/coverage.info" --output-directory "$out" \
-    --ignore-errors source,inconsistent,negative,range,category
-  lcov --list "$out/coverage.info" --ignore-errors inconsistent,negative || true
+    --ignore-errors source,inconsistent,negative,range,category || return 1
+  lcov --list "$out/coverage.info" --ignore-errors inconsistent,negative || return 1
+  verdict=ok
 }
 
 minimize() {
-  local target="$1" rc=0
-  build_fuzzer "$target" "$work/$target" || return 3
-  "$work/$target" -minimize_crash=1 -max_total_time="$seconds" -timeout=10 \
-    -exact_artifact_path="$found/minimized" "$only" || rc=$?
-  runs=1
-  [ -f "$found/minimized" ] || cp "$only" "$found/minimized"      # already as small as it gets
-  echo "minimized: $found/minimized ($(wc -c < "$found/minimized") bytes)"
+  local bin="$work/$target" small="$work/minimized"
+  build_fuzzer "$target" "$bin" || return 1
+  if "$bin" -timeout=10 -rss_limit_mb=2048 "$only"; then
+    echo "$only does not fail, so there is nothing to minimize"
+    return 1
+  fi
+  "$bin" -minimize_crash=1 -max_total_time="$seconds" -timeout=10 -rss_limit_mb=2048 \
+    -artifact_prefix="$work/" -exact_artifact_path="$small" "$only" || true
+  [ -f "$small" ] || cp "$only" "$small" || return 1          # already as small as it gets
+  if "$bin" -timeout=10 -rss_limit_mb=2048 "$small"; then
+    echo "the smaller input does not fail"
+    return 1
+  fi
+  mkdir -p "$found" && cp "$small" "$found/minimized" || return 1
+  echo "minimized: tests/fuzz/findings/$target/minimized ($(wc -c < "$small") bytes)"
+  verdict=ok
 }
 
 failed=""
@@ -195,31 +239,14 @@ for target in $targets; do
   seeds="$here/seeds/$target"
   corpus="$here/corpus/$target"
   found="$here/findings/$target"
-  mkdir -p "$corpus" "$found" "$seeds"
-  rm -rf "$work/found" "$work/current"
-  mkdir "$work/found"
-  runs=0
-  rc=0
+  mkdir -p "$corpus" "$seeds"
+  rm -rf "$work"
+  mkdir -p "$work/found"
+  verdict=ERROR
   echo "== fuzz $target: $mode =="
-  case "$mode" in
-    run) fuzz "$target" || rc=$? ;;
-    *) "$mode" "$target" || rc=$? ;;
-  esac
-  verdict=ok
-  if [ -n "$(ls -A "$work/found")" ]; then
-    cp "$work/found"/* "$found"/
-    verdict="FINDING tests/fuzz/findings/$target/$(ls "$work/found" | head -1)"
-  elif [ "$mode" = replay ] && [ $rc -ne 0 ] && [ -f "$work/current" ]; then
-    input="$(cat "$work/current")"
-    verdict="FINDING ${input#"$root"/}"
-  fi
-  if [ "$verdict" = ok ]; then
-    if [ $rc -ne 0 ]; then verdict="ERROR"
-    elif [ "${runs:-0}" -eq 0 ]; then verdict="NO RUNS"; fi
-  fi
+  "$mode" || true
   echo "== fuzz $target: $verdict =="
   [ "$verdict" = ok ] || failed="$failed $target"
-  rm -rf "$work/$target"*
 done
 
 if [ -n "$failed" ]; then

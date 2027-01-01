@@ -9,7 +9,7 @@ description: >-
   Example: "/navi-fuzz Fuzz http/2 for 2 hours, deep".
 disable-model-invocation: true
 arguments: prompt
-allowed-tools: Bash, Read, Edit, Write, Agent, Monitor
+allowed-tools: Bash, Read, Edit, Write, Agent, Monitor, ScheduleWakeup
 ---
 
 # navi-fuzz
@@ -48,7 +48,7 @@ Print it with `bash tests/fuzz/run.sh --list [selection]`. A prompt that names n
 - `NAVI_FUZZ_INTENSITY`: `light` ("quick look", "smoke"), `normal` (default), `deep` ("thorough",
   "deep", "before the release"). What they do is in `tests/fuzz/README.md`.
 - `NAVI_FUZZ_JOBS`: workers per target, from "4 workers". Unset: see the CPU budget below.
-- `NAVI_FUZZ_SEED`: from "seed 42". With one worker the run repeats exactly.
+- `NAVI_FUZZ_SEED`: from "seed 42". It repeats a run only with one worker and the same corpus.
 
 **Echo the exact command before running it**, on its own line, e.g.:
 
@@ -67,18 +67,21 @@ NAVI_FUZZ_TARGET=h2raw NAVI_FUZZ_SECONDS=7200 NAVI_FUZZ_JOBS=4 NAVI_FUZZ_INTENSI
 - Set `NAVI_RUN_ID=<target>` on every run: it names the image tag and the container
   (`navi-fuzz-<NAVI_RUN_ID>`), so runs at once do not disturb each other.
 - Run with **Bash `run_in_background`**, redirecting to `<scratchpad>/fuzz-<target>.log` (2>&1).
-  nimble may be reaped on a long run while the container goes on, so watch the container.
+  nimble may be reaped on a long run while the container goes on, and then the file stops.
 - The corpus (`tests/fuzz/corpus/`) stays on the host and is gitignored. Keep it between rounds: a
   restart then goes on where the last run stopped.
 
 ## 3. Monitor
 
-Start a background until-loop over `docker logs -f navi-fuzz-<id>` that exits on a verdict:
+Start a background until-loop that exits on a verdict. Read the log file first. Only when nimble is
+gone without one, read `docker logs navi-fuzz-<id>`: the container removes itself at its end, and
+does not exist yet while the image is built, so that its absence alone means nothing. Once nimble
+has been reaped, save that output as it comes (`docker logs -f ... > <file>`).
 
 - **PASS**: `== fuzz <target>: ok ==`
 - **FINDING**: `== fuzz <target>: FINDING <file> ==`. The stack trace and the sanitizer report are
   above it in the log.
-- **BROKEN RUN**: `NO RUNS` or `ERROR`, or the container is gone without a verdict. This is a fault
+- **BROKEN RUN**: `NO RUNS` or `ERROR`, or nimble and the container are gone without a verdict. This is a fault
   of the harness or the machine (a target that does not compile, out of memory), not of navi's
   parsers. Fix it and run that target again; never report it as a pass.
 

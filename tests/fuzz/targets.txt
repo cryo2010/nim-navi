@@ -1,5 +1,5 @@
 # The fuzz targets: name, group (`nimble fuzz<Group>`), image (tests/fuzz/Dockerfile unless
-# it is another). run.sh, navi.nimble and the CI workflows all read this list.
+# it is another). run.sh and the CI workflows read this list.
 h1       http1  base
 frame    http2  base
 hpack    http2  base

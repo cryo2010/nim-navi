@@ -49,6 +49,8 @@ jobs:
         env:
           SELECTION: ${{ inputs.targets || 'all' }}
         run: |
+          # A job has to end by itself, with time left to save what it found.
+          [ "$NAVI_FUZZ_SECONDS" -le 18000 ]
           targets="$(bash tests/fuzz/run.sh --json "$SELECTION")"
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
@@ -61,6 +63,9 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.targets.outputs.targets) }}
     name: fuzz ${{ matrix.target }} (long)
+    permissions:
+      contents: read
+      actions: read        # to see whether there is a corpus to restore
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,16 +73,32 @@ jobs:
           persist-credentials: false
 
       - name: Restore the corpus
+        id: restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
 
+      # The newest corpus is the one that the next night starts from. One that grew from the
+      # seeds alone, because the cache did not answer, must not take that place.
+      - name: Is there a corpus that was not restored?
+        id: lost
+        if: ${{ steps.restore.outputs.cache-matched-key == '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEY: fuzz-corpus-${{ matrix.target }}-
+        run: |
+          known="$(gh cache list --key "$KEY" --ref refs/heads/main --json key --jq length)"
+          echo "known=$known" >> "$GITHUB_OUTPUT"
+          [ "$known" = 0 ] || echo "::warning::the corpus was not restored; this run saves none"
+
       - name: Build the image
         run: docker build -f tests/fuzz/Dockerfile -t navi-fuzz .
 
       - name: Fuzz
+        id: fuzz
         env:
           NAVI_FUZZ_TARGET: ${{ matrix.target }}
         run: &run |
@@ -97,14 +118,18 @@ jobs:
 
       # A finding does not spoil the corpus: the input that fails is not in it.
       - name: Shrink the corpus
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.fuzz.outcome != 'skipped' }}
+        timeout-minutes: 20
         env:
           NAVI_FUZZ_TARGET: ${{ matrix.target }}
           NAVI_FUZZ_MODE: merge
         run: *run
 
       - name: Save the corpus
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        if: >-
+          ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+              steps.fuzz.outcome != 'skipped' &&
+              (steps.restore.outputs.cache-matched-key != '' || steps.lost.outputs.known == '0') }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/fuzz/corpus/${{ matrix.target }}
@@ -112,7 +137,8 @@ jobs:
 
       # What no input reaches is where the target or its seeds need work.
       - name: Measure the coverage
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.fuzz.outcome != 'skipped' }}
+        timeout-minutes: 20
         env:
           NAVI_FUZZ_TARGET: ${{ matrix.target }}
           NAVI_FUZZ_MODE: coverage
