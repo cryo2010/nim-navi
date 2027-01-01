@@ -13,6 +13,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   next request on the connection. An application that passes on header fields of its users let
   them send requests of their own. navi now raises `ValueError`, as it did for any other value
   that does not end in `chunked`, and for a list with an empty element (#685).
+- **A cookie with a control character is not stored.** navi sent it back with every later
+  request, and many servers answer such a request with an error. With `Domain` a server could
+  shut a client out of the other hosts of its domain that way, as with curl's CVE-2022-35252 (#687).
 - **A flood of TLS records without data no longer switches the timeouts off.** OpenSSL works
   through any number of HelloRequests, session tickets or KeyUpdates in one call. A server
   that sent them fast enough kept a request, a WebSocket or an https:// proxy's handshake
@@ -248,6 +251,10 @@ onward (pre-1.0, minor versions may include breaking changes).
   `Proxy-Connection` and `HTTP2-Settings`. navi replaces the `Connection` header there, so that
   a proxy could not tell. Over HTTP/3 a `TE` other than `trailers` is gone as well, for which a
   strict server resets the stream, so that the WebSocket did not open (#684).
+- **chronos: a redirect to https in a program built without `-d:ssl` leaves no connection
+  open.** With `config.unixSocket` the client connected before it found out that it cannot do
+  https, and never closed that connection. So a server that redirects every request could
+  take all descriptors of the program (#688).
 - **On Windows a write of the chronos client that `close` cut off raises an `IOError`.** It
   was an error type of chronos there, which nothing in navi or its docs mentions.
 - **`timeouts.attempt` bounds the opening of a `websocket()`**, on all clients, as it does that

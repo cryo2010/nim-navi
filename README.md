@@ -759,7 +759,7 @@ is sent as ever. (Native clients only.)
 > [!NOTE]
 > `__Host-` and `__Secure-` name-prefixed cookies are enforced per RFC 6265bis (rejected unless Secure over https, and for `__Host-` also host-only with `Path=/`). Without TLS a server cannot set, replace, delete or shadow a `Secure` cookie.
 >
-> The jar holds 180 cookies per domain and 3,000 in total; when it is full, expired cookies make room first. Then the site with the most cookies gives some up: those set without TLS first, then those that have not been used for longest. A site is the last two labels of a domain; where strangers share those, as under `co.uk`, the last three decide next. A cookie of more than 4,096 bytes (name and value) is not stored, and the `Cookie` line of a request has at most 8,190 bytes, since many servers refuse a longer one.
+> The jar holds 180 cookies per domain and 3,000 in total; when it is full, expired cookies make room first. Then the site with the most cookies gives some up: those set without TLS first, then those that have not been used for longest. A site is the last two labels of a domain; where strangers share those, as under `co.uk`, the last three decide next. A cookie of more than 4,096 bytes (name and value), or with a control character, is not stored, and the `Cookie` line of a request has at most 8,190 bytes, since many servers refuse a longer one.
 >
 > A `Domain` that is a top-level domain or part of an IP address is refused. There is no public suffix list, so `Domain=co.uk` from `shop.co.uk` is accepted.
 

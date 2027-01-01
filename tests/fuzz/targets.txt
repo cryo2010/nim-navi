@@ -7,6 +7,7 @@ hpack    http2  base
 huffman  http2  base
 h2conn   http2  base
 h2raw    http2  base
+h2mux    http2  base
 ws       ws     base  js
 sse      sse    base  js
 url      fields base  js
@@ -14,5 +15,7 @@ cookies  fields base  js
 values   fields base  js
 request  fields base
 decode   decode base
-proxy    client base
-cache    client base
+proxy    clients base
+cache    clients base
+client   clients base
+client-chronos clients base

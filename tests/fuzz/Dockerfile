@@ -19,7 +19,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /navi
 # Only the dependency script first, so that an edit does not install them again.
 COPY tests/packaging/nimble_deps.sh tests/packaging/
-RUN sh tests/packaging/nimble_deps.sh checksums   # navi's MD5/SHA-256 dependency (Digest auth)
+# navi's MD5/SHA-256 dependency (Digest auth), and chronos for the target client-chronos.
+RUN sh tests/packaging/nimble_deps.sh checksums chronos
 COPY . .
 
 ENTRYPOINT ["bash", "/navi/tests/fuzz/run.sh"]
