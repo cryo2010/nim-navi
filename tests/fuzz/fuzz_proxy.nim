@@ -106,7 +106,11 @@ fuzzMain:
       if conn.sent.len > want.len or open:
         doAssert host.len in 1 .. 255, "a length that wraps"
         want.add "\x05\x01\x00"
-        let ip = try: some(parseIpAddress(host))
+        # (An IPv6 address may come with its brackets.)
+        let bare = if host.startsWith('[') and host.endsWith(']') and ':' in host:
+                     host[1 .. ^2]
+                   else: host
+        let ip = try: some(parseIpAddress(bare))
                  except ValueError: none(IpAddress)
         if ip.isNone: want.add "\x03" & host.sized
         elif ip.get.family == IpAddressFamily.IPv4:
