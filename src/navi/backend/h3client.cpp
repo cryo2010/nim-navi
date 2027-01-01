@@ -570,7 +570,7 @@ struct Scanned {
 // (RFC 9114 4.2, 10.3). The others are the application's, as on http/1.1 and h2.
 //
 // This decoder may be another one than nghttp3's own, since the dynamic table that they
-// would have to share is empty (navi_h3_bind gives it no capacity). It is nghttp3
+// would have to share is empty (start_session gives it no capacity). It is nghttp3
 // that judges everything else, so an error merely ends the scan. But for one: a field that
 // is too large for nghttp3 would leave its decoder unusable for all streams, so it must
 // not get to see it.
@@ -2322,6 +2322,8 @@ void navi_h3_await(H3Conn *c, int max_ms) {
   while (::read(p.fd, b.data(), b.size()) > 0) {}
 }
 
+static int start_session(H3Conn *c);
+
 // Create the nghttp3 client session and bind the control + QPACK streams. Called by
 // both drivers once the handshake has completed, so it is also where the post-
 // handshake certificate verification runs (see navi_h3_new): reject an untrusted or
@@ -2380,6 +2382,13 @@ int navi_h3_bind(H3Conn *c) {
       return -1;
     }
   }
+  return start_session(c);
+}
+
+// The part of navi_h3_bind that follows the checks: the nghttp3 session, its streams, and
+// what the server has sent by then. tests/fuzz/fuzz_h3.cpp, which has no handshake, starts
+// here.
+static int start_session(H3Conn *c) {
   nghttp3_settings settings;
   nghttp3_settings_default(&settings);
   settings.enable_connect_protocol = 1;   // allow WebSocket Extended CONNECT (RFC 9220)
