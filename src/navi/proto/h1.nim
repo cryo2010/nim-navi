@@ -28,8 +28,8 @@ proc withoutFraming(options: string): string =
   ## A `Connection` value less the fields that a proxy must not remove as hop-by-hop,
   ## since the next server would then find other requests in this one.
   for option in options.split(','):
-    if option.strip(chars = {' ', '\t'}).toLowerAscii in
-       ["content-length", "transfer-encoding", "host"]: continue
+    # (All kinds of blanks: some proxies trim more than the two of HTTP.)
+    if option.strip.toLowerAscii in ["content-length", "transfer-encoding", "host"]: continue
     if result.len > 0: result.add ','
     result.add option
 

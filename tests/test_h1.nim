@@ -98,6 +98,7 @@ suite "h1 serialize":
   test "the request serializer should not let Connection name the framing fields":
     # A proxy removes what it names, and the body would be the next request.
     for (value, sent) in {"Content-Length": "", "transfer-encoding ,\tHOST": "",
+                          "content-length\f,\vhost": "",
                           "close": "close", "X-A, content-length, X-B": "X-A, X-B",
                           "Content-Length, keep-alive": "keep-alive"}:
       checkpoint value

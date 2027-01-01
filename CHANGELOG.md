@@ -238,6 +238,9 @@ onward (pre-1.0, minor versions may include breaking changes).
   else navi cannot keep the runtime from ("What the runtime decides") (#617).
 
 ### Fixed
+- **`Content-Length` is taken out of a `Connection` header also with a form feed or vertical
+  tab around it**, which some proxies trim. They would have removed the length of the body, as
+  the header told them to (#690).
 - **An IPv6 host whose IPv4 part has a leading zero is refused**, as in
   `http://[::ffff:00.2.3.4]/`. Some software reads such a number as octal (#686).
 - **A WebSocket handshake no longer sends header fields that are for the next hop only**: one

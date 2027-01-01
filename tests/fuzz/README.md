@@ -136,6 +136,7 @@ In Claude Code, `/navi-fuzz Fuzz http/2 for 2 hours, deep` does all of this, fix
 
 - `request` found that an empty `Transfer-Encoding` made a streamed upload unframed (#685), and that
   a WebSocket over HTTP/2 or HTTP/3 sent header fields that those forbid (#684).
+- `request` found that `Connection: content-length` went out with a form feed behind it (#690).
 - `url` found that an IPv6 host could have a leading zero in its IPv4 part (#686).
 - `hpack` found an `IndexDefect` and an `OverflowDefect` on truncated and oversized integer and
   string fields, with which a hostile peer could crash the client. Regression tests:
