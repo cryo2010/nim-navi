@@ -91,7 +91,10 @@ compile() {
     --nimcache:"$bin.cache" "$@" -o:"$bin" "$here/fuzz_$target.nim"
 }
 
-build_replay() { compile "$1" "$2" --opt:speed --passC:"$sanitize" --passL:"-fsanitize=address,undefined"; }
+# Not -O3: with both sanitizers, GCC 15 then takes the address of a thread-local for null.
+build_replay() {
+  compile "$1" "$2" --passC:"-O1 $sanitize" --passL:"-fsanitize=address,undefined"
+}
 
 build_fuzzer() {
   compile "$1" "$2" --cc:clang --opt:speed --noMain:on -d:libfuzzer \
