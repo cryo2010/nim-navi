@@ -33,6 +33,7 @@ not, and logs what it gets.
     /stub/<how>   ends a stream of its own ("end" or "reset"), and answers 50 ms later
     /torn/<how>   answers with a part of the body, and 50 ms later resets the stream ("reset")
                   or closes the connection ("die")
+    /glut         does the same 200 ms later, and without the 50 ms
     /much         accepts a WebSocket and sends 4 MB of messages on it
     /where        answers with its port
     /clear        answers "ok" and withdraws h3 (Alt-Svc)
@@ -281,6 +282,12 @@ class Origin(QuicConnectionProtocol):
                 after(0.05, self.close, 0x100)
             else:
                 after(0.05, self.reset, sid)
+        elif what == "glut":
+            def glut():
+                self.raw(sid, 0x1, fields(200, []))
+                self.raw(sid, 0x0, b"part")
+                self.reset(sid)
+            after(0.2, glut)
         elif what == "die":
             self.close(0x100)
         elif what == "tardy":

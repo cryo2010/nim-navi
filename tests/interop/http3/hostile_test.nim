@@ -621,6 +621,13 @@ proc testErrors() =
                          ("/reset/10b", "UnprocessedError: "), ("/bad", "IOError: ")]:
     let why = error: discard now api.websocket("wss" & origin[5 .. ^1] & path)
     doAssert why.startsWith(wanted), "WebSocket, " & path & ": " & why
+  when not isSync:             # the body and its end are read at once
+    api.config.maxResponseBytes = 3
+    let answer = api.get(origin & "/glut")
+    doAssert waitUntil(seen("open /glut") == 1)
+    os.sleep(500)
+    let why = error: discard now answer
+    doAssert why.startsWith("ResponseTooLargeError: "), why
   now api.close()
   echo "errors were the documented ones"
 

@@ -815,7 +815,7 @@ int on_extend_max_stream_data(ngtcp2_conn *, std::int64_t stream_id, std::uint64
 // End a stream whose response is not complete. H3_REQUEST_REJECTED promises that nothing
 // was done for the request (RFC 9114 4.1.1), which a response that has begun belies.
 void end_stream(Stream &s, std::uint64_t app_error_code) {
-  if (s.done) return;
+  if (over(s)) return;        // too large, for one: that is what the caller is to hear
   s.reset = true;
   s.done = true;
   s.rejected = app_error_code == NGHTTP3_H3_REQUEST_REJECTED && !s.began;
