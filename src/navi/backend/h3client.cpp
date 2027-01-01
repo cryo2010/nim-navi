@@ -352,6 +352,7 @@ struct H3Conn {
   bool writing = false;     // in send_step, where a body producer may call back into navi
   bool reset_waiting = false;   // a reset has not been written yet
   bool paused = false;          // some stream is
+  bool asked = false;           // nghttp3 has just asked a stream for its body
   std::uint64_t pulling_since = 0;   // when the first body producer of this cycle was asked
   // Self-pipe (RAII: closed with the connection) so another thread can interrupt the
   // pump's poll() to flush an outbound frame promptly -- the sync WebSocket's pump
@@ -1131,6 +1132,7 @@ nghttp3_ssize read_body(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec
 nghttp3_ssize read_body_stream(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec,
                                std::size_t, std::uint32_t *pflags, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
+  c->asked = true;
   Stream *sp = find_stream(c, stream_id);
   if (!sp || over(*sp) || sp->write_shut || sp->abort) return NGHTTP3_ERR_WOULDBLOCK;
   Stream &s = *sp;
@@ -1222,6 +1224,7 @@ void count_written(Stream &s, std::span<const nghttp3_vec> vec, std::size_t n) {
 nghttp3_ssize read_tunnel(nghttp3_conn *, std::int64_t stream_id, nghttp3_vec *vec,
                           std::size_t, std::uint32_t *pflags, void *cud, void *) {
   auto *c = static_cast<H3Conn *>(cud);
+  c->asked = true;
   Stream *sp = find_stream(c, stream_id);
   if (!sp || sp->abort || sp->write_shut) return NGHTTP3_ERR_WOULDBLOCK;
   Stream &s = *sp;
@@ -1387,6 +1390,7 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
     std::array<nghttp3_vec, 16> vec{};
     nghttp3_ssize sveccnt = 0;
     if (c->h3) {
+      c->asked = false;
       sveccnt = nghttp3_conn_writev_stream(c->h3, &stream_id, &fin, vec.data(), vec.size());
       if (sveccnt < 0) {
         set_error(NAVI_H3_ERR_PROTOCOL, "nghttp3 writev_stream: %s",
@@ -1394,6 +1398,9 @@ ngtcp2_ssize send_step(H3Conn *c, std::span<std::uint8_t> buf) {
         return fail(c);
       }
       flush_aborts(c);   // a producer has just raised: its reset goes out right here
+      // A stream with nothing to offer makes nghttp3 offer nothing at all, though others
+      // wait behind it. It is asked no more until it is resumed, so this comes to an end.
+      if (sveccnt == 0 && stream_id < 0 && c->asked) continue;
     }
     ngtcp2_ssize ndatalen = 0;
     std::uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
