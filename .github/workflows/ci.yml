@@ -1127,6 +1127,11 @@ jobs:
       - name: Packaging check, -d:naviHttp3 against the installed package
         run: docker run --rm --entrypoint bash navi-h3 tests/packaging/installed_build.sh --h3 --expect-openssl3
 
+      # The fuzz job has no matrix entry for it, which would build this image again. It is
+      # fuzzed at night (fuzz.yml).
+      - name: Replay the HTTP/3 fuzz seeds
+        run: docker run --rm -e NAVI_FUZZ_MODE=replay --entrypoint bash navi-h3 tests/fuzz/run.sh h3
+
       - name: Run the h3 interop suite
         run: docker run --rm navi-h3
 

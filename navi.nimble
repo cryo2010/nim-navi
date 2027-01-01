@@ -94,24 +94,40 @@ proc runId(): string =
 
 proc runFuzz(selection: string) =
   # Build the fuzz image and run targets in it (Docker, because libFuzzer's runtime ships
-  # with clang on Linux but not on macOS). tests/fuzz/run.sh does the work and explains the
-  # NAVI_FUZZ_* settings; the targets and their groups are in tests/fuzz/targets.txt. The
-  # corpus, the findings and the coverage reports stay on the host, under tests/fuzz/.
+  # with clang on Linux but not on macOS). HTTP/3 has an image of its own, with its
+  # libraries: if both are needed, they run one after the other. tests/fuzz/run.sh does the
+  # work and explains the NAVI_FUZZ_* settings; the targets and their groups are in
+  # tests/fuzz/targets.txt. The corpus, the findings and the coverage reports stay on the
+  # host, under tests/fuzz/.
   #
   # NB: nimble does not propagate a task's exit code (nim-lang/nimble#1802), so this exits 0
   # even on a finding. Read the last line, `== fuzz: all targets ok ==` or `== fuzz:
-  # FAILURES in ... ==`, or run the container directly: its exit code is right.
+  # FAILURES ... ==`, or run the container directly: its exit code is right.
+  putEnv("NAVI_FUZZ_TARGET", selection)        # by name, so that no shell sees the value
+  let needed = gorgeEx("bash tests/fuzz/run.sh --images")
+  if needed.exitCode != 0: quit(needed.output)
+  let kinds = needed.output.splitWhitespace
   let image = "navi-fuzz:" & runId()
-  exec "docker build -f tests/fuzz/Dockerfile -t navi-fuzz -t " & image & " ."
   var mounts = ""
   for dir in ["corpus", "findings", "coverage"]:
     mkDir "tests/fuzz/" & dir
     mounts &= " -v \"$(pwd)/tests/fuzz/" & dir & ":/navi/tests/fuzz/" & dir & "\""
-  putEnv("NAVI_FUZZ_TARGET", selection)        # by name, so that no shell sees the value
-  exec "docker run --rm --name navi-fuzz-" & runId() & mounts &
-       " -e NAVI_FUZZ_TARGET -e NAVI_FUZZ_MODE -e NAVI_FUZZ_SECONDS -e NAVI_FUZZ_JOBS" &
-       " -e NAVI_FUZZ_INTENSITY -e NAVI_FUZZ_SEED -e NAVI_FUZZ_INPUT " & image &
-       "; rc=$?; docker rmi " & image & " >/dev/null 2>&1; exit $rc"
+  for kind in kinds:
+    let dockerfile = if kind == "h3": "tests/interop/http3/Dockerfile --target fuzz"
+                     else: "tests/fuzz/Dockerfile"
+    let latest = if kind == "h3": "navi-fuzz:h3" else: "navi-fuzz"
+    exec "docker build -f " & dockerfile & " -t " & latest & " -t " & image & "-" & kind & " ."
+  var run = "rc=0"
+  for kind in kinds:
+    run &= "; docker run --rm --name navi-fuzz-" & runId() & mounts &
+      (if kinds.len > 1: " -e NAVI_FUZZ_PART=" & kind else: "") &
+      " -e NAVI_FUZZ_TARGET -e NAVI_FUZZ_MODE -e NAVI_FUZZ_SECONDS -e NAVI_FUZZ_JOBS" &
+      " -e NAVI_FUZZ_INTENSITY -e NAVI_FUZZ_SEED -e NAVI_FUZZ_INPUT " & image & "-" & kind &
+      " || rc=1; docker rmi " & image & "-" & kind & " >/dev/null 2>&1"
+  if kinds.len > 1:
+    run &= "; if [ $rc = 0 ]; then echo '== fuzz: all targets ok =='" &
+           "; else echo '== fuzz: FAILURES, see above =='; fi"
+  exec run & "; exit $rc"
 
 task fuzz, "Fuzz every target, or those in NAVI_FUZZ_TARGET, 60 s each (Docker libFuzzer)":
   runFuzz(getEnv("NAVI_FUZZ_TARGET", "all"))
@@ -129,6 +145,8 @@ task fuzzDecode, "Fuzz the decompression of bodies":
   runFuzz("decode")
 task fuzzClient, "Fuzz the asyncdispatch and chronos clients, proxy handshakes and the response cache":
   runFuzz("clients")
+task fuzzHttp3, "Fuzz HTTP/3: the client's C++ half with nghttp3, against a hostile server":
+  runFuzz("http3")
 
 proc runStress(workload: string) =
   # Build the stress image and run one workload, passing every NAVI_* knob

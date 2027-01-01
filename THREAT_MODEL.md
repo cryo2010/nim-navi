@@ -334,9 +334,10 @@ These are documented boundaries, not open holes:
   bounded regardless of this setting.
 - **Revocation** is left to OpenSSL's defaults; navi does not add OCSP/CRL
   checking on top.
-- **Fuzzing.** The targets in `tests/fuzz/` run per PR for two minutes each and nightly for
-  an hour each, from a corpus that is kept between the nights. They do not cover the parsers
-  inside OpenSSL, ngtcp2 and nghttp3, which their projects fuzz.
+- **Fuzzing.** The targets in `tests/fuzz/` run per PR for two minutes each (of the
+  HTTP/3 target only the seeds) and nightly for an hour each, from a corpus that is kept
+  between the nights. The HTTP/3 one covers navi's use of nghttp3, without QUIC. They do not
+  cover the parsers inside OpenSSL, ngtcp2 and nghttp3, which their projects fuzz.
 
 ## Backend differences
 

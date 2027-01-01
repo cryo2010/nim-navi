@@ -3,7 +3,7 @@ name: navi-fuzz
 description: >-
   Start and monitor a navi fuzzing run from a plain-English prompt, and fix what it finds.
   prompt (string): fuzzing details. Understood hints:
-  targets = http/1|http/2|websocket|sse|fields|decompression|client|a target of tests/fuzz/targets.txt|all;
+  targets = http/1|http/2|http/3|websocket|sse|fields|decompression|client|a target of tests/fuzz/targets.txt|all;
   duration = e.g. "8 hours", "30m", "90s", per target; intensity = light|normal|deep;
   plus optional workers, seed.
   Example: "/navi-fuzz Fuzz http/2 for 2 hours, deep".
@@ -48,6 +48,7 @@ Print it with `bash tests/fuzz/run.sh --list [selection]`. A prompt that names n
 | chronos | `client-chronos` |
 | asyncdispatch | `client` |
 | the client, the whole client, connection pool, retries | `clients` |
+| http/3, h3, quic, qpack | `http3` |
 | everything, all, the client, navi | `all` |
 
 **Settings** (only those that the prompt names; the defaults are right otherwise):
@@ -74,6 +75,8 @@ NAVI_FUZZ_TARGET=h2raw NAVI_FUZZ_SECONDS=7200 NAVI_FUZZ_JOBS=4 NAVI_FUZZ_INTENSI
   them in waves. At most 10 agents.
 - **Work from a frozen tree.** Use a worktree in the scratchpad, and do not edit it while an image
   is building: the build copies the tree.
+- `h3` runs in an image of its own, which builds OpenSSL, ngtcp2 and nghttp3 the first time. That
+  takes long, and all CPUs: build only one such image at a time.
 - Set `NAVI_RUN_ID=<target>` on every run: it names the image tag and the container
   (`navi-fuzz-<NAVI_RUN_ID>`), so runs at once do not disturb each other.
 - Run with **Bash `run_in_background`**, redirecting to `<scratchpad>/fuzz-<target>.log` (2>&1).

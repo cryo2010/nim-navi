@@ -49,7 +49,7 @@ CI_FORMS = SYSTEM_PACKAGES + (
     r"git fetch --depth 1 https://github\.com/[\w.-]+/[\w.-]+ \$(?P<commit>\w+)",
     r"git checkout -q FETCH_HEAD",
     r"git submodule update --init --recursive --depth 1",      # the parent commit names them
-    r"docker build( (--add-host|-t) \S+| -f (?P<dockerfile>\S+))+ [\w./$-]+",
+    r"docker build( (--add-host|-t|--target) \S+| -f (?P<dockerfile>\S+))+ [\w./$-]+",
     r"docker run --rm( (-e|-v|-w|--entrypoint) \S+)* (?P<image>[^\s-]\S*)(?P<inside>" + WORDS + ")",
     r"docker compose -f (?P<compose>\S+) (up|down)( --[\w-]+| client)*",
     r"docker save navi-[\w-]+",

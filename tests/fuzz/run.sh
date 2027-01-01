@@ -4,6 +4,7 @@
 #   run.sh [targets]          names, groups or images of targets.txt, comma-separated, or `all`
 #                             (default: $NAVI_FUZZ_TARGET, else all)
 #   run.sh --list [targets]   print the names; --json as a JSON array (for CI matrices)
+#   run.sh --images [targets] print the images that they need
 #
 #   NAVI_FUZZ_MODE       run       coverage-guided libFuzzer run (default)
 #                        replay    run the seeds and the corpus once, any C compiler
@@ -16,6 +17,7 @@
 #   NAVI_FUZZ_SEED       libFuzzer's random seed: with one worker, the same seed and the same
 #                        corpus make the same inputs (see README.md)
 #   NAVI_FUZZ_INPUT      replay/minimize this file or directory instead
+#   NAVI_FUZZ_IMAGE      set in the images: only run the targets that are for this one
 #
 # Each target ends with one line, `== fuzz <target>: ok ==`, `== fuzz <target>: FINDING
 # <file> ==`, `== fuzz <target>: NO RUNS ==` or `== fuzz <target>: ERROR ==`, and the whole
@@ -28,9 +30,10 @@ here="$root/tests/fuzz"
 
 die() { echo "run.sh: $*" >&2; exit 2; }
 
-# The names that `$1` selects, in the order of targets.txt, each once.
+# The names that `$1` selects, in the order of targets.txt, each once. With `$2`, only those
+# of that image.
 select_targets() {
-  local want name group image picked=" "
+  local want name group image only="${2:-}" picked=" "
   local -a wanted
   IFS=', ' read -ra wanted <<< "$1"
   # `fields` must not mean one target here and four there.
@@ -44,6 +47,7 @@ select_targets() {
       if [ "$want" = all ] || [ "$want" = "$name" ] || [ "$want" = "$group" ] ||
          [ "$want" = "$image" ]; then
         found=1
+        [ -z "$only" ] || [ "$image" = "$only" ] || continue
         case "$picked" in *" $name "*) ;; *) picked="$picked$name " ;; esac
       fi
     done < "$here/targets.txt"
@@ -60,7 +64,20 @@ if [ "${1:-}" = --list ] || [ "${1:-}" = --json ]; then
   exit 0
 fi
 
-targets="$(select_targets "${1:-${NAVI_FUZZ_TARGET:-all}}")"
+if [ "${1:-}" = --images ]; then
+  select_targets "${2:-${NAVI_FUZZ_TARGET:-all}}" > /dev/null      # ends this, if it is wrong
+  for image in $(awk '$1 !~ /^#/ && NF { print $3 }' "$here/targets.txt" | sort -u); do
+    [ -z "$(select_targets "${2:-${NAVI_FUZZ_TARGET:-all}}" "$image")" ] || echo "$image"
+  done
+  exit 0
+fi
+
+wanted="${1:-${NAVI_FUZZ_TARGET:-all}}"
+image="${NAVI_FUZZ_IMAGE:-}"
+targets="$(select_targets "$wanted" "$image")"
+[ -n "$targets" ] || die "'$wanted' needs another image than $image (see tests/fuzz/README.md)"
+[ "$targets" = "$(select_targets "$wanted")" ] ||
+  echo "run.sh: of '$wanted', this image ($image) has $targets"
 mode="${NAVI_FUZZ_MODE:-run}"
 seconds="${NAVI_FUZZ_SECONDS:-60}"
 jobs="${NAVI_FUZZ_JOBS:-1}"
@@ -84,20 +101,35 @@ fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-export ASAN_OPTIONS="detect_leaks=0:abort_on_error=1"
+export LSAN_OPTIONS="suppressions=$work/leaks:print_suppressions=0"
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
 sanitize="-fsanitize=address,undefined -g -fno-omit-frame-pointer"
+fuzzer="-DNAVI_LIBFUZZER"                        # fuzzlib.h's name for -d:libfuzzer
 
-# compile <target> <binary> <nim options...>. A module's name cannot have a dash.
+# compile <target> <binary> <gcc, clang or "" for any> <compiler flags> <linker flags>
+#         <nim options...>
+# A target is fuzz_<target>.nim (a module's name cannot have a dash), or fuzz_<target>.cpp for
+# the HTTP/3 client, whose half that parses is C++.
 compile() {
-  local target="$1" bin="$2"; shift 2
-  nim c --mm:orc -d:useMalloc --panics:on --hints:off --path:"$root/src" \
-    --nimcache:"$bin.cache" "$@" -o:"$bin" "$here/fuzz_${target//-/_}.nim"
+  local target="$1" bin="$2" cc="$3" cflags="$4" lflags="$5"; shift 5
+  if [ -f "$here/fuzz_$target.cpp" ]; then
+    local cxx=g++ libs="libngtcp2 libngtcp2_crypto_ossl libnghttp3 libssl libcrypto"
+    [ "$cc" = clang ] && cxx=clang++
+    mkdir -p "$bin.cache"
+    # shellcheck disable=SC2046,SC2086
+    "$cxx" -std=c++20 -O1 -D_GLIBCXX_ASSERTIONS -I"$root/src/navi/backend" $cflags \
+      $(pkg-config --cflags $libs) -c "$here/fuzz_$target.cpp" -o "$bin.cache/$target.o" &&
+      "$cxx" "$bin.cache/$target.o" $lflags $(pkg-config --libs $libs) -o "$bin"
+  else
+    nim c --mm:orc -d:useMalloc --panics:on --hints:off --path:"$root/src" ${cc:+--cc:"$cc"} \
+      --nimcache:"$bin.cache" --passC:"$cflags" --passL:"$lflags" "$@" \
+      -o:"$bin" "$here/fuzz_${target//-/_}.nim"
+  fi
 }
 
 # Not -O3: with both sanitizers, GCC 15 then takes the address of a thread-local for null.
 build_replay() {
-  compile "$1" "$2" --passC:"-O1 $sanitize" --passL:"-fsanitize=address,undefined"
+  compile "$1" "$2" "" "-O1 $sanitize" "-fsanitize=address,undefined"
 }
 
 build_fuzzer() {
@@ -109,15 +141,14 @@ build_fuzzer() {
   if grep -qs eventloop.nims "$here/fuzz_${1//-/_}.nims"; then
     without="$without,null,alignment,object-size,pointer-overflow"
   fi
-  compile "$1" "$2" --cc:clang --opt:speed --noMain:on -d:libfuzzer \
-    --passC:"-fsanitize=fuzzer $sanitize -fno-sanitize=$without" \
-    --passL:"-fsanitize=fuzzer,address,undefined"
+  compile "$1" "$2" clang "-fsanitize=fuzzer $sanitize -fno-sanitize=$without $fuzzer" \
+    "-fsanitize=fuzzer,address,undefined" --opt:speed --noMain:on -d:libfuzzer
 }
 
-# Nim's own checks only: many more inputs per second.
+# Without the sanitizers, only with the checks of the language: many more inputs per second.
 build_fast() {
-  compile "$1" "$2" --cc:clang --noMain:on -d:libfuzzer -d:release \
-    --passC:"-fsanitize=fuzzer -g" --passL:"-fsanitize=fuzzer"
+  compile "$1" "$2" clang "-fsanitize=fuzzer -g -O2 $fuzzer" "-fsanitize=fuzzer" \
+    --noMain:on -d:libfuzzer -d:release
 }
 
 # Each mode below sets `verdict` at its very end. Until then it is ERROR, so that whatever
@@ -217,8 +248,8 @@ merge() {
 coverage() {
   local out="$here/coverage/$target"
   # gcov follows Nim's #line directives, clang's own coverage does not.
-  compile "$target" "$work/$target" --cc:gcc --debugger:native \
-    --passC:"--coverage" --passL:"--coverage" || return 1
+  compile "$target" "$work/$target" gcc "--coverage -O0" "--coverage" --debugger:native ||
+    return 1
   replay_with "$work/$target" || return 1
   mkdir -p "$out" || return 1
   lcov --quiet --capture --directory "$work/$target.cache" --output-file "$work/all.info" \
@@ -258,6 +289,11 @@ for target in $targets; do
   mkdir -p "$corpus" "$seeds"
   rm -rf "$work"
   mkdir -p "$work/found"
+  # libFuzzer's own: the process that starts the workers does not free them.
+  echo "leak:fuzzer::FuzzWithFork" > "$work/leaks"
+  # Not for Nim, whose runtime keeps some memory to the end.
+  leaks=0; [ ! -f "$here/fuzz_$target.cpp" ] || leaks=1
+  export ASAN_OPTIONS="detect_leaks=$leaks:abort_on_error=1"
   verdict=ERROR
   echo "== fuzz $target: $mode =="
   "$mode" || true
@@ -266,7 +302,7 @@ for target in $targets; do
 done
 
 if [ -n "$failed" ]; then
-  echo "== fuzz: FAILURES in$failed =="
+  echo "== fuzz${NAVI_FUZZ_PART:+ $NAVI_FUZZ_PART}: FAILURES in$failed =="
   exit 1
 fi
-echo "== fuzz: all targets ok =="
+echo "== fuzz${NAVI_FUZZ_PART:+ $NAVI_FUZZ_PART}: all targets ok =="
