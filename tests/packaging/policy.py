@@ -82,6 +82,16 @@ EXACT = {
         "$bin/nim -v",
         "$bin/nimble -v",
     },
+    "tests/fuzz/issues.sh": {
+        "gh api --paginate repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100 "
+        "--jq '.jobs[] | select(.conclusion // \"success\" | IN(\"success\", \"skipped\", \"neutral\") | not)' "
+        "> $work/jobs",
+        "gh api repos/$GH_REPO/actions/jobs/$id/logs > $work/log",
+        "gh issue list --state open --limit 100 --app github-actions --json number,title "
+        "--jq '[.[] | select(.title == \"$title\") | .number] | max // empty'",
+        "gh issue comment $number --body-file $work/body",
+        "gh issue create --title $title --body-file $work/body",
+    },
     "tests/packaging/distro_smoke.sh": {
         "curl -fsSL --retry 5 --retry-connrefused -o $work/nim.tar.xz https://github.com/"
         "nim-lang/nightlies/releases/download/$nim_build/nim-$nim_version.tar.xz",
