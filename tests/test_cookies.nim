@@ -437,8 +437,9 @@ suite "cookie jar limits (#532)":
     let resp = setCookies(lines)
     let start = getMonoTime()
     storeCookies(jar, parseUrl("http://" & deep & "x.test/"), resp)
-    # About 0.1 s in a debug build; a comparison of each with each took 7 s.
-    check (getMonoTime() - start).inMilliseconds < 1500
+    # About 0.1 s in a debug build, and up to 1.5 s with sanitizers on a busy CI machine; a
+    # comparison of each with each took 7 s in a debug build.
+    check (getMonoTime() - start).inMilliseconds < 4000
     check jar.len == 17 * 176 + 4          # the domain already had 176 of its 180
 
 suite "cookie jar inspection (#374)":
