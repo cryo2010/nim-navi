@@ -86,9 +86,9 @@ EXACT = {
         "gh api --paginate repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100 "
         "--jq '.jobs[] | select(.conclusion // \"success\" | IN(\"success\", \"skipped\", \"neutral\") | not)' "
         "> $work/jobs",
-        "gh api repos/$GH_REPO/actions/jobs/$id/logs > $work/log",
-        "gh issue list --state open --limit 100 --app github-actions --json number,title "
-        "--jq '[.[] | select(.title == \"$title\") | .number] | max // empty'",
+        "gh api --allow-escape-sequences repos/$GH_REPO/actions/jobs/$id/logs > $work/log",
+        "gh issue list --state open --limit 1000 --json number,title,author "
+        "--jq '[.[] | select(.title == \"$title\" and .author.login == \"app/github-actions\") | .number] | max // empty'",
         "gh issue comment $number --body-file $work/body",
         "gh issue create --title $title --body-file $work/body",
     },
@@ -107,8 +107,8 @@ EXACT = {
         "nimble install -y --offline ${toolchain[@]+${toolchain[@]}} --nimbleDir:$nb",
     },
     "tests/packaging/pins_issue.sh": {
-        "gh issue list --state all --limit 100 --app github-actions --json number,title,state,body "
-        "--jq '[.[] | select(.title == \"$title\")] | max_by(.number) // empty'",
+        "gh issue list --state all --limit 1000 --json number,title,state,body,author "
+        "--jq '[.[] | select(.title == \"$title\" and .author.login == \"app/github-actions\")] | max_by(.number) // empty'",
         "gh issue edit $number --body $body",
         "gh issue edit $number --body $nothing",
         "gh issue close $number",

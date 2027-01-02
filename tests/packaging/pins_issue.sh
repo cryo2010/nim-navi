@@ -10,9 +10,9 @@ title="${2:-Outdated pinned inputs}"
 nothing="Nothing to report."
 
 # The newest issue with that title that a workflow opened: anybody can use the title.
-issue="$(gh issue list --state all --limit 100 --app github-actions \
-  --json number,title,state,body \
-  --jq "[.[] | select(.title == \"$title\")] | max_by(.number) // empty")"
+# (`--app` finds nothing: GitHub does not know the name that gh sends for it.)
+issue="$(gh issue list --state all --limit 1000 --json number,title,state,body,author \
+  --jq "[.[] | select(.title == \"$title\" and .author.login == \"app/github-actions\")] | max_by(.number) // empty")"
 number="$(jq -r '.number // empty' <<<"$issue")"
 state="$(jq -r '.state // empty' <<<"$issue")"
 said="$(jq -r '.body // empty' <<<"$issue" | tr -d '\r')"

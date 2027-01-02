@@ -520,10 +520,14 @@ fi""")
         """The gh commands run for REPORT when ISSUE is what `gh issue list` answers."""
         log = self.dir / "log"
         log.write_text("")
-        self.stub("gh", f'if [ "$2" = list ]; then cat "{self.dir}/issue"; '
+        self.stub("gh", f'if [ "$2" = list ]; then for filter; do :; done; jq -c "$filter" "{self.dir}/issue"; '
                         f'else echo "$2 $3" >> "{log}"; if [ $# -ge 5 ]; then for body; do :; done; '
                         f'printf %s "$body" > "{self.dir}/body"; fi; fi')
-        (self.dir / "issue").write_text(existing)
+        # Somebody else's issue with that title never counts.
+        ours = {"title": "Outdated pinned inputs", "author": {"login": "app/github-actions"}}
+        theirs = {**ours, "number": 99, "state": "OPEN", "body": "", "author": {"login": "someone"}}
+        (self.dir / "issue").write_text(json.dumps(
+            [theirs] + ([{**ours, **json.loads(existing)}] if existing else [])))
         (self.dir / "report").write_text(report)
         result = self.script("bash", "tests/packaging/pins_issue.sh", str(self.dir / "report"))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -567,7 +571,7 @@ fi""")
 for last; do :; done
 case "$1 $2 $3" in
   "api --paginate "*) exec jq -c "$last" jobs ;;
-  "api repos/"*/logs*) id="${{2%/logs}}"; exec cat "log${{id##*/}}" ;;
+  "api --allow-escape-sequences "*/logs) id="${{3%/logs}}"; exec cat "log${{id##*/}}" ;;
   "issue list "*) exec jq -r "$last" issues ;;
 esac
 n=$(ls did* 2>/dev/null | wc -l | tr -d ' ')
@@ -604,14 +608,17 @@ n=$(ls did* 2>/dev/null | wc -l | tr -d ' ')
         self.assertNotIn("boom", bodies[0])            # what it does stays in the log
         self.assertIn("Failed step: Build the image.", bodies[1])
         self.assertIn("lost the machine", bodies[2])
+        self.assertIn("there may be a finding", bodies[2])
         self.assertIn("Run the self-test", bodies[3])
 
     def test_a_failure_with_an_open_issue_becomes_a_comment(self):
         jobs = [self.job(3, "fuzz client (long)", "failure", "Fuzz")]
-        other = {"number": 8, "title": "Nightly fuzz: client-chronos"}
-        self.assertEqual(self.fuzz_issues(jobs, {3: b""}, [other])[0][0], "create Nightly fuzz: client")
-        same = {"number": 9, "title": "Nightly fuzz: client"}
-        self.assertEqual(self.fuzz_issues(jobs, {3: b""}, [other, same])[0][0], "comment 9")
+        ours = {"login": "app/github-actions"}
+        other = {"number": 8, "title": "Nightly fuzz: client-chronos", "author": ours}
+        theirs = {"number": 10, "title": "Nightly fuzz: client", "author": {"login": "someone"}}
+        self.assertEqual(self.fuzz_issues(jobs, {3: b""}, [other, theirs])[0][0], "create Nightly fuzz: client")
+        same = {"number": 9, "title": "Nightly fuzz: client", "author": ours}
+        self.assertEqual(self.fuzz_issues(jobs, {3: b""}, [other, same, theirs])[0][0], "comment 9")
         self.assertEqual(self.fuzz_issues([self.job(1, "fuzz h1 (long)", "success")], {}), [])
 
 
