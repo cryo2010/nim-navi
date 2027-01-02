@@ -91,6 +91,37 @@ proc streamed(wire, encoding: string, cap: int): Outcome =
     if not cd.streamComplete: raise newException(IOError, "truncated")
   if result.error.len > 0: result.body = ""      # (how much came before does not matter)
 
+proc hasEmptyCompressedBlock(wire: string): bool =
+  ## Whether a zstd body has a block that is said to be compressed and is empty. The format does
+  ## not allow it. libzstd 1.5.7 refuses it in a frame that it gets as a whole, and takes it for
+  ## a block without content in one that comes in pieces.
+  var at = 0
+  proc number(bytes: int): int =                 # little-endian
+    if at + bytes > wire.len: at = wire.len + 1  # the end
+    else:
+      for i in 0 ..< bytes: result = result or (ord(wire[at + i]) shl (8 * i))
+      at += bytes
+  while at < wire.len:
+    let magic = number(4)
+    if (magic and 0xFFFFFFF0) == 0x184D2A50:     # a frame to skip
+      let size = number(4)
+      at += size
+      continue
+    if magic != 0xFD2FB528: return false
+    let descriptor = number(1)
+    let single = (descriptor and 0x20) != 0
+    if not single: discard number(1)             # the window
+    discard number([0, 1, 2, 4][descriptor and 3])
+    at += [(if single: 1 else: 0), 2, 4, 8][descriptor shr 6]
+    while at < wire.len:
+      let header = number(3)
+      if at > wire.len: return false
+      let (kind, size) = ((header shr 1) and 3, header shr 3)
+      if kind == 2 and size == 0: return true
+      at += (if kind == 1: 1 else: size)
+      if (header and 1) != 0: break
+    if (descriptor and 4) != 0: at += 4          # the checksum
+
 fuzzMain:
   var cur = Cursor(data: input)
   let encoding = codings[cur.nextByte mod codings.len]
@@ -120,7 +151,9 @@ fuzzMain:
   else:
     let whole = atOnce(data, encoding, cap)
     let pieces = streamed(data, encoding, cap)
-    if encoding != "identity":                   # its limit is for the one who reads
+    let quirk = encoding.endsWith("zstd") and whole.error == "malformed" and
+      pieces.error == "" and data.hasEmptyCompressedBlock
+    if encoding != "identity" and not quirk:     # its limit is for the one who reads
       # Input that is wrong in two ways may fail with either error.
       doAssert (whole.error == "") == (pieces.error == ""), encoding & ": at once '" &
         whole.error & "', in pieces '" & pieces.error & "'"
