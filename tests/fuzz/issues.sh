@@ -20,8 +20,8 @@ while IFS=$'\t' read -r id conclusion url name <&3; do
   title="Nightly fuzz: ${target:-$name}"
   step="$(jq -r --argjson id "$id" 'select(.id == $id) | [.steps[]? | select(.conclusion == "failure") | .name]
                                     | join(", ")' "$work/jobs")"
-  # GitHub has no log of a machine that it has lost.
-  gh api "repos/$GH_REPO/actions/jobs/$id/logs" > "$work/log" || : > "$work/log"
+  # GitHub has no log of a machine that it has lost. (Without the flag, gh refuses colours.)
+  gh api --allow-escape-sequences "repos/$GH_REPO/actions/jobs/$id/logs" > "$work/log" || : > "$work/log"
   input="$(grep -aoE "== fuzz ${target:-none}: FINDING tests/fuzz/findings/[a-z0-9-]+/[A-Za-z0-9_.-]+ ==" "$work/log" |
              sed -nE '1s/.* FINDING (.*) ==$/\1/p' || true)"
   {
@@ -37,15 +37,19 @@ while IFS=$'\t' read -r id conclusion url name <&3; do
       echo
       echo "Decide first whether navi or the target is wrong: see \"When something is found\" in \`tests/fuzz/README.md\`. If it is a vulnerability, keep the details in a private advisory (\`SECURITY.md\`)."
     else
-      echo "The job \`$name\` ended without a finding, but not well (\`$conclusion\`): [log]($url)."
+      if [ -s "$work/log" ]; then
+        echo "The job \`$name\` ended without a finding, but not well (\`$conclusion\`): [log]($url)."
+      else
+        echo "The job \`$name\` did not end well (\`$conclusion\`), and its log could not be read, so there may be a finding: [log]($url)."
+      fi
       echo
       echo "Failed step: ${step:-none; GitHub may have stopped the job or lost the machine}."
     fi
   } > "$work/body"
 
-  # Only one that a workflow opened: anybody can use the title.
-  number="$(gh issue list --state open --limit 100 --app github-actions --json number,title \
-    --jq "[.[] | select(.title == \"$title\") | .number] | max // empty")"
+  # Only one that a workflow opened: anybody can use the title. (`--app` finds nothing.)
+  number="$(gh issue list --state open --limit 1000 --json number,title,author \
+    --jq "[.[] | select(.title == \"$title\" and .author.login == \"app/github-actions\") | .number] | max // empty")"
   if [ -n "$number" ]; then gh issue comment "$number" --body-file "$work/body"
   else gh issue create --title "$title" --body-file "$work/body"; fi
 done 3< "$work/failed"
