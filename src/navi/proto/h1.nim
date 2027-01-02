@@ -28,8 +28,8 @@ proc withoutFraming(options: string): string =
   ## A `Connection` value less the fields that a proxy must not remove as hop-by-hop,
   ## since the next server would then find other requests in this one.
   for option in options.split(','):
-    if option.strip(chars = {' ', '\t'}).toLowerAscii in
-       ["content-length", "transfer-encoding", "host"]: continue
+    # (All kinds of blanks: some proxies trim more than the two of HTTP.)
+    if option.strip.toLowerAscii in ["content-length", "transfer-encoding", "host"]: continue
     if result.len > 0: result.add ','
     result.add option
 
@@ -57,14 +57,15 @@ proc serializeHead*(req: Request, chunked = false, expectContinue = false,
     raise newException(ValueError,
       "navi: use a streaming body (bodyStream) for chunked transfer; " &
       "do not set a Transfer-Encoding request header manually")
-  if chunked:
+  if chunked and req.headers.contains("transfer-encoding"):
     # A field the caller did set has to end in `chunked`, once: the body below is framed
     # that way, and under any other coding a peer cannot tell where it ends (RFC 9112
     # 6.1), so it would read the framing as body, or the body as the next request.
     let codings = req.headers.getAll("transfer-encoding").join(",").split(',')
     for i, coding in codings:
-      if codings.len == 1 and coding.len == 0: break          # not set
-      if (cmpIgnoreCase(coding.strip(chars = {' ', '\t'}), "chunked") == 0) != (i == codings.high):
+      # (Nor an empty one: a peer may look at the first field alone.)
+      let name = coding.strip(chars = {' ', '\t'})
+      if name.len == 0 or (cmpIgnoreCase(name, "chunked") == 0) != (i == codings.high):
         raise newException(ValueError,
           "navi: a streamed body is sent chunked; the Transfer-Encoding request header '" &
           codings.join(",") & "' does not say so")

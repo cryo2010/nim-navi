@@ -55,6 +55,17 @@ suite "incremental decoder across chunk boundaries":
     check feedSliced("zstd", frame & frame & frame, 7) ==
       """{"ok":true}{"ok":true}{"ok":true}"""
 
+  test "a body that never decodes to anything should be given up on":
+    # Empty stored blocks: no cap on the plaintext would ever stop them.
+    let blocks = "\0\0\0\xFF\xFF".repeat(13_000)
+    var cd = initCappedDecoder(decompress = true, cap = 1000)
+    var taken = 0
+    expect ValueError:
+      while taken < 32 * 1024 * 1024:
+        check cd.decode(blocks, "deflate") == ""
+        taken += blocks.len
+    check taken in 15 * 1024 * 1024 .. 17 * 1024 * 1024
+
   test "a deflate body should decode wherever it is split, raw or not (#555)":
     for hex in ["ab56cacf56b22a292a4dad0500", "789cab56cacf56b22a292a4dad050016e30411"]:
       let body = hexToBytes(hex)

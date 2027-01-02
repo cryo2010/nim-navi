@@ -251,6 +251,12 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
   conn.parked = new(ParkedRead)   # empty; filled only by an expired `recvWithin`
 
   proc establish() {.async.} =
+    when not defined(ssl):
+      # Before anything is opened, which would have to be closed again.
+      if tls or proxy.tls:
+        raise newException(ValueError,
+          "navi: the chronos backend requires -d:ssl for https")
+
     if proxy.kind == pkUnix:
       # chronos dials it like any StreamTransport. TLS still layers over it using the
       # URL host.
@@ -283,9 +289,6 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
             else:
               (try: await noCancel transport.closeWait() except CatchableError: discard)
             raise
-        else:
-          raise newException(ValueError,
-            "navi: the chronos backend requires -d:ssl for https")
       else:
         conn.reader = newAsyncStreamReader(transport)
         conn.writer = newAsyncStreamWriter(transport)
@@ -298,9 +301,6 @@ proc connect*(host: string, port: int, tls: bool, cfg: TlsConfig,
     for ip in found.ips: pool.add initTAddress(ip, Port(dialPort))
 
     when not defined(ssl):
-      if tls or proxy.tls:
-        raise newException(ValueError,
-          "navi: the chronos backend requires -d:ssl for https")
       var lastErr: ref CatchableError
       while pool.len > 0:
         let (transport, idx) = await happyConnect(pool)

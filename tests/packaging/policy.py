@@ -49,11 +49,12 @@ CI_FORMS = SYSTEM_PACKAGES + (
     r"git fetch --depth 1 https://github\.com/[\w.-]+/[\w.-]+ \$(?P<commit>\w+)",
     r"git checkout -q FETCH_HEAD",
     r"git submodule update --init --recursive --depth 1",      # the parent commit names them
-    r"docker build( (--add-host|-t) \S+| -f (?P<dockerfile>\S+))+ [\w./$-]+",
+    r"docker build( (--add-host|-t|--target) \S+| -f (?P<dockerfile>\S+))+ [\w./$-]+",
     r"docker run --rm( (-e|-v|-w|--entrypoint) \S+)* (?P<image>[^\s-]\S*)(?P<inside>" + WORDS + ")",
     r"docker compose -f (?P<compose>\S+) (up|down)( --[\w-]+| client)*",
     r"docker save navi-[\w-]+",
     r"docker load < /tmp/[\w.-]+",
+    r"gh cache list --key \$KEY --ref refs/heads/main --limit 1000 --json key --jq \.\[\]\.key",
     r"gh api( --paginate)? repos/\$REPO/pulls/\$PR(/files\?per_page=100)? --jq '[^']*'( > ignored\.txt)?",
 )
 
@@ -80,6 +81,16 @@ EXACT = {
         "$(...)/System32/tar.exe -xf $file",
         "$bin/nim -v",
         "$bin/nimble -v",
+    },
+    "tests/fuzz/issues.sh": {
+        "gh api --paginate repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100 "
+        "--jq '.jobs[] | select(.conclusion // \"success\" | IN(\"success\", \"skipped\", \"neutral\") | not)' "
+        "> $work/jobs",
+        "gh api repos/$GH_REPO/actions/jobs/$id/logs > $work/log",
+        "gh issue list --state open --limit 100 --app github-actions --json number,title "
+        "--jq '[.[] | select(.title == \"$title\") | .number] | max // empty'",
+        "gh issue comment $number --body-file $work/body",
+        "gh issue create --title $title --body-file $work/body",
     },
     "tests/packaging/distro_smoke.sh": {
         "curl -fsSL --retry 5 --retry-connrefused -o $work/nim.tar.xz https://github.com/"

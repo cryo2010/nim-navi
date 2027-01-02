@@ -42,7 +42,9 @@ proc isIpv6Address(s: string): bool =
         let v4 = part.split('.')
         if v4.len != 4: return false
         for n in v4:
-          if n.len notin 1 .. 3 or not n.allCharsInSet(Digits) or parseInt(n) > 255:
+          # (A leading zero means octal to some: RFC 3986 has none.)
+          if n.len notin 1 .. 3 or not n.allCharsInSet(Digits) or parseInt(n) > 255 or
+             (n.len > 1 and n[0] == '0'):
             return false
         groups += 2
       elif part.len in 1 .. 4 and part.allCharsInSet(HexDigits): inc groups

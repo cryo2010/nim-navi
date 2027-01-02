@@ -8,6 +8,14 @@ onward (pre-1.0, minor versions may include breaking changes).
 ## [Unreleased]
 
 ### Security
+- **An empty `Transfer-Encoding` header no longer makes a streamed HTTP/1.1 upload unframed.**
+  It was sent as it was, and `chunked` was not added, so that a server took the body for the
+  next request on the connection. An application that passes on header fields of its users let
+  them send requests of their own. navi now raises `ValueError`, as it did for any other value
+  that does not end in `chunked`, and for a list with an empty element (#685).
+- **A cookie with a control character is not stored.** navi sent it back with every later
+  request, and many servers answer such a request with an error. With `Domain` a server could
+  shut a client out of the other hosts of its domain that way, as with curl's CVE-2022-35252 (#687).
 - **A flood of TLS records without data no longer switches the timeouts off.** OpenSSL works
   through any number of HelloRequests, session tickets or KeyUpdates in one call. A server
   that sent them fast enough kept a request, a WebSocket or an https:// proxy's handshake
@@ -233,6 +241,20 @@ onward (pre-1.0, minor versions may include breaking changes).
   else navi cannot keep the runtime from ("What the runtime decides") (#617).
 
 ### Fixed
+- **`Content-Length` is taken out of a `Connection` header also with a form feed or vertical
+  tab around it**, which some proxies trim. They would have removed the length of the body, as
+  the header told them to (#690).
+- **An IPv6 host whose IPv4 part has a leading zero is refused**, as in
+  `http://[::ffff:00.2.3.4]/`. Some software reads such a number as octal (#686).
+- **A WebSocket handshake no longer sends header fields that are for the next hop only**: one
+  that the caller's `Connection` header names and, over HTTP/1.1, `TE`, `Keep-Alive`,
+  `Proxy-Connection` and `HTTP2-Settings`. navi replaces the `Connection` header there, so that
+  a proxy could not tell. Over HTTP/3 a `TE` other than `trailers` is gone as well, for which a
+  strict server resets the stream, so that the WebSocket did not open (#684).
+- **chronos: a redirect to https in a program built without `-d:ssl` leaves no connection
+  open.** With `config.unixSocket` the client connected before it found out that it cannot do
+  https, and never closed that connection. So a server that redirects every request could
+  take all descriptors of the program (#688).
 - **On Windows a write of the chronos client that `close` cut off raises an `IOError`.** It
   was an error type of chronos there, which nothing in navi or its docs mentions.
 - **`timeouts.attempt` bounds the opening of a `websocket()`**, on all clients, as it does that
@@ -355,6 +377,15 @@ onward (pre-1.0, minor versions may include breaking changes).
 - **HTTP/3: a response field with a value over 64 KiB or a name over 256 bytes no longer
   closes the connection.** nghttp3 cannot decode it, so its request raises
   `HeaderTooLargeError`, and the others go on (#657).
+- **HTTP/3: a response over `maxResponseBytes` always raises `ResponseTooLargeError`**, also
+  if the server resets the stream at the same moment, which raised `IOError`. Nor is a request
+  sent again any more if its response had too large a head and a GOAWAY followed (#694).
+- **HTTP/3: a request no longer waits behind a body that has nothing to send.** When the
+  server had refused the rest of a body, a request that was sent at the same moment on the
+  same connection could stay behind for up to 100 ms (#693).
+- **HTTP/3: a response field that is too large no longer takes along what came before it.**
+  If the head and the body of a response were in the same packet as a trailer over 64 KiB,
+  `stream()` raised `HeaderTooLargeError` at once, without the status and the body (#692).
 - **HTTP/3: a POST with an `Idempotency-Key` is sent again when the connection ends without
   an answer**, as the guide says and as over HTTP/1.1 and HTTP/2, for `request()` and
   `stream()` (#658).

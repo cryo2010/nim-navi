@@ -11,7 +11,9 @@ when defined(useChronos):
 when isSync:
   import std/tables
   from std/posix import exitnow, fork, waitpid, SIGKILL, WNOHANG
-  from navi/backend/quic {.all.} import openWsH3, wsClose, wsRecv, wsSend, WsH3Pump
+  from navi/backend/quic {.all.} import openWsH3, wsClose, wsRecv, wsSend, WsH3Pump,
+    h3ConnectTo, initH3Dial, navi_h3_close, navi_h3_flush, navi_h3_service, navi_h3_submit,
+    navi_h3_upload_open, navi_h3_upload_finish, navi_h3_upload_pending
 
 {.compile: "endless_recv.c".}
 var flood {.importc: "navi_flood", nodecl.}: cint
@@ -449,6 +451,24 @@ proc testRefusedBody() =
       result.complete("b")
     mustTimeOut("a producer that waits", proc(api: Navi) =
       discard now api.stream(POST, origin & "/refuse", body = stuck))
+  when isSync:                 # nor does it hold up a request that goes out after it
+    let tls = client().config.tls
+    let c = h3ConnectTo("localhost", initH3Dial(@[], 0, 0, tls), port, "localhost", "", tls)
+    let upload = navi_h3_upload_open(c, "POST", "/refuse", nil)
+    doAssert upload >= 0 and navi_h3_flush(c) == 0
+    doAssert waitUntil(navi_h3_service(c) == 0 and
+                       navi_h3_upload_pending(c, upload) == -1), "it was not refused"
+    for _ in 1 .. 10:          # (a packet of QUIC's own would hide it: let those go first)
+      doAssert navi_h3_flush(c) == 0
+      pause(20)
+      doAssert navi_h3_service(c) == 0
+    doAssert navi_h3_flush(c) == 0
+    doAssert navi_h3_upload_finish(c, upload, "") == 0
+    let before = seen("open /ok")
+    doAssert navi_h3_submit(c, "GET", "/ok", nil, nil, 0, nil, nil, "", 1, 0, 0) >= 0
+    doAssert navi_h3_flush(c) == 0
+    doAssert waitUntil(seen("open /ok") == before + 1), "the next request did not go out"
+    navi_h3_close(c)
   echo "a refused body kept no request alive"
 
 template error(body: untyped): string =
@@ -522,6 +542,14 @@ proc testLargeField() =
       doAssert (now other).body == "ok", "it took another request with it"
       doAssert seen("joined") == 1
     api.served("/ok")
+  # What came before it counts, even in the same packet.
+  let s = now api.stream.get(origin & "/tail/70000")
+  doAssert s.status == 200
+  doAssert (now s.readChunk()) == "ok"
+  let late = error: discard now s.readChunk()
+  doAssert late.startsWith("HeaderTooLargeError"), late
+  api.served("/ok")
+  when not isSync: doAssert seen("joined") == 1
   now api.close()
   when not isSync:             # nor does one for a request that was given up
     let other = client(via = careless)
@@ -593,6 +621,13 @@ proc testErrors() =
                          ("/reset/10b", "UnprocessedError: "), ("/bad", "IOError: ")]:
     let why = error: discard now api.websocket("wss" & origin[5 .. ^1] & path)
     doAssert why.startsWith(wanted), "WebSocket, " & path & ": " & why
+  when not isSync:             # the body and its end are read at once
+    api.config.maxResponseBytes = 3
+    let answer = api.get(origin & "/glut")
+    doAssert waitUntil(seen("open /glut") == 1)
+    os.sleep(500)
+    let why = error: discard now answer
+    doAssert why.startsWith("ResponseTooLargeError: "), why
   now api.close()
   echo "errors were the documented ones"
 
@@ -1226,7 +1261,8 @@ proc testManyWebSockets() =
   when defined(linux):
     let before = threads()
     for _ in 1 .. 5: open(4)
-    doAssert waitUntil(threads() == before), $before & " threads became " & $threads()
+    # (Fewer, if one of the case before was still ending.)
+    doAssert waitUntil(threads() <= before), $before & " threads became " & $threads()
     let kept = dataKb()
     for _ in 1 .. 25: open(4)
     when not defined(useMalloc):                # which AddressSanitizer runs with

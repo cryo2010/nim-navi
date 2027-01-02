@@ -7,3 +7,6 @@ tests/leak
 tests/leak_sanitize
 .claude/
 docs/
+tests/fuzz/corpus/
+tests/fuzz/findings/
+tests/fuzz/coverage/

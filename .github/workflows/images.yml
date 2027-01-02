@@ -69,3 +69,18 @@ jobs:
           esac
           docker build --add-host nim-lang.org:127.0.0.1 \
             --add-host raw.githubusercontent.com:127.0.0.1 -f "$IMAGE" "$context"
+
+  # ci.yml builds the last stage of this Dockerfile, which does without this one.
+  fuzz-h3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    name: build the fuzz stage of tests/interop/http3/Dockerfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: |
+          docker build --add-host nim-lang.org:127.0.0.1 \
+            --add-host raw.githubusercontent.com:127.0.0.1 \
+            --target fuzz -f tests/interop/http3/Dockerfile .

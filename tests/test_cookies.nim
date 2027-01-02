@@ -395,6 +395,16 @@ suite "cookie jar limits (#532)":
     check sent.len in 8_000 .. 8_190 - "Cookie: ".len
     check sent.endsWith("; small=1")                # a small one still fits
 
+  test "a cookie with a control character should be ignored":
+    # A server that checks its requests would refuse every later one of this client.
+    let jar = newCookieJar()
+    let url = parseUrl("http://a.example.com/")
+    for bad in ["a=1\x1c; Domain=example.com", "a\x01=1", "a=\x7f", "a=1; Path=/\x0b"]:
+      jar.storeCookies(url, Response(headers: initHeaders({"set-cookie": bad})))
+      check jar.len == 0
+    jar.storeCookies(url, Response(headers: initHeaders({"set-cookie": "a=1\t2"})))
+    check jar.len == 1
+
   test "one response may set, replace and delete the same cookie":
     let jar = newCookieJar()
     storeCookies(jar, parseUrl("http://x.test/"),

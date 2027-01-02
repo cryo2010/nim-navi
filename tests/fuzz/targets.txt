@@ -1,0 +1,23 @@
+# The fuzz targets: name, group (`nimble fuzz<Group>`), image: base (tests/fuzz/Dockerfile) or
+# h3 (the `fuzz` stage of tests/interop/http3/Dockerfile), and `js` if navi/js shares the code
+# (node.sh). run.sh, navi.nimble and the CI workflows read this list. A group of several
+# targets needs a name that none of them has.
+h1       http1  base
+frame    http2  base
+hpack    http2  base
+huffman  http2  base
+h2conn   http2  base
+h2raw    http2  base
+h2mux    http2  base
+ws       ws     base  js
+sse      sse    base  js
+url      fields base  js
+cookies  fields base  js
+values   fields base  js
+request  fields base
+decode   decode base
+proxy    clients base
+cache    clients base
+client   clients base
+client-chronos clients base
+h3       http3  h3

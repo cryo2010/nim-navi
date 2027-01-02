@@ -242,6 +242,13 @@ suite "websocket upgrade request (h1)":
     check "spoofed" notin req
     check "X-Keep: yes\r\n" in req
 
+  test "upgradeRequest should drop what is for the next hop only (#684)":
+    # Nobody could tell any more, as navi writes the Connection field.
+    let req = upgradeRequest(u, nonce, initHeaders({"Connection": "close, X-Hop", "x-hop": "1",
+      "TE": "trailers", "Keep-Alive": "timeout=5", "Proxy-Connection": "keep-alive",
+      "HTTP2-Settings": "AAMAAABk", "X-Kept": "2"}))
+    check req.endsWith("Sec-WebSocket-Version: 13\r\nX-Kept: 2\r\n\r\n")
+
   test "upgradeRequest should match the collision list case-insensitively (#288)":
     let req = upgradeRequest(u, nonce, initHeaders({"CONNECTION": "close"}))
     check req.count("Connection: ") == 1
@@ -260,6 +267,13 @@ suite "Extended CONNECT handshake fields (RFC 8441 / 9220)":
     for (k, _) in f:
       check k notin ["content-length", "host", "connection", "upgrade", "keep-alive",
                      "proxy-connection", "transfer-encoding"]
+
+  test "wsExtraFields should drop nominated fields and a TE other than trailers":
+    # RFC 9114 4.2: over h3 nothing filters these any more, and a server resets the stream.
+    let f = wsExtraFields(initHeaders({"TE": "gzip", "Connection": "close, X-Hop",
+                                       "x-hop": "1", "X-Kept": "2"}))
+    check f == @[("x-kept", "2"), ("sec-websocket-version", "13")]
+    check ("te", "trailers") in wsExtraFields(initHeaders({"TE": "trailers"}))
 
   test "wsExtraFields should drop a stray key, accept and http2-settings (#289)":
     let f = wsExtraFields(initHeaders({

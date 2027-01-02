@@ -149,11 +149,14 @@ proc parseSetCookie(line, host, reqPath: string, secureContext: bool): (Cookie, 
   ## Parse one Set-Cookie. Returns (cookie, verdict): `scReject` when the cookie
   ## must be wholly ignored (its Domain attribute is not one the request host is
   ## within, a `__Host-`/`__Secure-` prefix violation, a Secure cookie from an origin
-  ## without TLS, or one that is too large), `scDelete` when it is
+  ## without TLS, a control character, or one that is too large), `scDelete` when it is
   ## already expired (so a matching stored cookie is evicted), else `scStore`.
   let host = host.toLowerAscii
   var c = Cookie(hostOnly: true, domain: host, inClear: not secureContext,
                  path: defaultPath(reqPath))
+  # RFC 6265bis 5.6: any but a tab. Servers answer a `Cookie` line that has one with an
+  # error, and with `Domain` a server could do that to its siblings.
+  if line.contains({'\0' .. '\x08', '\n' .. '\x1f', '\x7f'}): return (c, scReject)
   var maxAge = none(int)
   var expiresAt = none(Time)
   var asksForRoot = false
